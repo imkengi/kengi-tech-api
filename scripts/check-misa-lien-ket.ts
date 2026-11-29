@@ -234,6 +234,35 @@ async function main() {
     dung('mẫu: tổng chứng từ = Σ dòng (1.919.999,98 — lệch làm tròn 2 số lẻ như mẫu, không cảnh báo)',
         pMau?.total_amount === 1919999.98 && pMau?.total_vat_amount === 142222.22 && !kMau.dong[0].canhBao.some(c => c.startsWith('Tổng thanh toán')), pMau?.total_amount)
 
+    /* TÊN TRÊN DÒNG — chủ shop 29/11/2026: "tên vật tư lấy tên vật tư của misa chứ, còn phần bán hàng thì lấy theo tên của thuế".
+     * Tên Kengi (KiotViet) khác tên MISA; "Tên hàng" in lên hoá đơn = "Diễn giải khi bán" của vật tư MISA, trống thì tên vật tư MISA. */
+    const vtTen = (ten: string, tenBan: string | null) => ({ ...dmMau,
+        vatTuTheoMa: new Map([['SHD8611N', { id: 'vt-shd', ma: 'SHD8611N', ten, tenBan, dvt: 'Cái', unitId: 'u-cai' }]]) })
+    const txTen = { ...txMau, id: 't-ten', items: [{ ...txMau.items[0], productName: 'NCĐ Sunhouse 1.8L (KV)' }] }
+    const spTen: any = { ...spMau, transaction: { count: async () => 1, findMany: async () => [txTen] } }
+    const kyTen = { loai: 'banhang' as const, tu: new Date('2026-10-01'), den: new Date('2026-10-19'), schema: 's' }
+    const dTen = (await lapKeHoach(spTen, {} as any, caiDat, vtTen('Nồi cơm điện 1.8L Sunhouse SHD8611N', 'Nồi cơm điện Sunhouse 1,8 lít SHD8611N'), kyTen)).dong[0].payload?.detail?.[0]
+    dung('tên dòng: Tên vật tư = tên vật tư MISA (không lấy tên Kengi) · Diễn giải/Tên hàng = "Diễn giải khi bán" MISA',
+        dTen?.inventory_item_name === 'Nồi cơm điện 1.8L Sunhouse SHD8611N' && dTen?.description === 'Nồi cơm điện Sunhouse 1,8 lít SHD8611N',
+        dTen && { n: dTen.inventory_item_name, d: dTen.description })
+    const dTen2 = (await lapKeHoach(spTen, {} as any, caiDat, vtTen('Nồi cơm điện 1.8L Sunhouse SHD8611N', null), kyTen)).dong[0].payload?.detail?.[0]
+    dung('tên dòng: vật tư MISA không có Diễn giải khi bán ⇒ Tên hàng = tên vật tư MISA (vẫn không lấy tên Kengi)',
+        dTen2?.inventory_item_name === 'Nồi cơm điện 1.8L Sunhouse SHD8611N' && dTen2?.description === 'Nồi cơm điện 1.8L Sunhouse SHD8611N',
+        dTen2 && { n: dTen2.inventory_item_name, d: dTen2.description })
+    const dTen3 = (await lapKeHoach(spTen, {} as any, caiDat, vtTen('', null), kyTen)).dong[0].payload?.detail?.[0]
+    dung('tên dòng: vật tư MISA trống tên ⇒ lùi về tên dòng Kengi cho cả hai ô (không gửi chuỗi rỗng)',
+        dTen3?.inventory_item_name === 'NCĐ Sunhouse 1.8L (KV)' && dTen3?.description === 'NCĐ Sunhouse 1.8L (KV)', dTen3 && { n: dTen3.inventory_item_name, d: dTen3.description })
+    // mua hàng (trang quản trị): "Tên hàng trên danh mục" cũng là tên vật tư MISA; "Tên hàng" theo HĐ mua giữ tên dòng Kengi
+    const phieuMua = { id: 'pn-1', code: 'PN000001', supplierId: null, supplierName: 'NCC lẻ', transactionDate: null, createdAt: new Date('2026-10-18T03:00:00Z'),
+        totalDiscount: 0, vatAmount: 0, shippingFee: 0, importTax: 0, otherFees: 0, paidAmount: 0, paymentStatus: 'unpaid',
+        items: [{ productId: 'p-shd', productName: 'NCĐ Sunhouse 1.8L (KV)', productSku: 'SHD8611N', quantity: 2, costPrice: 400000, total: 800000,
+            product: { id: 'p-shd', sku: 'SHD8611N', name: 'Nồi cơm', baseUnit: 'Cái' } }] }
+    const spMua: any = { ...spMau, importReceipt: { count: async () => 1, findMany: async () => [phieuMua] } }
+    const dMua = (await lapKeHoach(spMua, {} as any, caiDat, vtTen('Nồi cơm điện 1.8L Sunhouse SHD8611N', 'Nồi cơm điện Sunhouse 1,8 lít SHD8611N'),
+        { ...kyTen, loai: 'muahang' })).dong[0]?.payload?.detail?.[0]
+    dung('mua hàng: Tên hàng trên danh mục = tên vật tư MISA · Tên hàng (theo HĐ mua) = tên dòng Kengi',
+        dMua?.inventory_item_name === 'Nồi cơm điện 1.8L Sunhouse SHD8611N' && dMua?.description === 'NCĐ Sunhouse 1.8L (KV)', dMua && { n: dMua.inventory_item_name, d: dMua.description })
+
     // chiết khấu gộp vào đơn giá (mẫu không có cột chiết khấu): HD031660 — 2 × 302.400, giảm 6% ⇒ còn 568.512
     const txCk = { ...txMau, id: 't-ck', total: 568512, subtotal: 568512, payments: [], amountReceived: 0,
         items: [{ ...txMau.items[0], quantity: 2, unitPrice: 302400, lineTotal: 568512 }] }

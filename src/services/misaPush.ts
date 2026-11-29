@@ -199,8 +199,9 @@ export function guidTatDinh(schema: string, loai: string, localId: string): stri
 // ─── Danh mục hiện có bên MISA (đọc sống) ───────────────────────────────────
 
 export interface DanhMucMisa {
-    /** khoá = mã viết hoa; `ma` = mã nguyên gốc bên MISA (để hiển thị / lưu liên kết) */
-    vatTuTheoMa: Map<string, { id: string; ma: string; ten: string; dvt: string | null; unitId?: string | null; ngung?: boolean }>
+    /** khoá = mã viết hoa; `ma` = mã nguyên gốc bên MISA (để hiển thị / lưu liên kết);
+     *  `tenBan` = "Diễn giải khi bán" (sale_description) — tên MISA tự điền vào "Tên hàng" khi lập chứng từ bán */
+    vatTuTheoMa: Map<string, { id: string; ma: string; ten: string; tenBan?: string | null; dvt: string | null; unitId?: string | null; ngung?: boolean }>
     vatTuTheoId: Map<string, string>
     doiTuongTheoMa: Map<string, { id: string; ma: string; ten: string; laKhach: boolean; laNcc: boolean }>
     doiTuongTheoId: Map<string, string>
@@ -258,7 +259,7 @@ export async function docDanhMucMisa(creds: MisaCreds, khoaBoNho: string, lamMoi
     if (vt.truncated) canhBao.push('Danh mục vật tư MISA quá 30.000 mã — phần sau bị cắt, kết quả "chưa có trên MISA" có thể sai.')
     if (dt.truncated) canhBao.push('Danh mục đối tượng MISA quá 30.000 — phần sau bị cắt.')
 
-    const vatTuTheoMa = new Map<string, { id: string; ma: string; ten: string; dvt: string | null; unitId?: string | null; ngung?: boolean }>()
+    const vatTuTheoMa: DanhMucMisa['vatTuTheoMa'] = new Map()
     const vatTuTheoId = new Map<string, string>()
     for (const m of vt.items) {
         const ma = chuoi(pick(m, 'inventory_item_code', 'InventoryItemCode'))
@@ -266,6 +267,8 @@ export async function docDanhMucMisa(creds: MisaCreds, khoaBoNho: string, lamMoi
         if (!ma) continue
         vatTuTheoMa.set(khoaMa(ma), {
             id, ma, ten: chuoi(pick(m, 'inventory_item_name', 'InventoryItemName')),
+            // Đo HUTI 29/11/2026 (peek 20 mã): trường có ở mọi vật tư, đang trùng tên vật tư — kế toán sửa riêng thì theo bản sửa
+            tenBan: chuoi(pick(m, 'sale_description', 'SaleDescription')) || null,
             dvt: chuoi(pick(m, 'unit_name', 'UnitName')) || null,
             unitId: chuoi(pick(m, 'unit_id', 'UnitID')) || null,   // ĐVT chính — dòng chứng từ mẫu của chủ shop gửi unit_id
             // ngừng theo dõi bên MISA: VẪN giữ trong danh mục (bỏ ra là kế hoạch "vật tư" đòi tạo lại trùng mã), chỉ cảnh báo khi nối
@@ -773,12 +776,22 @@ async function keHoachBanHang(sp: any, caiDat: CaiDatDay, dm: DanhMucMisa, ts: T
             const dvtKengi = String(it.product?.baseUnit || 'Cái').trim()
             const dvt = vt?.dvt || dvtKengi
             if (vt?.dvt && cungDvt(vt.dvt, dvtKengi) === false) lechDvt.push(`${maHang[k]} (Kengi "${dvtKengi}", MISA "${vt.dvt}")`)
+            /* TÊN TRÊN DÒNG — chủ shop 29/11/2026: "tên vật tư lấy tên vật tư của misa chứ, còn phần bán hàng thì lấy theo tên của thuế".
+             *  · inventory_item_name ("Tên vật tư/hàng hoá", tên trên DANH MỤC) = tên vật tư MISA — không phải tên Kengi (tên KiotViet:
+             *    "Mỏ lết điều chỉnh 6" ( 150mm )" trong khi MISA là "Mỏ lết tay cầm nhúng nhựa 6'' E").
+             *  · description ("Diễn giải" của chứng từ bán = "Tên hàng" in lên hoá đơn — HĐ Hưng Tín lập từ AMIS, tức tên cơ quan thuế
+             *    thấy) = "Diễn giải khi bán" của vật tư MISA (thứ MISA tự điền khi kế toán lập tay), trống thì tên vật tư MISA.
+             *    Đo 29/11: sổ bán MISA (HUTITAX) 945/945 dòng "Tên hàng" trùng tên vật tư; Kengi không giữ tên thuế riêng nào
+             *    (HUTI 0 phiếu nhập có HĐ VAT, 0 liên kết tên HĐ đầu vào).
+             *  · vật tư MISA không có tên ⇒ lùi về tên Kengi (dòng chưa nối mã đã bị bỏ/chặn ở trên nên gần như không xảy ra). */
+            const tenKengi = it.productName || it.product?.name || maHang[k]
+            const tenVatTu = vt?.ten || tenKengi
             return {
                 sort_order: viTri + 1,
                 ...(vt?.id ? { inventory_item_id: vt.id } : {}),
                 inventory_item_code: maHang[k],
-                inventory_item_name: it.productName || it.product?.name || maHang[k],
-                description: it.productName || it.product?.name || maHang[k],
+                inventory_item_name: tenVatTu,
+                description: vt?.tenBan || tenVatTu,
                 inventory_item_type: dv ? 2 : 0,
                 ...(maKhach ? { account_object_code: maKhach } : {}),
                 account_object_name: tieuDung || dtMisa?.ten || d.doiTuong,
@@ -981,7 +994,9 @@ async function keHoachMuaHang(sp: any, caiDat: CaiDatDay, dm: DanhMucMisa, ts: T
             return {
                 sort_order: k + 1,
                 inventory_item_code: maHang[k],
-                inventory_item_name: it.productName || it.product?.name || maHang[k],
+                // "Tên hàng trên danh mục" = tên vật tư MISA (chủ shop 29/11/2026, như chứng từ bán); "Tên hàng" (description) theo HĐ mua
+                // vẫn là tên dòng Kengi — đẩy mua hàng chỉ ở trang quản trị, chủ shop chưa dặn gì phần này
+                inventory_item_name: dm.vatTuTheoMa.get(khoaMa(maHang[k]))?.ten || it.productName || it.product?.name || maHang[k],
                 description: it.productName || it.product?.name || maHang[k],
                 inventory_item_type: it.product?.productType === 'service' ? 2 : 0,
                 ...(caiDat.purchasePurposeId ? { purchase_purpose_id: caiDat.purchasePurposeId } : {}),
