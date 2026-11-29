@@ -18,9 +18,15 @@
  *   "Giảm nợ do trả hàng…" (trả hàng, không phải trả tiền) và "Thanh toán nợ HĐ <hoá đơn hôm nay>" (khoản đó đã thành
  *   Payment của chính hoá đơn ở trên — cộng nữa là đếm đôi).
  *
- * CHƯA THẤY: khách trả nợ CŨ bằng phiếu thu KiotViet được phân bổ vào hoá đơn cũ. Payment không có cột ngày và KiotViet
- * không bắn webhook cho phiếu thu (memory lich-su-cong-no-lech-kiotviet), nên hôm đó "đã trả" thiếu phần này; {congNo}
- * vẫn đúng vì số dư lấy thẳng từ KiotViet.
+ * - Phiếu thu RIÊNG KiotViet (TT…, không TTHD) trả nợ CŨ: KiotViet PHÂN BỔ phiếu vào các hoá đơn còn nợ cũ nhất ⇒ mỗi phần
+ *   là một Payment KHÔNG ngày trên hoá đơn cũ (reference = mã phiếu); chỉ PHẦN DƯ chưa phân bổ là DebtEntry "Trả nợ — phiếu
+ *   thu … (KiotViet)" (đã ở dòng trên). Ngày thu thật của mã phiếu nằm ở bảng PhieuThuKV (lib/phieuThuKiotViet.ts) ⇒ cộng
+ *   Σ phần phân bổ của phiếu có NGÀY THU hôm nay, bỏ phần nằm trên hoá đơn HÔM NAY (đã ở "tiền đã thu" của hoá đơn) và
+ *   hoá đơn đã huỷ — khớp một dòng đủ tiền của trang Dòng Tiền / Lịch sử công nợ. Cửa hàng không có bảng ⇒ phần này 0.
+ *   29/11/2026 chủ shop: "sao an khang thanh toán 4 triệu mấy" — An Khang trả 50tr (TT021693), KiotViet chia 43,2tr vào 5
+ *   hoá đơn tháng 6–7, tin 19:30 chỉ ghi phần dư 6.798.810đ. Đo HUTI 26/10–29/11: 233/367 tin tổng kết ghi thiếu.
+ *   Phiếu thu KiotViet về Kengi qua webhook khách + nhịp 2 giờ (cron/phieuThuKiotViet.ts) ⇒ phiếu vừa thu trước giờ gửi
+ *   mà chưa kéo về thì vẫn thiếu; {congNo} vẫn đúng vì số dư lấy thẳng từ KiotViet.
  *
  * {noDauNgay} vẫn là ảnh chụp lúc 0 giờ VN (bảng NoKhachDauNgay, tạo lười, chỉ cửa hàng có nhóm Zalo nối khách, giữ 40
  * ngày). Chụp trễ (sau 6 giờ sáng) = không tin; khách nối nhóm SAU lúc chụp = không có số ⇒ tin bỏ dòng chứa {noDauNgay}
@@ -30,6 +36,7 @@
 import { dinhTien } from './zaloDoanhSo'
 import { TRANG_THAI_TINH } from './tinhLaiTongMuaKhach'
 import { bangGop, sqlKhachDangNoi, type CapGop } from './zaloNhomKhach'
+import { coBangPhieuThuKV } from './phieuThuKiotViet'
 
 const BANG = '"NoKhachDauNgay"'
 const LECH_VN_MS = 7 * 3600_000
@@ -153,6 +160,23 @@ export async function soNgayCuaKhach(sp: any, khach: Array<{ id: string; debt: n
           GROUP BY d."customerId"`,
         ids, [...TRANG_THAI_TINH], tu, luc, MO_TA_TRA_HANG, MO_TA_THU_NO_HD)
     const phieuTheo = new Map(phieu.map(r => [String(r.k), Number(r.tien) || 0]))
+    // Phần phiếu thu riêng KiotViet (ngày thu hôm nay) mà KiotViet phân bổ vào hoá đơn CŨ — xem đầu file. Dò bảng TRƯỚC khi
+    // đọc: bắt lỗi 42P01 thì Prisma vẫn in "Raw query failed" (memory bat-loi-khong-im-log-prisma).
+    const kvTheo = new Map<string, number>()
+    if (await coBangPhieuThuKV(sp)) {
+        const kv: any[] = await sp.$queryRawUnsafe(
+            `SELECT t."customerId" AS k, COALESCE(SUM(p."amount"), 0)::float AS tien
+               FROM "PhieuThuKV" k
+               JOIN "Payment" p ON p."reference" = k."ma"
+               JOIN "Transaction" t ON t."id" = p."transactionId"
+              WHERE k."ngay" >= $3 AND k."ngay" <= $4 AND k."ma" ~ '^TT[A-Z]*[0-9]' AND k."ma" !~ '^TTHD'
+                AND t."customerId" = ANY($1::text[]) AND t."status" <> 'voided' AND p."type" <> 'credit' AND p."amount" > 0
+                AND NOT (t."status" = ANY($2::text[])
+                         AND COALESCE(t."transactionDate", t."createdAt") >= $3 AND COALESCE(t."transactionDate", t."createdAt") <= $4)
+              GROUP BY t."customerId"`,
+            ids, [...TRANG_THAI_TINH], tu, luc)
+        for (const r of kv) kvTheo.set(String(r.k), Number(r.tien) || 0)
+    }
 
     let chupLuc: Date | null = null
     const noDau = new Map<string, number>()
@@ -173,7 +197,7 @@ export async function soNgayCuaKhach(sp: any, khach: Array<{ id: string; debt: n
         let tien = 0, don = 0, thu = 0, phieu = 0, no = 0, dau = 0, thieuDau = false
         for (const id of g.idsCua(key)) {
             const m = muaTheo.get(id) || { tien: 0, don: 0, thu: 0 }
-            tien += m.tien; don += m.don; thu += m.thu; phieu += phieuTheo.get(id) || 0
+            tien += m.tien; don += m.don; thu += m.thu; phieu += (phieuTheo.get(id) || 0) + (kvTheo.get(id) || 0)
             no += noTheoId.get(id) || 0
             const d = chupTre ? undefined : noDau.get(id)
             if (d === undefined) thieuDau = true; else dau += d

@@ -25,8 +25,8 @@ const T = (s: string) => new Date(s)
 let soSchema = 0
 
 /** Prisma giả: mua + tiền đã thu trong ngày, phiếu thu nợ có ngày, ảnh chụp nợ đầu ngày */
-function giaSp(o: { mua?: any[]; phieu?: any[]; chup?: Record<string, number> | null; chupLuc?: Date; nhom?: any[]; khach?: any[]; demNhom?: number; mocMoi?: boolean } = {}) {
-    const st = { sql: [] as string[], chen: 0, dot: 0, thamSoPhieu: null as any[] | null }
+function giaSp(o: { mua?: any[]; phieu?: any[]; kv?: any[]; coKV?: boolean; chup?: Record<string, number> | null; chupLuc?: Date; nhom?: any[]; khach?: any[]; demNhom?: number; mocMoi?: boolean } = {}) {
+    const st = { sql: [] as string[], chen: 0, dot: 0, thamSoPhieu: null as any[] | null, thamSoKV: null as any[] | null }
     const sp: any = {
         __schema: `kiem_ngay_${++soSchema}`,
         $executeRawUnsafe: async (sql: string) => {
@@ -38,6 +38,9 @@ function giaSp(o: { mua?: any[]; phieu?: any[]; chup?: Record<string, number> | 
         },
         $queryRawUnsafe: async (sql: string, ...ts: any[]) => {
             st.sql.push(sql)
+            // Phần phiếu thu KiotViet phân bổ vào hoá đơn cũ (bảng PhieuThuKV) — mặc định có bảng, không có mẩu
+            if (/to_regclass\('"PhieuThuKV"'\)/.test(sql)) return [{ co: o.coKV !== false }]
+            if (/FROM "PhieuThuKV" k/.test(sql)) { st.thamSoKV = ts; return o.kv || [] }
             if (/FROM "DebtEntry" d/.test(sql)) { st.thamSoPhieu = ts; return o.phieu || [] }
             if (/FROM "Transaction" t/.test(sql)) return o.mua || []
             if (/to_regclass\('"NoKhachDauNgay"'\)/.test(sql)) return [{ co: o.chup !== null && o.chup !== undefined }]
@@ -248,6 +251,53 @@ async function main() {
         const k2 = s.dong.find(d => d.maKhach === 'A2')
         ok('7d. Khách không mua mà trả nợ hôm nay (phiếu thu có ngày) ⇒ nhận tin "mua 0đ, đã thanh toán 2tr"',
             k2?.bien?.muaHomNay === '0đ' && k2?.bien?.daTraHomNay === '2.000.000đ', k2?.bien)
+    }
+
+    /* 8 — Phiếu thu KiotViet trả nợ CŨ (TT…) bị KiotViet phân bổ vào hoá đơn cũ (29/11/2026, chủ shop: "sao an khang
+     *     thanh toán 4 triệu mấy"). Trước: chỉ phần dư DebtEntry được đếm ⇒ An Khang trả 50tr, tin ghi 6.798.810đ. */
+    {
+        const LUC29 = T('2026-11-29T12:30:00Z')   // 19:30 VN — giờ lịch "Tổng kết mua & thanh toán hôm nay"
+        const AK = [{ id: 'ak', debt: 109_538_778 }]
+        let g = giaSp({ phieu: [{ k: 'ak', tien: 6_798_810 }], kv: [{ k: 'ak', tien: 43_201_190 }] })
+        let s = (await soNgayCuaKhach(g.sp, AK, LUC29)).theoKhach.get('ak')!
+        ok('8a. An Khang 29/11: không mua, phần dư 6.798.810 + phần KiotViet chia vào 5 HĐ cũ 43.201.190 ⇒ đã trả 50.000.000 (đúng phiếu TT021693)',
+            s.mua === 0 && s.soDon === 0 && s.daTra === 50_000_000, s)
+        g = giaSp({ kv: [{ k: 'ph', tien: 100_000_000 }] })
+        s = (await soNgayCuaKhach(g.sp, [{ id: 'ph', debt: 0 }], LUC29)).theoKhach.get('ph')!
+        ok('8b. Phiếu thu chia HẾT vào hoá đơn cũ (không phần dư) ⇒ đã trả 100tr, không còn "0đ" (phúc Hải 24/11)', s.daTra === 100_000_000, s)
+        g = giaSp({ mua: [{ k: 'th', tien: 1_575_000, don: 1, thu: 1_575_000 }], kv: [{ k: 'th', tien: 9_000_000 }] })
+        s = (await soNgayCuaKhach(g.sp, [{ id: 'th', debt: 0 }], LUC29)).theoKhach.get('th')!
+        ok('8c. Mua hôm nay trả đủ + phiếu TT trả nợ cũ ⇒ cộng cả hai (Thu Hiền 27/11: 1.575.000 + 9.000.000)', s.mua === 1_575_000 && s.daTra === 10_575_000, s)
+
+        g = giaSp({ phieu: [{ k: 'ak', tien: 6_798_810 }], kv: [{ k: 'ak', tien: 43_201_190 }], coKV: false })
+        s = (await soNgayCuaKhach(g.sp, AK, LUC29)).theoKhach.get('ak')!
+        ok('8d. Cửa hàng KHÔNG có bảng PhieuThuKV ⇒ không đọc bảng (khỏi lỗi 42P01 lên log), đã trả như cũ',
+            s.daTra === 6_798_810 && !g.st.sql.some(q => /FROM "PhieuThuKV" k/.test(q)), s)
+
+        g = giaSp({ phieu: [{ k: 'ak', tien: 6_798_810 }], kv: [{ k: 'ak', tien: 43_201_190 }] })
+        await soNgayCuaKhach(g.sp, AK, LUC29)
+        const sqlKV = g.st.sql.find(q => /FROM "PhieuThuKV" k/.test(q)) || ''
+        const [idsKV, ttKV, tuKV, denKV] = g.st.thamSoKV || []
+        const sqlMua = g.st.sql.find(q => /FROM "Transaction" t/.test(q)) || ''
+        ok('8e. Chỉ phiếu thu RIÊNG (TT…, bỏ TTHD thu lúc bán) theo NGÀY THU hôm nay (0 giờ VN → giờ gửi)',
+            /k\."ngay" >= \$3 AND k\."ngay" <= \$4/.test(sqlKV) && /k\."ma" ~ '\^TT\[A-Z\]\*\[0-9\]'/.test(sqlKV) && /k\."ma" !~ '\^TTHD'/.test(sqlKV)
+            && Array.isArray(idsKV) && idsKV.includes('ak') && tuKV instanceof Date && tuKV.toISOString() === '2026-11-28T17:00:00.000Z' && denKV === LUC29,
+            { sqlKV, tu: tuKV, den: denKV })
+        ok('8f. Bỏ mẩu trên hoá đơn HÔM NAY (đã ở "tiền đã thu" của câu mua — cùng điều kiện trạng thái + ngày) ⇒ không đếm đôi',
+            /NOT \(t\."status" = ANY\(\$2::text\[\]\)\s*AND COALESCE\(t\."transactionDate", t\."createdAt"\) >= \$3 AND COALESCE\(t\."transactionDate", t\."createdAt"\) <= \$4\)/.test(sqlKV)
+            && /t\."status" = ANY\(\$2::text\[\]\)/.test(sqlMua) && Array.isArray(ttKV) && JSON.stringify(ttKV) === JSON.stringify((g.st.thamSoPhieu || [])[1]), { sqlKV, ttKV })
+        const pt = fs.readFileSync(path.join(__dirname, '..', 'src', 'lib', 'phieuThuKiotViet.ts'), 'utf8')
+        ok('8g. Cùng luật với Dòng Tiền / Lịch sử công nợ (docPhieuThuRiengKV): bỏ HĐ huỷ, bỏ mẩu \'credit\' và mẩu ≤ 0',
+            /t\."status" <> 'voided'/.test(sqlKV) && /p\."type" <> 'credit'/.test(sqlKV) && /p\."amount" > 0/.test(sqlKV)
+            && /p\.type <> 'credit' AND t\.status <> 'voided'/.test(pt) && /if \(!ph \|\| tien <= 0\) continue/.test(pt) && /"ma" !~ '\^TTHD'/.test(pt), sqlKV)
+        // Nhóm nối nhiều mã: phần KiotViet của từng mã cộng về khoá nhóm
+        g = giaSp({ kv: [{ k: 'm1', tien: 2_000_000 }, { k: 'm2', tien: 3_000_000 }], phieu: [{ k: 'm2', tien: 500_000 }] })
+        const gop = (await soNgayCuaKhach(g.sp, [{ id: 'm1', debt: 0 }, { id: 'm2', debt: 0 }], LUC29, [{ id: 'm1', key: 'G1' }, { id: 'm2', key: 'G1' }])).theoKhach
+        ok('8h. Nhóm nối 2 mã: 2tr + 3tr (phần chia HĐ cũ) + 0,5tr (phần dư) ⇒ nhóm đã trả 5,5tr', gop.get('G1')?.daTra === 5_500_000, [...gop.entries()])
+        // Tin thật: biến {daTraHomNay} của An Khang
+        g = giaSp({ phieu: [{ k: 'ak', tien: 6_798_810 }], kv: [{ k: 'ak', tien: 43_201_190 }] })
+        const b = bienHomNay((await soNgayCuaKhach(g.sp, AK, LUC29)).theoKhach.get('ak')!, LUC29)
+        ok('8i. Tin An Khang: "Đã thanh toán: 50.000.000đ", "Hôm nay mua: 0đ (0 đơn)"', b.daTraHomNay === '50.000.000đ' && b.muaHomNay === '0đ' && b.soDonHomNay === '0', b)
     }
 
     console.log(`\n${hong === 0 ? '✅' : '❌'} ${dat} đạt, ${hong} hỏng\n`)
