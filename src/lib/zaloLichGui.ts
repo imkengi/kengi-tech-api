@@ -157,6 +157,11 @@ export interface DoiTuong {
     loai: 'tat_ca' | 'chon'; groupIds: string[]; chiKhachCoNo: boolean; noToiThieu: number
     /** Chỉ khách có MUA hoặc TRẢ TIỀN trong ngày (tổng kết cuối ngày — không nhắn khách không giao dịch) */
     chiKhachCoGiaoDich?: boolean
+    /** Chỉ khách có MUA trong ngày (Σ hoá đơn completed + partial hôm nay > 0) — khách chỉ trả nợ thì KHÔNG nhận.
+     *  Chủ shop 29/11/2026: "sao hôm nay điện máy an khang không phát sinh đơn hàng mà vẫn có thông báo lấy hoá đơn vậy" — lịch
+     *  "Nhắc hoá đơn" ("hôm nay mình có lấy hàng… nhắn /hoadon") chỉ có lọc "mua HOẶC trả tiền" để chọn, nên khách hôm đó chỉ trả
+     *  tiền cũng bị nhắc lấy hoá đơn. Đo HUTI 27/10–29/11: 3/339 lượt nhắc rơi vào khách không mua (Vạn Kim, Mỹ Hưng, An Khang). */
+    chiKhachCoMua?: boolean
     /** Chỉ khách mà NGÀY MAI là thứ hay mua VÀ có món lâu chưa mua (nhắc mua lại trước một hôm — lib/zaloNhacMuaLai.ts) */
     chiKhachMaiHayMua?: boolean
     /** Nhóm hàng được gợi ý trong {hangLauKhongMua} (kể cả nhóm con); rỗng = mọi nhóm */
@@ -176,7 +181,8 @@ export function docDoiTuong(raw: any): DoiTuong | string {
     if (nhomHangGoiY.length > 50) return 'Chọn tối đa 50 nhóm hàng gợi ý'
     return {
         loai, groupIds: loai === 'chon' ? groupIds : [], chiKhachCoNo: raw.chiKhachCoNo === true, noToiThieu,
-        chiKhachCoGiaoDich: raw.chiKhachCoGiaoDich === true, chiKhachMaiHayMua: raw.chiKhachMaiHayMua === true, nhomHangGoiY,
+        chiKhachCoGiaoDich: raw.chiKhachCoGiaoDich === true, chiKhachCoMua: raw.chiKhachCoMua === true,
+        chiKhachMaiHayMua: raw.chiKhachMaiHayMua === true, nhomHangGoiY,
     }
 }
 
@@ -226,6 +232,7 @@ export interface KetQuaSoan {
     boKhongNo: number      // khách không nợ / nợ dưới mức tối thiểu
     boKhongMua: number     // khách không có doanh số trong kỳ
     boKhongGiaoDich: number   // khách không mua, không trả tiền trong ngày (lọc chiKhachCoGiaoDich)
+    boKhongMuaHomNay: number  // khách không mua trong ngày, kể cả có trả tiền (lọc chiKhachCoMua)
     boKhongDenLuot: number    // mai không phải ngày hay mua, hoặc không có món lâu chưa mua (lọc chiKhachMaiHayMua)
     /** VẪN GỬI nhưng chưa có số nợ 0 giờ ⇒ tin bỏ dòng {noDauNgay} (zaloGui dienMau) */
     thieuNoDau: number
@@ -235,10 +242,11 @@ export interface KetQuaSoan {
 }
 
 /** Mô tả các nhóm bị bỏ (xem trước / kết quả lượt chạy) */
-export function moTaBo(s: Pick<KetQuaSoan, 'boChuaNoi' | 'boKhongNo' | 'boKhongMua' | 'boKhongGiaoDich'> & { boKhongDenLuot?: number }): string {
+export function moTaBo(s: Pick<KetQuaSoan, 'boChuaNoi' | 'boKhongNo' | 'boKhongMua' | 'boKhongGiaoDich'> & { boKhongDenLuot?: number; boKhongMuaHomNay?: number }): string {
     return [
         s.boKhongNo ? `${s.boKhongNo} khách không nợ / dưới mức` : '',
         s.boKhongGiaoDich ? `${s.boKhongGiaoDich} khách không mua / không trả tiền hôm nay` : '',
+        s.boKhongMuaHomNay ? `${s.boKhongMuaHomNay} khách không mua hôm nay` : '',
         s.boKhongDenLuot ? `${s.boKhongDenLuot} khách mai không phải ngày hay mua hoặc không có món tới lượt` : '',
         s.boKhongMua ? `${s.boKhongMua} khách không có doanh số` : '',
         s.boChuaNoi ? `${s.boChuaNoi} nhóm chưa nối khách` : '',
@@ -261,7 +269,7 @@ export async function soanNguoiNhan(
             ds, soUngVien: uv.length, sapToi: thuTuSapToi(uv, lich.gioiThieuDaGui, 6), soAnh: lich.gioiThieu.soAnh,
             soMon: lich.gioiThieu.soMon, cachChon: lich.gioiThieu.cachChon, guiGia: lich.gioiThieu.guiGia,
         }
-        if (!ds.length) return { dong: [], boChuaNoi: 0, boKhongNo: 0, boKhongMua: 0, boKhongGiaoDich: 0, boKhongDenLuot: 0, thieuNoDau: 0, doanhSo: null, gioiThieu }
+        if (!ds.length) return { dong: [], boChuaNoi: 0, boKhongNo: 0, boKhongMua: 0, boKhongGiaoDich: 0, boKhongMuaHomNay: 0, boKhongDenLuot: 0, thieuNoDau: 0, doanhSo: null, gioiThieu }
         bienSp = bienGioiThieu(ds, lich.gioiThieu)
     }
     const canCongNo = dungBienCongNo(lich.noiDung)
@@ -269,14 +277,15 @@ export async function soanNguoiNhan(
     const canHomNay = dungBienHomNay(lich.noiDung)
     const canNoDau = canNoDauNgay(lich.noiDung)
     const locGiaoDich = !!lich.doiTuong.chiKhachCoGiaoDich
+    const locMua = !!lich.doiTuong.chiKhachCoMua
     const canNhac = dungBienNhacMuaLai(lich.noiDung)
     const locMaiHayMua = !!lich.doiTuong.chiKhachMaiHayMua
-    const canKhach = canCongNo || canDoanhSo || canHomNay || locGiaoDich || lich.doiTuong.chiKhachCoNo || canNhac || locMaiHayMua
+    const canKhach = canCongNo || canDoanhSo || canHomNay || locGiaoDich || locMua || lich.doiTuong.chiKhachCoNo || canNhac || locMaiHayMua
     const nhom: any[] = await sp.zaloNhom.findMany({
         where: lich.doiTuong.loai === 'chon' ? { groupId: { in: lich.doiTuong.groupIds } } : { customerId: { not: null } },
         select: { groupId: true, customerId: true, tenNhom: true },
     })
-    let boChuaNoi = 0, boKhongNo = 0, boKhongMua = 0, boKhongGiaoDich = 0, boKhongDenLuot = 0, thieuNoDau = 0
+    let boChuaNoi = 0, boKhongNo = 0, boKhongMua = 0, boKhongGiaoDich = 0, boKhongMuaHomNay = 0, boKhongDenLuot = 0, thieuNoDau = 0
     // Nhóm đã chọn mà chưa có trong bảng nối (chỉ quét thấy) — vẫn gửi được nếu tin không cần số của khách
     if (lich.doiTuong.loai === 'chon') {
         const coSan = new Set(nhom.map(n => n.groupId))
@@ -298,8 +307,8 @@ export async function soanNguoiNhan(
         cfgDs = { categoryIds: lich.doanhSo.categoryIds, tu, den, chiKhachCoDoanhSo: lich.doanhSo.chiKhachCoDoanhSo }
         ds = await tinhDoanhSo(sp, cfgDs, ids, gop)
     }
-    // Mua / trả trong ngày (lib/zaloGiaoDichNgay.ts) — cần cho biến hôm nay và cho bộ lọc "có giao dịch"
-    const ngay = canHomNay || locGiaoDich ? await soNgayCuaKhach(sp, khach.map(k => ({ id: k.id, debt: k.debt })), luc, gop) : null
+    // Mua / trả trong ngày (lib/zaloGiaoDichNgay.ts) — cần cho biến hôm nay và cho bộ lọc "có giao dịch" / "có mua"
+    const ngay = canHomNay || locGiaoDich || locMua ? await soNgayCuaKhach(sp, khach.map(k => ({ id: k.id, debt: k.debt })), luc, gop) : null
     // Thứ hay mua + món lâu chưa mua (lib/zaloNhacMuaLai.ts) — cần cho biến nhắc mua lại và bộ lọc "mai là ngày hay mua"
     const thoiQuen = canNhac || locMaiHayMua ? await thoiQuenMuaCuaKhach(sp, ids, { luc, categoryIds: lich.doiTuong.nhomHangGoiY || [], gop }) : null
 
@@ -313,6 +322,8 @@ export async function soanNguoiNhan(
         if (lich.doiTuong.chiKhachCoNo && !(no !== null && no > 0 && no >= lich.doiTuong.noToiThieu)) { boKhongNo++; continue }
         const sn = k && ngay ? ngay.theoKhach.get(String(n.groupId)) : undefined
         if (locGiaoDich && !(sn && (sn.mua > 0 || sn.daTra > 0))) { boKhongGiaoDich++; continue }
+        // Nhắc lấy hoá đơn: hôm nay phải CÓ hoá đơn bán (> 0đ) — chỉ trả nợ thì không có gì để lấy hoá đơn
+        if (locMua && !(sn && sn.mua > 0)) { boKhongMuaHomNay++; continue }
         const tq = k && thoiQuen ? thoiQuen.get(String(n.groupId)) : undefined
         if (locMaiHayMua && !(maiLaNgayHayMua(tq, luc) && tq!.mon.length)) { boKhongDenLuot++; continue }
         let bien: Record<string, string> = { ...bienSp }
@@ -334,7 +345,7 @@ export async function soanNguoiNhan(
             soMaThem: Math.max(0, thanhVien.length - 1),
         })
     }
-    return { dong, boChuaNoi, boKhongNo, boKhongMua, boKhongGiaoDich, boKhongDenLuot, thieuNoDau, doanhSo: cfgDs && ds ? { ...cfgDs, nhomHang: ds.nhomHang } : null, gioiThieu }
+    return { dong, boChuaNoi, boKhongNo, boKhongMua, boKhongGiaoDich, boKhongMuaHomNay, boKhongDenLuot, thieuNoDau, doanhSo: cfgDs && ds ? { ...cfgDs, nhomHang: ds.nhomHang } : null, gioiThieu }
 }
 
 /** Tin mẫu đã điền cho một dòng (xem trước) */

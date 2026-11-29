@@ -13,7 +13,7 @@ process.env.MARKETING_VAULT_KEY = process.env.MARKETING_VAULT_KEY || 'ab'.repeat
 import fs from 'fs'
 import path from 'path'
 import { chupNoDauNgay, soNgayCuaKhach, bienHomNay, dungBienHomNay, canNoDauNgay, ngayVN } from '../src/lib/zaloGiaoDichNgay'
-import { soanNguoiNhan, chayLich, tinMau, type LichGui } from '../src/lib/zaloLichGui'
+import { soanNguoiNhan, chayLich, tinMau, docDoiTuong, moTaBo, type LichGui } from '../src/lib/zaloLichGui'
 import { dienMau } from '../src/lib/zaloGui'
 
 let dat = 0, hong = 0
@@ -152,6 +152,31 @@ async function main() {
         ok('4d. Tin có {noDauNgay}: k5 chưa có ảnh chụp ⇒ VẪN gửi, đếm thieuNoDau, bien không có noDauNgay',
             !!k5 && coNoDau.thieuNoDau === 1 && !('noDauNgay' in (k5?.bien || {})) && k5?.bien?.daTraHomNay === '0đ' && coNoDau.dong.find(d => d.maKhach === 'A1')?.bien?.noDauNgay === '5.000.000đ',
             { thieuNoDau: coNoDau.thieuNoDau, k5 })
+
+        /* Chỉ khách có MUA (29/11/2026 — chủ shop: "điện máy an khang không phát sinh đơn hàng mà vẫn có thông báo lấy hoá đơn"):
+         * lịch "Nhắc hoá đơn" không dùng biến nào của ngày, chỉ có bộ lọc. k2 = An Khang hôm đó: không mua, có trả nợ. */
+        const NHAC_HD = 'Xin chào {tenKhach}, hôm nay mình có lấy hàng bên em ạ. Để nhận hoá đơn cho giao dịch hôm nay, nhắn /hoadon.'
+        const chiMua = await soanNguoiNhan(giaSp({ mua: MUA, phieu: PHIEU, chup: CHUP, nhom, khach: KHACH }).sp,
+            { noiDung: NHAC_HD, doanhSo: null, doiTuong: { loai: 'tat_ca', groupIds: [], chiKhachCoNo: false, noToiThieu: 0, chiKhachCoMua: true } }, LUC)
+        const maMua = chiMua.dong.map(d => d.maKhach).sort()
+        ok('4e. "Chỉ khách có MUA": gửi k1 k3 k4 k5; k2 (chỉ trả nợ) và k7 (không gì) bị bỏ — đếm "không mua hôm nay"',
+            JSON.stringify(maMua) === JSON.stringify(['A1', 'A3', 'A4', 'A5']) && chiMua.boKhongMuaHomNay === 2 && chiMua.boKhongGiaoDich === 0 && chiMua.boChuaNoi === 0,
+            { maMua, boKhongMuaHomNay: chiMua.boKhongMuaHomNay, boKhongGiaoDich: chiMua.boKhongGiaoDich })
+        const caHai = await soanNguoiNhan(giaSp({ mua: MUA, phieu: PHIEU, chup: CHUP, nhom, khach: KHACH }).sp,
+            { noiDung: NHAC_HD, doanhSo: null, doiTuong: { loai: 'tat_ca', groupIds: [], chiKhachCoNo: false, noToiThieu: 0, chiKhachCoGiaoDich: true, chiKhachCoMua: true } }, LUC)
+        ok('4f. Bật cả hai lọc ⇒ "có mua" thắng: k7 vào "không giao dịch", k2 vào "không mua hôm nay"',
+            JSON.stringify(caHai.dong.map(d => d.maKhach).sort()) === JSON.stringify(['A1', 'A3', 'A4', 'A5']) && caHai.boKhongGiaoDich === 1 && caHai.boKhongMuaHomNay === 1,
+            { boKhongGiaoDich: caHai.boKhongGiaoDich, boKhongMuaHomNay: caHai.boKhongMuaHomNay })
+        const cu = await soanNguoiNhan(giaSp({ mua: MUA, phieu: PHIEU, chup: CHUP, nhom, khach: KHACH }).sp,
+            { noiDung: NHAC_HD, doanhSo: null, doiTuong: { loai: 'tat_ca', groupIds: [], chiKhachCoNo: false, noToiThieu: 0, chiKhachCoGiaoDich: true } }, LUC)
+        ok('4g. Lọc cũ "mua HOẶC trả tiền" giữ nguyên nghĩa (tổng kết cuối ngày vẫn gửi khách chỉ trả nợ) — k2 vẫn nhận',
+            cu.dong.some(d => d.maKhach === 'A2') && cu.boKhongMuaHomNay === 0 && cu.dong.length === 5, cu.dong.map(d => d.maKhach))
+        const dt = docDoiTuong({ loai: 'tat_ca', chiKhachCoMua: true })
+        const dtKhong = docDoiTuong({ loai: 'tat_ca', chiKhachCoMua: 'true' })
+        ok('4h. docDoiTuong giữ cờ chiKhachCoMua (chỉ nhận true thật, chuỗi "true" không tính)',
+            typeof dt !== 'string' && dt.chiKhachCoMua === true && typeof dtKhong !== 'string' && dtKhong.chiKhachCoMua === false, { dt, dtKhong })
+        const bo = moTaBo({ boChuaNoi: 0, boKhongNo: 0, boKhongMua: 0, boKhongGiaoDich: 0, boKhongMuaHomNay: 2 })
+        ok('4i. Kết quả lượt chạy nói rõ "2 khách không mua hôm nay"', bo === '2 khách không mua hôm nay', bo)
     }
 
     /* 5 — Lượt tự động và số dư KiotViet cũ */
