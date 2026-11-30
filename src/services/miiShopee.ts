@@ -663,6 +663,8 @@ export async function chayLuotMii(sp: SP, kenh: any | null, o: TuyChonLuotMii): 
                             await sp.onlineOrder.update({ where: { id: cu.id }, data: { ...doi, syncedAt: bayGio } })
                             kq.capNhat++
                         }
+                        // «Chờ xác nhận» ⇒ «Chờ giao hàng» (chưa có mã vận đơn): lúc này mới cần đi gói — báo như đơn mới về
+                        if (cu.status === 'UNPAID' && don.trangThai === 'READY_TO_SHIP') donMoiCho.push(don)
                     }
                 } catch (e: any) {
                     kq.loiGhi.push({ sn: don.sn, loi: `lưu đơn hỏng — ${moTaLoi(e)}` })
@@ -689,7 +691,7 @@ export async function chayLuotMii(sp: SP, kenh: any | null, o: TuyChonLuotMii): 
                     if (r.daHuy) kq.daHuy++
                     else if (r.lyDo && !/^phiếu đã ở trạng thái/.test(r.lyDo)) kq.loiGhi.push({ sn: don.sn, loi: `huỷ phiếu hỏng — ${r.lyDo}` })
                 }
-            } else if (M.choGiaoMii(don.trangThai)) {
+            } else if (M.chuaBanGiaoMii(don.trangThai)) {
                 kq.lui.push({ sn: don.sn, trangThai: don.trangThaiGoc.slice(0, 80) })
             }
         }

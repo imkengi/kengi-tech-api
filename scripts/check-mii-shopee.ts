@@ -62,11 +62,16 @@ function phanA() {
         ['Đã hủy', 'CANCELLED'], ['Đã huỷ', 'CANCELLED'], ['ĐÃ HỦY', 'CANCELLED'], ['Đã hủy'.normalize('NFD'), 'CANCELLED'],
         [`${ZW}Đang giao${NBSP}`, 'SHIPPED'], ['Đang xử lý', null], ['Trả hàng', null], ['Đã trả hàng', null], ['Đã hoàn tiền', null],
         ['Đã hủy một phần', null], ['', null],
+        // đo thêm tối 30/11/2026 trên tệp thật — so TRỌN chữ: chữ dài hơn vẫn là chữ lạ
+        ['Chờ xác nhận', 'UNPAID'], [`${ZW}CHỜ XÁC NHẬN `, 'UNPAID'], ['Hoàn thành', 'COMPLETED'], ['HOÀN THÀNH', 'COMPLETED'],
+        ['Chờ xác nhận hủy', null], ['Hoàn thành một phần', null], ['Chưa hoàn thành', null],
     ]
     for (const [v, mong] of tt) ca(`A6 trạng thái ${J(v.slice(0, 30))} ⇒ ${mong}`, M.trangThaiMii(v) === mong, String(M.trangThaiMii(v)))
     ca('A6 chỉ Đang giao / Đã giao / Hoàn tất mới lên phiếu — «Đã gói» (PROCESSED) CHƯA', M.ghiSoDuoc('SHIPPED') && M.ghiSoDuoc('DELIVERED') && M.ghiSoDuoc('COMPLETED')
-        && !M.ghiSoDuoc('READY_TO_SHIP') && !M.ghiSoDuoc('PROCESSED') && !M.ghiSoDuoc('CANCELLED') && !M.ghiSoDuoc(null))
-    ca('A6 còn chờ ĐVVC lấy = chưa gói + đã gói', M.choGiaoMii('READY_TO_SHIP') && M.choGiaoMii('PROCESSED') && !M.choGiaoMii('SHIPPED') && !M.choGiaoMii('CANCELLED') && !M.choGiaoMii(null))
+        && !M.ghiSoDuoc('READY_TO_SHIP') && !M.ghiSoDuoc('PROCESSED') && !M.ghiSoDuoc('CANCELLED') && !M.ghiSoDuoc(null) && !M.ghiSoDuoc('UNPAID'))
+    ca('A6 còn chờ ĐVVC lấy = chưa gói + đã gói (KHÔNG gồm chờ xác nhận)', M.choGiaoMii('READY_TO_SHIP') && M.choGiaoMii('PROCESSED') && !M.choGiaoMii('UNPAID') && !M.choGiaoMii('SHIPPED') && !M.choGiaoMii('CANCELLED') && !M.choGiaoMii(null))
+    ca('A6 chưa bàn giao = chờ xác nhận + chưa gói + đã gói (đơn đã ghi lùi về đây ⇒ báo)', M.chuaBanGiaoMii('UNPAID') && M.chuaBanGiaoMii('READY_TO_SHIP') && M.chuaBanGiaoMii('PROCESSED')
+        && !M.chuaBanGiaoMii('SHIPPED') && !M.chuaBanGiaoMii('COMPLETED') && !M.chuaBanGiaoMii('CANCELLED') && !M.chuaBanGiaoMii(null))
     // ô «Mã vận đơn»: chỉ mã thật mới là đã gói (SPX ~15 ký tự, GHN 8 ký tự — mã giả dưới đây)
     const vd: [unknown, boolean][] = [
         ['SPXVNTHU00000001', true], ['GHNTHUAB', true], [' VDTHU0001 ', true], [`${ZW}VDTHU0002`, true], ['VD-THU-003', true],
@@ -207,6 +212,7 @@ function phanC() {
         dDon('TEST00000000G6', 'Đang giao', '9000000001', 1, { vanDon: 'SPXVNTHU00000006' }),
         dDon('TEST00000000G7', 'Chờ giao hàng', '9000000001', 1, { vanDon: 'SPXVNTHU00000007' }), dDon('TEST00000000G7', 'Đang giao', '9000000002', 1, { vanDon: 'SPXVNTHU00000007' }),
         dDon('TEST00000000G8', 'Chờ giao hàng', '9000000001', 1, { vanDon: '-' }),
+        dDon('TEST00000000G9', 'Chờ xác nhận', '9000000001', 1, { vanDon: 'SPXVNTHU00000009' }),
     ])], M.BAT_BUOC_DON)!).dong)
     const gg = (sn: string) => g3.don.find(x => x.sn === sn)!
     ca('C4 «Chờ giao hàng» CÓ mã vận đơn ⇒ Đã gói (PROCESSED), giữ chữ gốc + mã', gg('TEST00000000G1').trangThai === 'PROCESSED' && gg('TEST00000000G1').trangThaiGoc === 'Chờ giao hàng' && gg('TEST00000000G1').vanDon === 'SPXVNTHU00000001' && !gg('TEST00000000G1').canhBao.length)
@@ -215,6 +221,7 @@ function phanC() {
     ca('C4 mã vận đơn KHÔNG đổi trạng thái khác: Đã hủy vẫn huỷ, Đang giao vẫn đang giao', gg('TEST00000000G5').trangThai === 'CANCELLED' && gg('TEST00000000G6').trangThai === 'SHIPPED')
     ca('C4 hai dòng khác trạng thái vẫn không có trạng thái dù có mã vận đơn', gg('TEST00000000G7').trangThai === null && /khác nhau/.test(gg('TEST00000000G7').canhBao.join()))
     ca('C4 ô ghi chữ («chưa có», «-») KHÔNG thành mã vận đơn của đơn', gg('TEST00000000G3').vanDon === null && gg('TEST00000000G8').vanDon === null && gg('TEST00000000G2').vanDon === null)
+    ca('C4 «Chờ xác nhận» có mã vận đơn vẫn là chờ xác nhận (chỉ «Chờ giao hàng» mới tách đã gói)', gg('TEST00000000G9').trangThai === 'UNPAID' && gg('TEST00000000G9').vanDon === 'SPXVNTHU00000009')
 }
 
 // ─── D. Ghép mã phân loại với hàng kho ───────────────────────────────────────────
@@ -678,6 +685,40 @@ async function phanF() {
         ca('F12 đơn đã lên phiếu lùi về «Chờ giao hàng» có mã ⇒ báo lùi, không huỷ phiếu', r.ok && r.lui.some(x => x.sn === SN('P'))
             && t8.st.phieu.find(p => p.receiptNumber === PHIEU('P'))?.status === 'partial' && r.daHuy === 0, J(r.lui))
     }
+
+    // F13 — hai chữ đo thêm tối 30/11/2026 trên tệp thật: «Chờ xác nhận» (UNPAID) lưu để thấy đơn nhưng KHÔNG ghi sổ, KHÔNG báo
+    //        đi gói — sang «Chờ giao hàng» mới báo; «Hoàn thành» lên phiếu như mọi đơn đã bàn giao; đơn đã ghi lùi về
+    //        «Chờ xác nhận» ⇒ chỉ báo lùi
+    {
+        const t9 = taoKho({ anhXa: ANH_XA, miiSp: GIA_TAY })
+        const tepX = (s: string, t: string): M.BangTho[] => [bangSp(), bangDon([TIEU_DE_DON,
+            dDon(SN('S'), s, '9000000001', 1, { vanDon: '' }),
+            dDon(SN('T'), t, '9000000001', 1, { vanDon: 'SPXVNTHU0000T', giaoLuc: '2026-11-29 10:00' }),
+        ])]
+        let tep9 = tepX('Chờ xác nhận', 'Hoàn thành')
+        const f9 = taoPhu(() => tep9)
+        const chay9 = () => chayLuotMii(t9.sp, KENH, { luu: true, ghiSo: true, nguon: 'thu', baoDonMoi: true, phu: f9.phu, bayGio: new Date(Date.UTC(2026, 10, 30, 3)) })
+        const don9 = (x: string) => [...t9.st.don.values()].find(d => d.orderNumber === M.maDonMii(SN(x)))
+        let r = await chay9()
+        ca('F13 «Chờ xác nhận» ⇒ lưu UNPAID, không phiếu, không đếm chờ giao, không giữ lại, không báo đi gói', r.ok && don9('S')?.status === 'UNPAID'
+            && !t9.st.phieu.some(p => p.receiptNumber === PHIEU('S')) && r.choGiao === 0 && !r.giuLai.length && !f9.bao.length, J({ loi: r.loi, S: don9('S')?.status, choGiao: r.choGiao, giuLai: r.giuLai, bao: f9.bao }))
+        ca('F13 «Hoàn thành» ⇒ COMPLETED, lên phiếu theo giờ bàn giao, trừ kho', r.daGhi === 1 && don9('T')?.status === 'COMPLETED'
+            && t9.st.phieu.some(p => p.receiptNumber === PHIEU('T') && new Date(p.transactionDate).getTime() === vn(2026, 11, 29, 10).getTime())
+            && J(f9.ton.map(x => [x.id, x.delta])) === J([['p1', -1]]), J({ T: don9('T')?.status, daGhi: r.daGhi, loiGhi: r.loiGhi, ton: f9.ton }))
+        ca('F13 lượt đọc không còn «chữ lạ»', r.theoTrangThai.UNPAID === 1 && r.theoTrangThai.COMPLETED === 1 && !('KHAC' in r.theoTrangThai), J(r.theoTrangThai))
+        // lượt 2: S sang «Chờ giao hàng» chưa có mã ⇒ lúc này mới cần đi gói
+        tep9 = tepX('Chờ giao hàng', 'Hoàn thành')
+        r = await chay9()
+        ca('F13 chờ xác nhận ⇒ chờ giao hàng: thành «Chưa gói» + báo đi gói', r.ok && don9('S')?.status === 'READY_TO_SHIP' && r.choGiao === 1
+            && f9.bao.length === 1 && f9.bao[0] === '🛒 1 đơn Shopee MII mới chưa gói', J({ S: don9('S')?.status, bao: f9.bao }))
+        r = await chay9()
+        ca('F13 đọc lại cùng tệp không báo lần nữa, không ghi thêm', r.ok && f9.bao.length === 1 && r.daGhi === 0 && t9.st.phieu.length === 1, J({ bao: f9.bao, daGhi: r.daGhi }))
+        // lượt 4: T (đã lên phiếu) lùi về «Chờ xác nhận» ⇒ CHỈ BÁO lùi, phiếu giữ nguyên
+        tep9 = tepX('Chờ giao hàng', 'Chờ xác nhận')
+        r = await chay9()
+        ca('F13 đơn đã lên phiếu lùi về «Chờ xác nhận» ⇒ báo lùi, không huỷ phiếu', r.ok && r.lui.some(x => x.sn === SN('T'))
+            && t9.st.phieu.find(p => p.receiptNumber === PHIEU('T'))?.status === 'partial' && r.daHuy === 0, J(r.lui))
+    }
 }
 
 // ─── Z. Dây chặn ở các đường chung ───────────────────────────────────────────────
@@ -702,6 +743,13 @@ function phanZ() {
     ca('Z14 PUT /channels/:id không đổi nền tảng vào/ra mii; đổi link kênh MII thì đổi luôn mã tệp', /\(platform === M_MII\) !== laMii/.test(oo) && /data\.shopId = maTepMoi/.test(oo))
     ca('Z15 POST / (đơn tay) chặn nền tảng hoặc kênh MII', /Đơn Shopee MII chỉ đến từ tệp S-Retail — không tạo tay/.test(oo))
     ca('Z16 sức khoẻ dữ liệu "đơn chưa vào sổ" không kể đơn MII đã gói (PROCESSED — MII lên phiếu lúc bàn giao)', /AND NOT \(COALESCE\(o\.platform, ''\) = 'mii' AND o\.status = 'PROCESSED'\)/.test(doc('src/lib/dataHealth.ts')))
+    {
+        // xoá đơn ở đường chung cho phép UNPAID / CANCELLED — đơn MII «Chờ xác nhận» (UNPAID) và đơn huỷ phải bị chặn TRƯỚC phép đó
+        const oo = doc('src/routes/onlineOrders.ts')
+        const xoa = oo.slice(oo.indexOf("router.delete('/:id'"), oo.indexOf("router.delete('/:id'") + 1500)
+        const chan = xoa.indexOf('=== M_MII)'), choPhep = xoa.indexOf("['pending', 'cancelled', 'UNPAID', 'CANCELLED'].includes(order.status)")
+        ca('Z17 xoá đơn ở đường chung chặn đơn Shopee MII trước khi xét trạng thái', oo.includes("router.delete('/:id'") && chan > 0 && choPhep > chan && /không xoá tay/.test(xoa))
+    }
     ca('Z12 không ký tự vô hình dạng chữ trong mã nguồn MII (dễ bị xoá nhầm)', ['src/lib/miiShopee.ts', 'src/services/miiShopee.ts', 'src/routes/miiShopee.ts']
         .every(f => ![...doc(f)].some(ch => [0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF, 0x00AD, 0x00A0, 0x2007, 0x202F].includes(ch.charCodeAt(0)))))
 }

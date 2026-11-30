@@ -8,7 +8,7 @@
  *   · tab "5. Trả hàng hoàn tiền": vụ trả (GIAI ĐOẠN SAU — chưa đọc ở đây).
  * Kengi đọc tệp mỗi giờ (services/miiShopee.ts). Đơn sang «Đang giao» trở đi ⇒ phiếu bán CHỊU cho khách «Shopee (S-Retail)»
  * theo giá nhập + trừ kho; «Chờ giao hàng» chỉ hiện để đóng gói — CÓ mã vận đơn = «Đã gói» (PROCESSED), chưa có = «Chưa gói»
- * (READY_TO_SHIP); huỷ sau khi đã ghi ⇒ huỷ phiếu, trả tồn, xoá nợ.
+ * (READY_TO_SHIP); «Chờ xác nhận» (UNPAID) là bước trước đó, cũng chưa ghi; huỷ sau khi đã ghi ⇒ huỷ phiếu, trả tồn, xoá nợ.
  * Không phí sàn, không HĐĐT cho người mua lẻ (người mua của mình là S-Retail). Dòng thiếu giá nhập ⇒ GIỮ, không đoán giá.
  *
  * Tên trường đọc đúng như tệp ghi (đo 30/11/2026). Tệp do người gõ tay ⇒ có ký tự trắng vô hình (U+200B), dòng 1 có thể
@@ -126,21 +126,28 @@ export function docNgayVN(v: unknown): Date | null {
 
 // ─── Trạng thái ──────────────────────────────────────────────────────────────────
 
-/** PROCESSED = «Chờ giao hàng» ĐÃ CÓ mã vận đơn (đã gói) — chữ trong tệp vẫn là «Chờ giao hàng», xem `gomDon`. */
-export type TrangThaiMii = 'READY_TO_SHIP' | 'PROCESSED' | 'SHIPPED' | 'DELIVERED' | 'COMPLETED' | 'CANCELLED'
+/** PROCESSED = «Chờ giao hàng» ĐÃ CÓ mã vận đơn (đã gói) — chữ trong tệp vẫn là «Chờ giao hàng», xem `gomDon`.
+ *  UNPAID = «Chờ xác nhận»: bước TRƯỚC «Chờ giao hàng» — đơn chưa chốt, chưa gói, không lên phiếu. */
+export type TrangThaiMii = 'UNPAID' | 'READY_TO_SHIP' | 'PROCESSED' | 'SHIPPED' | 'DELIVERED' | 'COMPLETED' | 'CANCELLED'
 
 /**
  * Chữ trạng thái trong tệp ⇒ trạng thái Kengi. CHỈ những chữ đã đo (30/11/2026); chữ lạ ⇒ null: không ghi sổ, không đổi
  * trạng thái đã lưu, báo lên lượt đọc (đoán sai ở đây là giữ đơn huỷ / bỏ đơn thật). Theo DÒNG — «Đã gói» xét ở mức đơn.
+ * Đo thêm tối 30/11/2026 trên tệp thật (mỗi chữ 1 đơn, trước đó bị bỏ vì «chữ lạ»):
+ *  - «Chờ xác nhận» ⇒ UNPAID — đơn vừa đặt, chưa tới bước giao (tệp mẫu buổi sáng không có chữ này).
+ *  - «Hoàn thành» ⇒ COMPLETED — bước SAU «Người mua xác nhận đã nhận…» (hết hạn đòi trả hàng; tệp có sẵn cột «Thời gian
+ *    hoàn thành đơn hàng»). Đơn từng ở «Người mua xác nhận» đã là COMPLETED — nay chỉ đỡ bị coi là chữ lạ.
  */
 export function trangThaiMii(goc: unknown): TrangThaiMii | null {
     const k = khoaChu(goc)
     if (!k) return null
+    if (k === 'chờ xác nhận') return 'UNPAID'
     if (k === 'chờ giao hàng') return 'READY_TO_SHIP'
     if (k === 'đang giao' || k === 'đang giao hàng') return 'SHIPPED'
     if (k === 'đã giao' || k === 'đã giao hàng') return 'DELIVERED'
     // "Người mua xác nhận đã nhận được hàng, tuy nhiên Người mua vẫn có thể gửi yêu cầu Trả hàng/Hoàn tiền tới ngày …"
     if (k.startsWith('người mua xác nhận đã nhận')) return 'COMPLETED'
+    if (k === 'hoàn thành') return 'COMPLETED'
     if (k === 'đã hủy') return 'CANCELLED'
     return null
 }
@@ -152,6 +159,9 @@ export const ghiSoDuoc = (t: string | null | undefined) => (TRANG_THAI_GHI_SO_MI
 /** Còn chờ ĐVVC lấy: chưa gói + đã gói. */
 export const TRANG_THAI_CHO_GIAO_MII: readonly TrangThaiMii[] = ['READY_TO_SHIP', 'PROCESSED']
 export const choGiaoMii = (t: string | null | undefined) => (TRANG_THAI_CHO_GIAO_MII as readonly string[]).includes(String(t))
+/** Chưa bàn giao ĐVVC (chờ xác nhận + chờ giao) — đơn ĐÃ lên phiếu mà tệp lùi về một trong các bước này là bất thường, phải báo. */
+export const TRANG_THAI_CHUA_BAN_GIAO_MII: readonly TrangThaiMii[] = ['UNPAID', ...TRANG_THAI_CHO_GIAO_MII]
+export const chuaBanGiaoMii = (t: string | null | undefined) => (TRANG_THAI_CHUA_BAN_GIAO_MII as readonly string[]).includes(String(t))
 
 /**
  * Ô «Mã vận đơn» có MÃ THẬT. Đo 30/11/2026: SPX ~15 ký tự, GHN 8 ký tự, chữ in + số. Ô ghi chữ kiểu «chưa có», «-», «N/A»

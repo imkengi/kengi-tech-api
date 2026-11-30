@@ -2307,6 +2307,12 @@ router.delete('/:id', authMiddleware, requirePermission('online_orders.manage', 
             res.status(404).json({ success: false, error: 'Không tìm thấy đơn hàng' })
             return
         }
+        /* Shopee MII: đơn là bản sao của tệp S-Retail (services/miiShopee.ts) — xoá tay thì lượt đọc sau tạo lại, còn đơn huỷ /
+         * «Chờ xác nhận» (UNPAID, từ 30/11/2026) là chỗ đối soát tuần với S-Retail ⇒ không cho xoá ở đường chung. */
+        if (String((order as any).platform || '') === M_MII) {
+            res.status(400).json({ success: false, error: 'Đơn Shopee MII lấy theo tệp của S-Retail nên không xoá tay được.' })
+            return
+        }
         if (!['pending', 'cancelled', 'UNPAID', 'CANCELLED'].includes(order.status)) {
             res.status(400).json({ success: false, error: 'Chỉ có thể xóa đơn ở trạng thái Chờ thanh toán hoặc Đã hủy' })
             return
