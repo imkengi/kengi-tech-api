@@ -68,6 +68,7 @@ import reviewRoutes from './routes/reviews'
 import payrollRoutes from './routes/payroll'
 import onlineOrderRoutes from './routes/onlineOrders'
 import kiemLaiDonSanRoutes from './routes/kiemLaiDonSan'
+import miiShopeeRoutes from './routes/miiShopee'
 import chatChoDuyetRoutes from './routes/chatChoDuyet'
 import kiotvietRoutes from './routes/kiotviet'
 import misaRoutes from './routes/misa'
@@ -370,6 +371,7 @@ app.use('/api/payroll', payrollRoutes)
 app.use('/api/online-orders/chat/cho-duyet', chatChoDuyetRoutes)   // duyệt nháp chat AI trên app — TRƯỚC router đơn online / chat
 app.use('/api/online-orders', kiemLaiDonSanRoutes)   // /kiem-lai — mount TRƯỚC, kẻo `/:id` của router đơn online nuốt mất
 app.use('/api/online-orders', onlineOrderRoutes)
+app.use('/api/shopee-mii', miiShopeeRoutes)   // Shopee MII: S-Retail mua theo giá nhập, đơn qua Google Sheet (lib/miiShopee.ts)
 app.use('/api/drive-videos', driveVideoRoutes) // Video đóng gói trên Google Drive ↔ đơn sàn (ghép theo mã vận đơn)
 app.use('/api/upgrade-requests', upgradeRequestRoutes)
 app.use('/api/webhooks', webhookRoutes)

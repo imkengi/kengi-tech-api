@@ -871,6 +871,8 @@ export const TOOLS: Tool[] = [
         run: async (a, { prisma, userId }) => {
             const order = await prisma.onlineOrder.findFirst({ where: { orderNumber: String(a.order_number) } })
             if (!order) return errContentThrow(`Không tìm thấy đơn online "${a.order_number}"`)
+            // Shopee MII: trạng thái đi theo tệp của S-Retail (services/miiShopee.ts) — đổi ở đây là lệch sổ với tệp
+            if (String((order as any).platform || '') === 'mii') return errContentThrow('Đơn Shopee MII lấy trạng thái từ tệp của S-Retail — không đổi qua công cụ này')
             const updated = await prisma.onlineOrder.update({
                 where: { id: order.id }, data: { status: String(a.status) },
                 include: { items: true, channel: true },

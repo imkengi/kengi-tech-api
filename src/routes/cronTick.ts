@@ -140,6 +140,16 @@ router.post('/tick', async (req: Request, res: Response) => {
         } catch (e: any) { ra.phieuThuKV = 'loi: ' + (e?.message || e) }
     }
 
+    /* Shopee MII (30/11/2026): đọc tệp Google Sheet S-Retail chia sẻ — mỗi giờ một lượt ở phút 11 (phút trống,
+     * không trùng nhịp nào ở trên). Mỗi kênh còn khoá 50 phút trên CSDL (lastSyncAt) nên nhiều bản chạy cùng
+     * phút cũng chỉ một bản đọc. services/miiShopee.ts */
+    if (new Date().getUTCMinutes() === 11) {
+        try {
+            const { nhipMii } = await import('../services/miiShopee')
+            ra.mii = await nhipMii(40_000)
+        } catch (e: any) { ra.mii = 'loi: ' + (e?.message || e) }
+    }
+
     /* Một dòng mỗi nhịp (27/10/2026): RAM đầu → cuối nhịp + việc đăng video đã làm. Cloud Run từng giết máy chủ
      * vì vượt 512 MiB giữa nhịp lúc đang đẩy video lên Shopee — dòng này cho thấy nhịp nào làm RAM nhích bao nhiêu. */
     const ramCuoi = chupBoNho()

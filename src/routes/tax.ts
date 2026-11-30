@@ -2735,7 +2735,12 @@ router.post('/auto-journal', authMiddleware, async (req: AuthRequest, res: Respo
         // skip, hết ghi sổ kép như bộ ref cũ (ONLINE-/PFEE-/OCOGS-).
         try {
             const onlineOrders = await (prisma as any).onlineOrder.findMany({
-                where: { status: { in: ['completed', 'delivered', 'COMPLETED', 'DELIVERED'] }, createdAt: { gte: start, lte: end } },
+                // Shopee MII (lib/miiShopee.ts): doanh thu CHỈ vào sổ qua phiếu bán chịu S-Retail (giá nhập, Nợ 131 theo khách) —
+                // đơn còn giữ (thiếu giá / chưa nối hàng) mà bị ghi ở đây là doanh thu ma vào 131-SAN. `not` bỏ dòng NULL ⇒ OR.
+                where: {
+                    status: { in: ['completed', 'delivered', 'COMPLETED', 'DELIVERED'] }, createdAt: { gte: start, lte: end },
+                    OR: [{ platform: null }, { platform: { not: 'mii' } }],
+                },
                 include: { items: { include: { product: { select: { costPrice: true } } } } },
                 orderBy: { createdAt: 'asc' },
             })

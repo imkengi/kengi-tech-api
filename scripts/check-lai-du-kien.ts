@@ -974,6 +974,9 @@ async function main() {
         // mọi chỗ tạo OnlineOrder phải được phân loại: có gọi, hoặc nằm trong danh sách được miễn (có lý do)
         const MIEN: Record<string, string> = {
             'src/lib/keoBuDonSan.ts': 'kéo bù đơn cũ', 'src/routes/tax.ts': 'dữ liệu mẫu demo', 'src/routes/onlineOrders.ts': 'có gọi (+ đơn tay POST /)',
+            // 30/11/2026: S-Retail MUA theo giá nhập trong bảng giá, KHÔNG phí sàn — máy lãi dự kiến trừ % ngành + phí cố định của sàn
+            // nên sẽ báo lỗ/lãi sai cho đơn MII (lãi thật = giá nhập − vốn, thấy ở phiếu bán chịu S-Retail).
+            'src/services/miiShopee.ts': 'Shopee MII — bán theo giá nhập, không phí sàn',
         }
         const lac: string[] = []
         const duyet = (thu: string) => {

@@ -1839,6 +1839,13 @@ router.put('/:id/status', authMiddleware, requirePermission('online_orders.updat
         })
         const oldStatus = oldOrder?.status
 
+        /* Shopee MII: trạng thái đi theo tệp của S-Retail (services/miiShopee.ts). Đổi tay ở đây là lệch với tệp — huỷ tay thì
+         * phiếu bị huỷ, lượt đọc sau đưa đơn về «Đang giao» mà phiếu không lập lại (số phiếu đã dùng). */
+        if (String((oldOrder as any)?.platform || '') === 'mii') {
+            res.status(400).json({ success: false, error: 'Đơn Shopee MII lấy trạng thái từ tệp của S-Retail nên không đổi tay được. Cần huỷ phiếu thì vào Giao dịch.' })
+            return
+        }
+
         // ── Đơn TikTok: ánh xạ nút bấm → hành động THẬT trên sàn ─────────────
         // Trạng thái đơn TikTok do sàn quản lý (webhook phản chiếu về). Seller chỉ
         // có 2 hành động qua API: Giao vận chuyển (RTS) và Huỷ đơn. Gọi sàn thành
@@ -2307,10 +2314,13 @@ router.post('/bulk-update', authMiddleware, async (req: AuthRequest, res: Respon
             where: { id: { in: ids } },
             include: { channel: true },
         })
+        // Shopee MII: trạng thái đi theo tệp của S-Retail (services/miiShopee.ts) — không đổi hàng loạt
+        const miiBoQua = targets.filter((o: any) => String(o.platform || '') === 'mii')
         const tiktokOrders = targets.filter((o: any) => o.channel?.platform === 'tiktok' && o.channel?.accessToken && o.externalOrderId)
-        const normalIds = targets.filter((o: any) => !tiktokOrders.includes(o)).map((o: any) => o.id)
+        const normalIds = targets.filter((o: any) => !tiktokOrders.includes(o) && !miiBoQua.includes(o)).map((o: any) => o.id)
 
         const errors: string[] = []
+        if (miiBoQua.length) errors.push(`${miiBoQua.length} đơn Shopee MII bị bỏ qua: trạng thái lấy từ tệp của S-Retail`)
         let tiktokUpdated = 0
         if (tiktokOrders.length > 0) {
             const SHIP_STATUSES = ['SHIPPED', 'shipping', 'PROCESSED', 'processing']
@@ -3210,6 +3220,31 @@ router.post('/channels/:id/sync', authMiddleware, async (req: AuthRequest, res: 
         const prisma = req.storePrisma!
         const channel = await prisma.onlineChannel.findUnique({ where: { id: req.params.id as string } })
         if (!channel) { res.status(404).json({ success: false, error: 'Kênh không tồn tại' }); return }
+
+        /* Shopee MII không có API sàn: "Đồng bộ" = đọc ngay tệp Google Sheet của S-Retail (services/miiShopee.ts).
+         * Trang Đơn online TỰ gọi route này cho mọi kênh khi mở (mọi người xem) ⇒ giãn 10 phút và trả success (không bắn
+         * toast lỗi cho người chỉ xem); muốn đọc ngay thì nút «Kéo ngay» ở tab Shopee MII (giãn 1 phút). */
+        if (String(channel.platform) === 'mii') {
+            const { chayLuotMii, gianhLuotMii } = await import('../services/miiShopee')
+            if (channel.status !== 'active') {
+                res.json({ success: true, data: { imported: 0, updated: 0, message: 'Kênh Shopee MII đang tạm dừng đọc tệp' } })
+                return
+            }
+            if (!(await gianhLuotMii(prisma, channel as any, 10))) {
+                res.json({ success: true, data: { imported: 0, updated: 0, message: 'Tệp Shopee MII vừa được đọc gần đây' } })
+                return
+            }
+            const kq = await chayLuotMii(prisma, channel, { luu: true, ghiSo: !!channel.syncEnabled, nguon: 'tay', baoDonMoi: !!channel.lastSyncAt })
+            // đọc hỏng: lỗi đã vào nhật ký lượt (tab Shopee MII hiện nguyên văn) — ở đây không bắn 400 cho người chỉ xem
+            res.json({
+                success: true,
+                data: {
+                    imported: kq.donMoi, updated: kq.capNhat, total: kq.soDon, mii: kq,
+                    message: kq.ok ? `Đọc ${kq.soDon} đơn · mới ${kq.donMoi} · lên phiếu ${kq.daGhi} · giữ lại ${kq.giuLai.length}` : `Không đọc được tệp Shopee MII: ${kq.loi}`,
+                },
+            })
+            return
+        }
 
         const service = getPlatformService(channel.platform, {
             apiKey: channel.apiKey || '', apiSecret: channel.apiSecret || '',
@@ -6580,11 +6615,13 @@ router.post('/fix-totals', authMiddleware, async (req: AuthRequest, res: Respons
             UPDATE "Transaction" 
             SET discount = 0, 
                 total = subtotal, 
-                "amountReceived" = subtotal 
-            WHERE "receiptNumber" LIKE 'ONLINE-%' 
-               OR "receiptNumber" LIKE 'SPE-%' 
-               OR "receiptNumber" LIKE 'TIK-%' 
-               OR "receiptNumber" LIKE 'LZD-%'
+                "amountReceived" = subtotal
+            WHERE ("receiptNumber" LIKE 'ONLINE-%'
+               OR "receiptNumber" LIKE 'SPE-%'
+               OR "receiptNumber" LIKE 'TIK-%'
+               OR "receiptNumber" LIKE 'LZD-%')
+              -- Shopee MII là bán CHỊU cho S-Retail (lib/miiShopee.ts): đặt amountReceived = subtotal là báo đã thu tiền chưa về
+              AND "receiptNumber" NOT LIKE 'ONLINE-MII-%'
         `)
 
         // 3. Update Payments
@@ -6593,10 +6630,12 @@ router.post('/fix-totals', authMiddleware, async (req: AuthRequest, res: Respons
             SET amount = t.total
             FROM "Transaction" t
             WHERE p."transactionId" = t.id
-              AND (t."receiptNumber" LIKE 'ONLINE-%' 
-                   OR t."receiptNumber" LIKE 'SPE-%' 
-                   OR t."receiptNumber" LIKE 'TIK-%' 
+              AND (t."receiptNumber" LIKE 'ONLINE-%'
+                   OR t."receiptNumber" LIKE 'SPE-%'
+                   OR t."receiptNumber" LIKE 'TIK-%'
                    OR t."receiptNumber" LIKE 'LZD-%')
+              -- Shopee MII: tiền thu là phiếu thu nợ S-Retail chủ shop tự ghi theo đối soát tuần — không nâng lên bằng tổng phiếu
+              AND t."receiptNumber" NOT LIKE 'ONLINE-MII-%'
         `)
 
         res.json({ success: true, message: 'Đã cập nhật lại tổng tiền cho tất cả đơn hàng online cũ.' })

@@ -1058,6 +1058,8 @@ const QUEUE_FROM = `FROM "Transaction" t
          JOIN "OnlineOrder" o ON ('ONLINE-' || o."orderNumber") = t."receiptNumber"
          LEFT JOIN "Customer" c ON c.id = t."customerId"
          WHERE t.channel = 'online' AND t.status IN ('completed', 'partial', 'returned')
+           -- Shopee MII: người mua của cửa hàng là S-Retail, KHÔNG xuất HĐ cho người mua lẻ trên Shopee (lib/miiShopee.ts)
+           AND COALESCE(o.platform, '') <> 'mii'
            AND (o.status = ANY($1) OR o."deliveredAt" IS NOT NULL)
            AND COALESCE(o."deliveredAt", o."createdAt") >= $2
            AND COALESCE(o."deliveredAt", o."createdAt") <= $3

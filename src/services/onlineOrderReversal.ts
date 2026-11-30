@@ -62,6 +62,15 @@ export async function reverseOnlineOrderEffects(
     })
     if (!full) return result
 
+    /* Shopee MII (lib/miiShopee.ts): phiếu bán CHỊU cho S-Retail ⇒ huỷ phải xoá NỢ khách và đảo bút toán bằng VOID- (cùng
+     * nút Huỷ phiếu), cộng kho đúng số thẻ kho đã xuất. Đường chung bên dưới không xoá nợ và đảo bằng REV- — chạy cả hai là
+     * đảo sổ hai lần. Giao hẳn cho lối huỷ của MII. */
+    if (String((full as any).platform || '') === 'mii') {
+        const { huyDonMiiTheoDon } = await import('./miiShopee')
+        const daHuy = await huyDonMiiTheoDon(sp, full as any, opts.userId)
+        return { stockRestored: daHuy, transactionVoided: daHuy, journalsReversed: 0 }
+    }
+
     // ── (a) Hoàn kho — chỉ khi đơn ĐÃ trừ (stockDeducted=true) ──────────────
     // updateMany điều kiện stockDeducted:true là atomic: 2 request đồng thời chỉ
     // 1 bên claim được → không hoàn kho 2 lần. Đơn cũ trước khi có cờ (đã trừ

@@ -14906,6 +14906,43 @@ router.post('/xu-ly-don-ket', async (req: Request, res: Response) => {
     }
 })
 
+/**
+ * SHOPEE MII — ĐỌC THỬ CHỈ ĐỌC (30/11/2026, services/miiShopee.ts). POST /admin/mii-thu { storeCode, link? }
+ * Tải tệp Google Sheet S-Retail chia sẻ cho cửa hàng (quyền Drive của cửa hàng), đọc tab giá + tab đơn, ghép với hàng kho —
+ * KHÔNG ghi gì: không lưu đơn, không bảng giá, không nhật ký lượt, không phiếu/kho/nợ (chayLuotMii luu:false).
+ * Để đo trên prod trước khi chủ shop bật kênh: tài khoản nào đang đọc, Google trả lỗi gì, bao nhiêu đơn đủ điều kiện
+ * lên phiếu, mã nào chưa nối / thiếu giá. Không có link thì đọc tệp của kênh MII đang có.
+ */
+router.post('/mii-thu', async (req: Request, res: Response) => {
+    try {
+        const b = req.body || {}
+        const storeCode = String(b.storeCode || '').trim()
+        if (!storeCode) { res.status(400).json({ success: false, error: 'cần storeCode' }); return }
+        const store = await prisma.store.findFirst({ where: { code: storeCode }, select: { schema: true } })
+        if (!store) { res.status(404).json({ success: false, error: 'store?' }); return }
+        const sp: any = getStorePrisma(store.schema)
+        const M = await import('../lib/miiShopee')
+        const { chayLuotMii } = await import('../services/miiShopee')
+        const maTep = b.link ? M.maTepTuLink(String(b.link)) : null
+        if (b.link && !maTep) { res.status(400).json({ success: false, error: 'link không phải tệp Google Sheet' }); return }
+        const kenh = await sp.onlineChannel.findFirst({ where: { platform: M.NEN_TANG_MII }, select: { id: true, name: true, status: true, syncEnabled: true, lastSyncAt: true, shopId: true, shopUrl: true } })
+        if (!maTep && !kenh) { res.status(404).json({ success: false, error: 'cửa hàng chưa có kênh Shopee MII — gửi kèm link' }); return }
+        const kq = await chayLuotMii(sp, kenh, { luu: false, ghiSo: false, nguon: 'thu', maTep: maTep || undefined })
+        res.json({
+            success: true,
+            data: {
+                storeCode,
+                kenh: kenh ? { id: kenh.id, name: kenh.name, status: kenh.status, tuGhiSo: !!kenh.syncEnabled, lastSyncAt: kenh.lastSyncAt } : null,
+                ...kq,
+                giuLai: kq.giuLai.slice(0, 40), chuaNoi: kq.chuaNoi.slice(0, 80), thieuGia: kq.thieuGia.slice(0, 80),
+                soGiuLai: kq.giuLai.length, soChuaNoi: kq.chuaNoi.length, soThieuGia: kq.thieuGia.length,
+            },
+        })
+    } catch (err: any) {
+        res.status(500).json({ success: false, error: moTaLoi(err) })
+    }
+})
+
 
 // ─── Thông tin pháp lý của đơn vị vận hành (lib/thongTinPhapLy.ts, 12/11/2026) ───
 // Chủ shop tự điền ở tab "Pháp lý"; trang /dieu-khoan, /chinh-sach-bao-mat đọc qua GET /api/thong-tin-phap-ly.

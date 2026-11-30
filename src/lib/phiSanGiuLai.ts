@@ -178,6 +178,8 @@ export function sqlPhiSanKy(coBangGiu: boolean): string {
              LEFT JOIN "OnlineOrder" o ON o."orderNumber" = substring(t."receiptNumber" from 8)
              ${coBangGiu ? `LEFT JOIN "PhiSanDon" f ON f."orderNumber" = substring(t."receiptNumber" from 8)` : ''}
              WHERE t."receiptNumber" LIKE 'ONLINE-%'
+               -- Shopee MII: S-Retail mua theo giá nhập, KHÔNG có phí sàn ⇒ không phải "đơn chưa có phí" (lib/miiShopee.ts)
+               AND t."receiptNumber" NOT LIKE 'ONLINE-MII-%'
                AND t.status NOT IN ('voided', 'returned')
                AND t."createdAt" >= $1 AND t."createdAt" <= $2
                AND ($3::text IS NULL OR t."branchId" = $3)`

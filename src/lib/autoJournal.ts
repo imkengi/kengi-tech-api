@@ -86,6 +86,10 @@ export const PLATFORM_AR: Record<string, { account: string; name: string; label:
 /** Nhận diện đơn online + sàn từ receiptNumber (ONLINE-SPE-x / SPE-x / TIK-x...). */
 export function detectOnlinePlatform(receiptNumber: string): keyof typeof PLATFORM_AR | null {
     const rn = receiptNumber || ''
+    /* Shopee MII (lib/miiShopee.ts, 30/11/2026): S-Retail MUA hàng của cửa hàng — người nợ là KHÁCH «Shopee (S-Retail)»
+     * (131 theo khách, công nợ đối soát tuần), không phải pháp nhân sàn thu hộ tiền người mua. Thiếu dòng này phiếu
+     * ONLINE-MII-… rơi vào 131-SAN và sổ phải thu sàn đếm cả nợ của S-Retail. */
+    if (/^ONLINE-MII-/.test(rn)) return null
     if (!rn.startsWith('ONLINE-') && !/^(SPE|TIK|LZD)-/.test(rn)) return null
     if (/(^|-)SPE-/.test(rn)) return 'shopee'
     if (/(^|-)TIK-/.test(rn)) return 'tiktok'

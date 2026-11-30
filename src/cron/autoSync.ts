@@ -885,6 +885,9 @@ async function runCleanup() {
                     where: {
                         status:    { in: cleanStatuses },
                         updatedAt: { lt: cutoff },
+                        // Shopee MII giữ lại: tệp S-Retail chỉ còn 7 ngày gần nhất, đơn ở đây là bản duy nhất để đối soát
+                        // tuần và soát trả hàng về sau (lib/miiShopee.ts). `not` bỏ dòng NULL ⇒ OR.
+                        OR: [{ platform: null }, { platform: { not: 'mii' } }],
                     },
                     select: { id: true, orderNumber: true, status: true },
                 })

@@ -40,6 +40,11 @@ export async function convertOnlineOrderToTransaction(prisma: StorePrisma, order
      * Lượt đồng bộ sau thấy PROCESSED/SHIPPED… sẽ chuyển. Xem lib/donDuocXoa.ts. */
     if (!duocLenPhieu(order.status)) return false
 
+    /* Shopee MII (30/11/2026): lên phiếu bán CHỊU cho khách S-Retail theo GIÁ NHẬP ở services/miiShopee.ts — đường này lập
+     * phiếu "đã thu đủ tiền người mua" (completed + payment), sai hẳn cho MII. Lối vào nào (Chuyển lại đơn, reconvert…)
+     * cũng không được lập ở đây. */
+    if (String(order.platform || '') === 'mii') return false
+
     /* ĐƠN KÉO BÙ (11/11/2026 — lib/dauKeoBu.ts): đơn cũ kéo về để đủ doanh thu, hàng đã rời kho từ lâu ⇒ lập phiếu doanh thu
      * nhưng KHÔNG trừ kho, KHÔNG ghi thẻ kho, KHÔNG trừ kho mẹ, KHÔNG ghi bút toán. Đọc từ ghi chú của ĐƠN (dữ liệu), không từ
      * tham số — cron đồng bộ gọi hàm này cho mọi đơn chưa có phiếu và phải ra cùng kết quả. */

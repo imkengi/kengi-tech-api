@@ -328,7 +328,9 @@ export async function kiemLaiDonSan(
     const bayGio = o.bayGio || new Date()
     const cauHinh = await docCauHinhKiem(sp)
     const dons: DonKiem[] = await sp.onlineOrder.findMany({
-        where: { createdAt: { gte: o.tu, lte: o.den }, ...(o.channelId ? { channelId: o.channelId } : {}) },
+        // Shopee MII không đi qua sàn (không phí sàn, không HĐĐT người mua — lib/miiShopee.ts): 5 bước soát ở đây sẽ kêu oan.
+        // `not` của Prisma bỏ luôn dòng NULL ⇒ phải OR với null.
+        where: { createdAt: { gte: o.tu, lte: o.den }, ...(o.channelId ? { channelId: o.channelId } : {}), OR: [{ platform: null }, { platform: { not: 'mii' } }] },
         select: CHON_DON, orderBy: { createdAt: 'desc' }, take: tran,
     })
     const chamTran = dons.length >= tran
@@ -342,6 +344,7 @@ export async function kiemLaiDonSan(
         const them: PhieuKiem[] = await sp.transaction.findMany({
             where: {
                 channel: 'online', receiptNumber: { startsWith: 'ONLINE-' },
+                NOT: { receiptNumber: { startsWith: 'ONLINE-MII-' } },
                 OR: [{ transactionDate: { gte: o.tu, lte: o.den } }, { transactionDate: null, createdAt: { gte: o.tu, lte: o.den } }],
             },
             select: CHON_PHIEU, take: tran,
