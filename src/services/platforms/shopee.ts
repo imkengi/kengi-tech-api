@@ -1137,7 +1137,7 @@ export class ShopeeService extends PlatformService {
      * Returns the escrow (money the seller actually receives) and the platform
      * fees Shopee charged, replacing commissionRate-based estimates.
      */
-    async getEscrowDetail(orderSn: string, tuyChon: { imLang?: boolean } = {}): Promise<{
+    async getEscrowDetail(orderSn: string, tuyChon: { imLang?: boolean; nemLoi?: boolean } = {}): Promise<{
         escrowAmount: number
         totalFees: number
         commissionFee: number
@@ -1147,10 +1147,30 @@ export class ShopeeService extends PlatformService {
         adsVoucherDiscount: number
         /** hoa hồng affiliate (AMS) của đơn — đã nằm trong totalFees. null = Shopee không trả trường này (KHÁC 0) */
         affiliateFee: number | null
+        /* ── Số CUỐI sau quyết toán (30/11/2026 — lib/phiShopeeHoanTat.soCuoiEscrow). CÁC TRƯỜNG CŨ Ở TRÊN GIỮ NGUYÊN NGHĨA:
+         *  escrowAmount = escrow_amount, KHÔNG gồm điều chỉnh. Đo prod chỉ đọc 30/11 (124 đơn): escrow_amount_after_adjustment có
+         *  ở MỌI đơn và luôn = escrow_amount + total_adjustment_amount; hoàn tiền sau đối soát hiện ra HAI kiểu — escrow_amount
+         *  −2.700 (chỉ còn phí bảo vệ vận chuyển, order_selling_price 0, seller_return_refund = −giá) hoặc escrow_amount vẫn
+         *  DƯƠNG kèm dòng điều chỉnh "Trả hàng/ Hoàn tiền" âm lớn hơn nó (sau điều chỉnh ÂM). */
+        /** escrow_amount_after_adjustment — null khi Shopee không trả trường (khi đó KHÔNG tự cộng: soCuoiEscrow lo) */
+        escrowSauDieuChinh: number | null
+        /** total_adjustment_amount (0 khi không có điều chỉnh) */
+        dieuChinh: number
+        /** lý do các dòng order_adjustment kèm số tiền — để in khi chạy thử */
+        lyDoDieuChinh: string[]
+        /** order_selling_price — Shopee đưa về 0 khi đã hoàn tiền toàn bộ */
+        giaBan: number
+        /** seller_return_refund (≤ 0) — khoản hoàn cho người mua trừ vào shop */
+        hoanTien: number
     } | null> {
         const url = this.apiUrl('/api/v2/payment/get_escrow_detail') + `&order_sn=${orderSn}`
         const data = await this.httpGet(url)
         if (data.error) {
+            // `nemLoi` (lượt quét lại POST /admin/doc-lai-phi-shopee): chỉ "không thấy đơn / không thuộc gian" mới là null —
+            // token chết, bị bóp hạn mức… phải NÉM để báo cáo ghi "lỗi", không lẫn vào "Shopee chưa có số".
+            if (tuyChon.nemLoi && !/not.?found|not.?exist|does not belong/i.test(`${data.error} ${data.message || ''}`)) {
+                throw new Error(`Shopee ${data.error}: ${String(data.message || '').slice(0, 160)}`)
+            }
             // Escrow chưa có (đơn chưa đối soát) — không phải lỗi cứng.
             // `imLang`: đang dò đơn của gian nào (services/layLaiPhiSan.ts) — hỏi nhầm gian ra
             // order_not_found là chuyện thường, ghi log thì mỗi lượt dò đẻ hàng nghìn dòng.
@@ -1183,6 +1203,9 @@ export class ShopeeService extends PlatformService {
         // affiliate Shopee vẫn trả 0 (đo 01/11/2026) — thiếu trường thì để null, không đoán là 0.
         const ams = Number(income.order_ams_commission_fee)
         const affiliateFee = income.order_ams_commission_fee != null && Number.isFinite(ams) && ams >= 0 ? ams : null
+        const soHuu = (v: any): number | null => (v == null || v === '' || !Number.isFinite(Number(v))) ? null : Number(v)
+        const lyDoDieuChinh = (Array.isArray(income.order_adjustment) ? income.order_adjustment : [])
+            .map((a: any) => `${String(a?.adjustment_reason ?? '').trim() || 'điều chỉnh'}: ${soHuu(a?.amount) ?? '?'}`)
         return {
             escrowAmount,
             totalFees,
@@ -1192,6 +1215,11 @@ export class ShopeeService extends PlatformService {
             buyerTotal: income.buyer_total_amount || 0,
             adsVoucherDiscount,
             affiliateFee,
+            escrowSauDieuChinh: soHuu(income.escrow_amount_after_adjustment),
+            dieuChinh: soHuu(income.total_adjustment_amount) ?? 0,
+            lyDoDieuChinh,
+            giaBan: sellingPrice,
+            hoanTien: soHuu(income.seller_return_refund) ?? 0,
         }
     }
 

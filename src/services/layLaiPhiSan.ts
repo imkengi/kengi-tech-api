@@ -20,6 +20,7 @@ import {
     SO_LAN_HOI_TOI_DA, SQL_GHI_CHUA_CO, SQL_GHI_LAY_DUOC,
     maBenSan, soTuEscrow, soTuStatement, sqlDonMatGoc, xepGianTheoSoDon,
 } from '../lib/phiSanGiuLai'
+import { dungSoCuoi, soCuoiEscrow } from '../lib/phiShopeeHoanTat'
 
 export interface Gian {
     id: string
@@ -47,7 +48,14 @@ export function taoHoiGianThat(g: Gian): HoiGian {
         return async ma => soTuStatement(await svc.getOrderSettlement(ma))
     }
     const svc: any = new ShopeeService(creds)
-    return async ma => soTuEscrow(await svc.getEscrowDetail(ma, { imLang: true }))
+    return async ma => {
+        const e = await svc.getEscrowDetail(ma, { imLang: true })
+        if (!dungSoCuoi()) return soTuEscrow(e)
+        // số CUỐI (gồm điều chỉnh / hoàn tiền — lib/phiShopeeHoanTat). Thực nhận 0 thì PhiSanDon coi là "chưa có số":
+        // đừng ghi số 0 như số thật
+        const s = soCuoiEscrow(e)
+        return s && s.thucNhan !== 0 ? { platformFee: s.phi, netRevenue: s.thucNhan } : null
+    }
 }
 
 export interface DbLayLai extends DbThuan {

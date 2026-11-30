@@ -16,7 +16,7 @@ import { moKhoMeHu, nhapKhoHuMe, type KhoMeHu } from '../lib/khoMeHu'
 import { registryPrisma, mapWithConcurrency } from '../lib/prisma'
 import { computeOrderProfits } from '../lib/onlineOrderProfit'
 import { docLaiDuKien, vetLaiDuKienDonMoi } from '../lib/laiDuKienDon'
-import { daDocLaiPhiCuoi } from '../lib/phiShopeeHoanTat'
+import { daDocLaiPhiCuoi, soPhiTuEscrow } from '../lib/phiShopeeHoanTat'
 import { moTaLoi } from '../lib/gomLoi'
 import { gomNhomDVVC, khoaNhomDVVC, tenNhomDVVC } from '../lib/dvvc'
 import { lyDoSanXacDinhLai } from '../lib/lyDoTraHang'
@@ -6543,10 +6543,12 @@ router.post('/channels/:id/sync-fees', authMiddleware, async (req: AuthRequest, 
 
                 if (channel.platform === 'shopee') {
                     const escrow = await service.getEscrowDetail(eid)
-                    // Nhận khi CÓ dữ liệu phí, không đòi tiền đã về ví
-                    if (escrow && (escrow.escrowAmount > 0 || escrow.totalFees > 0)) {
-                        platformFee = escrow.totalFees
-                        netRevenue = escrow.escrowAmount
+                    // Nhận khi CÓ dữ liệu phí, không đòi tiền đã về ví. Luật CHUNG với FeeSync / lượt đọc lại (soPhiTuEscrow,
+                    // công tắc DOC_LAI_PHI_SO_CUOI) — nút này ghi theo luật cũ là đè ngược số cuối sau hoàn tiền / điều chỉnh
+                    const so = soPhiTuEscrow(escrow)
+                    if (escrow && so) {
+                        platformFee = so.phi
+                        netRevenue = so.thucNhan
                         adsVoucherDiscount = escrow.adsVoucherDiscount || 0
                         affiliateFee = escrow.affiliateFee
                         // Ads Smart Voucher mới: chỉ quan sát, chưa biết seller có gánh hay không

@@ -879,8 +879,9 @@ async function main() {
                             .sort((x, y) => y.createdAt - x.createdAt).slice(0, a[3])
                             .map(d => ({ id: d.id, externalOrderId: d.externalOrderId, platformFee: d.platformFee, netRevenue: d.netRevenue, affiliateFee: d.affiliateFee }))
                     }
-                    if (/SELECT "orderId" FROM "PhiSanDocLai" WHERE "orderId" = ANY\(\$1::text\[\]\) AND "ketQua" IN \('doi', 'giong'\)/.test(sql)) {
-                        return [...dau.values()].filter(r => a[0].includes(r.orderId) && ['doi', 'giong'].includes(r.ketQua)).map(r => ({ orderId: r.orderId }))
+                    // 'hoan' (30/11/2026): số cuối là đơn ĐÃ HOÀN TIỀN — vẫn là số cuối
+                    if (/SELECT "orderId" FROM "PhiSanDocLai" WHERE "orderId" = ANY\(\$1::text\[\]\) AND "ketQua" IN \('doi', 'giong', 'hoan'\)/.test(sql)) {
+                        return [...dau.values()].filter(r => a[0].includes(r.orderId) && ['doi', 'giong', 'hoan'].includes(r.ketQua)).map(r => ({ orderId: r.orderId }))
                     }
                     throw new Error('query lạ: ' + sql.slice(0, 80))
                 },

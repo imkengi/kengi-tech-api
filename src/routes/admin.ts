@@ -2,7 +2,7 @@ import { Router, Request, Response, NextFunction } from 'express'
 import crypto from 'crypto'
 import jwt from 'jsonwebtoken'
 import { errMsg } from '../lib/errorResponse'
-import { registryPrisma, getStorePrisma, dropStoreSchema, dropBranchSchema, taoBangTuSqlDungSan, thongKeClientStore, mapWithConcurrency, syncBranchSchemaTables, dangGiuClient, traClient } from '../lib/prisma'
+import { registryPrisma, getStorePrisma, dropStoreSchema, dropBranchSchema, taoBangTuSqlDungSan, thongKeClientStore, mapWithConcurrency, syncBranchSchemaTables, dangGiuClient, traClient, giuClient } from '../lib/prisma'
 import { chupBoNho, dinhBoNho } from '../lib/canhBoNho'
 import { thongKeBoDemTrongMay } from '../lib/cache'
 import { chayTheoDot } from '../lib/poolGuard'
@@ -10495,10 +10495,13 @@ router.post('/sync-fees', async (req: Request, res: Response) => {
                 if (!sn) { chuaCo++; return }
                 try {
                     const e = await (svc as any).getEscrowDetail(sn)
-                    if (e && (e.escrowAmount > 0 || e.totalFees > 0)) {
+                    // luật CHUNG với FeeSync / nút Đồng bộ phí / lượt đọc lại (công tắc DOC_LAI_PHI_SO_CUOI)
+                    const { soPhiTuEscrow } = await import('../lib/phiShopeeHoanTat')
+                    const s = soPhiTuEscrow(e)
+                    if (e && s) {
                         await sp.onlineOrder.update({
                             where: { id: o.id },
-                            data: { platformFee: e.totalFees, netRevenue: e.escrowAmount, ...(e.affiliateFee != null ? { affiliateFee: e.affiliateFee } : {}) },
+                            data: { platformFee: s.phi, netRevenue: s.thucNhan, ...(e.affiliateFee != null ? { affiliateFee: e.affiliateFee } : {}) },
                         })
                         ok++
                         idVuaDoiSoat.push(o.id)
@@ -10559,6 +10562,87 @@ router.post('/lay-lai-phi-don-da-xoa', async (req: Request, res: Response) => {
     } catch (err: any) {
         console.error('Admin lay-lai-phi-don-da-xoa error:', err)
         res.status(500).json({ success: false, error: err?.message || 'Internal server error' })
+    }
+})
+
+// ─── POST /admin/doc-lai-phi-shopee ──────────────────────────────────────────
+// QUÉT LẠI PHÍ + THỰC NHẬN CUỐI của đơn Shopee hoàn tất theo LUẬT SỐ CUỐI (30/11/2026, lib/phiShopeeHoanTat.soCuoiEscrow):
+// thực nhận = escrow_amount_after_adjustment (gồm điều chỉnh); escrow ÂM / giá bán về 0 = đơn ĐÃ HOÀN TIỀN (thực nhận âm,
+// giá vốn 0 — lib/onlineOrderProfit). Hai phạm vi:
+//   'trong-bang' — đơn COMPLETED còn trong bảng (mọi tuổi, kể cả đã có dấu đọc lại)
+//   'da-don'     — đơn đã bị cron dọn, số nằm ở PhiSanDon (dò gian như lay-lai-phi-don-da-xoa)
+// ⚠ MẶC ĐỊNH CHẠY THỬ: hỏi Shopee thật, in TỪNG đơn sẽ đổi kèm lý do, KHÔNG ghi gì (kể cả bảng dấu). {"apply":true} mới ghi —
+// chỉ phí + thực nhận (OnlineOrder / PhiSanDon) + dấu PhiSanDocLai, và chỉ khi số trên đơn chưa bị đường khác đổi từ lúc đọc.
+// KHÔNG đụng phiếu, bút toán, hoá đơn, giá (chủ shop 06/09/2026). Ghi thật CHỈ sau khi chủ shop duyệt bản chạy thử, và bật
+// DOC_LAI_PHI_SO_CUOI trước — không thì nút "Đồng bộ phí" đè ngược số hoàn tiền dạng điều chỉnh.
+// Body: { storeCode, pham, apply?, limit? (300, tối đa 1500), sau? (= data.tiepTheo lượt trước), ma? (mảng mã SPE-…),
+//         songSong? (1–3, mặc định 2 — Shopee đi qua proxy Tino), inTatCa? (in cả đơn "như cũ"),
+//         chỉ 'da-don': nguon? (mặc định ['chep-truoc-xoa','lay-lai']), chiCoTra?, taoTruoc? ('YYYY-MM-DD' giờ VN),
+//         chiPhieuSong? (mặc định true) }
+// Gọi lặp với sau = data.tiepTheo tới khi data.xong = true.
+router.post('/doc-lai-phi-shopee', async (req: Request, res: Response) => {
+    let nha: (() => void) | null = null
+    try {
+        const b = req.body || {}
+        const storeCode = String(b.storeCode || '').trim()
+        const sai = (m: string) => { res.status(400).json({ success: false, error: m }) }
+        if (!storeCode) return sai('Thiếu storeCode')
+        const pham = b.pham
+        if (pham !== 'trong-bang' && pham !== 'da-don') return sai("pham phải là 'trong-bang' hoặc 'da-don'")
+        if (b.ma != null && (!Array.isArray(b.ma) || b.ma.some((x: any) => typeof x !== 'string'))) return sai('ma phải là mảng chuỗi')
+        if (b.nguon != null && (!Array.isArray(b.nguon) || b.nguon.some((x: any) => typeof x !== 'string'))) return sai('nguon phải là mảng chuỗi')
+        if (b.taoTruoc != null && b.taoTruoc !== '' && !/^\d{4}-\d{2}-\d{2}$/.test(String(b.taoTruoc))) return sai('taoTruoc phải dạng YYYY-MM-DD')
+        const apply = b.apply === true
+        const limit = Math.min(Math.max(1, Number(b.limit) || 300), 1500)
+        const songSong = Math.min(Math.max(1, Number(b.songSong) || 2), 3)
+        const sau = b.sau == null || b.sau === '' ? null : String(b.sau)
+        const ma: string[] | null = Array.isArray(b.ma) ? b.ma.map((x: string) => x.trim()).filter(Boolean).slice(0, 500) : null
+        const taoTruoc = b.taoTruoc ? new Date(`${b.taoTruoc}T00:00:00+07:00`) : null
+        const store = await prisma.store.findFirst({ where: { code: storeCode }, select: { schema: true } })
+        if (!store) { res.status(404).json({ success: false, error: 'Không tìm thấy cửa hàng' }); return }
+        nha = giuClient(store.schema)   // lượt dài ~4 phút: đừng để client cửa hàng bị thải giữa chừng
+        const sp = getStorePrisma(store.schema) as any
+
+        const { ShopeeService } = await import('../services/platforms')
+        const { soatLaiTrongBang, soatLaiDaDon } = await import('../lib/phiShopeeHoanTat')
+        const { xepGianTheoSoDon } = await import('../lib/phiSanGiuLai')
+        const kenh = await sp.onlineChannel.findMany({ where: { platform: 'shopee', status: 'active', accessToken: { not: null } } })
+        const dem: any[] = await sp.onlineOrder.groupBy({ by: ['channelId'], _count: { _all: true } })
+        const soDon = new Map<string, number>(dem.filter(d => d.channelId).map(d => [String(d.channelId), d._count._all]))
+        const gian = xepGianTheoSoDon(kenh as any[], soDon).map((ch: any) => {
+            const svc = new ShopeeService({
+                apiKey: ch.apiKey || '', apiSecret: ch.apiSecret || '',
+                accessToken: ch.accessToken || undefined, refreshToken: ch.refreshToken || undefined,
+                shopId: ch.shopId || undefined,
+            })
+            // nemLoi: token chết / bị bóp hạn mức ⇒ "lỗi" (không ghi), không lẫn vào "Shopee chưa có số";
+            // imLang khi dò gian (hỏi nhầm gian ra order_not_found là chuyện thường)
+            return { id: String(ch.id), ten: String(ch.name || ch.id), docEscrow: (sn: string) => svc.getEscrowDetail(sn, { nemLoi: true, imLang: pham === 'da-don' }) }
+        })
+        if (!gian.length) { res.json({ success: true, apply, pham, data: { quet: 0, ghiChu: 'Cửa hàng không có gian Shopee nào đang uỷ quyền' } }); return }
+
+        const batDau = Date.now()
+        // 220s rồi thôi nhận đơn mới — chừa chỗ ghi + trả lời trước trần 300s của Cloud Run
+        const han = batDau + 220_000
+        const kq = pham === 'trong-bang'
+            ? await soatLaiTrongBang(sp, new Map(gian.map(g => [g.id, g])), { apply, han, gioiHan: limit, sau, ma, songSong, chayDongThoi: mapWithConcurrency })
+            : await soatLaiDaDon(sp, gian, {
+                apply, han, gioiHan: limit, sau, ma, songSong, chayDongThoi: mapWithConcurrency,
+                nguon: b.nguon ?? undefined, chiCoTra: b.chiCoTra === true, taoTruoc, chiPhieuSong: b.chiPhieuSong !== false,
+            })
+        const { dong, ...tong } = kq
+        res.json({
+            success: true, apply, pham,
+            data: {
+                ...tong, gian: gian.map(g => g.ten), giay: Math.round((Date.now() - batDau) / 1000),
+                dong: b.inTatCa === true ? dong : dong.filter(d => d.hanhDong !== 'giong'),
+            },
+        })
+    } catch (err: any) {
+        console.error('Admin doc-lai-phi-shopee error:', err)
+        res.status(500).json({ success: false, error: err?.message || 'Internal server error' })
+    } finally {
+        nha?.()
     }
 })
 

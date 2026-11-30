@@ -3,7 +3,7 @@ import { chayNeuLanhDao } from '../lib/leaderLock'
 import { getPlatformService, TikTokService, type PlatformOrder } from '../services/platforms'
 import { processNewOrders } from '../services/orderSync'
 import { vetLaiDuKienDonMoi } from '../lib/laiDuKienDon'
-import { docLaiPhiHoanTat } from '../lib/phiShopeeHoanTat'
+import { docLaiPhiHoanTat, soPhiTuEscrow } from '../lib/phiShopeeHoanTat'
 import { layHoaDonKhachPhieuMoi } from '../lib/hoaDonKhachShopee'
 import { syncChannelReturns } from '../services/returnSync'
 import { choXong } from '../lib/choXong'
@@ -721,10 +721,11 @@ async function runFeeSync() {
                                 phi = s.feeAmount; thucNhan = s.settlementAmount; aff = s.affiliateFee ?? null
                             }
                         } else {
+                            // luật nhận + thực nhận CHUNG với nút "Đồng bộ phí", admin sync-fees, lượt đọc lại (soPhiTuEscrow — công
+                            // tắc DOC_LAI_PHI_SO_CUOI): đường nào ghi theo luật cũ sẽ đè ngược số cuối của đường kia
                             const e = await svc.getEscrowDetail(sn)
-                            if (e && (e.escrowAmount > 0 || e.totalFees > 0)) {
-                                phi = e.totalFees; thucNhan = e.escrowAmount; aff = e.affiliateFee
-                            }
+                            const s = soPhiTuEscrow(e)
+                            if (s) { phi = s.phi; thucNhan = s.thucNhan; aff = e?.affiliateFee ?? null }
                         }
                         if (phi === null) { chuaCo++; return }
                         await sp.onlineOrder.update({
