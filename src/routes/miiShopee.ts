@@ -200,7 +200,7 @@ router.put('/san-pham/:modelId/gia', authMiddleware, SUA, async (req: AuthReques
         if (!MA_SO.test(modelId)) { res.status(400).json({ success: false, error: 'Mã phân loại không hợp lệ' }); return }
         const tho = req.body?.gia
         const gia = tho === null || tho === undefined || tho === '' ? null : M.docTien(tho)
-        if (tho !== null && tho !== undefined && tho !== '' && !(gia && gia > 0)) { res.status(400).json({ success: false, error: 'Giá phải là số tiền dương (vd 116250)' }); return }
+        if (tho !== null && tho !== undefined && tho !== '' && !(gia && gia > 0)) { res.status(400).json({ success: false, error: 'Giá phải là số tiền dương (vd 123450)' }); return }
         await damBaoBangMii(sp)
         await sp.$executeRawUnsafe(
             `INSERT INTO "MiiSanPham" ("modelId","coTrongBang","giaTay","giaTayLuc","giaTayBoi") VALUES ($1, false, $2, now(), $3)

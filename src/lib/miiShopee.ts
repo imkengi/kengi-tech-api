@@ -61,7 +61,7 @@ export function maTepTuLink(link: unknown): string | null {
 // ─── Đọc ô ───────────────────────────────────────────────────────────────────────
 
 /**
- * Tiền VND. Ô số ⇒ làm tròn. Ô chữ: "116,250" / "116.250" / "1,234,567" là dấu NGĂN NGHÌN; "116250" trơn; "116250,5" lẻ thập
+ * Tiền VND. Ô số ⇒ làm tròn. Ô chữ: "123,450" / "123.450" / "1,234,567" là dấu NGĂN NGHÌN; "123450" trơn; "123450,5" lẻ thập
  * phân ⇒ làm tròn. Mọi dạng khác ⇒ null (để báo, không đoán).
  */
 export function docTien(v: unknown): number | null {

@@ -23,6 +23,7 @@ import { lyDoSanXacDinhLai } from '../lib/lyDoTraHang'
 import { anBiMatKenh, anBiMatKenhCuaDon } from '../lib/kenhAnToan'
 import { ketCucVuTra, demTheoKetCuc, trangTheoKetCuc, laKetCucVuTra } from '../lib/ketCucVuTra'
 import { laLoiTikTokGioiHan } from '../lib/congTaiChinhTikTok'
+import { NEN_TANG_MII as M_MII, maTepTuLink as maTepTuLinkMii } from '../lib/miiShopee'
 
 const router = Router()
 
@@ -928,6 +929,12 @@ router.post('/channels', authMiddleware, requirePermission('online_orders.manage
             res.status(400).json({ success: false, error: 'Tên và nền tảng là bắt buộc' })
             return
         }
+        // Shopee MII (30/11/2026): kênh nối ở tab «Shopee MII» (/api/shopee-mii/ket-noi — lưu cả mã tệp Google Sheet);
+        // tạo ở đây thì thiếu mã tệp và có thể ra kênh MII thứ hai
+        if (platform === M_MII) {
+            res.status(400).json({ success: false, error: 'Kênh Shopee MII nối ở tab «Shopee MII» (dán link tệp Google Sheet của S-Retail)' })
+            return
+        }
 
         const channel = await prisma.onlineChannel.create({
             data: { name, platform, shopUrl, apiKey, apiSecret, accessToken, syncEnabled: syncEnabled ?? false },
@@ -960,6 +967,25 @@ router.put('/channels/:id', authMiddleware, requirePermission('online_orders.man
         if (webhookSecret !== undefined) data.webhookSecret = webhookSecret
         if (accessToken !== undefined) data.accessToken = accessToken
         if (syncEnabled !== undefined) data.syncEnabled = syncEnabled
+
+        /* Shopee MII (30/11/2026): không đổi nền tảng vào/ra 'mii' (đơn MII, phiếu ONLINE-MII-, chốt chặn… đều theo nền tảng);
+         * đổi link kênh MII ở đây thì đổi luôn mã tệp — services/miiShopee đọc shopId TRƯỚC shopUrl, không đổi là đọc tệp cũ. */
+        if (platform !== undefined || shopUrl !== undefined) {
+            const cu = await prisma.onlineChannel.findUnique({ where: { id: id as string }, select: { platform: true } })
+            const laMii = cu?.platform === M_MII
+            if (platform !== undefined && (platform === M_MII) !== laMii) {
+                res.status(400).json({ success: false, error: laMii ? 'Kênh Shopee MII không đổi sang nền tảng khác được' : 'Kênh Shopee MII chỉ nối ở tab «Shopee MII»' })
+                return
+            }
+            if (laMii && shopUrl !== undefined) {
+                const maTepMoi = maTepTuLinkMii(shopUrl)
+                if (!maTepMoi) {
+                    res.status(400).json({ success: false, error: 'Link không phải link Google Sheet (dạng docs.google.com/spreadsheets/d/…)' })
+                    return
+                }
+                data.shopId = maTepMoi
+            }
+        }
 
         const channel = await prisma.onlineChannel.update({
             where: { id: id as string },
@@ -1719,6 +1745,15 @@ router.post('/', authMiddleware, requirePermission('online_orders.manage', 'orde
                 channelName = channel.name
                 platform = platform || channel.platform
             }
+        }
+        /* Shopee MII (30/11/2026): đơn chỉ đến từ tệp S-Retail (services/miiShopee.ts). Đơn tay mang nền tảng 'mii' (hay gắn
+         * vào kênh MII) sẽ kẹt — đổi trạng thái tay, đảo đơn, hoá đơn… đều chặn theo nền tảng — và lẫn với đơn đọc từ tệp. */
+        const kenhCuaDon = orderData.channelId
+            ? await prisma.onlineChannel.findUnique({ where: { id: orderData.channelId }, select: { platform: true } })
+            : null
+        if (platform === M_MII || kenhCuaDon?.platform === M_MII) {
+            res.status(400).json({ success: false, error: 'Đơn Shopee MII chỉ đến từ tệp S-Retail — không tạo tay' })
+            return
         }
 
         const order = await prisma.onlineOrder.create({

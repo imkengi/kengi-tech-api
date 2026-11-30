@@ -31,8 +31,8 @@ const vn = (y: number, mo: number, d: number, h = 0, mi = 0) => new Date(Date.UT
 // ─── A. Đọc ô ────────────────────────────────────────────────────────────────────
 function phanA() {
     const tien: [unknown, number | null][] = [
-        ['116,250', 116250], ['116.250', 116250], ['1,234,567', 1234567], ['116250', 116250], [116250.4, 116250],
-        ['1250,4', 1250], ['116.250đ', 116250], [` 85.000 ${NBSP}`, 85000], ['liên hệ', null], ['', null], [null, null], [-5, null],
+        ['123,450', 123450], ['123.450', 123450], ['1,234,567', 1234567], ['123450', 123450], [123450.4, 123450],
+        ['1250,4', 1250], ['123.450đ', 123450], [` 85.000 ${NBSP}`, 85000], ['liên hệ', null], ['', null], [null, null], [-5, null],
         ['1.2.3', null], ['12,34,56', null],
     ]
     for (const [v, mong] of tien) ca(`A1 docTien(${J(v)}) = ${mong}`, M.docTien(v) === mong, String(M.docTien(v)))
@@ -634,6 +634,10 @@ function phanZ() {
     ca('Z9 công cụ MCP đổi trạng thái chặn đơn mii', /=== 'mii'\) return errContentThrow/.test(doc('src/routes/mcp.ts')))
     ca('Z10 đảo đơn chung giao đơn mii cho lối huỷ MII (không đảo hai lần)', /=== 'mii'\) \{\s*const \{ huyDonMiiTheoDon \}/.test(doc('src/services/onlineOrderReversal.ts')))
     ca('Z11 nhịp mỗi giờ + route đã nối', /nhipMii\(/.test(doc('src/routes/cronTick.ts')) && /app\.use\('\/api\/shopee-mii'/.test(doc('src/index.ts')))
+    // đường chung tạo/sửa kênh + tạo đơn tay: kênh MII chỉ nối ở /api/shopee-mii, đơn MII chỉ đến từ tệp (đơn tay mang 'mii' sẽ kẹt)
+    ca('Z13 POST /channels không tạo kênh mii', /platform === M_MII\) \{\s*res\.status\(400\)/.test(oo))
+    ca('Z14 PUT /channels/:id không đổi nền tảng vào/ra mii; đổi link kênh MII thì đổi luôn mã tệp', /\(platform === M_MII\) !== laMii/.test(oo) && /data\.shopId = maTepMoi/.test(oo))
+    ca('Z15 POST / (đơn tay) chặn nền tảng hoặc kênh MII', /Đơn Shopee MII chỉ đến từ tệp S-Retail — không tạo tay/.test(oo))
     ca('Z12 không ký tự vô hình dạng chữ trong mã nguồn MII (dễ bị xoá nhầm)', ['src/lib/miiShopee.ts', 'src/services/miiShopee.ts', 'src/routes/miiShopee.ts']
         .every(f => ![...doc(f)].some(ch => [0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF, 0x00AD, 0x00A0, 0x2007, 0x202F].includes(ch.charCodeAt(0)))))
 }
