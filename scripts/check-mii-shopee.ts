@@ -64,8 +64,15 @@ function phanA() {
         ['Đã hủy một phần', null], ['', null],
     ]
     for (const [v, mong] of tt) ca(`A6 trạng thái ${J(v.slice(0, 30))} ⇒ ${mong}`, M.trangThaiMii(v) === mong, String(M.trangThaiMii(v)))
-    ca('A6 chỉ Đang giao / Đã giao / Hoàn tất mới lên phiếu', M.ghiSoDuoc('SHIPPED') && M.ghiSoDuoc('DELIVERED') && M.ghiSoDuoc('COMPLETED')
-        && !M.ghiSoDuoc('READY_TO_SHIP') && !M.ghiSoDuoc('CANCELLED') && !M.ghiSoDuoc(null))
+    ca('A6 chỉ Đang giao / Đã giao / Hoàn tất mới lên phiếu — «Đã gói» (PROCESSED) CHƯA', M.ghiSoDuoc('SHIPPED') && M.ghiSoDuoc('DELIVERED') && M.ghiSoDuoc('COMPLETED')
+        && !M.ghiSoDuoc('READY_TO_SHIP') && !M.ghiSoDuoc('PROCESSED') && !M.ghiSoDuoc('CANCELLED') && !M.ghiSoDuoc(null))
+    ca('A6 còn chờ ĐVVC lấy = chưa gói + đã gói', M.choGiaoMii('READY_TO_SHIP') && M.choGiaoMii('PROCESSED') && !M.choGiaoMii('SHIPPED') && !M.choGiaoMii('CANCELLED') && !M.choGiaoMii(null))
+    // ô «Mã vận đơn»: chỉ mã thật mới là đã gói (SPX ~15 ký tự, GHN 8 ký tự — mã giả dưới đây)
+    const vd: [unknown, boolean][] = [
+        ['SPXVNTHU00000001', true], ['GHNTHUAB', true], [' VDTHU0001 ', true], [`${ZW}VDTHU0002`, true], ['VD-THU-003', true],
+        ['', false], [null, false], ['-', false], ['N/A', false], ['chưa có', false], ['Chưa có mã', false], ['x', false], ['KHONG', false],
+    ]
+    for (const [v, mong] of vd) ca(`A9 laMaVanDon(${J(v)}) = ${mong}`, M.laMaVanDon(v) === mong)
 
     const id = 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-'
     const link: [string, string | null][] = [
@@ -144,7 +151,7 @@ function donBan1(): unknown[][] {
         dDon('TEST000000000A', 'Đang giao', '9000000001', 1, { giaoLuc: GIAO_A, khachTra: 150000 }),
         dDon('TEST000000000A', 'Đang giao', '9000000002', '2', { giaoLuc: GIAO_A }),
         dDon('TEST000000000A', 'Đang giao', '9000000001', 1, { giaoLuc: GIAO_A, khachTra: 150000 }),   // dán trùng y hệt
-        dDon('TEST000000000B', 'Chờ giao hàng', '9000000003', 1),
+        dDon('TEST000000000B', 'Chờ giao hàng', '9000000003', 1, { vanDon: '' }),                        // chưa có mã vận đơn = chưa gói
         dDon('TEST000000000C', 'Đã giao hàng', '9000000004', 1, { giaoLuc: '2026-11-23 08:00' }),
         dDon('TEST000000000D', NHAN, '9000000005', 1, { giaoLuc: '2026-11-22 08:00' }),
         dDon('TEST000000000E', 'Đang giao', '9000000007', 1, { giaoLuc: GIAO_E }),
@@ -189,6 +196,25 @@ function phanC() {
     ca('C3 «Đang giao» / «Đang giao hàng» là một trạng thái', e('TEST00000000X3').trangThai === 'SHIPPED')
     ca('C3 hai chữ lạ khác nhau vẫn là khác nhau', e('TEST00000000X4').trangThai === null && /khác nhau/.test(e('TEST00000000X4').canhBao.join()))
     ca('C3 đơn trống hết ô trạng thái ⇒ không có trạng thái + cảnh báo', e('TEST00000000X5').trangThai === null && /trống/.test(e('TEST00000000X5').canhBao.join()))
+
+    // C4 — PHÂN LOẠI ĐÃ GÓI (chủ shop 30/11/2026: "các đơn đã có mã vận đơn thì là đã gói")
+    const g3 = M.gomDon(M.docDongDon(M.timBang([bangDon([TIEU_DE_DON,
+        dDon('TEST00000000G1', 'Chờ giao hàng', '9000000001', 1, { vanDon: 'SPXVNTHU00000001' }),
+        dDon('TEST00000000G2', 'Chờ giao hàng', '9000000001', 1, { vanDon: '' }),
+        dDon('TEST00000000G3', 'Chờ giao hàng', '9000000001', 1, { vanDon: 'chưa có' }),
+        dDon('TEST00000000G4', 'Chờ giao hàng', '9000000001', 1, { vanDon: 'GHNTHUAB' }), dDon('TEST00000000G4', 'Chờ giao hàng', '9000000002', 1, { vanDon: '' }),
+        dDon('TEST00000000G5', 'Đã hủy', '9000000001', 1, { vanDon: 'SPXVNTHU00000005' }),
+        dDon('TEST00000000G6', 'Đang giao', '9000000001', 1, { vanDon: 'SPXVNTHU00000006' }),
+        dDon('TEST00000000G7', 'Chờ giao hàng', '9000000001', 1, { vanDon: 'SPXVNTHU00000007' }), dDon('TEST00000000G7', 'Đang giao', '9000000002', 1, { vanDon: 'SPXVNTHU00000007' }),
+        dDon('TEST00000000G8', 'Chờ giao hàng', '9000000001', 1, { vanDon: '-' }),
+    ])], M.BAT_BUOC_DON)!).dong)
+    const gg = (sn: string) => g3.don.find(x => x.sn === sn)!
+    ca('C4 «Chờ giao hàng» CÓ mã vận đơn ⇒ Đã gói (PROCESSED), giữ chữ gốc + mã', gg('TEST00000000G1').trangThai === 'PROCESSED' && gg('TEST00000000G1').trangThaiGoc === 'Chờ giao hàng' && gg('TEST00000000G1').vanDon === 'SPXVNTHU00000001' && !gg('TEST00000000G1').canhBao.length)
+    ca('C4 «Chờ giao hàng» chưa có mã / ô ghi chữ ⇒ Chưa gói (READY_TO_SHIP)', gg('TEST00000000G2').trangThai === 'READY_TO_SHIP' && gg('TEST00000000G3').trangThai === 'READY_TO_SHIP' && gg('TEST00000000G8').trangThai === 'READY_TO_SHIP')
+    ca('C4 đơn nhiều dòng: MỘT dòng có mã là đã gói (ô gộp khi dán để trống dòng sau)', gg('TEST00000000G4').trangThai === 'PROCESSED' && gg('TEST00000000G4').vanDon === 'GHNTHUAB')
+    ca('C4 mã vận đơn KHÔNG đổi trạng thái khác: Đã hủy vẫn huỷ, Đang giao vẫn đang giao', gg('TEST00000000G5').trangThai === 'CANCELLED' && gg('TEST00000000G6').trangThai === 'SHIPPED')
+    ca('C4 hai dòng khác trạng thái vẫn không có trạng thái dù có mã vận đơn', gg('TEST00000000G7').trangThai === null && /khác nhau/.test(gg('TEST00000000G7').canhBao.join()))
+    ca('C4 ô ghi chữ («chưa có», «-») KHÔNG thành mã vận đơn của đơn', gg('TEST00000000G3').vanDon === null && gg('TEST00000000G8').vanDon === null && gg('TEST00000000G2').vanDon === null)
 }
 
 // ─── D. Ghép mã phân loại với hàng kho ───────────────────────────────────────────
@@ -615,6 +641,43 @@ async function phanF() {
         const l4 = await gianhLuotMii(t6.sp, { id: 'k1', lastSyncAt: bay }, 50, new Date(bay.getTime() + 51 * 60_000))
         ca('F11 hai bản cùng giành ⇒ chỉ một bản được; chưa đủ 50 phút ⇒ không; đủ ⇒ được', l1 && !l2 && !l3 && l4, J([l1, l2, l3, l4]))
     }
+
+    // F12 — ĐÃ GÓI (chủ shop 30/11/2026: "các đơn đã có mã vận đơn thì là đã gói"): phân loại, CHƯA lên phiếu, chỉ báo đơn chưa gói
+    {
+        const t8 = taoKho({ anhXa: ANH_XA, miiSp: GIA_TAY })
+        const VD = (x: string) => `SPXVNTHU0000${x}`
+        const tepG = (q: string, p = 'Chờ giao hàng', giaoP: string | null = null): M.BangTho[] => [bangSp(), bangDon([TIEU_DE_DON,
+            dDon(SN('P'), p, '9000000001', 1, { vanDon: VD('P'), giaoLuc: giaoP }),
+            dDon(SN('Q'), 'Chờ giao hàng', '9000000002', 1, { vanDon: q }),
+            dDon(SN('R'), 'Chờ giao hàng', '9000000003', 1, { vanDon: 'chưa có' }),
+        ])]
+        let tep8 = tepG('')
+        const f8 = taoPhu(() => tep8)
+        const chay8 = () => chayLuotMii(t8.sp, KENH, { luu: true, ghiSo: true, nguon: 'thu', baoDonMoi: true, phu: f8.phu, bayGio: new Date(Date.UTC(2026, 10, 30, 3)) })
+        const don8 = (x: string) => [...t8.st.don.values()].find(d => d.orderNumber === M.maDonMii(SN(x)))
+        let r = await chay8()
+        ca('F12 có mã vận đơn ⇒ lưu «Đã gói» (PROCESSED) kèm mã; chưa có / ô ghi chữ ⇒ «Chưa gói», không lưu chữ làm mã', r.ok && don8('P')?.status === 'PROCESSED' && don8('P')?.trackingNumber === VD('P')
+            && don8('Q')?.status === 'READY_TO_SHIP' && don8('R')?.status === 'READY_TO_SHIP' && don8('R')?.trackingNumber === null, J({ loi: r.loi, P: don8('P')?.status, Q: don8('Q')?.status, R: don8('R')?.trackingNumber }))
+        ca('F12 đã gói CHƯA lên phiếu, không trừ kho, không nợ; vẫn đếm là chờ giao', r.daGhi === 0 && r.seGhi === 0 && !t8.st.phieu.length && !f8.ton.length && !t8.st.no.length && r.choGiao === 3 && !r.giuLai.length, J({ daGhi: r.daGhi, seGhi: r.seGhi, choGiao: r.choGiao }))
+        ca('F12 đếm theo trạng thái tách đã gói / chưa gói', r.theoTrangThai.PROCESSED === 1 && r.theoTrangThai.READY_TO_SHIP === 2, J(r.theoTrangThai))
+        ca('F12 báo đơn mới CHỈ đếm đơn chưa gói', f8.bao.length === 1 && f8.bao[0] === '🛒 2 đơn Shopee MII mới chưa gói', J(f8.bao))
+        // lượt 2: Q có mã vận đơn ⇒ sang đã gói, không lên phiếu, không báo lại
+        tep8 = tepG('GHNTHUQQ')
+        r = await chay8()
+        ca('F12 đơn chưa gói có mã vận đơn ⇒ cập nhật sang «Đã gói», không lên phiếu, không báo lại', r.ok && r.capNhat === 1 && don8('Q')?.status === 'PROCESSED' && don8('Q')?.trackingNumber === 'GHNTHUQQ'
+            && r.daGhi === 0 && !t8.st.phieu.length && f8.bao.length === 1, J({ capNhat: r.capNhat, Q: don8('Q')?.status }))
+        // lượt 3: P bàn giao ĐVVC ⇒ lên phiếu như mọi đơn «Đang giao»
+        tep8 = tepG('GHNTHUQQ', 'Đang giao', '2026-11-30 09:00')
+        r = await chay8()
+        ca('F12 đơn đã gói sang «Đang giao» ⇒ lên phiếu theo giờ bàn giao, trừ kho', r.daGhi === 1 && don8('P')?.status === 'SHIPPED'
+            && t8.st.phieu.some(p => p.receiptNumber === PHIEU('P') && new Date(p.transactionDate).getTime() === vn(2026, 11, 30, 9).getTime())
+            && J(f8.ton.map(x => [x.id, x.delta])) === J([['p1', -1]]), J({ daGhi: r.daGhi, loiGhi: r.loiGhi, ton: f8.ton }))
+        // lượt 4: P (đã lên phiếu) lùi về «Chờ giao hàng» còn mã vận đơn ⇒ CHỈ BÁO
+        tep8 = tepG('GHNTHUQQ')
+        r = await chay8()
+        ca('F12 đơn đã lên phiếu lùi về «Chờ giao hàng» có mã ⇒ báo lùi, không huỷ phiếu', r.ok && r.lui.some(x => x.sn === SN('P'))
+            && t8.st.phieu.find(p => p.receiptNumber === PHIEU('P'))?.status === 'partial' && r.daHuy === 0, J(r.lui))
+    }
 }
 
 // ─── Z. Dây chặn ở các đường chung ───────────────────────────────────────────────
@@ -638,6 +701,7 @@ function phanZ() {
     ca('Z13 POST /channels không tạo kênh mii', /platform === M_MII\) \{\s*res\.status\(400\)/.test(oo))
     ca('Z14 PUT /channels/:id không đổi nền tảng vào/ra mii; đổi link kênh MII thì đổi luôn mã tệp', /\(platform === M_MII\) !== laMii/.test(oo) && /data\.shopId = maTepMoi/.test(oo))
     ca('Z15 POST / (đơn tay) chặn nền tảng hoặc kênh MII', /Đơn Shopee MII chỉ đến từ tệp S-Retail — không tạo tay/.test(oo))
+    ca('Z16 sức khoẻ dữ liệu "đơn chưa vào sổ" không kể đơn MII đã gói (PROCESSED — MII lên phiếu lúc bàn giao)', /AND NOT \(COALESCE\(o\.platform, ''\) = 'mii' AND o\.status = 'PROCESSED'\)/.test(doc('src/lib/dataHealth.ts')))
     ca('Z12 không ký tự vô hình dạng chữ trong mã nguồn MII (dễ bị xoá nhầm)', ['src/lib/miiShopee.ts', 'src/services/miiShopee.ts', 'src/routes/miiShopee.ts']
         .every(f => ![...doc(f)].some(ch => [0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF, 0x00AD, 0x00A0, 0x2007, 0x202F].includes(ch.charCodeAt(0)))))
 }

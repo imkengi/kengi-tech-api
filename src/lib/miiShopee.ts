@@ -7,7 +7,8 @@
  *   · tab "4. Danh sách đơn hàng": đơn 7 ngày gần nhất, mỗi dòng một mặt hàng, cập nhật 2 lần/ngày;
  *   · tab "5. Trả hàng hoàn tiền": vụ trả (GIAI ĐOẠN SAU — chưa đọc ở đây).
  * Kengi đọc tệp mỗi giờ (services/miiShopee.ts). Đơn sang «Đang giao» trở đi ⇒ phiếu bán CHỊU cho khách «Shopee (S-Retail)»
- * theo giá nhập + trừ kho; «Chờ giao hàng» chỉ hiện để đóng gói; huỷ sau khi đã ghi ⇒ huỷ phiếu, trả tồn, xoá nợ.
+ * theo giá nhập + trừ kho; «Chờ giao hàng» chỉ hiện để đóng gói — CÓ mã vận đơn = «Đã gói» (PROCESSED), chưa có = «Chưa gói»
+ * (READY_TO_SHIP); huỷ sau khi đã ghi ⇒ huỷ phiếu, trả tồn, xoá nợ.
  * Không phí sàn, không HĐĐT cho người mua lẻ (người mua của mình là S-Retail). Dòng thiếu giá nhập ⇒ GIỮ, không đoán giá.
  *
  * Tên trường đọc đúng như tệp ghi (đo 30/11/2026). Tệp do người gõ tay ⇒ có ký tự trắng vô hình (U+200B), dòng 1 có thể
@@ -125,11 +126,12 @@ export function docNgayVN(v: unknown): Date | null {
 
 // ─── Trạng thái ──────────────────────────────────────────────────────────────────
 
-export type TrangThaiMii = 'READY_TO_SHIP' | 'SHIPPED' | 'DELIVERED' | 'COMPLETED' | 'CANCELLED'
+/** PROCESSED = «Chờ giao hàng» ĐÃ CÓ mã vận đơn (đã gói) — chữ trong tệp vẫn là «Chờ giao hàng», xem `gomDon`. */
+export type TrangThaiMii = 'READY_TO_SHIP' | 'PROCESSED' | 'SHIPPED' | 'DELIVERED' | 'COMPLETED' | 'CANCELLED'
 
 /**
  * Chữ trạng thái trong tệp ⇒ trạng thái Kengi. CHỈ những chữ đã đo (30/11/2026); chữ lạ ⇒ null: không ghi sổ, không đổi
- * trạng thái đã lưu, báo lên lượt đọc (đoán sai ở đây là giữ đơn huỷ / bỏ đơn thật).
+ * trạng thái đã lưu, báo lên lượt đọc (đoán sai ở đây là giữ đơn huỷ / bỏ đơn thật). Theo DÒNG — «Đã gói» xét ở mức đơn.
  */
 export function trangThaiMii(goc: unknown): TrangThaiMii | null {
     const k = khoaChu(goc)
@@ -143,9 +145,19 @@ export function trangThaiMii(goc: unknown): TrangThaiMii | null {
     return null
 }
 
-/** Đã bàn giao cho ĐVVC ⇒ hàng đã rời kho, S-Retail đã nhận nợ ⇒ lên phiếu. */
+/** Đã bàn giao cho ĐVVC ⇒ hàng đã rời kho, S-Retail đã nhận nợ ⇒ lên phiếu. «Đã gói» (PROCESSED) CHƯA ghi: hàng còn nằm ở
+ *  cửa hàng, S-Retail còn huỷ được — luật chủ shop duyệt 30/11/2026 là lên phiếu từ «Đang giao». */
 export const TRANG_THAI_GHI_SO_MII: readonly TrangThaiMii[] = ['SHIPPED', 'DELIVERED', 'COMPLETED']
 export const ghiSoDuoc = (t: string | null | undefined) => (TRANG_THAI_GHI_SO_MII as readonly string[]).includes(String(t))
+/** Còn chờ ĐVVC lấy: chưa gói + đã gói. */
+export const TRANG_THAI_CHO_GIAO_MII: readonly TrangThaiMii[] = ['READY_TO_SHIP', 'PROCESSED']
+export const choGiaoMii = (t: string | null | undefined) => (TRANG_THAI_CHO_GIAO_MII as readonly string[]).includes(String(t))
+
+/**
+ * Ô «Mã vận đơn» có MÃ THẬT. Đo 30/11/2026: SPX ~15 ký tự, GHN 8 ký tự, chữ in + số. Ô ghi chữ kiểu «chưa có», «-», «N/A»
+ * không tính — coi nhầm là đã gói thì đơn chưa gói biến khỏi danh sách cần gói.
+ */
+export const laMaVanDon = (v: unknown): boolean => /^[A-Za-z0-9][A-Za-z0-9-]{5,39}$/.test(sach(v).replace(/\s+/g, ''))
 
 // ─── Bảng & dòng tiêu đề ─────────────────────────────────────────────────────────
 
@@ -395,7 +407,13 @@ export function gomDon(dong: DongDonMii[]): { don: DonMii[]; trungYHet: number }
         } else {
             trangThai = nghia[0] as TrangThaiMii
         }
-        const vanDon = khacNhau(ds.map(d => d.vanDon))
+        // chỉ MÃ THẬT mới là mã vận đơn (ô ghi «chưa có», «-»… không lưu thành trackingNumber — trang Đơn online hiện + in theo ô đó)
+        const vanDon = khacNhau(ds.map(d => (laMaVanDon(d.vanDon) ? d.vanDon : null)))
+        /* PHÂN LOẠI ĐÃ GÓI (chủ shop 30/11/2026: "các đơn đã có mã vận đơn thì là đã gói"): «Chờ giao hàng» mà có mã vận đơn
+         * ⇒ PROCESSED — tab «Đã xử lý» của Đơn online, nhãn «Đã gói»; chưa có ⇒ giữ READY_TO_SHIP «Chưa gói». CHỈ là phân loại:
+         * chưa lên phiếu tới khi bàn giao ĐVVC (TRANG_THAI_GHI_SO_MII). Một dòng có mã là đủ — ô gộp khi dán để trống các dòng
+         * sau, như ô trạng thái. */
+        if (trangThai === 'READY_TO_SHIP' && vanDon.length) trangThai = 'PROCESSED'
         const kien = khacNhau(ds.map(d => d.kien))
         don.push({
             sn, dong: ds,

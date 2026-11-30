@@ -386,9 +386,12 @@ export async function sucKhoeDuLieu(
            AND o.status IN ('confirmed','processing','shipping','completed','delivered',
                             'PROCESSED','SHIPPED','COMPLETED',
                             'AWAITING_COLLECTION','PARTIALLY_SHIPPING',
-                            'IN_TRANSIT','DELIVERED')`,
+                            'IN_TRANSIT','DELIVERED')
+           AND NOT (COALESCE(o.platform, '') = 'mii' AND o.status = 'PROCESSED')`,
         /* KHÔNG có READY_TO_SHIP / AWAITING_SHIPMENT: từ 09/09/2026 đơn chờ xác nhận
-         * cố ý chưa lên phiếu (là Đặt hàng), kể là "kẹt chưa vào sổ" là tố oan. */
+         * cố ý chưa lên phiếu (là Đặt hàng), kể là "kẹt chưa vào sổ" là tố oan.
+         * Đơn Shopee MII PROCESSED = «Đã gói» (có mã vận đơn, chờ ĐVVC lấy — lib/miiShopee.ts):
+         * MII chỉ lên phiếu lúc BÀN GIAO, đơn đã gói chưa vào sổ là đúng luật. */
         ky.start, ky.end,
     ), null)
 

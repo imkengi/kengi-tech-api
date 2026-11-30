@@ -595,7 +595,7 @@ export async function chayLuotMii(sp: SP, kenh: any | null, o: TuyChonLuotMii): 
                     }
                 }
             }
-            if (don.trangThai === 'READY_TO_SHIP' && !daGhi) kq.choGiao++
+            if (M.choGiaoMii(don.trangThai) && !daGhi) kq.choGiao++
 
             // ── lưu đơn ──
             let donId: string | null = cu?.id ?? null
@@ -636,6 +636,7 @@ export async function chayLuotMii(sp: SP, kenh: any | null, o: TuyChonLuotMii): 
                         })
                         donId = moi.id
                         kq.donMoi++
+                        // chỉ đơn CHƯA gói mới cần báo đi gói — đơn về đã có mã vận đơn là đã gói (chủ shop 30/11/2026)
                         if (don.trangThai === 'READY_TO_SHIP') donMoiCho.push(don)
                     } else {
                         const doi: any = {}
@@ -688,7 +689,7 @@ export async function chayLuotMii(sp: SP, kenh: any | null, o: TuyChonLuotMii): 
                     if (r.daHuy) kq.daHuy++
                     else if (r.lyDo && !/^phiếu đã ở trạng thái/.test(r.lyDo)) kq.loiGhi.push({ sn: don.sn, loi: `huỷ phiếu hỏng — ${r.lyDo}` })
                 }
-            } else if (don.trangThai === 'READY_TO_SHIP') {
+            } else if (M.choGiaoMii(don.trangThai)) {
                 kq.lui.push({ sn: don.sn, trangThai: don.trangThaiGoc.slice(0, 80) })
             }
         }
@@ -702,7 +703,7 @@ export async function chayLuotMii(sp: SP, kenh: any | null, o: TuyChonLuotMii): 
             if (o.baoDonMoi && donMoiCho.length) {
                 const han = donMoiCho.map(d => d.hanGiao).filter((x): x is Date => !!x).sort((a, b) => a.getTime() - b.getTime())[0]
                 const hanVN = han ? new Date(han.getTime() + 7 * 3600_000).toISOString().slice(0, 16).replace('T', ' ') : null
-                await phu.baoDonMoi(sp, `🛒 ${donMoiCho.length} đơn Shopee MII mới`,
+                await phu.baoDonMoi(sp, `🛒 ${donMoiCho.length} đơn Shopee MII mới chưa gói`,
                     `Cần đóng gói giao ĐVVC${hanVN ? ` — sớm nhất trước ${hanVN.slice(11)} ngày ${hanVN.slice(8, 10)}/${hanVN.slice(5, 7)}` : ''}`).catch(() => { })
             }
         }
