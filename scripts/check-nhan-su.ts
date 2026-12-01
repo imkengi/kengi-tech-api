@@ -1,0 +1,549 @@
+/**
+ * Bộ soát PHẦN NHÂN SỰ — lịch ca, xe, giám sát sales, nhân viên, lương, quyền (01/12/2026).
+ *   npx tsx scripts/check-nhan-su.ts
+ *
+ * Soát phần Nhân sự 01/12/2026 tìm ra (đã sửa, bộ này canh không tái phát):
+ *  - Lịch ca: web và Android KHÔNG lưu được ca nào (zod cắt trường route cần; GET thiếu employeeId ⇒ lưới trống).
+ *  - Xe: app Android lưu xe là xoá hạn đăng kiểm / bảo hiểm / km thay dầu / ghi chú; nhật ký kéo LÙI odo, hạn.
+ *  - Nhân viên: quản lý tự tạo được tài khoản admin; app Android lưu nhân viên là gỡ chi nhánh, vai trò 'sales' 400.
+ *  - Giám sát sales: check-in chồng đếm giờ hai lần; "hôm nay" theo ngày UTC; bảng xếp hạng 7 ngày gom 8 ngày.
+ *  - Lương kế toán: tính xong vẫn 'draft' ⇒ trang web không bao giờ hiện nút Xác nhận; bút toán chi lương lùi 1 ngày.
+ *  - Quyền: lương, lịch ca, xe, vị trí GPS, quyết toán TNCN chỉ cần đăng nhập — thu ngân xem / sửa được hết.
+ *
+ * Không DB: chạy handler THẬT (bỏ authMiddleware, gắn sẵn req.user) với storePrisma giả trong bộ nhớ.
+ */
+import scheduleRouter from '../src/routes/schedule'
+import vehiclesRouter from '../src/routes/vehicles'
+import salesRouter from '../src/routes/salesTracking'
+import employeesRouter from '../src/routes/employees'
+import payrollRouter, { ngayCuoiKyLuong } from '../src/routes/payroll'
+import taxRouter from '../src/routes/tax'
+import {
+    docNgayLich, khoangNgayVN, docThanLichCa, laLoiLichCa, khuonLichCa, keHoachChepTuan, ngayVN, congNgay,
+} from '../src/lib/lichCa'
+import { chuanTrangThaiXe, trangThaiXeHien, docThanSuaXe, laLoiXe, capNhatXeTheoNhatKy } from '../src/lib/xeCo'
+import { CreateEmployeeSchema, UpdateEmployeeSchema } from '../src/schemas'
+
+let loi = 0, tong = 0
+const dung = (ten: string, ok: boolean, chiTiet?: unknown) => {
+    tong++
+    if (!ok) loi++
+    console.log(`${ok ? '✓' : '✗'} ${ten}${!ok && chiTiet !== undefined ? ' — ' + JSON.stringify(chiTiet) : ''}`)
+}
+const nhom = (ten: string) => console.log(`\n── ${ten}`)
+
+// ─── CSDL giả ─────────────────────────────────────────────────────────────────────────────────────────────
+type Dong = Record<string, any>
+const giaTri = (v: any) => (v instanceof Date ? v.getTime() : v)
+const soMoc = (v: any) => (v instanceof Date ? v.getTime() : typeof v === 'string' ? Date.parse(v) : v)
+
+function khopDieuKien(v: any, dk: any): boolean {
+    if (dk === null) return v === null || v === undefined
+    if (dk instanceof Date) return soMoc(v) === dk.getTime()
+    if (typeof dk === 'object') {
+        if ('in' in dk) return dk.in.includes(v)
+        if ('equals' in dk) {
+            return dk.mode === 'insensitive' ? String(v ?? '').toLowerCase() === String(dk.equals).toLowerCase() : v === dk.equals
+        }
+        if ('contains' in dk) return String(v ?? '').toLowerCase().includes(String(dk.contains).toLowerCase())
+        if ('not' in dk) return v !== dk.not
+        const x = soMoc(v)
+        if (dk.gte !== undefined && !(x >= soMoc(dk.gte))) return false
+        if (dk.gt !== undefined && !(x > soMoc(dk.gt))) return false
+        if (dk.lt !== undefined && !(x < soMoc(dk.lt))) return false
+        if (dk.lte !== undefined && !(x <= soMoc(dk.lte))) return false
+        return true
+    }
+    return v === dk
+}
+function khop(r: Dong, where: any): boolean {
+    for (const [k, dk] of Object.entries(where || {})) {
+        if (k === 'NOT') { if (khop(r, dk)) return false; continue }
+        if (k === 'OR') { if (!(dk as any[]).some((w) => khop(r, w))) return false; continue }
+        if (k === 'AND') { if (!(dk as any[]).every((w) => khop(r, w))) return false; continue }
+        if (!khopDieuKien(r[k], dk)) return false
+    }
+    return true
+}
+function sapXep(ds: Dong[], orderBy: any): Dong[] {
+    if (!orderBy) return ds
+    const tieuChi = Array.isArray(orderBy) ? orderBy : [orderBy]
+    return [...ds].sort((a, b) => {
+        for (const tc of tieuChi) {
+            const [k, huong] = Object.entries(tc)[0] as [string, string]
+            const x = giaTri(a[k]), y = giaTri(b[k])
+            if (x < y) return huong === 'desc' ? 1 : -1
+            if (x > y) return huong === 'desc' ? -1 : 1
+        }
+        return 0
+    })
+}
+const chon = (r: Dong, select?: any) =>
+    select ? Object.fromEntries(Object.keys(select).filter((k) => select[k]).map((k) => [k, r[k]])) : { ...r }
+
+let soThuTu = 0
+function bang(ten: string, rows: Dong[] = [], loiGhi?: { delete?: any; deleteMany?: any }) {
+    const moi = (data: any) => ({ id: `${ten}-${++soThuTu}`, createdAt: new Date(Date.now() + soThuTu), updatedAt: new Date(), ...data })
+    return {
+        rows,
+        findMany: async (a: any = {}) => {
+            let ds = sapXep(rows.filter((r) => khop(r, a.where)), a.orderBy)
+            if (a.take) ds = ds.slice(0, a.take)
+            return ds.map((r) => chon(r, a.select))
+        },
+        findFirst: async (a: any = {}) => {
+            const r = sapXep(rows.filter((x) => khop(x, a.where)), a.orderBy)[0]
+            return r ? chon(r, a.select) : null
+        },
+        findUnique: async (a: any) => {
+            const r = rows.find((x) => khop(x, a.where))
+            return r ? chon(r, a.select) : null
+        },
+        create: async (a: any) => {
+            const r = moi(a.data)
+            rows.push(r)
+            return chon(r, a.select)
+        },
+        createMany: async (a: any) => {
+            for (const d of a.data) rows.push(moi(d))
+            return { count: a.data.length }
+        },
+        update: async (a: any) => {
+            const r = rows.find((x) => khop(x, a.where))
+            if (!r) throw Object.assign(new Error('Record to update not found'), { code: 'P2025' })
+            Object.assign(r, a.data, { updatedAt: new Date() })
+            return chon(r, a.select)
+        },
+        delete: async (a: any) => {
+            if (loiGhi?.delete) throw loiGhi.delete
+            const i = rows.findIndex((x) => khop(x, a.where))
+            if (i < 0) throw Object.assign(new Error('Record to delete does not exist'), { code: 'P2025' })
+            return rows.splice(i, 1)[0]
+        },
+        deleteMany: async (a: any = {}) => {
+            if (loiGhi?.deleteMany) throw loiGhi.deleteMany
+            const truoc = rows.length
+            for (let i = rows.length - 1; i >= 0; i--) if (khop(rows[i], a.where)) rows.splice(i, 1)
+            return { count: truoc - rows.length }
+        },
+        count: async (a: any = {}) => rows.filter((r) => khop(r, a.where)).length,
+        groupBy: async (a: any) => {
+            const theo = new Map<string, Dong[]>()
+            for (const r of rows.filter((x) => khop(x, a.where))) {
+                const k = a.by.map((f: string) => r[f]).join('|')
+                if (!theo.has(k)) theo.set(k, [])
+                theo.get(k)!.push(r)
+            }
+            return [...theo.values()].map((ds) => {
+                const g: any = Object.fromEntries(a.by.map((f: string) => [f, ds[0][f]]))
+                if (a._count) g._count = { _all: ds.length }
+                if (a._sum) g._sum = Object.fromEntries(Object.keys(a._sum).map((f) => [f, ds.reduce((s, r) => s + (Number(r[f]) || 0), 0)]))
+                return g
+            })
+        },
+    }
+}
+
+type NguoiDung = { id: string; name: string; role: string; email?: string; permissions?: string | null; employeeStatus?: string; branchId?: string | null; salary?: number | null; username?: string | null; code?: string }
+function nguoiDung(): NguoiDung[] {
+    return [
+        { id: 'chu', name: 'Chủ Tiệm', role: 'admin', email: 'chu@x.vn', employeeStatus: 'active', branchId: null },
+        { id: 'ql', name: 'Quản Lý', role: 'manager', email: 'ql@x.vn', permissions: null, employeeStatus: 'active', branchId: 'cn1' },
+        { id: 'tn', name: 'Thu Ngân', role: 'cashier', email: 'tn@x.vn', permissions: null, employeeStatus: 'active', branchId: 'cn1' },
+        { id: 'an', name: 'An', role: 'staff', email: 'an@x.vn', employeeStatus: 'active', branchId: 'cn1', salary: 5_000_000 },
+        { id: 'binh1', name: 'Bình', role: 'staff', email: 'b1@x.vn', employeeStatus: 'active' },
+        { id: 'binh2', name: 'bình', role: 'cashier', email: 'b2@x.vn', employeeStatus: 'active' },
+        { id: 'cu', name: 'Sales Cũ', role: 'sales', email: 'sc@x.vn', employeeStatus: 'active' },
+        { id: 'nghi', name: 'Đã Nghỉ', role: 'staff', email: 'nghi@x.vn', employeeStatus: 'inactive' },
+        { id: 'xemlich', name: 'Chỉ Xem Lịch', role: 'staff', email: 'xl@x.vn', permissions: JSON.stringify(['schedule.view']), employeeStatus: 'active' },
+    ]
+}
+
+function taoPrisma(bangPhu: Record<string, any> = {}, nguoi: NguoiDung[] = nguoiDung()) {
+    const goiTho: any[][] = []
+    const prisma: any = {
+        user: bang('user', nguoi as Dong[]),
+        schedule: bang('schedule'),
+        vehicle: bang('vehicle'),
+        vehicleMaintenance: bang('vm'),
+        vehicleFuelLog: bang('vf'),
+        vehicleDocument: bang('vd'),
+        salesCheckin: bang('sc'),
+        transaction: bang('tx'),
+        employee: bang('employee'),
+        payrollPeriod: bang('pp'),
+        payrollEntry: bang('pe'),
+        journalEntry: bang('je'),
+        $executeRawUnsafe: async () => 0,
+        $queryRawUnsafe: async (...a: any[]) => { goiTho.push(a); return [] },
+        $transaction: async (fn: any) => (typeof fn === 'function' ? fn(prisma) : Promise.all(fn)),
+        ...bangPhu,
+    }
+    return { prisma, goiTho }
+}
+
+const cacBuoc = (router: any, method: string, duong: string): Function[] =>
+    router.stack.find((l: any) => l.route?.path === duong && l.route.methods[method])?.route.stack.map((l: any) => l.handle) || []
+
+async function goi(router: any, method: string, duong: string, prisma: any, opts: { ai?: string; vaiTro?: string; body?: any; params?: any; query?: any } = {}) {
+    const buoc = cacBuoc(router, method, duong)
+    if (!buoc.length) throw new Error(`không thấy route ${method} ${duong}`)
+    const ai = (prisma.user.rows as NguoiDung[]).find((u) => u.id === (opts.ai || 'chu'))
+    const req: any = {
+        params: opts.params || {}, query: opts.query || {}, headers: {}, method: method.toUpperCase(), body: opts.body,
+        storePrisma: prisma,
+        user: { userId: opts.ai || 'chu', email: ai?.email, role: opts.vaiTro || ai?.role || 'admin', storeSchema: `store_thu_nhan_su_${++soThuTu}`, isMainBranch: true },
+    }
+    const res: any = { ma: 200, than: null as any, status(c: number) { this.ma = c; return this }, json(b: any) { this.than = b; return this } }
+    for (const b of buoc.slice(1)) { let tiep = false; await b(req, res, () => { tiep = true }); if (!tiep) break }
+    return { ma: res.ma as number, than: res.than }
+}
+
+const iso = (d: any) => (d instanceof Date ? d.toISOString() : d)
+
+async function main() {
+    // ══ LỊCH CA — hàm thuần ═══════════════════════════════════════════════════════════════════════════════
+    nhom('Lịch ca — hàm thuần')
+    dung('docNgayLich: YYYY-MM-DD giữ nguyên', docNgayLich('2026-12-01') === '2026-12-01')
+    dung('docNgayLich: 30/02 ⇒ hỏng (không lặng lẽ lăn sang 02/03)', docNgayLich('2026-02-30') === null)
+    dung('docNgayLich: ISO có giờ ⇒ NGÀY VN (18:00Z 30/11 = 01:00 VN 01/12)', docNgayLich('2026-11-30T18:00:00.000Z') === '2026-12-01')
+    dung('docNgayLich: dd/mm/yyyy ⇒ hỏng', docNgayLich('30/11/2026') === null)
+    const k = khoangNgayVN('2026-12-01')
+    dung('khoangNgayVN: [00:00 VN, 00:00 VN hôm sau)', iso(k.gte) === '2026-11-30T17:00:00.000Z' && iso(k.lt) === '2026-12-01T17:00:00.000Z', k)
+    dung('congNgay: qua tháng', congNgay('2026-11-30', 1) === '2026-12-01' && congNgay('2026-12-01', -1) === '2026-11-30')
+
+    const web = docThanLichCa({ employeeId: 'an', employeeName: 'An', date: '2026-12-01', shiftType: 'Morning', note: ' mở cửa ' }, true)
+    dung('thân web (employeeId / shiftType / note) ⇒ đọc đủ', !laLoiLichCa(web) && web.userId === 'an' && web.ngay === '2026-12-01' && web.shift === 'morning' && web.notes === 'mở cửa', web)
+    const and = docThanLichCa({ employeeId: null, employeeName: 'An', date: '2026-12-01', shift: 'night', notes: null }, true)
+    dung('thân Android (employeeId null, notes null) ⇒ theo tên, ca "night", ghi chú KHÔNG đổi', !laLoiLichCa(and) && !and.userId && and.userName === 'An' && and.shift === 'night' && !('notes' in and), and)
+    dung('thiếu ca ⇒ lỗi', laLoiLichCa(docThanLichCa({ employeeId: 'an', date: '2026-12-01' }, true)))
+    dung('ca lạ ⇒ lỗi', laLoiLichCa(docThanLichCa({ employeeId: 'an', date: '2026-12-01', shift: 'sáng' }, true)))
+    dung('ngày hỏng ⇒ lỗi', laLoiLichCa(docThanLichCa({ employeeId: 'an', date: '2026-13-01', shift: 'off' }, true)))
+    dung('thiếu người ⇒ lỗi', laLoiLichCa(docThanLichCa({ date: '2026-12-01', shift: 'off' }, true)))
+    dung('PUT chỉ đổi ca ⇒ không đòi người / ngày', !laLoiLichCa(docThanLichCa({ shift: 'evening' }, false)))
+    const kh = khuonLichCa({ id: 'x', userId: 'an', userName: 'An', date: new Date('2026-11-30T17:00:00.000Z') })
+    dung('khuonLichCa: dòng cũ lưu 00:00 VN ⇒ date về 00:00Z đúng ngày + employeeId / employeeName',
+        kh.date === '2026-12-01T00:00:00.000Z' && kh.ngay === '2026-12-01' && kh.employeeId === 'an' && kh.employeeName === 'An', kh)
+    const chep = keHoachChepTuan(
+        [
+            { userId: 'an', userName: 'An', date: new Date('2026-11-23T00:00:00Z'), shift: 'morning', notes: null },
+            { userId: 'binh1', userName: 'Bình', date: new Date('2026-11-24T00:00:00Z'), shift: 'evening', notes: 'kho' },
+            { userId: null, userName: 'gõ tay', date: new Date('2026-11-25T00:00:00Z'), shift: 'off', notes: null },
+        ],
+        [{ userId: 'an', date: new Date('2026-11-30T00:00:00Z') }],
+        '2026-11-23', '2026-11-30',
+    )
+    dung('chép tuần: giữ lịch đã có, bỏ dòng không gắn người, chép đúng thứ',
+        chep.tao.length === 1 && chep.tao[0].userId === 'binh1' && chep.tao[0].ngay === '2026-12-01' && chep.boQuaDaCo === 1 && chep.boQuaKhongNguoi === 1, chep)
+
+    // ══ LỊCH CA — route thật ══════════════════════════════════════════════════════════════════════════════
+    nhom('Lịch ca — route')
+    {
+        const { prisma } = taoPrisma()
+        const lich = prisma.schedule.rows as Dong[]
+        const r1 = await goi(scheduleRouter, 'post', '/', prisma, { body: { employeeId: 'an', employeeName: 'An', date: '2026-12-01', shiftType: 'morning', note: 'mở cửa' } })
+        dung('POST từ web (employeeId / shiftType) ⇒ 201 — trước đây LUÔN 400',
+            r1.ma === 201 && lich.length === 1 && iso(lich[0].date) === '2026-12-01T00:00:00.000Z' && lich[0].shift === 'morning' && lich[0].notes === 'mở cửa', { r1, lich })
+        dung('POST trả employeeId + date 10 ký tự đầu đúng ngày (lưới tuần web / Android xếp được ô)',
+            r1.than?.data?.employeeId === 'an' && String(r1.than?.data?.date).slice(0, 10) === '2026-12-01', r1.than)
+
+        const r2 = await goi(scheduleRouter, 'post', '/', prisma, { body: { employeeId: 'an', date: '2026-12-01', shift: 'evening' } })
+        dung('POST trùng người + ngày ⇒ 200 daCo, đổi ca dòng cũ, KHÔNG đẻ dòng thứ hai, ghi chú giữ',
+            r2.ma === 200 && r2.than?.daCo === true && lich.length === 1 && lich[0].shift === 'evening' && lich[0].notes === 'mở cửa', { r2, lich })
+
+        const r3 = await goi(scheduleRouter, 'post', '/', prisma, { body: { employeeId: null, employeeName: 'an', date: '2026-12-02', shift: 'night', notes: null } })
+        dung('POST từ Android (employeeId null, tên gõ tay khác hoa thường) ⇒ 201, gắn đúng người', r3.ma === 201 && lich[1]?.userId === 'an' && lich[1]?.userName === 'An', { r3, l: lich[1] })
+
+        const r4 = await goi(scheduleRouter, 'post', '/', prisma, { body: { employeeName: 'Bình', date: '2026-12-01', shift: 'off' } })
+        dung('POST tên trùng hai người ⇒ 400 nói rõ, không đoán', r4.ma === 400 && /nhiều nhân viên/.test(r4.than?.error || ''), r4)
+        const r5 = await goi(scheduleRouter, 'post', '/', prisma, { body: { employeeName: 'Không Ai', date: '2026-12-01', shift: 'off' } })
+        dung('POST tên không có ⇒ 400', r5.ma === 400, r5)
+        const r6 = await goi(scheduleRouter, 'post', '/', prisma, { body: { employeeId: 'khong-co', date: '2026-12-01', shift: 'off' } })
+        dung('POST mã nhân viên không có ⇒ 404', r6.ma === 404, r6)
+        const r7 = await goi(scheduleRouter, 'post', '/', prisma, { body: { employeeId: 'an', date: '2026-12-03' } })
+        dung('POST thiếu ca ⇒ 400', r7.ma === 400, r7)
+
+        // dòng cũ lưu kiểu 00:00 giờ VN (17:00Z hôm trước)
+        lich.push({ id: 'cu', userId: 'binh1', userName: 'Bình', date: new Date('2026-12-02T17:00:00.000Z'), shift: 'morning', status: 'scheduled', notes: null, createdAt: new Date(0) })
+        const g1 = await goi(scheduleRouter, 'get', '/', prisma, { query: { from: '2026-12-01', to: '2026-12-07' } })
+        dung('GET ?from=&to= ⇒ 3 dòng, có employeeId', g1.ma === 200 && g1.than?.data?.length === 3 && g1.than.data.every((x: any) => x.employeeId), g1.than)
+        const g2 = await goi(scheduleRouter, 'get', '/', prisma, { query: { date: '2026-12-03' } })
+        dung('GET ?date= bắt cả dòng cũ lưu 00:00 VN, trả date đúng ngày', g2.than?.data?.length === 1 && g2.than.data[0].id === 'cu' && g2.than.data[0].date === '2026-12-03T00:00:00.000Z', g2.than)
+
+        const idAn02 = lich[1].id
+        const p1 = await goi(scheduleRouter, 'put', '/:id', prisma, { params: { id: idAn02 }, body: { employeeId: null, employeeName: 'An', date: '2026-12-02', shift: 'afternoon', notes: null } })
+        dung('PUT từ Android (gửi lại nguyên tên) ⇒ đổi ca, giữ người — trước đây zod cắt `shift` ⇒ "Đã cập nhật" mà không đổi',
+            p1.ma === 200 && lich[1].shift === 'afternoon' && lich[1].userId === 'an', { p1, l: lich[1] })
+        const p2 = await goi(scheduleRouter, 'put', '/:id', prisma, { params: { id: idAn02 }, body: { date: '2026-12-01' } })
+        dung('PUT dời sang ngày người đó đã có lịch ⇒ 409', p2.ma === 409, p2)
+        const p3 = await goi(scheduleRouter, 'put', '/:id', prisma, { params: { id: idAn02 }, body: { shift: 'xyz' } })
+        dung('PUT ca lạ ⇒ 400', p3.ma === 400, p3)
+        const p4 = await goi(scheduleRouter, 'put', '/:id', prisma, { params: { id: 'khong-co' }, body: { shift: 'off' } })
+        dung('PUT mã không có ⇒ 404', p4.ma === 404, p4)
+        const d1 = await goi(scheduleRouter, 'delete', '/:id', prisma, { params: { id: 'khong-co' } })
+        const d2 = await goi(scheduleRouter, 'delete', '/:id', prisma, { params: { id: 'cu' } })
+        dung('DELETE: mã không có ⇒ 404 (trước đây 500); có ⇒ 200', d1.ma === 404 && d2.ma === 200 && !lich.some((x) => x.id === 'cu'), { d1, d2 })
+
+        // quyền
+        const x1 = await goi(scheduleRouter, 'get', '/', prisma, { ai: 'tn', query: { userId: 'tn' } })
+        const x2 = await goi(scheduleRouter, 'get', '/', prisma, { ai: 'tn' })
+        const x3 = await goi(scheduleRouter, 'post', '/', prisma, { ai: 'tn', body: { employeeId: 'tn', date: '2026-12-05', shift: 'off' } })
+        const x4 = await goi(scheduleRouter, 'delete', '/:id', prisma, { ai: 'tn', params: { id: idAn02 } })
+        dung('thu ngân: xem lịch CỦA MÌNH được; xem cả tiệm / xếp ca / xoá ⇒ 403',
+            x1.ma === 200 && x2.ma === 403 && x3.ma === 403 && x4.ma === 403 && lich.some((x) => x.id === idAn02), { x1: x1.ma, x2: x2.ma, x3: x3.ma, x4: x4.ma })
+        const x5 = await goi(scheduleRouter, 'get', '/', prisma, { ai: 'xemlich' })
+        const x6 = await goi(scheduleRouter, 'put', '/:id', prisma, { ai: 'xemlich', params: { id: idAn02 }, body: { shift: 'off' } })
+        dung('chỉ có schedule.view: xem được, sửa ⇒ 403', x5.ma === 200 && x6.ma === 403, { x5: x5.ma, x6: x6.ma })
+        const x7 = await goi(scheduleRouter, 'post', '/', prisma, { ai: 'ql', body: { employeeId: 'tn', date: '2026-12-05', shift: 'full' } })
+        dung('quản lý (theo vai trò) xếp ca ⇒ 201', x7.ma === 201, x7)
+    }
+    {
+        const { prisma } = taoPrisma()
+        const lich = prisma.schedule.rows as Dong[]
+        const dong = (id: string, userId: string | null, ngay: string, shift: string) =>
+            lich.push({ id, userId, userName: userId || 'gõ tay', date: new Date(`${ngay}T00:00:00.000Z`), shift, status: 'scheduled', notes: null, createdAt: new Date(0) })
+        dong('s1', 'an', '2026-11-23', 'morning'); dong('s2', 'binh1', '2026-11-25', 'evening'); dong('s3', 'nghi', '2026-11-24', 'night')
+        dong('s4', null, '2026-11-26', 'off'); dong('d1', 'an', '2026-11-30', 'off')
+        const c1 = await goi(scheduleRouter, 'post', '/copy-week', prisma, { body: { from: '2026-11-23', to: '2026-11-30' } })
+        dung('chép tuần ⇒ chỉ chép người ĐANG LÀM, không đè lịch đã xếp, báo rõ từng loại bỏ qua (trước đây nút chỉ hiện thông báo)',
+            c1.ma === 200 && c1.than?.data?.copied === 1 && c1.than.data.skippedExisting === 1 && c1.than.data.skippedInactive === 1 && c1.than.data.skippedNoEmployee === 1
+            && lich.some((x) => x.userId === 'binh1' && iso(x.date) === '2026-12-02T00:00:00.000Z') && lich.find((x) => x.id === 'd1')?.shift === 'off', { c1, lich })
+        const c2 = await goi(scheduleRouter, 'post', '/copy-week', prisma, { body: { from: '2026-11-23', to: '2026-11-30' } })
+        dung('chép lại lần hai ⇒ 0 dòng mới (hội tụ)', c2.ma === 200 && c2.than?.data?.copied === 0, c2.than)
+        const c3 = await goi(scheduleRouter, 'post', '/copy-week', prisma, { body: { from: '2026-10-01', to: '2026-10-08' } })
+        dung('chép tuần trống ⇒ 400 nói rõ', c3.ma === 400, c3)
+    }
+
+    // ══ XE ════════════════════════════════════════════════════════════════════════════════════════════════
+    nhom('Xe — hàm thuần')
+    dung('trạng thái: active (Android) ⇒ available (web)', chuanTrangThaiXe('active') === 'available' && trangThaiXeHien('active') === 'available' && trangThaiXeHien(null) === 'available')
+    dung('trạng thái: inactive (Tạm dừng) giữ; từ lạ ⇒ lỗi; không gửi ⇒ null',
+        chuanTrangThaiXe('inactive') === 'inactive' && laLoiXe(chuanTrangThaiXe('bay')) && chuanTrangThaiXe(undefined) === null)
+    const thanAndroid = { name: 'Xe tải', type: 'truck', licensePlate: '51C-123', brand: null, model: null, year: null, color: null, currentKm: 20500, lastOilChangeKm: 0, inspectionExpiry: null, insuranceExpiry: null, notes: null, status: 'active' }
+    const sx = docThanSuaXe(thanAndroid)
+    dung('thân sửa xe Android ⇒ KHÔNG đụng km thay dầu / hạn kiểm định / hạn bảo hiểm / ghi chú',
+        !laLoiXe(sx) && !('lastOilChangeKm' in sx) && !('inspectionExpiry' in sx) && !('insuranceExpiry' in sx) && !('notes' in sx) && sx.status === 'available' && sx.currentKm === 20500, sx)
+    const xoa = docThanSuaXe({ inspectionExpiry: '', lastOilChangeKm: '', notes: '' })
+    dung('chuỗi rỗng = xoá thật (web xoá trắng ô)', !laLoiXe(xoa) && xoa.inspectionExpiry === null && xoa.lastOilChangeKm === 0 && xoa.notes === null, xoa)
+    dung('tên / biển số trống ⇒ lỗi', laLoiXe(docThanSuaXe({ name: '  ' })) && laLoiXe(docThanSuaXe({ licensePlate: '' })))
+    dung('năm / km âm / chữ ⇒ lỗi', laLoiXe(docThanSuaXe({ year: 'abc' })) && laLoiXe(docThanSuaXe({ currentKm: -1 })) && laLoiXe(docThanSuaXe({ inspectionExpiry: 'rác' })))
+    const xe0 = { currentKm: 20000, lastOilChangeKm: 18000, inspectionExpiry: new Date('2027-03-01'), insuranceExpiry: new Date('2027-01-01') }
+    dung('nhật ký km NHỎ hơn ⇒ xe không lùi', Object.keys(capNhatXeTheoNhatKy(xe0, { loai: 'repair', km: 15000 })).length === 0)
+    const tien = capNhatXeTheoNhatKy(xe0, { loai: 'oil_change', km: 21000 })
+    dung('thay dầu km lớn hơn ⇒ tiến cả odo lẫn km thay dầu', tien.currentKm === 21000 && tien.lastOilChangeKm === 21000, tien)
+    dung('giấy tờ hạn CŨ hơn ⇒ không kéo lùi hạn', Object.keys(capNhatXeTheoNhatKy(xe0, { loai: 'insurance', hanMoi: new Date('2026-01-01') })).length === 0)
+    const han = capNhatXeTheoNhatKy(xe0, { loai: 'inspection', hanMoi: new Date('2027-09-01') })
+    dung('giấy tờ hạn MỚI hơn ⇒ cập nhật hạn', iso(han.inspectionExpiry) === new Date('2027-09-01').toISOString(), han)
+
+    nhom('Xe — route')
+    {
+        const xe = () => ({ id: 'v1', code: 'XE-001', name: 'Xe tải', licensePlate: '51C-123', type: 'truck', currentKm: 20000, lastOilChangeKm: 18000, inspectionExpiry: new Date('2027-03-01'), insuranceExpiry: new Date('2027-01-01'), notes: 'xe chính', status: 'active', branchId: null, createdAt: new Date(0) })
+        const { prisma } = taoPrisma({ vehicle: bang('vehicle', [xe()]) })
+        const v = () => (prisma.vehicle.rows as Dong[])[0]
+        const g = await goi(vehiclesRouter, 'get', '/', prisma, { ai: 'tn' })
+        dung('GET danh sách xe vẫn MỞ cho thu ngân (POS / giao hàng dùng); dòng "active" hiện "available"', g.ma === 200 && g.than?.data?.[0]?.status === 'available', g.than)
+
+        const p1 = await goi(vehiclesRouter, 'put', '/:id', prisma, { params: { id: 'v1' }, body: thanAndroid })
+        dung('PUT từ Android ⇒ giữ hạn kiểm định, hạn bảo hiểm, km thay dầu, ghi chú (trước đây xoá sạch)',
+            p1.ma === 200 && iso(v().inspectionExpiry) === new Date('2027-03-01').toISOString() && iso(v().insuranceExpiry) === new Date('2027-01-01').toISOString()
+            && v().lastOilChangeKm === 18000 && v().notes === 'xe chính' && v().currentKm === 20500 && v().status === 'available', { p1, xe: v() })
+        const p2 = await goi(vehiclesRouter, 'put', '/:id', prisma, { params: { id: 'v1' }, body: { inspectionExpiry: '' } })
+        dung('PUT hạn kiểm định "" ⇒ xoá', p2.ma === 200 && v().inspectionExpiry === null, v())
+        const p3 = await goi(vehiclesRouter, 'put', '/:id', prisma, { params: { id: 'v1' }, body: { status: 'bay' } })
+        dung('PUT trạng thái lạ ⇒ 400', p3.ma === 400, p3)
+        const p4 = await goi(vehiclesRouter, 'put', '/:id', prisma, { ai: 'tn', params: { id: 'v1' }, body: { name: 'Xe của tôi' } })
+        dung('thu ngân sửa xe ⇒ 403', p4.ma === 403 && v().name === 'Xe tải', p4)
+        const p5 = await goi(vehiclesRouter, 'put', '/:id', prisma, { params: { id: 'khong-co' }, body: { name: 'x' } })
+        dung('PUT xe không có ⇒ 404', p5.ma === 404, p5)
+
+        const m1 = await goi(vehiclesRouter, 'post', '/:id/maintenance', prisma, { params: { id: 'v1' }, body: { type: 'oil_change', description: 'Nhập bù lần thay dầu tháng trước', kmAtService: 19000 } })
+        dung('nhập bù thay dầu km 19.000 ⇒ odo xe GIỮ 20.500, km thay dầu tiến lên 19.000', m1.ma === 201 && v().currentKm === 20500 && v().lastOilChangeKm === 19000, v())
+        const f1 = await goi(vehiclesRouter, 'post', '/:id/fuel', prisma, { params: { id: 'v1' }, body: { liters: 30, pricePerLiter: 20000, kmAtFill: 21000 } })
+        dung('đổ dầu km 21.000 ⇒ odo tiến', f1.ma === 201 && v().currentKm === 21000, v())
+        const d1 = await goi(vehiclesRouter, 'post', '/:id/documents', prisma, { params: { id: 'v1' }, body: { type: 'insurance', name: 'Bảo hiểm 2025', expiryDate: '2026-01-01' } })
+        dung('thêm bảo hiểm năm cũ ⇒ hạn bảo hiểm xe KHÔNG lùi', d1.ma === 201 && iso(v().insuranceExpiry) === new Date('2027-01-01').toISOString(), v())
+        const m2 = await goi(vehiclesRouter, 'post', '/:id/maintenance', prisma, { params: { id: 'khong-co' }, body: { type: 'repair', description: 'x' } })
+        dung('nhật ký cho xe không có ⇒ 404 (trước đây 500 khoá ngoại)', m2.ma === 404, m2)
+        const m3 = await goi(vehiclesRouter, 'post', '/:id/fuel', prisma, { ai: 'tn', params: { id: 'v1' }, body: { liters: 1, kmAtFill: 99999 } })
+        dung('thu ngân ghi nhiên liệu ⇒ 403, odo không đổi', m3.ma === 403 && v().currentKm === 21000, m3)
+    }
+    {
+        const { prisma } = taoPrisma({ vehicle: bang('vehicle', [{ id: 'v1' }], { deleteMany: Object.assign(new Error('fk'), { code: 'P2003' }) }) })
+        const x = await goi(vehiclesRouter, 'delete', '/:id', prisma, { params: { id: 'v1' } })
+        dung('xoá xe đã có chuyến ⇒ 400 hướng dẫn "Tạm dừng" (trước đây 500)', x.ma === 400 && /Tạm dừng/.test(x.than?.error || ''), x)
+        const { prisma: p2 } = taoPrisma()
+        const y = await goi(vehiclesRouter, 'delete', '/:id', p2, { params: { id: 'khong-co' } })
+        dung('xoá xe không có ⇒ 404', y.ma === 404, y)
+    }
+
+    // ══ GIÁM SÁT SALES ════════════════════════════════════════════════════════════════════════════════════
+    nhom('Giám sát sales')
+    {
+        const { prisma, goiTho } = taoPrisma()
+        const lan = prisma.salesCheckin.rows as Dong[]
+        const gps = { latitude: 10.77, longitude: 106.7 }
+        const c1 = await goi(salesRouter, 'post', '/checkin', prisma, { ai: 'tn', body: { ...gps, customerName: 'Tạp hoá Lan' } })
+        dung('check-in ⇒ 201', c1.ma === 201 && lan.length === 1, c1)
+        const c2 = await goi(salesRouter, 'post', '/checkin', prisma, { ai: 'tn', body: gps })
+        dung('check-in CHỒNG khi đang mở phiên ⇒ 409 DANG_CHECK_IN (trước đây đếm giờ hai lần)', c2.ma === 409 && c2.than?.code === 'DANG_CHECK_IN' && lan.length === 1, c2)
+        lan[0].createdAt = new Date(Date.now() - 45 * 60_000)
+        const o1 = await goi(salesRouter, 'post', '/checkout', prisma, { ai: 'tn', body: gps })
+        dung('check-out ⇒ 201, sessionDuration NẰM TRONG data (web + Android đọc ở đó) và giữ bản ngoài',
+            o1.ma === 201 && o1.than?.data?.sessionDuration === 45 && o1.than?.sessionDuration === 45, o1.than)
+        const o2 = await goi(salesRouter, 'post', '/checkout', prisma, { ai: 'tn', body: gps })
+        dung('check-out khi không có phiên ⇒ 409 CHUA_CHECK_IN', o2.ma === 409 && o2.than?.code === 'CHUA_CHECK_IN', o2)
+        lan.push({ id: 'cu', userId: 'an', type: 'checkin', latitude: 1, longitude: 1, createdAt: new Date(Date.now() - 17 * 3600_000) })
+        const c3 = await goi(salesRouter, 'post', '/checkin', prisma, { ai: 'an', body: gps })
+        dung('phiên quên check-out quá 16 giờ ⇒ không chặn check-in mới', c3.ma === 201, c3)
+        const c4 = await goi(salesRouter, 'post', '/checkin', prisma, { ai: 'binh1', body: {} })
+        dung('check-in thiếu GPS ⇒ 400', c4.ma === 400, c4)
+
+        const q1 = await goi(salesRouter, 'get', '/', prisma, { ai: 'tn', query: { userId: 'tn' } })
+        const q2 = await goi(salesRouter, 'get', '/', prisma, { ai: 'tn' })
+        const q3 = await goi(salesRouter, 'get', '/active', prisma, { ai: 'tn' })
+        const q4 = await goi(salesRouter, 'get', '/:userId/history', prisma, { ai: 'tn', params: { userId: 'tn' } })
+        const q5 = await goi(salesRouter, 'get', '/:userId/history', prisma, { ai: 'tn', params: { userId: 'an' } })
+        dung('thu ngân: xem lượt của MÌNH được; vị trí GPS / lịch sử người khác ⇒ 403',
+            q1.ma === 200 && q2.ma === 403 && q3.ma === 403 && q4.ma === 200 && q5.ma === 403, { q1: q1.ma, q2: q2.ma, q3: q3.ma, q4: q4.ma, q5: q5.ma })
+
+        const s = await goi(salesRouter, 'get', '/stats', prisma)
+        const ten = new Set((s.than?.data?.uncheckedIn || []).map((x: any) => x.id))
+        dung('/stats: đếm cả nhân viên vai trò staff + "sales" cũ; người đã check-in không nằm trong "chưa check-in"; bỏ người đã nghỉ',
+            s.ma === 200 && s.than.data.totalEmployees === 6 && !ten.has('tn') && !ten.has('an') && ten.has('binh1') && ten.has('cu') && !ten.has('nghi'), s.than)
+        const s2 = await goi(salesRouter, 'get', '/stats', prisma, { query: { date: 'hôm qua' } })
+        dung('/stats ?date= sai dạng ⇒ 400', s2.ma === 400, s2)
+
+        const b1 = await goi(salesRouter, 'get', '/leaderboard', prisma, { query: { days: '7' } })
+        const moc = khoangNgayVN(congNgay(ngayVN(new Date()), -6)).gte
+        dung('bảng xếp hạng 7 ngày = hôm nay + 6 ngày trước (giờ VN) — trước đây gom 8 ngày',
+            b1.ma === 200 && iso(goiTho[0]?.[1]) === moc.toISOString(), { moc, tham: goiTho[0]?.[1] })
+        await goi(salesRouter, 'get', '/leaderboard', prisma, { query: { days: '100000' } })
+        dung('bảng xếp hạng: days kẹp ≤ 366', iso(goiTho[1]?.[1]) === khoangNgayVN(congNgay(ngayVN(new Date()), -365)).gte.toISOString(), goiTho[1]?.[1])
+        const b2 = await goi(salesRouter, 'get', '/leaderboard', prisma, { ai: 'tn' })
+        dung('bảng xếp hạng: thu ngân ⇒ 403', b2.ma === 403, b2)
+    }
+
+    // ══ NHÂN VIÊN ═════════════════════════════════════════════════════════════════════════════════════════
+    nhom('Nhân viên')
+    {
+        const vt = (v: string) => { const r = CreateEmployeeSchema.safeParse({ name: 'A', phone: '0909', role: v }); return r.success ? (r.data as any).role : 'LỖI' }
+        dung('vai trò cũ của app Android: sales ⇒ staff, delivery / Shipper ⇒ driver, repairs ⇒ warranty',
+            vt('sales') === 'staff' && vt('delivery') === 'driver' && vt('Shipper') === 'driver' && vt('repairs') === 'warranty' && vt('cashier') === 'cashier', [vt('sales'), vt('delivery'), vt('Shipper')])
+        dung('vai trò lạ ⇒ zod chặn', vt('trùm') === 'LỖI')
+        const thanNv = { name: 'An', phone: '0909', email: null, role: 'sales', salary: null, notes: null, branchId: null, password: null }
+        const u = UpdateEmployeeSchema.safeParse(thanNv)
+        dung('thân sửa nhân viên của Android qua zod (null khắp nơi) ⇒ hợp lệ', u.success, u)
+
+        const { prisma } = taoPrisma({ transaction: bang('tx', [{ id: 't1', createdBy: 'binh1' }]) })
+        const nv = prisma.user.rows as Dong[]
+        const an = () => nv.find((x) => x.id === 'an')!
+        const a1 = await goi(employeesRouter, 'post', '/', prisma, { ai: 'ql', body: { name: 'Mới', phone: '0911', role: 'admin' } })
+        dung('quản lý TỰ TẠO tài khoản admin ⇒ 403 (trước đây leo quyền được)', a1.ma === 403 && nv.length === 9, a1)
+        const a2 = await goi(employeesRouter, 'put', '/:id', prisma, { ai: 'ql', params: { id: 'an' }, body: thanNv })
+        dung('quản lý lưu nhân viên từ Android ⇒ 200; GIỮ chi nhánh + email; vai trò sales ⇒ staff; lương trống ⇒ null',
+            a2.ma === 200 && an().branchId === 'cn1' && an().email === 'an@x.vn' && an().role === 'staff' && an().salary === null, { a2, an: an() })
+        const a3 = await goi(employeesRouter, 'put', '/:id', prisma, { ai: 'ql', params: { id: 'chu' }, body: { name: 'Đổi tên chủ' } })
+        dung('quản lý sửa tài khoản admin ⇒ 403', a3.ma === 403, a3)
+        const a4 = await goi(employeesRouter, 'put', '/:id', prisma, { params: { id: 'an' }, body: { email: 'tn@x.vn' } })
+        dung('đổi sang email đã có người dùng ⇒ 400 (trước đây 500)', a4.ma === 400 && an().email === 'an@x.vn', a4)
+        const a5 = await goi(employeesRouter, 'put', '/:id', prisma, { params: { id: 'chu' }, body: { employeeStatus: 'inactive' } })
+        dung('tự cho mình nghỉ việc ⇒ 400', a5.ma === 400, a5)
+        const a6 = await goi(employeesRouter, 'put', '/:id', prisma, { params: { id: 'an' }, body: { branchId: '' } })
+        dung('gửi branchId "" ⇒ gỡ chi nhánh (chủ ý)', a6.ma === 200 && an().branchId === null, an())
+
+        const t1 = await goi(employeesRouter, 'put', '/:id/toggle-status', prisma, { params: { id: 'chu' } })
+        const t2 = await goi(employeesRouter, 'put', '/:id/toggle-status', prisma, { ai: 'ql', params: { id: 'chu' } })
+        const t3 = await goi(employeesRouter, 'put', '/:id/toggle-status', prisma, { ai: 'ql', params: { id: 'an' } })
+        dung('khoá tài khoản: tự khoá mình ⇒ 400; quản lý khoá admin ⇒ 403; quản lý khoá nhân viên ⇒ 200',
+            t1.ma === 400 && t2.ma === 403 && t3.ma === 200 && an().employeeStatus === 'inactive', { t1: t1.ma, t2: t2.ma, t3: t3.ma })
+
+        const x1 = await goi(employeesRouter, 'delete', '/:id', prisma, { params: { id: 'chu' } })
+        dung('xoá chính mình ⇒ 400', x1.ma === 400, x1)
+        const x2 = await goi(employeesRouter, 'delete', '/:id', prisma, { ai: 'he-thong', vaiTro: 'admin', params: { id: 'chu' } })
+        dung('xoá admin CUỐI CÙNG ⇒ 400', x2.ma === 400 && /cuối cùng/.test(x2.than?.error || ''), x2)
+        const x3 = await goi(employeesRouter, 'delete', '/:id', prisma, { params: { id: 'binh1' } })
+        dung('xoá người đã lập phiếu ⇒ 400 tiếng Việt, gợi ý cho nghỉ việc', x3.ma === 400 && /cho nghỉ việc/.test(x3.than?.error || ''), x3)
+
+        const l1 = await goi(employeesRouter, 'get', '/', prisma, { query: { department: 'sales', role: 'cashier' } })
+        dung('lọc phòng Bán hàng + vai trò Thu ngân ⇒ GIAO (trước đây bỏ qua vai trò)', l1.ma === 200 && l1.than.data.every((x: any) => x.role === 'cashier') && l1.than.data.length === 2, l1.than)
+        const l2 = await goi(employeesRouter, 'get', '/', prisma, { query: { department: 'sales' } })
+        dung('phòng Bán hàng gồm cả vai trò "sales" cũ', l2.than?.data?.some((x: any) => x.id === 'cu'), l2.than)
+        const l3 = await goi(employeesRouter, 'get', '/', prisma, { query: { department: 'office', role: 'cashier' } })
+        dung('phòng Văn phòng + vai trò Thu ngân ⇒ rỗng', l3.than?.data?.length === 0, l3.than)
+    }
+    {
+        const { prisma } = taoPrisma({}, [{ id: 'chu', name: 'Chủ', role: 'admin', email: 'c@x.vn' }, { id: 'an', name: 'An', role: 'staff', email: 'a@x.vn' }])
+        prisma.user = bang('user', prisma.user.rows, { delete: Object.assign(new Error('fk'), { code: 'P2003' }) })
+        const x = await goi(employeesRouter, 'delete', '/:id', prisma, { params: { id: 'an' } })
+        dung('xoá nhân viên còn dữ liệu liên quan (khoá ngoại) ⇒ 400 (trước đây 500)', x.ma === 400 && /cho nghỉ việc/.test(x.than?.error || ''), x)
+    }
+
+    // ══ LƯƠNG ═════════════════════════════════════════════════════════════════════════════════════════════
+    nhom('Lương (kế toán)')
+    dung('ngày chi lương = ngày CUỐI tháng (không lùi 1 ngày theo múi giờ)',
+        ngayCuoiKyLuong(2026, 12) === '2026-12-31' && ngayCuoiKyLuong(2026, 2) === '2026-02-28' && ngayCuoiKyLuong(2028, 2) === '2028-02-29' && ngayCuoiKyLuong(2026, 1) === '2026-01-31',
+        [ngayCuoiKyLuong(2026, 12), ngayCuoiKyLuong(2026, 1)])
+    {
+        const { prisma } = taoPrisma({
+            payrollPeriod: bang('pp', [{ id: 'p1', month: 11, year: 2026, status: 'draft', totalGross: 0, totalDeductions: 0, totalNet: 0, createdAt: new Date(0) }]),
+            employee: bang('employee', [
+                { id: 'e1', code: 'NV-001', name: 'Nhân viên A', baseSalary: 12_000_000, dependents: 0, status: 'active' },
+                { id: 'e2', code: 'NV-002', name: 'Nhân viên B', baseSalary: 8_000_000, dependents: 1, status: 'active' },
+                { id: 'e3', code: 'NV-003', name: 'Đã nghỉ', baseSalary: 9_000_000, dependents: 0, status: 'inactive' },
+            ]),
+        })
+        const ky = () => (prisma.payrollPeriod.rows as Dong[])[0]
+        const l0 = await goi(payrollRouter, 'get', '/periods', prisma, { ai: 'tn' })
+        dung('thu ngân xem kỳ lương ⇒ 403 (trước đây mở cho mọi vai trò ở vài route)', l0.ma === 403, l0)
+        const l1 = await goi(payrollRouter, 'get', '/periods', prisma, { ai: 'ql' })
+        dung('quản lý (theo vai trò) xem kỳ lương ⇒ 200', l1.ma === 200, l1)
+
+        const t1 = await goi(payrollRouter, 'post', '/periods/:id/calculate', prisma, { params: { id: 'p1' }, body: {} })
+        dung('tính lương ⇒ kỳ chuyển "calculated" (trước đây kẹt "draft" ⇒ web không hiện nút Xác nhận)',
+            t1.ma === 200 && ky().status === 'calculated' && t1.than?.data?.count === 2, { ma: t1.ma, ky: ky(), loi: t1.than?.error })
+        const t2 = await goi(payrollRouter, 'post', '/periods/:id/calculate', prisma, { params: { id: 'p1' }, body: { standardDays: 26 } })
+        dung('tính LẠI kỳ "calculated" ⇒ được, không nhân đôi dòng', t2.ma === 200 && (prisma.payrollEntry.rows as Dong[]).length === 2, t2.than?.error)
+
+        const l2 = await goi(payrollRouter, 'get', '/periods', prisma)
+        const p = l2.than?.data?.[0]
+        const dongs = prisma.payrollEntry.rows as Dong[]
+        const tongBh = dongs.reduce((s, r) => s + r.totalInsuranceEmployee, 0)
+        const tongChiPhi = dongs.reduce((s, r) => s + r.grossSalary + r.totalInsuranceEmployer, 0)
+        dung('danh sách kỳ có số người / BH người LĐ / thuế TNCN / tổng chi phí (trước đây luôn 0)',
+            p?.employeeCount === 2 && p.totalInsurance === tongBh && p.totalCost === tongChiPhi && typeof p.totalPit === 'number', p)
+
+        const x0 = await goi(payrollRouter, 'post', '/periods/:id/confirm', prisma, { ai: 'tn', params: { id: 'p1' } })
+        dung('thu ngân xác nhận kỳ lương ⇒ 403', x0.ma === 403 && ky().status === 'calculated', x0)
+        const x1 = await goi(payrollRouter, 'post', '/periods/:id/confirm', prisma, { params: { id: 'p1' } })
+        dung('xác nhận kỳ "calculated" ⇒ "confirmed"', x1.ma === 200 && ky().status === 'confirmed', x1)
+        const t3 = await goi(payrollRouter, 'post', '/periods/:id/calculate', prisma, { params: { id: 'p1' }, body: {} })
+        dung('kỳ đã xác nhận ⇒ không tính lại được (400)', t3.ma === 400, t3)
+
+        const c1 = await goi(payrollRouter, 'post', '/periods/:id/pay', prisma, { params: { id: 'p1' } })
+        const but = (prisma.journalEntry.rows as Dong[])[0]
+        dung('chi lương T11/2026 ⇒ bút toán ngày 2026-11-30 (trước đây 29/11), số tiền = tổng thực lĩnh',
+            c1.ma === 200 && ky().status === 'paid' && but?.date === '2026-11-30' && but.amount === ky().totalNet && but.debitAccount === '334', { c1: c1.than, but })
+    }
+
+    // ══ THUẾ — phần lương ════════════════════════════════════════════════════════════════════════════════
+    nhom('Kế toán lương / quyết toán TNCN')
+    {
+        const { prisma } = taoPrisma()
+        const kq = await Promise.all([
+            goi(taxRouter, 'get', '/payroll-accounting', prisma, { ai: 'tn' }),
+            goi(taxRouter, 'get', '/pit-settlement', prisma, { ai: 'tn' }),
+            goi(taxRouter, 'get', '/pit-settlement/calculate', prisma, { ai: 'tn' }),
+            goi(taxRouter, 'get', '/pit-settlement/:year/employees', prisma, { ai: 'tn', params: { year: '2026' } }),
+            goi(taxRouter, 'post', '/pit-settlement', prisma, { ai: 'tn', body: {} }),
+        ])
+        dung('thu ngân: bảng lương kế toán + quyết toán TNCN (lương từng người) ⇒ 403 cả năm route', kq.every((r) => r.ma === 403), kq.map((r) => r.ma))
+    }
+
+    console.log(`\n${tong - loi}/${tong} ca đạt`)
+    process.exit(loi ? 1 : 0)
+}
+
+main().catch((e) => {
+    console.error(e)
+    process.exit(1)
+})

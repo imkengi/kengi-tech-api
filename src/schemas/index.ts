@@ -134,7 +134,14 @@ export const CreateEmployeeSchema = z.object({
      * Luật chi tiết nằm ở `chuanTenDangNhap` trong routes/employees.ts. */
     username: z.string().max(32).optional().nullable().or(z.literal('')),
     phone: z.string().max(20).optional().nullable(),
-    role: z.enum(['admin', 'manager', 'staff', 'cashier', 'warehouse', 'driver', 'accountant', 'warranty']).optional(),
+    /* Vai trò CŨ (01/12/2026): app Android ≤ 1.0.58 có nút "Sales" (sales) và "Giao hàng" (delivery) — hai từ ngoài
+     * bộ vai trò ⇒ lưu nhân viên từ app báo 400. Quy về từ chuẩn trước khi soát: sales → staff (nhân viên bán hàng),
+     * delivery / shipper → driver, repairs → warranty. Vai trò 'sales' không có trong ROLE_PERMISSIONS ⇒ người mang
+     * nó bị khoá sạch quyền, nên quy về staff là sửa luôn chỗ đó. */
+    role: z.preprocess(
+        (v) => (typeof v === 'string' ? ({ sales: 'staff', delivery: 'driver', shipper: 'driver', repairs: 'warranty' } as Record<string, string>)[v.trim().toLowerCase()] ?? v : v),
+        z.enum(['admin', 'manager', 'staff', 'cashier', 'warehouse', 'driver', 'accountant', 'warranty']),
+    ).optional(),
     department: z.string().max(100).optional().nullable(),
     position: z.string().max(100).optional().nullable(),
     salary: z.number().min(0).optional().nullable(),
@@ -321,15 +328,21 @@ export const CreateBundleSchema = z.object({
 export const UpdateBundleSchema = CreateBundleSchema.partial()
 
 // ─── Schedule ─────────────────────────────────────────────────────────────────
+/* Lịch ca (01/12/2026): route /api/schedule KHÔNG còn qua validate() — bản zod cũ đòi employeeId/shiftType/note
+ * trong khi route đọc userId/shift/notes ⇒ validate() cắt sạch trường route cần, web và Android không lưu được ca
+ * nào. Luật đọc thân thật nằm ở lib/lichCa.ts (docThanLichCa); khuôn dưới chỉ để tài liệu — nhận CẢ HAI bộ tên. */
 export const CreateScheduleSchema = z.object({
-    employeeId: z.string().min(1, 'Nhân viên không được để trống'),
+    userId: z.string().max(100).optional().nullable(),
+    employeeId: z.string().max(100).optional().nullable(),
+    userName: z.string().max(200).optional().nullable(),
+    employeeName: z.string().max(200).optional().nullable(),
     date: z.string().min(1, 'Ngày không được để trống'),
-    shiftType: z.enum(['morning', 'afternoon', 'evening', 'full', 'custom']).default('morning'),
-    startTime: z.string().optional().nullable(),
-    endTime: z.string().optional().nullable(),
+    shift: z.enum(['morning', 'afternoon', 'evening', 'night', 'off', 'full', 'custom']).optional().nullable(),
+    shiftType: z.enum(['morning', 'afternoon', 'evening', 'night', 'off', 'full', 'custom']).optional().nullable(),
+    notes: z.string().max(500).optional().nullable(),
     note: z.string().max(500).optional().nullable(),
-    status: z.enum(['scheduled', 'confirmed', 'absent', 'late']).default('scheduled'),
-})
+    status: z.enum(['scheduled', 'confirmed', 'absent', 'late']).optional().nullable(),
+}).passthrough()
 
 export const UpdateScheduleSchema = CreateScheduleSchema.partial()
 

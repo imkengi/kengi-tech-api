@@ -587,11 +587,12 @@ export async function tinhSoDoQuyTrinh(prisma: any, ts: ThamSoSoDo): Promise<Ket
         }
         if (coLuong) {
             const dem = (where: any) => b.doc('Bảng lương', () => prisma.payrollPeriod.count({ where: { ...where, ...bo } }))
-            const nhap = await dem({ status: 'draft' })
+            // 'calculated' = đã tính lương, chưa chốt (routes/payroll.ts từ 01/12/2026) — vẫn là việc chưa xong
+            const nhap = await dem({ status: { in: ['draft', 'calculated'] } })
             const choTra = await dem({ status: 'confirmed' })
             const daTra = await dem({ status: 'paid', paidAt: trongKy })
             ds.push(
-                khau({ khoa: 'luong-nhap', ten: 'Bảng lương chưa chốt', so: nhap, mau: nhap ? 'vang' : 'trong', donVi: 'kỳ lương · đang nháp', theoKy: false, duongDan: '/dashboard-payroll' }),
+                khau({ khoa: 'luong-nhap', ten: 'Bảng lương chưa chốt', so: nhap, mau: nhap ? 'vang' : 'trong', donVi: 'kỳ lương · nháp / đã tính', theoKy: false, duongDan: '/dashboard-payroll' }),
                 khau({ khoa: 'luong-cho-tra', ten: 'Đã chốt, chưa trả', so: choTra, mau: choTra ? 'vang' : 'trong', donVi: 'kỳ lương · chờ chi', theoKy: false, duongDan: '/dashboard-payroll' }),
                 khau({ khoa: 'luong-da-tra', ten: 'Đã trả lương', so: daTra, mau: daTra ? 'xanh' : 'trong', donVi: 'kỳ lương chi trong kỳ', theoKy: true, duongDan: '/dashboard-payroll' }),
             )

@@ -245,7 +245,7 @@ async function main() {
                 { id: 'r5', status: 'done', branchId: 'b1' }, { id: 'r6', status: 'replaced', branchId: 'b1' }, { id: 'r7', status: 'returned', updatedAt: TRONG, branchId: 'b1' }, { id: 'r8', status: 'returned', updatedAt: NGOAI, branchId: 'b1' }],
             attendance: [{ id: 'a1', date: T('2026-11-12T00:00:00Z'), checkIn: TRONG }, { id: 'a2', date: T('2026-11-08T00:00:00Z'), checkIn: T('2026-11-08T23:30:00Z') },
                 { id: 'a3', date: T('2026-11-12T00:00:00Z'), checkIn: null }, { id: 'a4', date: NGOAI, checkIn: NGOAI }],
-            payrollPeriod: [{ id: 'l1', status: 'draft', branchId: 'b1' }, { id: 'l2', status: 'confirmed', branchId: 'b1' }, { id: 'l3', status: 'paid', paidAt: TRONG, branchId: 'b1' }, { id: 'l4', status: 'paid', paidAt: NGOAI, branchId: 'b1' }],
+            payrollPeriod: [{ id: 'l1', status: 'draft', branchId: 'b1' }, { id: 'l1b', status: 'calculated', branchId: 'b1' }, { id: 'l2', status: 'confirmed', branchId: 'b1' }, { id: 'l3', status: 'paid', paidAt: TRONG, branchId: 'b1' }, { id: 'l4', status: 'paid', paidAt: NGOAI, branchId: 'b1' }],
         }
         const { kq } = await chay(bang, { branchFilter: { branchId: 'b1' } })
         ok('5a. Chuyến xe: xếp hàng 2 (kể cả mã cũ `planned`), đang bán 2 (đang chạy + tạm nghỉ), chờ đối chiếu 1 (vàng), chốt trong kỳ 1; chuyến huỷ không tính',
@@ -258,8 +258,8 @@ async function main() {
         ok('5e. Sửa chữa là quy trình PHỤ, vẽ thành chuỗi; có máy mới nhận / chờ trả ⇒ vàng', qt(kq, 'suaChua').nhom === 'phu' && qt(kq, 'suaChua').kieu === 'chuoi' && qt(kq, 'suaChua').mau === 'vang')
         ok('5f. Chấm công cắt theo GIỜ VÀO CA: ca 06:30 sáng 09/11 giờ VN (cột date ghi 08/11) vẫn thuộc kỳ 09–15/11; ca thiếu giờ vào thì theo cột date ⇒ 3 lượt',
             kh(kq, 'nhanSu', 'cham-cong')?.so === 3, kh(kq, 'nhanSu', 'cham-cong'))
-        ok('5g. Bảng lương: nháp 1 (vàng), đã chốt chưa trả 1 (vàng), đã trả trong kỳ 1',
-            kh(kq, 'nhanSu', 'luong-nhap')?.so === 1 && kh(kq, 'nhanSu', 'luong-cho-tra')?.so === 1 && kh(kq, 'nhanSu', 'luong-da-tra')?.so === 1)
+        ok('5g. Bảng lương: chưa chốt 2 = nháp + ĐÃ TÍNH (vàng), đã chốt chưa trả 1 (vàng), đã trả trong kỳ 1',
+            kh(kq, 'nhanSu', 'luong-nhap')?.so === 2 && kh(kq, 'nhanSu', 'luong-cho-tra')?.so === 1 && kh(kq, 'nhanSu', 'luong-da-tra')?.so === 1)
     }
 
     /* 6 — hoá đơn điện tử */

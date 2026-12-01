@@ -4,6 +4,7 @@ import { phanBoTuoiNoFifo, roRong, doVaoRo, tuoiNgay } from '../lib/tuoiNoFifo'
 import { errMsg } from '../lib/errorResponse'
 import { authMiddleware, getBranchFilter, AuthRequest, getBranchId } from '../middleware/auth'
 import { requireRole } from '../middleware/roleMiddleware'
+import { requirePermission } from '../middleware/permissionMiddleware'
 import { chayTheoDot } from '../lib/poolGuard'
 import { docTheoLo, xepTheoNgayChungTu, tinhSoS2c, CHON_PHIEU_S2C, CHON_PHIEU_S2D, CHON_PHIEU_TON, CHON_HANG_DONG_NHAP } from '../lib/soHoKinhDoanh'
 import { createJournalEntriesForTransaction, AUTO_JOURNAL_REF_TYPES, PLATFORM_AR, tienGiamGiaPhieu } from '../lib/autoJournal'
@@ -30,6 +31,11 @@ import { giamTruThang, mucGiamTruGiaCanh } from '../lib/giamTruGiaCanh'
 import { docLichNghiaVu, soDuThuePhaiNop } from '../lib/lichNghiaVuThue'
 
 const router = Router()
+
+/* Lương từng người (01/12/2026 — soát phần Nhân sự): /payroll-accounting và /pit-settlement* trả lương, thuế TNCN
+ * của TỪNG nhân viên mà chỉ cần đăng nhập ⇒ thu ngân xem được lương cả tiệm. Cần quyền xem lương HOẶC xem thuế. */
+const XEM_LUONG_THUE = requirePermission('payroll.view', 'tax.view')
+const GHI_QUYET_TOAN = requirePermission('payroll.edit', 'tax.edit', 'tax.file_pit')
 
 // ═══════════════════════════════════════════════════════════════════════════════
 //  TAX CONFIG (existing CRUD)
@@ -2409,7 +2415,7 @@ router.delete('/fixed-assets/:id', authMiddleware, async (req: AuthRequest, res:
 // ── PAYROLL ACCOUNTING (Bảng Lương KT) ──────────────────────────────────────
 
 // GET /api/tax/payroll-accounting?year=2026&month=3
-router.get('/payroll-accounting', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/payroll-accounting', authMiddleware, XEM_LUONG_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const year = Number(req.query.year) || new Date().getFullYear()
@@ -5698,7 +5704,7 @@ router.get('/cit-declaration/appendix/pl01-2', authMiddleware, async (req: AuthR
 
 // GET /api/tax/pit-settlement/calculate?year=2024
 // Tính thuế TNCN năm từ PayrollRecord (không lưu). Mức giảm trừ theo năm quyết toán (lib/giamTruGiaCanh).
-router.get('/pit-settlement/calculate', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/pit-settlement/calculate', authMiddleware, XEM_LUONG_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
         const year = Number(req.query.year) || new Date().getFullYear()
@@ -5712,7 +5718,7 @@ router.get('/pit-settlement/calculate', authMiddleware, async (req: AuthRequest,
 // POST /api/tax/pit-settlement
 // Lưu bản quyết toán TNCN năm (Form 05/QTT-TNCN) vào TaxDeclaration.
 // period = `QTT-{year}` (unique). Chi tiết per-employee lưu trong notes (JSON envelope).
-router.post('/pit-settlement', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/pit-settlement', authMiddleware, GHI_QUYET_TOAN, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const year = Number(req.body.year)
@@ -5784,7 +5790,7 @@ router.post('/pit-settlement', authMiddleware, async (req: AuthRequest, res: Res
 
 // GET /api/tax/pit-settlement?year=2024
 // Liệt kê các bản quyết toán TNCN. Không truyền year → liệt kê tất cả.
-router.get('/pit-settlement', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/pit-settlement', authMiddleware, XEM_LUONG_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const yearQ = req.query.year ? Number(req.query.year) : undefined
@@ -5818,7 +5824,7 @@ router.get('/pit-settlement', authMiddleware, async (req: AuthRequest, res: Resp
 // GET /api/tax/pit-settlement/:year/employees
 // Chi tiết per-employee. Ưu tiên đọc từ bản quyết toán đã lưu;
 // nếu chưa lưu thì tính trực tiếp từ PayrollRecord.
-router.get('/pit-settlement/:year/employees', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/pit-settlement/:year/employees', authMiddleware, XEM_LUONG_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
         const year = Number(req.params.year)

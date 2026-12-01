@@ -6,7 +6,6 @@ import { requirePermission } from '../middleware/permissionMiddleware'
 import bcrypt from 'bcryptjs'
 import { validate } from '../middleware/validate'
 import { CreateEmployeeSchema, UpdateEmployeeSchema } from '../schemas'
-import { cacheGet, cacheSet, cacheDel } from '../lib/cache'
 import { nextCode } from '../lib/codeGenerator'
 import { CHON_NHAN_VIEN_AN_TOAN } from '../lib/nhanVienAnToan'
 
@@ -16,12 +15,18 @@ const router = Router()
  * Trước đó các route dưới đây trả nguyên dòng User chỉ bỏ `password` ⇒ lộ twoFactorSecret (hạt TOTP) và
  * trustedDevices (deviceId bỏ qua 2FA) cho ai có quyền employees.view. Lý do đầy đủ: lib/nhanVienAnToan.ts. */
 
+/* Phòng ban ⇒ vai trò. Gồm cả từ CŨ (sales, delivery, warehouse — app Android ≤ 1.0.58 và dữ liệu cũ) để người
+ * mang vai trò cũ không "biến mất" khỏi mọi tab phòng ban (01/12/2026). */
 const DEPARTMENT_ROLES: Record<string, string[]> = {
     office: ['admin', 'manager', 'accountant'],
-    sales: ['staff', 'cashier'],
-    delivery: ['driver', 'shipper'],
+    sales: ['staff', 'cashier', 'sales', 'warehouse'],
+    delivery: ['driver', 'shipper', 'delivery'],
     warranty: ['warranty', 'repairs'],
 }
+
+/** Vai trò toàn quyền — chỉ người toàn quyền mới tạo / sửa / khoá / xoá được người toàn quyền. */
+const TOAN_QUYEN = ['admin', 'owner', 'superadmin']
+const laToanQuyen = (role: unknown) => TOAN_QUYEN.includes(String(role || '').toLowerCase())
 
 /* ─── TÊN ĐĂNG NHẬP (04/09/2026) ──────────────────────────────────────────────
  * Chủ shop: "thêm nhân viên có tên đăng nhập để họ đăng nhập cho nhanh".
@@ -68,17 +73,18 @@ router.get('/stats', authMiddleware, requirePermission('employees.view'), async 
 // GET /api/employees
 router.get('/', authMiddleware, requirePermission('employees.view'), async (req: AuthRequest, res: Response) => {
     try {
-        const schema = req.user?.storeSchema || 'default'
-        // 'v2' (09/11/2026): khoá cache mới để bản lưu cũ — còn mang cột bí mật — không bao giờ được trả lại.
-        // Mẫu xoá `${schema}:employees:*` vẫn khớp.
-        const cacheKey = `${schema}:employees:v2:${JSON.stringify(req.query)}`
-        const cached = await cacheGet(cacheKey)
-        if (cached) return res.json(cached)
+        /* Bỏ đệm 300 giây (01/12/2026): (1) khoá đệm KHÔNG có chi nhánh ⇒ người chi nhánh A có thể nhận danh sách
+         * đệm của chi nhánh B; (2) sửa / khoá / xoá nhân viên không xoá đệm ⇒ danh sách cũ tới 5 phút; (3) đệm trong
+         * bộ nhớ từng bản Cloud Run — xoá cũng chỉ xoá một bản. Bảng User nhỏ ⇒ đọc thẳng. */
         const prisma = req.storePrisma!
         const { search, role, status, department } = req.query
         const where: any = { ...getBranchFilter(req as any) }
-        if (department && DEPARTMENT_ROLES[String(department)]) {
-            where.role = { in: DEPARTMENT_ROLES[String(department)] }
+        const vaiTroPhong = department ? DEPARTMENT_ROLES[String(department)] : undefined
+        if (vaiTroPhong && role && role !== 'all') {
+            // Chọn cả phòng lẫn vai trò ⇒ GIAO (trước đây vai trò bị bỏ qua khi có phòng)
+            where.role = vaiTroPhong.includes(String(role)) ? String(role) : { in: [] }
+        } else if (vaiTroPhong) {
+            where.role = { in: vaiTroPhong }
         } else if (role && role !== 'all') {
             where.role = String(role)
         }
@@ -93,9 +99,7 @@ router.get('/', authMiddleware, requirePermission('employees.view'), async (req:
             ]
         }
         const users = await prisma.user.findMany({ where, orderBy: { createdAt: 'desc' }, select: CHON_NHAN_VIEN_AN_TOAN })
-        const _response = { success: true, data: users }
-        await cacheSet(cacheKey, _response, 300)
-        res.json(_response)
+        res.json({ success: true, data: users })
     } catch (err) {
         console.error('Get employees error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })
@@ -122,6 +126,10 @@ router.post('/', authMiddleware, requirePermission('employees.create'), validate
         const { name, phone, email, role, salary, notes, branchId: assignBranchId, password: customPassword, username } = req.body
         if (!name?.trim()) return res.status(400).json({ success: false, error: 'Name required' })
         if (!phone?.trim()) return res.status(400).json({ success: false, error: 'Phone required' })
+        /* Quản lý TỰ TẠO được tài khoản admin (01/12/2026 — PUT đã chặn gán admin, POST thì chưa) ⇒ leo quyền. */
+        if (laToanQuyen(role) && !laToanQuyen(req.user?.role)) {
+            return res.status(403).json({ success: false, error: 'Chỉ admin mới tạo được tài khoản admin' })
+        }
 
         // Use provided branchId or fallback to creator's branch
         const effectiveBranchId = assignBranchId || getBranchId(req)
@@ -152,7 +160,6 @@ router.post('/', authMiddleware, requirePermission('employees.create'), validate
             },
             select: CHON_NHAN_VIEN_AN_TOAN,
         })
-        cacheDel(`${req.user?.storeSchema || 'default'}:employees:*`).catch(() => { })
         res.status(201).json({ success: true, data: user })
     } catch (err) {
         console.error('Create employee error:', err)
@@ -171,17 +178,24 @@ router.put('/:id', authMiddleware, requirePermission('employees.edit'), validate
         if (!target) return res.status(404).json({ success: false, error: 'Not found' })
 
         const currentUser = (req as any).user
-        if (target.role === 'admin' && currentUser.role !== 'admin') {
+        if (laToanQuyen(target.role) && !laToanQuyen(currentUser.role)) {
             return res.status(403).json({ success: false, error: 'Không thể sửa tài khoản admin' })
         }
-        if (role === 'admin' && currentUser.role !== 'admin') {
+        if (laToanQuyen(role) && !laToanQuyen(currentUser.role)) {
             return res.status(403).json({ success: false, error: 'Chỉ admin mới được gán quyền admin' })
         }
 
         const data: any = {}
-        if (name !== undefined) data.name = name
-        if (phone !== undefined) data.phone = phone
-        if (email !== undefined) data.email = email
+        if (typeof name === 'string' && name.trim()) data.name = name.trim()
+        if (typeof phone === 'string') data.phone = phone.trim() || null
+        /* Email là tên đăng nhập, không xoá trắng được: app Android gửi `email: null` khi ô trống ⇒ trước đây
+         * Prisma ném ⇒ 500. null / '' = giữ nguyên. Email đã có người dùng ⇒ 400 (trước đây 500 P2002). */
+        if (typeof email === 'string' && email.trim() && email.trim() !== target.email) {
+            const emailMoi = email.trim()
+            const trungEmail = await prisma.user.findFirst({ where: { email: emailMoi, NOT: { id: empId } }, select: { id: true } })
+            if (trungEmail) return res.status(400).json({ success: false, error: `Email "${emailMoi}" đã có người dùng` })
+            data.email = emailMoi
+        }
         if (username !== undefined) {
             const t = chuanTenDangNhap(username)
             if (!t.ok) return res.status(400).json({ success: false, error: t.loi })
@@ -194,11 +208,19 @@ router.put('/:id', authMiddleware, requirePermission('employees.edit'), validate
             // Xoá trắng ô ⇒ NULL, để nhân viên khác dùng lại được tên đó
             data.username = t.giaTri
         }
-        if (role !== undefined) data.role = role
-        if (salary !== undefined) data.salary = Number(salary)
-        if (notes !== undefined) data.notes = notes
-        if (employeeStatus !== undefined) data.employeeStatus = employeeStatus
-        if (newBranchId !== undefined) data.branchId = newBranchId || null
+        if (role !== undefined && role !== null) data.role = role
+        // Ô lương để trống ⇒ "chưa có lương" (null), không phải 0đ
+        if (salary !== undefined) data.salary = salary === null || (salary as any) === '' ? null : Number(salary)
+        if (notes !== undefined) data.notes = typeof notes === 'string' && notes.trim() ? notes.trim() : null
+        if (employeeStatus !== undefined && employeeStatus !== null) {
+            if (empId === currentUser.userId && employeeStatus !== 'active') {
+                return res.status(400).json({ success: false, error: 'Không tự cho mình nghỉ việc được' })
+            }
+            data.employeeStatus = employeeStatus
+        }
+        /* Chi nhánh: app Android gửi `branchId: null` MẶC ĐỊNH (màn sửa không có ô chi nhánh) ⇒ trước đây mỗi lần
+         * lưu nhân viên từ app là gỡ họ khỏi chi nhánh. Chỉ nhận CHUỖI: '' = gỡ, mã = gán; null = giữ nguyên. */
+        if (typeof newBranchId === 'string') data.branchId = newBranchId.trim() || null
 
         const user = await prisma.user.update({ where: { id: empId }, data, select: CHON_NHAN_VIEN_AN_TOAN })
         res.json({ success: true, data: user })
@@ -238,6 +260,13 @@ router.put('/:id/toggle-status', authMiddleware, requireRole('admin', 'manager')
         const prisma = req.storePrisma!
         const user = await prisma.user.findFirst({ where: { id: String(req.params.id) } })
         if (!user) return res.status(404).json({ success: false, error: 'Not found' })
+        // Quản lý khoá được admin; ai cũng tự khoá được chính mình (rồi văng khỏi hệ thống) — chặn cả hai.
+        if (laToanQuyen(user.role) && !laToanQuyen(req.user?.role)) {
+            return res.status(403).json({ success: false, error: 'Không thể đổi trạng thái tài khoản admin' })
+        }
+        if (user.id === req.user?.userId && user.employeeStatus === 'active') {
+            return res.status(400).json({ success: false, error: 'Không tự cho mình nghỉ việc được' })
+        }
         const updated = await prisma.user.update({
             where: { id: String(req.params.id) },
             data: { employeeStatus: user.employeeStatus === 'active' ? 'inactive' : 'active' },
@@ -255,14 +284,27 @@ router.delete('/:id', authMiddleware, requireRole('admin'), async (req: AuthRequ
         const prisma = req.storePrisma!
         const target = await prisma.user.findFirst({ where: { id: String(req.params.id) } })
         if (!target) return res.status(404).json({ success: false, error: 'Not found' })
+        if (target.id === req.user?.userId) {
+            return res.status(400).json({ success: false, error: 'Không tự xoá tài khoản của mình được' })
+        }
+        if (laToanQuyen(target.role)) {
+            const soAdmin = await prisma.user.count({ where: { role: { in: TOAN_QUYEN } } })
+            if (soAdmin <= 1) return res.status(400).json({ success: false, error: 'Đây là tài khoản admin cuối cùng — không xoá được' })
+        }
 
         const txCount = await prisma.transaction.count({ where: { createdBy: String(req.params.id) } })
         if (txCount > 0) {
-            return res.status(400).json({ success: false, error: `Employee has ${txCount} transactions, cannot delete. Deactivate instead.` })
+            return res.status(400).json({ success: false, error: `Nhân viên đã lập ${txCount} phiếu — không xoá được. Hãy cho nghỉ việc (khoá) thay vì xoá.` })
         }
         await prisma.user.delete({ where: { id: String(req.params.id) } })
         res.json({ success: true })
-    } catch (err) {
+    } catch (err: any) {
+        /* Còn dữ liệu khác trỏ tới người này (khoá API, check-in GPS, phiếu nhập, đơn đặt…) ⇒ khoá ngoại chặn (P2003).
+         * Trước đây trả 500 trơn — người dùng không biết phải làm gì. */
+        if (err?.code === 'P2003') {
+            return res.status(400).json({ success: false, error: 'Nhân viên còn dữ liệu liên quan (phiếu nhập, đơn đặt, khoá API, check-in…) — không xoá được. Hãy cho nghỉ việc (khoá) thay vì xoá.' })
+        }
+        console.error('Delete employee error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })
     }
 })

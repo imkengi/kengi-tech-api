@@ -56,3 +56,24 @@ export function docGioRa(body: any, now: Date = new Date()): Date | null | LoiGi
 }
 
 export { laLoi as laLoiGio }
+
+/** Trạng thái hợp lệ — cùng bộ với trang Chấm công web (STATUS_CFG) và Android (AttendanceScreen). */
+export const TRANG_THAI_CHAM_CONG = ['present', 'late', 'absent', 'leave'] as const
+
+/**
+ * MỘT NGƯỜI MỘT NGÀY MỘT DÒNG (01/12/2026). Đóng gói tự chấm công (routes/packingLogs.ts) đã theo luật này từ
+ * 03/09: đơn đầu mở công, đơn sau đẩy giờ ra. Còn POST /api/attendance (nút Check-in web, Chốt ca POS) cứ tạo
+ * dòng mới ⇒ cùng ngày có hai dòng — bảng công đếm hai công. Nay POST gặp dòng sẵn có của người đó cùng ngày VN
+ * thì GỘP: giờ vào sớm nhất, giờ ra muộn nhất; ghi chú / vai trò chỉ điền chỗ trống. Trả {} = không đổi gì.
+ */
+export function gopChamCong(
+    cu: { checkIn: Date | null; checkOut: Date | null; note: string | null; role: string | null },
+    moi: { checkIn: Date; checkOut: Date | null; note?: string | null; role?: string | null },
+): Record<string, Date | string> {
+    const data: Record<string, Date | string> = {}
+    if (!cu.checkIn || moi.checkIn.getTime() < cu.checkIn.getTime()) data.checkIn = moi.checkIn
+    if (moi.checkOut && (!cu.checkOut || moi.checkOut.getTime() > cu.checkOut.getTime())) data.checkOut = moi.checkOut
+    if (!cu.note && moi.note) data.note = moi.note
+    if (!cu.role && moi.role) data.role = moi.role
+    return data
+}

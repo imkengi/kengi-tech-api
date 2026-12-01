@@ -1,86 +1,137 @@
 import { Router, Response } from 'express'
 import { authMiddleware, getBranchId, AuthRequest } from '../middleware/auth'
-import { cacheGet, cacheSet, cacheDel } from '../lib/cache'
-import { docGioCa, docGioRa, laLoiGio } from '../lib/chamCong'
+import { requirePermission, coQuyen } from '../middleware/permissionMiddleware'
+import { docGioCa, docGioRa, laLoiGio, gopChamCong, TRANG_THAI_CHAM_CONG } from '../lib/chamCong'
+import { docNgayLich, khoangNgayVN, khoangNhieuNgayVN, ngayVN } from '../lib/lichCa'
 
 const router = Router()
 
-/** Danh sách chấm công cache 300 giây theo cửa hàng ⇒ MỌI lần ghi phải xoá, kẻo trang Chấm công hiện bản cũ 5 phút. */
-const xoaCache = (req: AuthRequest) => cacheDel(`${req.user?.storeSchema || 'default'}:attendance:*`).catch(() => { })
+/* CHẤM CÔNG (sửa 01/12/2026 — soát phần Nhân sự)
+ *  - QUYỀN. Xem danh sách cần attendance.view; chấm hộ / ghi giờ ra hộ người khác cần attendance.checkin /
+ *    attendance.checkout / attendance.edit; đổi trạng thái cần attendance.edit|approve|reject; xoá cần
+ *    attendance.edit. TỰ PHỤC VỤ giữ nguyên: ai đăng nhập cũng chấm công, xem công, đóng công đang mở CỦA CHÍNH
+ *    MÌNH — "Chốt ca" POS (features/pos/caLamViec.ts) của thu ngân đi đường này mà thu ngân không có quyền
+ *    attendance.*. Trước 01/12 cả năm route chỉ cần đăng nhập: thu ngân sửa, xoá được bảng công cả tiệm.
+ *  - MỘT NGƯỜI MỘT NGÀY MỘT DÒNG: POST gặp dòng sẵn có cùng ngày VN thì gộp (lib/chamCong.ts gopChamCong).
+ *  - BỎ ĐỆM 300 giây: đệm nằm trong bộ nhớ từng bản Cloud Run (prod không có Redis); đóng gói ghi công thẳng
+ *    CSDL không xoá đệm ⇒ trang Chấm công trễ tới 5 phút (POS phải chèn tham số `t` để né).
+ *  - TÊN HIỆN = tên trong danh sách Nhân viên: đóng gói từng ghi userName = EMAIL (token không mang tên — sửa ở
+ *    packingLogs.ts). Dòng cũ thay tên lúc ĐỌC, không ghi đè dữ liệu cũ.
+ *  - Ghi chú `null` (Android gửi mặc định khi check-out) = KHÔNG đổi; chuỗi rỗng = xoá ghi chú.
+ */
 
-// GET /api/attendance/stats
-router.get('/stats', authMiddleware, async (req: AuthRequest, res: Response) => {
+const tenHien = (u: { name?: string | null; username?: string | null; email?: string | null }) =>
+    (u.name || '').trim() || (u.username || '').trim() || (u.email || '').trim()
+
+async function bangTen(prisma: any): Promise<Map<string, string>> {
+    const ds: Array<{ id: string; name: string | null; username: string | null }> =
+        await prisma.user.findMany({ select: { id: true, name: true, username: true } })
+    const m = new Map<string, string>()
+    for (const u of ds) {
+        const t = tenHien(u)
+        if (t) m.set(u.id, t)
+    }
+    return m
+}
+
+const docGhiChu = (v: unknown): string | null | undefined =>
+    typeof v === 'string' ? (v.trim() ? v.trim().slice(0, 500) : null) : undefined
+
+// GET /api/attendance/stats — hôm nay (ngày VN)
+router.get('/stats', authMiddleware, requirePermission('attendance.view'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
-        const today = new Date(); today.setHours(0, 0, 0, 0)
-        const tomorrow = new Date(today); tomorrow.setDate(tomorrow.getDate() + 1)
-        const todayRecords = await prisma.attendance.findMany({ where: { date: { gte: today, lt: tomorrow } } })
+        const todayRecords = await prisma.attendance.findMany({ where: { date: khoangNgayVN(ngayVN(new Date())) } })
         const present = todayRecords.filter((r: any) => r.status === 'present').length
         const late = todayRecords.filter((r: any) => r.status === 'late').length
         const absent = todayRecords.filter((r: any) => r.status === 'absent').length
         const leave = todayRecords.filter((r: any) => r.status === 'leave').length
         const checkIns = todayRecords.filter((r: any) => r.checkIn).map((r: any) => new Date(r.checkIn))
         const avgCheckIn = checkIns.length > 0 ? new Date(checkIns.reduce((s: number, d: Date) => s + d.getTime(), 0) / checkIns.length).toISOString() : null
-        const totalEmployees = await prisma.user.count()
+        // Tỉ lệ đi làm tính trên người ĐANG LÀM — trước đây chia cho mọi tài khoản, kể cả người đã nghỉ việc.
+        const totalEmployees = await prisma.user.count({ where: { employeeStatus: 'active' } })
         const rate = totalEmployees > 0 ? Math.round(((present + late) / totalEmployees) * 100) : 0
         res.json({ success: true, data: { today: todayRecords.length, present, late, absent, leave, rate, avgCheckIn, totalEmployees } })
-    } catch (err) { res.status(500).json({ success: false, error: 'Internal server error' }) }
+    } catch (err) {
+        console.error('Attendance stats error:', err)
+        res.status(500).json({ success: false, error: 'Internal server error' })
+    }
 })
 
-// GET /api/attendance
+// GET /api/attendance?date=YYYY-MM-DD | ?from=&to= | ?userId=&status=
 router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
     try {
-        const schema = req.user?.storeSchema || 'default'
-        const cacheKey = `${schema}:attendance:${JSON.stringify(req.query)}`
-        const cached = await cacheGet(cacheKey)
-        if (cached) return res.json(cached)
         const prisma = req.storePrisma!
-        const { userId, date, status } = req.query
-        const where: any = {}
-        if (userId) where.userId = userId
-        if (status && status !== 'all') where.status = status
-        if (date) {
-            const d = new Date(String(date))
-            const start = new Date(d); start.setHours(0, 0, 0, 0)
-            const end = new Date(d); end.setHours(23, 59, 59, 999)
-            where.date = { gte: start, lte: end }
+        const { userId, date, status, from, to } = req.query as Record<string, string | undefined>
+        const chinhMinh = typeof userId === 'string' && !!userId && userId === req.user?.userId
+        if (!chinhMinh && !(await coQuyen(req, 'attendance.view'))) {
+            return res.status(403).json({ success: false, error: 'Không có quyền xem bảng chấm công' })
         }
-        /* Khoảng ngày — để vẽ được biểu đồ xu hướng bằng MỘT lượt gọi.
-         * Trước đây chỉ lọc được đúng một ngày, nên màn hình chấm công vẽ xu
-         * hướng 7 ngày bằng Math.random() cho những ngày không phải hôm nay. */
-        const { from, to } = req.query as any
+        const where: any = {}
+        if (userId) where.userId = String(userId)
+        if (status && status !== 'all') where.status = String(status)
+        if (date) {
+            const n = docNgayLich(String(date))
+            if (!n) return res.status(400).json({ success: false, error: 'date phải dạng YYYY-MM-DD' })
+            where.date = khoangNgayVN(n)
+        }
+        /* Khoảng ngày — để vẽ được biểu đồ xu hướng bằng MỘT lượt gọi (trước đây màn hình vẽ xu hướng 7 ngày bằng
+         * Math.random() cho những ngày không phải hôm nay). */
         if (from || to) {
-            const range: any = {}
-            if (from) { const d = new Date(String(from)); d.setHours(0, 0, 0, 0); range.gte = d }
-            if (to) { const d = new Date(String(to)); d.setHours(23, 59, 59, 999); range.lte = d }
-            where.date = range
+            const tu = from ? docNgayLich(String(from)) : null
+            const den = to ? docNgayLich(String(to)) : null
+            if ((from && !tu) || (to && !den)) return res.status(400).json({ success: false, error: 'from/to phải dạng YYYY-MM-DD' })
+            where.date = tu && den ? khoangNhieuNgayVN(tu, den) : tu ? { gte: khoangNgayVN(tu).gte } : { lt: khoangNgayVN(den!).lt }
         }
         const data = await prisma.attendance.findMany({ where, orderBy: { date: 'desc' } })
-        const _response = { success: true, data }
-        await cacheSet(cacheKey, _response, 300)
-        res.json(_response)
+        const ten = await bangTen(prisma)
+        res.json({ success: true, data: data.map((r: any) => ({ ...r, userName: ten.get(r.userId) || r.userName })) })
     } catch (err) {
         console.error('List attendance error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })
     }
 })
 
-// POST /api/attendance — Check in. Nhận thêm checkIn/checkOut (Chốt ca POS gửi đầu ca + lúc chốt) — lib/chamCong.ts.
+// POST /api/attendance — chấm công. Nhận checkIn/checkOut (Chốt ca POS gửi đầu ca + lúc chốt) — lib/chamCong.ts.
 router.post('/', authMiddleware, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
-        const branchId = getBranchId(req)
-        const { userId, userName, role, note } = req.body || {}
-        if (!userId || !userName) return res.status(400).json({ success: false, error: 'userId and userName required' })
-        const gio = docGioCa(req.body)
+        const b = req.body || {}
+        const userId = typeof b.userId === 'string' ? b.userId.trim() : ''
+        if (!userId) return res.status(400).json({ success: false, error: 'Thiếu userId (nhân viên được chấm công)' })
+        const chinhMinh = userId === req.user?.userId
+        if (!chinhMinh && !(await coQuyen(req, 'attendance.checkin', 'attendance.edit'))) {
+            return res.status(403).json({ success: false, error: 'Không có quyền chấm công hộ người khác' })
+        }
+        const gio = docGioCa(b)
         if (laLoiGio(gio)) return res.status(400).json({ success: false, error: gio.loi })
+        let trangThai = 'present'
+        if (b.status !== undefined && b.status !== null && b.status !== '') {
+            if (!(TRANG_THAI_CHAM_CONG as readonly string[]).includes(String(b.status))) {
+                return res.status(400).json({ success: false, error: `Trạng thái không hợp lệ: "${String(b.status).slice(0, 20)}" — dùng ${TRANG_THAI_CHAM_CONG.join(', ')}` })
+            }
+            trangThai = String(b.status)
+        }
+        const nv = await prisma.user.findUnique({ where: { id: userId }, select: { id: true, name: true, username: true, email: true, role: true } })
+        if (!nv) return res.status(404).json({ success: false, error: 'Không tìm thấy nhân viên này' })
+        const ten = tenHien(nv) || String(b.userName || '').trim() || 'Không rõ'
+        const note = docGhiChu(b.note) ?? null
+        const role = (typeof b.role === 'string' && b.role.trim()) || nv.role || null
+
+        const daCo = await prisma.attendance.findFirst({
+            where: { userId, date: khoangNgayVN(ngayVN(gio.date)) }, orderBy: { createdAt: 'asc' },
+        })
+        if (daCo) {
+            const doi = gopChamCong(daCo, { checkIn: gio.checkIn, checkOut: gio.checkOut, note, role })
+            const data = Object.keys(doi).length ? await prisma.attendance.update({ where: { id: daCo.id }, data: doi }) : daCo
+            return res.json({ success: true, data: { ...data, userName: ten }, gop: true })
+        }
         const data = await prisma.attendance.create({
             data: {
-                branchId, userId, userName, role: role || null,
-                date: gio.date, checkIn: gio.checkIn, checkOut: gio.checkOut, status: 'present', note: note || null,
-            }
+                branchId: getBranchId(req) || null, userId, userName: ten, role,
+                date: gio.date, checkIn: gio.checkIn, checkOut: gio.checkOut, status: trangThai, note,
+            },
         })
-        xoaCache(req)
         res.status(201).json({ success: true, data })
     } catch (err) {
         console.error('Create attendance error:', err)
@@ -88,21 +139,41 @@ router.post('/', authMiddleware, async (req: AuthRequest, res: Response) => {
     }
 })
 
-// PUT /api/attendance/:id — Update (check-out, status change)
+// PUT /api/attendance/:id — giờ ra / trạng thái / ghi chú
 router.put('/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
-        const { status, note } = req.body || {}
+        const id = String(req.params.id)
+        const cu = await prisma.attendance.findUnique({ where: { id } })
+        if (!cu) return res.status(404).json({ success: false, error: 'Không tìm thấy bản ghi chấm công' })
+        const b = req.body || {}
+        /* Tự phục vụ chỉ để ĐÓNG công đang mở của chính mình (POS gửi giờ ra cho dòng vừa tạo). Sửa dòng đã đóng —
+         * kể cả của mình — là sửa bảng công ⇒ cần quyền, kẻo tự kéo dài giờ làm của hôm trước. */
+        const tuDong = cu.userId === req.user?.userId && !cu.checkOut
+        if (!tuDong && !(await coQuyen(req, 'attendance.checkout', 'attendance.edit'))) {
+            return res.status(403).json({ success: false, error: 'Không có quyền sửa bảng chấm công' })
+        }
         // giờ ra hỏng ⇒ 400 (trước đây new Date('rác') lọt xuống Prisma ⇒ 500 "Internal server error")
-        const ra = docGioRa(req.body)
+        const ra = docGioRa(b)
         if (laLoiGio(ra)) return res.status(400).json({ success: false, error: ra.loi })
-        const updateData: any = {}
-        if (ra) updateData.checkOut = ra
-        if (status) updateData.status = status
-        if (note !== undefined) updateData.note = note
-        const data = await prisma.attendance.update({ where: { id: String(req.params.id) }, data: updateData })
-        xoaCache(req)
-        res.json({ success: true, data })
+        if (ra && cu.checkIn && ra.getTime() < cu.checkIn.getTime()) {
+            return res.status(400).json({ success: false, error: 'Giờ ra trước giờ vào' })
+        }
+        const data: any = {}
+        if (ra) data.checkOut = ra
+        if (b.status !== undefined && b.status !== null && b.status !== '' && String(b.status) !== cu.status) {
+            if (!(TRANG_THAI_CHAM_CONG as readonly string[]).includes(String(b.status))) {
+                return res.status(400).json({ success: false, error: `Trạng thái không hợp lệ: "${String(b.status).slice(0, 20)}" — dùng ${TRANG_THAI_CHAM_CONG.join(', ')}` })
+            }
+            if (!(await coQuyen(req, 'attendance.edit', 'attendance.approve', 'attendance.reject'))) {
+                return res.status(403).json({ success: false, error: 'Không có quyền đổi trạng thái chấm công' })
+            }
+            data.status = String(b.status)
+        }
+        const note = docGhiChu(b.note)
+        if (note !== undefined) data.note = note
+        const ghi = Object.keys(data).length ? await prisma.attendance.update({ where: { id }, data }) : cu
+        res.json({ success: true, data: ghi })
     } catch (err) {
         console.error('Update attendance error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })
@@ -110,11 +181,11 @@ router.put('/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
 })
 
 // DELETE /api/attendance/:id
-router.delete('/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.delete('/:id', authMiddleware, requirePermission('attendance.edit'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
-        await prisma.attendance.delete({ where: { id: String(req.params.id) } })
-        xoaCache(req)
+        const kq = await prisma.attendance.deleteMany({ where: { id: String(req.params.id) } })
+        if (!kq.count) return res.status(404).json({ success: false, error: 'Không tìm thấy bản ghi chấm công' })
         res.json({ success: true })
     } catch (err) {
         console.error('Delete attendance error:', err)

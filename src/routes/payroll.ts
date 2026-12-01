@@ -1,20 +1,31 @@
 import { Router, Response } from 'express'
 import { authMiddleware, AuthRequest, getBranchId, getBranchFilter } from '../middleware/auth'
-import { requireRole } from '../middleware/roleMiddleware'
+import { requirePermission } from '../middleware/permissionMiddleware'
 import { errMsg, guiLoi } from '../lib/errorResponse'
-import { cacheGet, cacheSet, cacheDel } from '../lib/cache'
 import { khoaSoChan, loiKhoaSo } from '../lib/periodLock'
 import { giamTruThang, mucGiamTruGiaCanh, namKyTinhThueLuong } from '../lib/giamTruGiaCanh'
 
 const router = Router()
 
+/* QUYỀN (01/12/2026 — soát phần Nhân sự). Trước đó mọi route ĐỌC lương (bảng lương, phiếu lương, kỳ lương, hồ sơ
+ * lương nhân viên kèm số tài khoản, mã số thuế) chỉ cần đăng nhập ⇒ thu ngân xem được lương cả tiệm; route GHI của
+ * bảng lương nhân sự (POST /, đổi trạng thái "đã trả") cũng vậy. Nay: xem cần payroll.view; tính / sửa cần
+ * payroll.calculate|edit; duyệt cần payroll.approve|lock; chi trả cần payroll.pay. Chủ / admin toàn quyền; quản lý
+ * có cả mảng payroll (lib/rolePermissions.ts). Các route kỳ lương trước dùng requireRole('admin','manager',
+ * 'superadmin') — bỏ sót vai trò owner — nay cùng một luật quyền.
+ * Bỏ đệm 300 giây của GET / (đệm trong bộ nhớ từng bản Cloud Run và KHÔNG route ghi nào xoá nó ⇒ lưu bảng lương
+ * xong, tải lại vẫn thấy bảng cũ tới 5 phút). */
+const XEM = requirePermission('payroll.view')
+const TINH = requirePermission('payroll.calculate', 'payroll.edit')
+const SUA = requirePermission('payroll.edit')
+const DUYET = requirePermission('payroll.approve', 'payroll.lock')
+const CHI = requirePermission('payroll.pay')
+const DOI_TRANG_THAI = requirePermission('payroll.pay', 'payroll.approve', 'payroll.edit')
+const TRANG_THAI_BANG_LUONG = ['draft', 'pending', 'paid']
+
 // GET /api/payroll?year=2024&month=2
-router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/', authMiddleware, XEM, async (req: AuthRequest, res: Response) => {
     try {
-        const schema = req.user?.storeSchema || 'default'
-        const cacheKey = `${schema}:payroll:${JSON.stringify(req.query)}`
-        const cached = await cacheGet(cacheKey)
-        if (cached) return res.json(cached)
         const prisma = req.storePrisma!
         const { year, month } = req.query
         const where: any = {}
@@ -25,9 +36,7 @@ router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
             where,
             orderBy: [{ year: 'desc' }, { month: 'desc' }, { employeeName: 'asc' }],
         })
-        const _response = { success: true, data: records }
-        await cacheSet(cacheKey, _response, 300)
-        res.json(_response)
+        res.json({ success: true, data: records })
     } catch (err) {
         console.error('Get payroll error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })
@@ -35,7 +44,7 @@ router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
 })
 
 // GET /api/payroll/history — list distinct months that have payroll records
-router.get('/history', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/history', authMiddleware, XEM, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const records = await (prisma as any).payrollRecord.findMany({
@@ -50,7 +59,7 @@ router.get('/history', authMiddleware, async (req: AuthRequest, res: Response) =
 })
 
 // POST /api/payroll — save/upsert a full payroll run for a month
-router.post('/', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/', authMiddleware, TINH, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const { year, month, rows } = req.body
@@ -127,11 +136,11 @@ router.post('/', authMiddleware, async (req: AuthRequest, res: Response) => {
 })
 
 // PUT /api/payroll/:id/status — mark as paid/pending/draft
-router.put('/:id/status', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.put('/:id/status', authMiddleware, DOI_TRANG_THAI, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const { status } = req.body
-        if (!['draft', 'pending', 'paid'].includes(status)) {
+        if (!TRANG_THAI_BANG_LUONG.includes(status)) {
             return res.status(400).json({ success: false, error: 'Invalid status' })
         }
         const record = await (prisma as any).payrollRecord.update({
@@ -148,11 +157,13 @@ router.put('/:id/status', authMiddleware, async (req: AuthRequest, res: Response
 })
 
 // PUT /api/payroll/bulk-status — mark all rows for a month as paid
-router.put('/bulk-status', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.put('/bulk-status', authMiddleware, DOI_TRANG_THAI, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const { year, month, status } = req.body
         if (!year || !month || !status) return res.status(400).json({ success: false, error: 'year, month, status required' })
+        // Trước đây nhận MỌI chuỗi (vd 'Paid', 'done') ⇒ bảng lương mang trạng thái không màn nào hiểu
+        if (!TRANG_THAI_BANG_LUONG.includes(status)) return res.status(400).json({ success: false, error: 'Invalid status' })
 
         const result = await (prisma as any).payrollRecord.updateMany({
             where: { year: Number(year), month: Number(month) },
@@ -342,10 +353,50 @@ export async function recalcPeriodTotals(prisma: any, periodId: string) {
     }).catch(() => null)
 }
 
+/**
+ * Ngày CUỐI tháng của kỳ lương 'YYYY-MM-DD' — ngày bút toán chi lương. Ghép thẳng từ năm / tháng / số ngày của
+ * tháng (Date.UTC ⇒ không phụ thuộc múi giờ máy chủ). Bản cũ `new Date(y, m, 0).toISOString()`: máy chủ chạy giờ
+ * VN (Dockerfile TZ) ⇒ 00:00 VN ngày 31 = 17:00 UTC ngày 30 ⇒ bút toán chi lương lùi MỘT ngày (01/12/2026).
+ */
+export function ngayCuoiKyLuong(nam: number, thang: number): string {
+    const soNgay = new Date(Date.UTC(nam, thang, 0)).getUTCDate()
+    return `${nam}-${String(thang).padStart(2, '0')}-${String(soNgay).padStart(2, '0')}`
+}
+
+/** Kỳ lương chưa xác nhận — còn tính lại / sửa / xoá được. */
+const CHUA_CHOT = ['draft', 'calculated']
+
+/**
+ * Tổng từng kỳ cho bảng danh sách kỳ lương: số người, BH người LĐ, thuế TNCN, tổng chi phí (gộp + BH doanh nghiệp).
+ * Trang Bảng lương kế toán đọc employeeCount / totalPit / totalInsurance / totalCost — bảng PayrollPeriod chỉ lưu
+ * gộp / khấu trừ / thực lĩnh ⇒ ba cột kia luôn hiện 0 (01/12/2026). Tính từ dòng lương, không lưu thêm cột.
+ */
+async function kemTongKy(prisma: any, periods: any[]): Promise<any[]> {
+    if (!periods.length) return periods
+    const nhom: any[] = await prisma.payrollEntry.groupBy({
+        by: ['periodId'],
+        where: { periodId: { in: periods.map(p => p.id) } },
+        _count: { _all: true },
+        _sum: { totalInsuranceEmployee: true, totalInsuranceEmployer: true, pitAmount: true, grossSalary: true },
+    })
+    const theoKy = new Map(nhom.map(g => [g.periodId, g]))
+    return periods.map(p => {
+        const g = theoKy.get(p.id)
+        const gross = pround(g?._sum?.grossSalary)
+        return {
+            ...p,
+            employeeCount: g?._count?._all ?? 0,
+            totalInsurance: pround(g?._sum?.totalInsuranceEmployee),
+            totalPit: pround(g?._sum?.pitAmount),
+            totalCost: gross + pround(g?._sum?.totalInsuranceEmployer),
+        }
+    })
+}
+
 // ─── Employees ───────────────────────────────────────────────────────────────
 
 // GET /api/payroll/employees
-router.get('/employees', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/employees', authMiddleware, XEM, async (req: AuthRequest, res: Response) => {
     try {
         await ensurePayrollTables(req)
         const prisma = req.storePrisma! as any
@@ -361,7 +412,7 @@ router.get('/employees', authMiddleware, async (req: AuthRequest, res: Response)
 })
 
 // POST /api/payroll/employees
-router.post('/employees', authMiddleware, requireRole('admin', 'manager', 'superadmin'), async (req: AuthRequest, res: Response) => {
+router.post('/employees', authMiddleware, SUA, async (req: AuthRequest, res: Response) => {
     try {
         await ensurePayrollTables(req)
         const prisma = req.storePrisma! as any
@@ -390,7 +441,7 @@ router.post('/employees', authMiddleware, requireRole('admin', 'manager', 'super
 })
 
 // GET /api/payroll/employees/:id
-router.get('/employees/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/employees/:id', authMiddleware, XEM, async (req: AuthRequest, res: Response) => {
     try {
         await ensurePayrollTables(req)
         const prisma = req.storePrisma! as any
@@ -404,7 +455,7 @@ router.get('/employees/:id', authMiddleware, async (req: AuthRequest, res: Respo
 })
 
 // PUT /api/payroll/employees/:id
-router.put('/employees/:id', authMiddleware, requireRole('admin', 'manager', 'superadmin'), async (req: AuthRequest, res: Response) => {
+router.put('/employees/:id', authMiddleware, SUA, async (req: AuthRequest, res: Response) => {
     try {
         await ensurePayrollTables(req)
         const prisma = req.storePrisma! as any
@@ -432,7 +483,7 @@ router.put('/employees/:id', authMiddleware, requireRole('admin', 'manager', 'su
 })
 
 // DELETE /api/payroll/employees/:id
-router.delete('/employees/:id', authMiddleware, requireRole('admin', 'manager', 'superadmin'), async (req: AuthRequest, res: Response) => {
+router.delete('/employees/:id', authMiddleware, SUA, async (req: AuthRequest, res: Response) => {
     try {
         await ensurePayrollTables(req)
         const prisma = req.storePrisma! as any
@@ -450,7 +501,7 @@ router.delete('/employees/:id', authMiddleware, requireRole('admin', 'manager', 
 // ─── Periods ───────────────────────────────────────────────────────────────
 
 // GET /api/payroll/periods
-router.get('/periods', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/periods', authMiddleware, XEM, async (req: AuthRequest, res: Response) => {
     try {
         await ensurePayrollTables(req)
         const prisma = req.storePrisma! as any
@@ -458,7 +509,7 @@ router.get('/periods', authMiddleware, async (req: AuthRequest, res: Response) =
         if (req.query.status) where.status = String(req.query.status)
         if (req.query.year) where.year = Number(req.query.year)
         const data = await prisma.payrollPeriod.findMany({ where, orderBy: [{ year: 'desc' }, { month: 'desc' }] })
-        res.json({ success: true, data })
+        res.json({ success: true, data: await kemTongKy(prisma, data) })
     } catch (err: any) {
         console.error('GET /payroll/periods error:', err)
         guiLoi(res, err)
@@ -466,7 +517,7 @@ router.get('/periods', authMiddleware, async (req: AuthRequest, res: Response) =
 })
 
 // POST /api/payroll/periods
-router.post('/periods', authMiddleware, requireRole('admin', 'manager', 'superadmin'), async (req: AuthRequest, res: Response) => {
+router.post('/periods', authMiddleware, TINH, async (req: AuthRequest, res: Response) => {
     try {
         await ensurePayrollTables(req)
         const prisma = req.storePrisma! as any
@@ -489,29 +540,29 @@ router.post('/periods', authMiddleware, requireRole('admin', 'manager', 'superad
 })
 
 // GET /api/payroll/periods/:id
-router.get('/periods/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/periods/:id', authMiddleware, XEM, async (req: AuthRequest, res: Response) => {
     try {
         await ensurePayrollTables(req)
         const prisma = req.storePrisma! as any
         const period = await prisma.payrollPeriod.findUnique({ where: { id: String(req.params.id) } }).catch(() => null)
         if (!period) return res.status(404).json({ success: false, error: 'Không tìm thấy kỳ lương' })
-        const entryCount = await prisma.payrollEntry.count({ where: { periodId: period.id } }).catch(() => 0)
-        res.json({ success: true, data: { ...period, entryCount } })
+        const [coTong] = await kemTongKy(prisma, [period])
+        res.json({ success: true, data: { ...coTong, entryCount: coTong.employeeCount } })
     } catch (err: any) {
         console.error('GET /payroll/periods/:id error:', err)
         guiLoi(res, err)
     }
 })
 
-// PUT /api/payroll/periods/:id — draft only
-router.put('/periods/:id', authMiddleware, requireRole('admin', 'manager', 'superadmin'), async (req: AuthRequest, res: Response) => {
+// PUT /api/payroll/periods/:id — nháp / đã tính (chưa xác nhận)
+router.put('/periods/:id', authMiddleware, TINH, async (req: AuthRequest, res: Response) => {
     try {
         await ensurePayrollTables(req)
         const prisma = req.storePrisma! as any
         const id = String(req.params.id)
         const period = await prisma.payrollPeriod.findUnique({ where: { id } }).catch(() => null)
         if (!period) return res.status(404).json({ success: false, error: 'Không tìm thấy kỳ lương' })
-        if (period.status !== 'draft') return res.status(400).json({ success: false, error: `Chỉ sửa được kỳ lương nháp. Trạng thái: ${period.status}` })
+        if (!CHUA_CHOT.includes(period.status)) return res.status(400).json({ success: false, error: `Chỉ sửa được kỳ lương chưa xác nhận. Trạng thái: ${period.status}` })
         const b = req.body || {}
         const data: any = {}
         if (b.notes !== undefined) data.notes = b.notes
@@ -525,15 +576,15 @@ router.put('/periods/:id', authMiddleware, requireRole('admin', 'manager', 'supe
     }
 })
 
-// DELETE /api/payroll/periods/:id — draft only
-router.delete('/periods/:id', authMiddleware, requireRole('admin', 'manager', 'superadmin'), async (req: AuthRequest, res: Response) => {
+// DELETE /api/payroll/periods/:id — nháp / đã tính (chưa xác nhận)
+router.delete('/periods/:id', authMiddleware, TINH, async (req: AuthRequest, res: Response) => {
     try {
         await ensurePayrollTables(req)
         const prisma = req.storePrisma! as any
         const id = String(req.params.id)
         const period = await prisma.payrollPeriod.findUnique({ where: { id } }).catch(() => null)
         if (!period) return res.status(404).json({ success: false, error: 'Không tìm thấy kỳ lương' })
-        if (period.status !== 'draft') return res.status(400).json({ success: false, error: `Chỉ xóa được kỳ lương nháp. Trạng thái: ${period.status}` })
+        if (!CHUA_CHOT.includes(period.status)) return res.status(400).json({ success: false, error: `Chỉ xóa được kỳ lương chưa xác nhận. Trạng thái: ${period.status}` })
         await prisma.payrollEntry.deleteMany({ where: { periodId: id } }).catch(() => {})
         await prisma.payrollPeriod.delete({ where: { id } })
         res.json({ success: true, data: { id, deleted: true } })
@@ -547,14 +598,14 @@ router.delete('/periods/:id', authMiddleware, requireRole('admin', 'manager', 's
 // Body: { standardDays?, ngayTraLuong?: 'YYYY-MM-DD', overrides?: { [employeeId]: { workDays, allowances, overtimePay, notes } } }
 // `ngayTraLuong` (tuỳ chọn): ngày THỰC TRẢ lương — quyết định năm kỳ tính thuế ⇒ mức giảm trừ gia cảnh
 // (lương T12/2025 trả 09/01/2026 dùng mức 2026). Không gửi ⇒ năm của kỳ lương.
-router.post('/periods/:id/calculate', authMiddleware, requireRole('admin', 'manager', 'superadmin'), async (req: AuthRequest, res: Response) => {
+router.post('/periods/:id/calculate', authMiddleware, TINH, async (req: AuthRequest, res: Response) => {
     try {
         await ensurePayrollTables(req)
         const prisma = req.storePrisma! as any
         const id = String(req.params.id)
         const period = await prisma.payrollPeriod.findUnique({ where: { id } }).catch(() => null)
         if (!period) return res.status(404).json({ success: false, error: 'Không tìm thấy kỳ lương' })
-        if (period.status !== 'draft') return res.status(400).json({ success: false, error: `Chỉ tính được kỳ lương nháp. Trạng thái: ${period.status}` })
+        if (!CHUA_CHOT.includes(period.status)) return res.status(400).json({ success: false, error: `Chỉ tính được kỳ lương chưa xác nhận. Trạng thái: ${period.status}` })
         const b = req.body || {}
         let namKyTinhThue: number
         try {
@@ -581,7 +632,11 @@ router.post('/periods/:id/calculate', authMiddleware, requireRole('admin', 'mana
             const entry = await prisma.payrollEntry.create({ data: { periodId: id, ...computed } })
             created.push(entry)
         }
-        const period2 = await recalcPeriodTotals(prisma, id)
+        await recalcPeriodTotals(prisma, id)
+        /* Tính xong ⇒ 'calculated' (01/12/2026). Trang Bảng lương kế toán chỉ hiện nút "Xác nhận" khi kỳ ở
+         * 'calculated' (dashboard-payroll-acc/page.tsx) mà máy chủ cứ để 'draft' ⇒ bấm Tính lương xong chỉ thấy lại
+         * nút Tính lương — kỳ lương KẸT, không bao giờ xác nhận / chi trả được. */
+        const period2 = await prisma.payrollPeriod.update({ where: { id }, data: { status: 'calculated' } })
         const muc = mucGiamTruGiaCanh(namKyTinhThue)
         const giamTru = { namKyTinhThue, banThanThang: muc.banThanThang, nguoiPhuThuocThang: muc.nguoiPhuThuocThang, canCu: muc.canCu }
         res.json({ success: true, data: { period: period2, entries: created, count: created.length, giamTru } })
@@ -591,15 +646,15 @@ router.post('/periods/:id/calculate', authMiddleware, requireRole('admin', 'mana
     }
 })
 
-// POST /api/payroll/periods/:id/confirm — draft → confirmed
-router.post('/periods/:id/confirm', authMiddleware, requireRole('admin', 'manager', 'superadmin'), async (req: AuthRequest, res: Response) => {
+// POST /api/payroll/periods/:id/confirm — draft|calculated → confirmed
+router.post('/periods/:id/confirm', authMiddleware, DUYET, async (req: AuthRequest, res: Response) => {
     try {
         await ensurePayrollTables(req)
         const prisma = req.storePrisma! as any
         const id = String(req.params.id)
         const period = await prisma.payrollPeriod.findUnique({ where: { id } }).catch(() => null)
         if (!period) return res.status(404).json({ success: false, error: 'Không tìm thấy kỳ lương' })
-        if (period.status !== 'draft') return res.status(400).json({ success: false, error: `Chỉ xác nhận được kỳ lương nháp. Trạng thái: ${period.status}` })
+        if (!CHUA_CHOT.includes(period.status)) return res.status(400).json({ success: false, error: `Chỉ xác nhận được kỳ lương chưa xác nhận. Trạng thái: ${period.status}` })
         const count = await prisma.payrollEntry.count({ where: { periodId: id } }).catch(() => 0)
         if (count === 0) return res.status(400).json({ success: false, error: 'Kỳ lương chưa có bảng lương. Hãy tính lương trước.' })
         await recalcPeriodTotals(prisma, id)
@@ -612,7 +667,7 @@ router.post('/periods/:id/confirm', authMiddleware, requireRole('admin', 'manage
 })
 
 // POST /api/payroll/periods/:id/pay — confirmed → paid + journal (Nợ 334/Có 112)
-router.post('/periods/:id/pay', authMiddleware, requireRole('admin', 'manager', 'superadmin'), async (req: AuthRequest, res: Response) => {
+router.post('/periods/:id/pay', authMiddleware, CHI, async (req: AuthRequest, res: Response) => {
     try {
         await ensurePayrollTables(req)
         const prisma = req.storePrisma! as any
@@ -632,7 +687,7 @@ router.post('/periods/:id/pay', authMiddleware, requireRole('admin', 'manager', 
         const branchId = getBranchId(req) || null
         const userId = req.user?.userId || null
         const monthLabel = `T${period.month}/${period.year}`
-        const payDate = new Date(period.year, period.month, 0).toISOString().slice(0, 10) // last day of month
+        const payDate = ngayCuoiKyLuong(Number(period.year), Number(period.month))
         const ref = `PAYROLL-${period.year}-${String(period.month).padStart(2, '0')}`
         /* GHI SỔ VÀ ĐÁNH DẤU "ĐÃ CHI" PHẢI ĐI CÙNG NHAU (20/08/2026). Bản cũ: bút toán hỏng thì chỉ
          * `console.error` rồi VẪN đặt status='paid' — kỳ lương báo đã chi trong khi sổ không có
@@ -677,7 +732,7 @@ router.post('/periods/:id/pay', authMiddleware, requireRole('admin', 'manager', 
 })
 
 // GET /api/payroll/periods/:id/entries
-router.get('/periods/:id/entries', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/periods/:id/entries', authMiddleware, XEM, async (req: AuthRequest, res: Response) => {
     try {
         await ensurePayrollTables(req)
         const prisma = req.storePrisma! as any
@@ -693,7 +748,7 @@ router.get('/periods/:id/entries', authMiddleware, async (req: AuthRequest, res:
 })
 
 // GET /api/payroll/periods/:id/payslip/:employeeId
-router.get('/periods/:id/payslip/:employeeId', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/periods/:id/payslip/:employeeId', authMiddleware, requirePermission('payroll.view', 'payroll.print_slip'), async (req: AuthRequest, res: Response) => {
     try {
         await ensurePayrollTables(req)
         const prisma = req.storePrisma! as any

@@ -26,6 +26,20 @@ import { guiLoi } from '../lib/errorResponse'
 
 const router = Router()
 
+/** Tên hiện của các nhân viên (tên → tên đăng nhập); ai không có tên thì vắng mặt trong bảng. Đọc hỏng ⇒ bảng rỗng
+ *  (người xem thấy tên cũ đã lưu — không chặn việc đóng hàng vì một lượt tra tên). */
+async function tenNhanVien(prisma: any, ids: string[]): Promise<Map<string, string>> {
+    const m = new Map<string, string>()
+    const duy = Array.from(new Set(ids.filter(Boolean)))
+    if (!duy.length) return m
+    const ds = await prisma.user.findMany({ where: { id: { in: duy } }, select: { id: true, name: true, username: true } }).catch(() => [])
+    for (const u of ds) {
+        const t = (u.name || '').trim() || (u.username || '').trim()
+        if (t) m.set(u.id, t)
+    }
+    return m
+}
+
 /** 00:00 giờ VN của một mốc thời gian — khoá ngày làm việc */
 function ngayLamViec(d: Date): Date {
     const vn = new Date(d.getTime() + 7 * 3600_000)
@@ -41,8 +55,12 @@ router.post('/', authMiddleware, requirePermission('packing.view', 'online_order
             if (!orderCode) { res.status(400).json({ success: false, error: 'Thiếu orderCode' }); return }
 
             const userId = String(req.user?.userId || '')
-            const userName = String((req.user as any)?.name || req.user?.email || 'Không rõ')
             if (!userId) { res.status(401).json({ success: false, error: 'Chưa xác thực' }); return }
+            /* TÊN lấy từ bảng User (01/12/2026): token KHÔNG mang tên (AuthPayload chỉ có userId/email/role…) nên
+             * `req.user.name` luôn rỗng ⇒ mọi dòng đóng gói và chấm công tự động từng ghi tên = EMAIL — trang
+             * Chấm công, xuất Excel, app Android đều hiện email thay vì tên nhân viên. */
+            const nguoi = await prisma.user.findUnique({ where: { id: userId }, select: { name: true, username: true } }).catch(() => null)
+            const userName = String(nguoi?.name?.trim() || nguoi?.username?.trim() || req.user?.email || 'Không rõ')
 
             const bayGio = new Date()
             const workDate = ngayLamViec(bayGio)
@@ -129,10 +147,12 @@ router.get('/kiem-trung', authMiddleware, requirePermission('packing.view', 'onl
 
             const ds = await prisma.packingLog.findMany({
                 where: { orderCode },
-                select: { userName: true, createdAt: true, workDate: true },
+                select: { userId: true, userName: true, createdAt: true, workDate: true },
                 orderBy: { createdAt: 'asc' },
                 take: 20,
             })
+            const ten = await tenNhanVien(prisma, ds.map((r: any) => r.userId))
+            const nguoiDong = (r: any) => ten.get(r.userId) || r.userName
 
             res.json({
                 success: true,
@@ -140,8 +160,8 @@ router.get('/kiem-trung', authMiddleware, requirePermission('packing.view', 'onl
                     orderCode,
                     trung: ds.length > 0,
                     soLan: ds.length,
-                    lanDau: ds[0] ? { nguoiDong: ds[0].userName, luc: ds[0].createdAt } : null,
-                    lanCuoi: ds.length ? { nguoiDong: ds[ds.length - 1].userName, luc: ds[ds.length - 1].createdAt } : null,
+                    lanDau: ds[0] ? { nguoiDong: nguoiDong(ds[0]), luc: ds[0].createdAt } : null,
+                    lanCuoi: ds.length ? { nguoiDong: nguoiDong(ds[ds.length - 1]), luc: ds[ds.length - 1].createdAt } : null,
                 },
             })
         } catch (err: any) {
@@ -182,6 +202,11 @@ router.get('/thong-ke', authMiddleware, requirePermission('packing.view', 'onlin
                 o.userName = r.userName   // giữ tên mới nhất
             }
             for (const o of theoNguoi.values()) o.soNgayLam = Object.keys(o.theoNgay).length
+            /* Dòng ghi trước 01/12/2026 mang tên = EMAIL (xem ghi chú ở POST /) ⇒ hiện tên trong danh sách Nhân viên. */
+            for (const [id, ten] of await tenNhanVien(prisma, Array.from(theoNguoi.keys()))) {
+                const o = theoNguoi.get(id)
+                if (o) o.userName = ten
+            }
 
             const nhanVien = Array.from(theoNguoi.values()).sort((a, b) => b.tongDon - a.tongDon)
             res.json({
