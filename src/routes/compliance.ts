@@ -19,11 +19,18 @@ import { Router, Response } from 'express'
 import { authMiddleware, AuthRequest } from '../middleware/auth'
 import { errMsg } from '../lib/errorResponse'
 import { TRANG_THAI_MOC_CHUA_XONG } from '../lib/taxCalendar'
+import { requirePermission } from '../middleware/permissionMiddleware'
 
 const router = Router()
 
+/* KHOÁ QUYỀN (01/12/2026). Hai route trả doanh thu cả năm, số HĐĐT, cân đối sổ, số tờ khai quá hạn, số nhân viên / BHXH /
+ * LƯƠNG THẤP NHẤT — trước đó chỉ cần đăng nhập nên thu ngân đọc được. Trang Tuân Thủ Pháp Lý khoá menu bằng tax.view ⇒ route
+ * khoá đúng như thế. /preview-compliance (trang xem thử, không AuthGuard) gọi bằng phiên của người xem: không có quyền thì nhận
+ * 403 và hook rơi về giá trị mặc định y như khi chưa đăng nhập (401). Bộ soát: scripts/check-quyen-thue.ts (phần D). */
+const XEM_TUAN_THU = requirePermission('tax.view')
+
 // GET /profile — hồ sơ pháp lý
-router.get('/profile', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/profile', authMiddleware, XEM_TUAN_THU, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
 
@@ -71,7 +78,7 @@ router.get('/profile', authMiddleware, async (req: AuthRequest, res: Response) =
 })
 
 // GET /snapshot?year= — số liệu chấm điểm tuân thủ
-router.get('/snapshot', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/snapshot', authMiddleware, XEM_TUAN_THU, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const year = Number(req.query.year) || new Date().getFullYear()

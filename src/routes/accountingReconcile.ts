@@ -22,8 +22,21 @@ import { errMsg } from '../lib/errorResponse'
 import { createJournalEntriesForTransaction } from '../lib/autoJournal'
 import { postImportReceiptJournal, postExpenseJournal, postReturnJournal, postStockAdjustJournal } from '../lib/autoJournalPurchase'
 import { soatSoSach } from '../lib/reconcile'
+import { requirePermission } from '../middleware/permissionMiddleware'
+import { ROLE_PERMISSIONS } from '../lib/rolePermissions'
 
 const router = Router()
+
+/* KHOÁ QUYỀN (01/12/2026). Trước đó hai route chỉ cần đăng nhập: thu ngân xem được mọi chỗ lệch sổ và bấm GHI BÙ hàng nghìn
+ * bút toán, kể cả vào kỳ đã khoá sổ. Trang Đối Chiếu Sổ Sách nằm trong nhóm menu Kế toán, khoá bằng tax.view.
+ *  - Soát (GET): tax.view, đúng khoá menu.
+ *  - Ghi bù (POST /fix): tax.edit hoặc tax.create_entry, y như mọi route TẠO bút toán ở /api/tax (TAO_BUT_TOAN).
+ *  - Ghi bù VÀO KỲ ĐÃ KHOÁ (boQuaKhoaSo): làm đổi số của kỳ đã nộp, ngang quyền MỞ khoá sổ (POST /api/accounting/unlock-period
+ *    chỉ cho owner / admin / superadmin) ⇒ cùng tập vai trò đó. Trang web không gửi cờ này; chỉ gọi API mới chọn được.
+ * Đo prod 01/12: 120 ngày qua chỉ admin bấm ghi bù, 30 ngày không ai gọi. Bộ soát: scripts/check-quyen-thue.ts (phần D). */
+const XEM_SO = requirePermission('tax.view')
+const GHI_BU = requirePermission('tax.edit', 'tax.create_entry')
+const moKhoaSoDuoc = (req: AuthRequest) => !!ROLE_PERMISSIONS[String(req.user?.role || '').toLowerCase()]?.includes('*')
 
 const ngay = (d: Date) => d.toISOString().slice(0, 10)
 
@@ -46,7 +59,7 @@ function khoangNgay(q: any) {
 // ═══════════════════════════════════════════════════════════════════════════
 //  GET /reconcile — soát sổ
 // ═══════════════════════════════════════════════════════════════════════════
-router.get('/reconcile', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/reconcile', authMiddleware, XEM_SO, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const data = await soatSoSach(prisma, khoangNgay(req.query))
@@ -61,7 +74,7 @@ router.get('/reconcile', authMiddleware, async (req: AuthRequest, res: Response)
 //  POST /reconcile/fix — ghi bù bút toán còn thiếu
 //  Chỉ THÊM bút toán cho nghiệp vụ chưa có; không xóa, không sửa bút toán cũ.
 // ═══════════════════════════════════════════════════════════════════════════
-router.post('/reconcile/fix', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/reconcile/fix', authMiddleware, GHI_BU, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const { from, to, start, end } = khoangNgay(req.body || {})
@@ -74,6 +87,13 @@ router.post('/reconcile/fix', authMiddleware, async (req: AuthRequest, res: Resp
          * kỳ đã khoá — nên phải do người dùng chủ động chọn. Không chọn thì trả
          * 423 kèm hướng dẫn, chứ không âm thầm bỏ sót. */
         const boQuaKhoaSo = req.body?.boQuaKhoaSo === true
+        if (boQuaKhoaSo && !moKhoaSoDuoc(req)) {
+            res.status(403).json({
+                success: false, code: 'CAN_QUYEN_MO_KHOA_SO',
+                error: 'Ghi bù vào kỳ đã khoá sổ làm đổi số của kỳ đã nộp — chỉ chủ cửa hàng / admin (người được mở khoá sổ) mới chọn được.',
+            })
+            return
+        }
 
         /* ── CHẠY THEO LÔ, KHÔNG ÔM HẾT MỘT LƯỢT ────────────────────────────
          *

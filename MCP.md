@@ -86,6 +86,8 @@ Mỗi tool gọi ĐÚNG hàm mà màn hình Thuế dùng (AI không nói số kh
 | `tax_stock` | đọc | Tồn kho thuế theo mã (nhập có HĐ − đã xuất HĐ + trả lại đã điều chỉnh); mã âm. | q, limit |
 | `tax_pit` | đọc | Quyết toán TNCN năm: tổng + từng nhân viên (bản đã lưu, không thì tự tính). Năm ≥ 2026 cảnh báo nếu bộ tính còn mức giảm trừ cũ. | year |
 
+**Quyền (01/12/2026):** công cụ thuế / sổ sách / HĐĐT / quyết toán TNCN của trợ lý dashboard đòi đúng quyền của trang web tương ứng (`src/lib/quyenToolAi.ts`: `tax.view`; HĐĐT + tồn kho thuế thêm `einvoice.view`; TNCN thêm `payroll.view`). Người hỏi thiếu quyền thì công cụ bị loại khỏi lượt chat; chế độ thuế mà không còn công cụ thuế nào thì trả 403.
+
 Trợ lý trong dashboard có chế độ **Hỏi AI về thuế**: `POST /api/mcp-agent/chat` với `chuDe: "thue"` chỉ nạp bộ `TEN_TOOL_THUE` (5 tool trên + soát thanh tra/đối chiếu/TNDN + `accounting_*` + `data_health_check`), prompt riêng cho thuế, không có quyền ghi. Kiểm: `npm run check:mcp-thue`.
 
 ### Fanpage — bài đã đăng & bình luận theo bài (thêm 2026-08-15)

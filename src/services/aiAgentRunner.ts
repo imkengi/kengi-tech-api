@@ -114,6 +114,11 @@ export type ThamSoChay = {
      * agent định làm gì và chặn được. Job tự động PHẢI để false (mặc định).
      */
     giamSat?: boolean
+    /**
+     * Công cụ NGƯỜI HỎI không có quyền dùng (01/12/2026 — lib/quyenToolAi: thuế / sổ sách / lương theo quyền của trang web).
+     * Loại khỏi bộ TRƯỚC mọi luật khác, kể cả khi allowedTools có khai tên: model không thấy, có gọi bừa cũng không chạy.
+     */
+    boTool?: string[]
     /** Ghi log từng bước (job tự động dùng để soi lại) */
     onStep?: (info: { step: number; calls: string[] }) => void
     /**
@@ -219,9 +224,12 @@ async function callGemini(contents: any[], apiKey: string, systemPrompt: string,
 }
 
 /** Lọc bộ tool theo quyền + allowlist, rồi bọc thành function declarations Gemini. */
-export function chonTool(allowWrite: boolean, allowedTools?: string[], giamSat = false) {
+export function chonTool(allowWrite: boolean, allowedTools?: string[], giamSat = false, boTool?: string[]) {
     const chiDinh = allowedTools && allowedTools.length ? new Set(allowedTools) : null
+    const bo = new Set(boTool || [])
     const dung = TOOLS.filter(t => {
+        // Người hỏi không có quyền (lib/quyenToolAi) ⇒ loại trước mọi luật khác
+        if (bo.has(t.name)) return false
         if (chiDinh && !chiDinh.has(t.name)) return false
         if (t.write && !allowWrite) return false
         // Tool nhạy cảm BẮT BUỘC được gọi tên trong allowlist, không nhận "cho hết".
@@ -260,7 +268,7 @@ function bocTool(ds: Tool[]) {
 export async function chayAgent(p: ThamSoChay): Promise<KetQuaChay> {
     const maxSteps = Math.min(Math.max(p.maxSteps ?? 8, 1), 20)
     const allowWrite = !!p.allowWrite
-    const { dung, declarations } = p.tools ? bocTool(p.tools) : chonTool(allowWrite, p.allowedTools, !!p.giamSat)
+    const { dung, declarations } = p.tools ? bocTool(p.tools) : chonTool(allowWrite, p.allowedTools, !!p.giamSat, p.boTool)
     if (!dung.length) throw new Error('Không có tool nào khả dụng với cấu hình quyền hiện tại')
 
     const contents: any[] = [...(p.history || []), { role: 'user', parts: [{ text: p.message }] }]

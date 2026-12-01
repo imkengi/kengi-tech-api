@@ -14,14 +14,24 @@
  *     giả gắn sẵn req.user + storePrisma giả (theo select), gọi route đại diện mỗi nhóm: thu ngân 403 (và KHÔNG ghi gì),
  *     quản lý 200, chủ 200; /store-info mở cho mọi người nhưng chỉ người có quyền thấy CCCD chủ hộ; DELETE /:id vẫn nhường
  *     route tên cố định (xoá phí sàn không bị khoá cấu hình thuế chặn, không xoá nhầm cấu hình).
+ *  D. (01/12/2026, đợt 2) ba chỗ cùng mảng còn hở: /api/accounting/reconcile (+ ghi bù /fix), /api/compliance/*, và trợ lý AI
+ *     /api/mcp-agent/chat (AI đọc hộ thuế / sổ sách / lương). Kiểm kê + ma trận + HTTP thật; AI chạy với Gemini GIẢ (chặn
+ *     fetch ra Google, đọc bộ công cụ gửi đi) ⇒ thu ngân không thấy công cụ thuế, model gọi bừa cũng không chạy.
  *
- * Không DB, không mạng ngoài (máy chủ thử nghe 127.0.0.1 cổng ngẫu nhiên).
+ * Không DB, không mạng ngoài (máy chủ thử nghe 127.0.0.1 cổng ngẫu nhiên; mọi fetch ra ngoài bị chặn ở phần D).
  */
 import express from 'express'
 import type { AddressInfo } from 'net'
 import taxRouter from '../src/routes/tax'
 import taxAuditRouter from '../src/routes/taxAudit'
 import taxDeclRouter from '../src/routes/taxDeclarations'
+import reconcileRouter from '../src/routes/accountingReconcile'
+import complianceRouter from '../src/routes/compliance'
+import mcpAgentRouter from '../src/routes/mcpAgent'
+import { TOOLS } from '../src/routes/mcp'
+import { TEN_TOOL_THUE } from '../src/routes/mcpTaxTools'
+import { QUYEN_TOOL_AI, toolAiBiChan } from '../src/lib/quyenToolAi'
+import { chonTool } from '../src/services/aiAgentRunner'
 import { authMiddleware } from '../src/middleware/auth'
 
 let loi = 0, tong = 0
@@ -432,8 +442,173 @@ async function main() {
         sv.close()
     }
 
+    await phanD()
+
     console.log(`\n${tong - loi}/${tong} ca đạt`)
     process.exit(loi ? 1 : 0)
+}
+
+// ══ D. ĐỐI CHIẾU SỔ SÁCH · TUÂN THỦ · TRỢ LÝ AI ══════════════════════════════════════════════════════════
+async function phanD() {
+    nhom('D1. Kiểm kê /api/accounting/reconcile* + /api/compliance/*')
+    const ROUTER_D: Array<[string, any]> = [['accountingReconcile.ts', reconcileRouter], ['compliance.ts', complianceRouter]]
+    const TUYEN_D: Tuyen[] = []
+    for (const [tep, r] of ROUTER_D) {
+        for (const l of r.stack) {
+            if (!l.route) continue
+            for (const m of Object.keys(l.route.methods)) {
+                const k = `${m.toUpperCase()} ${l.route.path}`
+                TUYEN_D.push({ tep, k, khoa: `${tep} ${k}`, method: m, path: l.route.path, stack: l.route.stack.map((x: any) => x.handle) })
+            }
+        }
+    }
+    dung('đọc được 4 route (reconcile, reconcile/fix, compliance profile, snapshot)', TUYEN_D.length === 4, TUYEN_D.map((t) => t.khoa))
+    const saiCho = TUYEN_D.filter((t) => t.stack[0] !== authMiddleware || !lopKhoa(t).length || t.stack.indexOf(lopKhoa(t)[0]) !== 1).map((t) => t.khoa)
+    dung('mọi route: authMiddleware rồi NGAY SAU là khoá requirePermission', saiCho.length === 0, saiCho)
+
+    nhom('D2. Ma trận quyền (hàm chặn thật)')
+    const { prisma: pD } = taoPrisma(NGUOI.map((u) => ({ ...u })))
+    const ma = new Map<string, number>()
+    for (const t of TUYEN_D) for (const u of NGUOI) ma.set(`${u.id} ${t.khoa}`, await quaKhoa(t, u.id, pD))
+    const ai = (khoa: string) => NGUOI.filter((u) => ma.get(`${u.id} ${khoa}`) === 0).map((u) => u.id).sort()
+    const coTaxView = ['chu', 'chu2', 'ql', 'xem', 'sua', 'kevat', 'butoan', 'taikhoan'].sort()
+    for (const k of ['accountingReconcile.ts GET /reconcile', 'compliance.ts GET /profile', 'compliance.ts GET /snapshot'])
+        dung(`${k}: đúng những người có tax.view qua, còn lại 403`, JSON.stringify(ai(k)) === JSON.stringify(coTaxView), ai(k))
+    const coGhiBu = ['chu', 'chu2', 'ql', 'sua', 'butoan'].sort()
+    dung('accountingReconcile.ts POST /reconcile/fix: chỉ tax.edit / tax.create_entry qua (chỉ xem thuế, kê khai, QL tài khoản ⇒ 403)',
+        JSON.stringify(ai('accountingReconcile.ts POST /reconcile/fix')) === JSON.stringify(coGhiBu), ai('accountingReconcile.ts POST /reconcile/fix'))
+
+    nhom('D3. HTTP thật: đối chiếu sổ sách + tuân thủ')
+    const { prisma: pH, cacBang: bH } = taoPrisma(NGUOI.map((u) => ({ ...u })))
+    await pH.storeSettings.create({ data: { id: 'default', name: 'Cửa hàng thử', businessType: 'company', taxCode: '0312345678', geminiApiKey: 'AIza-bo-soat-khong-that' } })
+    await pH.transaction.create({ data: { id: 'tx1', receiptNumber: 'HD000001', status: 'completed', createdAt: new Date('2026-11-15T03:00:00Z'), subtotal: 100000, total: 100000, tax: 0, discount: 0, paidAmount: 100000, paymentMethod: 'cash', items: [], payments: [] } })
+    const authGiaD = (req: any, res: any, next: any) => {
+        const u = NGUOI.find((x) => x.id === String(req.headers['x-thu-ai'] || ''))
+        if (!u) return res.status(401).json({ success: false, error: 'chưa đăng nhập (bộ soát)' })
+        req.user = reqUser(u.id)
+        req.storePrisma = pH
+        next()
+    }
+    let soThay = 0
+    for (const r of [reconcileRouter, complianceRouter, mcpAgentRouter] as any[])
+        for (const l of r.stack) for (const s of l.route?.stack || []) if (s.handle === authMiddleware) { s.handle = authGiaD; soThay++ }
+    dung('thay authMiddleware ở 4 route + /chat bằng bản giả', soThay === 5, soThay)
+    const app = express()
+    app.use(express.json())
+    app.use('/api/accounting', reconcileRouter)
+    app.use('/api/compliance', complianceRouter)
+    app.use('/api/mcp-agent', mcpAgentRouter)
+    const sv = app.listen(0, '127.0.0.1')
+    await new Promise((ok) => sv.once('listening', ok))
+    const cong = (sv.address() as AddressInfo).port
+    const fetchGoc = globalThis.fetch
+    const goi = async (nguoi: string, method: string, url: string, body?: any) => {
+        const r = await fetchGoc(`http://127.0.0.1:${cong}${url}`, {
+            method, headers: { 'x-thu-ai': nguoi, 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body),
+        })
+        let than: any = null
+        try { than = await r.json() } catch { than = null }
+        return { ma: r.status, than }
+    }
+
+    // Gemini GIẢ: chặn mọi fetch ra ngoài, ghi lại thân gửi tới Google (bộ công cụ + system prompt)
+    const daGui: any[] = []
+    let kichBan: (lan: number) => any = () => ({ candidates: [{ content: { parts: [{ text: 'trả lời giả của bộ soát' }] } }] })
+    globalThis.fetch = (async (url: any, init?: any) => {
+        const u = String(url)
+        if (u.includes('generativelanguage.googleapis.com')) {
+            daGui.push(JSON.parse(String(init?.body || '{}')))
+            return new Response(JSON.stringify(kichBan(daGui.length)), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        throw new Error(`bộ soát chặn gọi mạng ngoài: ${u.slice(0, 80)}`)
+    }) as any
+
+    try {
+        for (const [ten, url] of [['hồ sơ pháp lý', '/api/compliance/profile'], ['số liệu tuân thủ', '/api/compliance/snapshot?year=2026'], ['soát sổ', '/api/accounting/reconcile?from=2026-11-01&to=2026-11-30']]) {
+            const [tn, ql, chu] = [await goi('tn', 'GET', url), await goi('ql', 'GET', url), await goi('chu', 'GET', url)]
+            dung(`GET ${ten}: thu ngân 403 · quản lý 200 · chủ 200`,
+                tn.ma === 403 && ql.ma === 200 && ql.than?.success === true && chu.ma === 200 && chu.than?.success === true,
+                { tn: tn.ma, ql: [ql.ma, ql.than?.error], chu: [chu.ma, chu.than?.error] })
+        }
+        const soBT = () => (bH.journalEntry?.rows || []).length
+        const KY = { from: '2026-11-01', to: '2026-11-30' }
+        const fixTn = await goi('tn', 'POST', '/api/accounting/reconcile/fix', KY)
+        dung('POST ghi bù: thu ngân 403, sổ không thêm dòng', fixTn.ma === 403 && soBT() === 0, { ma: fixTn.ma, soBT: soBT() })
+        const fixXem = await goi('xem', 'POST', '/api/accounting/reconcile/fix', KY)
+        dung('POST ghi bù: người chỉ xem thuế 403', fixXem.ma === 403 && soBT() === 0, fixXem.ma)
+        for (const nguoi of ['butoan', 'ql']) {
+            const r = await goi(nguoi, 'POST', '/api/accounting/reconcile/fix', { ...KY, boQuaKhoaSo: true })
+            dung(`POST ghi bù VÀO KỲ ĐÃ KHOÁ: ${nguoi} 403 CAN_QUYEN_MO_KHOA_SO (ngang quyền mở khoá sổ), sổ không thêm dòng`,
+                r.ma === 403 && r.than?.code === 'CAN_QUYEN_MO_KHOA_SO' && soBT() === 0, { ma: r.ma, code: r.than?.code, soBT: soBT() })
+        }
+        const fixBt = await goi('butoan', 'POST', '/api/accounting/reconcile/fix', KY)
+        dung('POST ghi bù: người có tax.create_entry 200, ghi bù được bút toán còn thiếu', fixBt.ma === 200 && fixBt.than?.success === true && soBT() > 0, { ma: fixBt.ma, loi: fixBt.than?.error, soBT: soBT() })
+        const fixChu = await goi('chu', 'POST', '/api/accounting/reconcile/fix', { ...KY, boQuaKhoaSo: true })
+        dung('POST ghi bù vào kỳ đã khoá: chủ 200', fixChu.ma === 200 && fixChu.than?.success === true, { ma: fixChu.ma, loi: fixChu.than?.error })
+
+        nhom('D4. Trợ lý AI: công cụ thuế / sổ sách / lương theo quyền')
+        const tenTool = TOOLS.map((t) => t.name)
+        const chuaKhai = tenTool.filter((n) => /^(tax_|accounting_|hkd_|einvoice_)/.test(n) && !QUYEN_TOOL_AI[n])
+        dung('mọi công cụ tax_* / accounting_* / hkd_* / einvoice_* của bộ MCP có mục quyền ở lib/quyenToolAi', chuaKhai.length === 0, chuaKhai)
+        const tenCu = Object.keys(QUYEN_TOOL_AI).filter((n) => !tenTool.includes(n))
+        dung('lib/quyenToolAi không còn tên công cụ đã xoá / đổi tên', tenCu.length === 0, tenCu)
+        const KHOA = Object.keys(QUYEN_TOOL_AI).sort()
+        const biChan = async (nguoi: string) => [...(await toolAiBiChan({ user: reqUser(nguoi), storePrisma: pD } as any))].sort()
+        for (const nguoi of ['chu', 'chu2', 'ql', 'xem', 'sua']) {
+            const b = await biChan(nguoi)
+            dung(`${nguoi} (${nguoiDung(nguoi).role}${nguoiDung(nguoi).permissions ? ' + ' + nguoiDung(nguoi).permissions : ''}): không bị ẩn công cụ nào`, b.length === 0, b)
+        }
+        for (const nguoi of ['tn', 'nv', 'bh', 'tx', 'sp', 'qlLe', 'tnLe', 'caidat']) {
+            const b = await biChan(nguoi)
+            dung(`${nguoi} (${nguoiDung(nguoi).role}): ẩn ĐỦ ${KHOA.length} công cụ thuế / sổ sách / lương`, JSON.stringify(b) === JSON.stringify(KHOA), b)
+        }
+        const bHd = await biChan('hddt')
+        dung('chỉ einvoice.view: chỉ còn einvoice_status + tax_stock', JSON.stringify(bHd) === JSON.stringify(KHOA.filter((n) => n !== 'einvoice_status' && n !== 'tax_stock')), bHd)
+        const bL = await biChan('luong')
+        dung('chỉ payroll.view: chỉ còn tax_pit (quyết toán TNCN)', JSON.stringify(bL) === JSON.stringify(KHOA.filter((n) => n !== 'tax_pit')), bL)
+        const c1 = chonTool(false, ['tax_vat_return', 'get_store_overview'], true, ['tax_vat_return']).dung.map((t) => t.name)
+        dung('chonTool: boTool loại cả khi allowedTools có khai tên', !c1.includes('tax_vat_return') && c1.includes('get_store_overview'), c1)
+
+        nhom('D5. HTTP thật /api/mcp-agent/chat (Gemini giả, không gọi mạng)')
+        const toolGui = (than: any): string[] => (than?.tools?.[0]?.functionDeclarations || []).map((f: any) => f.name)
+        const chat = async (nguoi: string, body: any) => {
+            daGui.length = 0
+            const r = await goi(nguoi, 'POST', '/api/mcp-agent/chat', body)
+            return { ...r, gui: daGui.map(toolGui), prompt: String(daGui[0]?.systemInstruction?.parts?.[0]?.text || '') }
+        }
+        const HOI = 'Tháng này phải nộp thuế GTGT bao nhiêu?'
+        const tnThue = await chat('tn', { message: HOI, chuDe: 'thue' })
+        dung('chế độ thuế: thu ngân 403 và KHÔNG gọi tới AI', tnThue.ma === 403 && tnThue.gui.length === 0, { ma: tnThue.ma, soLanGoiAi: tnThue.gui.length })
+        const tnThuong = await chat('tn', { message: HOI })
+        const g0 = tnThuong.gui[0] || []
+        dung('chế độ thường: thu ngân 200, AI KHÔNG thấy công cụ thuế / sổ sách / lương nào', tnThuong.ma === 200 && tnThuong.gui.length === 1 && !g0.some((n) => QUYEN_TOOL_AI[n]),
+            { ma: tnThuong.ma, loi: tnThuong.than?.error, lot: g0.filter((n) => QUYEN_TOOL_AI[n]) })
+        dung('chế độ thường: thu ngân vẫn còn công cụ bán hàng (get_store_overview)', g0.includes('get_store_overview'), g0.length)
+        dung('chế độ thường: system prompt báo AI người hỏi thiếu quyền (không ước đoán số)', /CHƯA được cấp quyền/.test(tnThuong.prompt))
+        const qlThuong = await chat('ql', { message: HOI })
+        const thieuQl = KHOA.filter((n) => !(qlThuong.gui[0] || []).includes(n))
+        dung('chế độ thường: quản lý thấy đủ công cụ thuế như cũ, prompt không có ghi chú thiếu quyền', qlThuong.ma === 200 && !thieuQl.length && !/CHƯA được cấp quyền/.test(qlThuong.prompt), { ma: qlThuong.ma, thieuQl })
+        const qlThue = await chat('ql', { message: HOI, chuDe: 'thue' })
+        const muonThue = TOOLS.filter((t) => TEN_TOOL_THUE.includes(t.name) && !t.write).map((t) => t.name).sort()
+        dung('chế độ thuế: quản lý 200, đúng bộ TEN_TOOL_THUE (chỉ đọc)', qlThue.ma === 200 && JSON.stringify([...(qlThue.gui[0] || [])].sort()) === JSON.stringify(muonThue),
+            { ma: qlThue.ma, gui: (qlThue.gui[0] || []).length, muon: muonThue.length })
+        const hdThue = await chat('hddt', { message: 'Còn bao nhiêu đơn chưa xuất hoá đơn?', chuDe: 'thue' })
+        const gH = hdThue.gui[0] || []
+        dung('chế độ thuế: chỉ einvoice.view ⇒ 200, có einvoice_status + tax_stock, KHÔNG có tờ khai / sổ sách / TNCN',
+            hdThue.ma === 200 && gH.includes('einvoice_status') && gH.includes('tax_stock') && !gH.includes('tax_vat_return') && !gH.includes('accounting_ledger') && !gH.includes('tax_pit'), { ma: hdThue.ma, gH })
+        // Model gọi bừa công cụ đã ẩn ⇒ runner không chạy, trả lời "không nằm trong danh sách"
+        kichBan = (lan) => lan === 1
+            ? { candidates: [{ content: { parts: [{ functionCall: { name: 'tax_vat_return', args: {} } }] } }] }
+            : { candidates: [{ content: { parts: [{ text: 'xong' }] } }] }
+        const bua = await chat('tn', { message: HOI })
+        const tc = bua.than?.data?.toolCalls?.[0]
+        dung('model gọi bừa tax_vat_return cho thu ngân ⇒ KHÔNG chạy (toolCalls ok=false)', bua.ma === 200 && tc?.name === 'tax_vat_return' && tc?.ok === false, bua.than?.data)
+        const traVe = JSON.stringify(daGui[1]?.contents?.slice(-1) || '')
+        dung('… và AI nhận lại lỗi "không nằm trong danh sách được phép", không có số liệu', /không nằm trong danh sách được phép/.test(traVe), traVe.slice(0, 200))
+    } finally {
+        globalThis.fetch = fetchGoc
+        sv.close()
+    }
 }
 
 main().catch((e) => {

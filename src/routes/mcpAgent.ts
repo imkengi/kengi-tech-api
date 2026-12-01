@@ -4,6 +4,7 @@ import { type ToolCtx } from '../lib/mcpTypes'
 import { chayAgent } from '../services/aiAgentRunner'
 import { layKeyAi } from '../lib/keyAi'
 import { TEN_TOOL_THUE } from './mcpTaxTools'
+import { QUYEN_TOOL_AI, toolAiBiChan } from '../lib/quyenToolAi'
 
 /**
  * TRỢ LÝ AI trong dashboard — POST /api/mcp-agent/chat
@@ -16,6 +17,8 @@ import { TEN_TOOL_THUE } from './mcpTaxTools'
  * Auth: authMiddleware (JWT đăng nhập dashboard hoặc X-API-Key) → phạm vi store
  * = store của user, không cần key riêng. Quyền ghi: chỉ admin/manager/owner mới
  * được gọi tool write (chặn ở đây, độc lập với scope API key).
+ * Quyền ĐỌC thuế / sổ sách / lương (01/12/2026): công cụ tương ứng đòi đúng quyền
+ * của trang web (lib/quyenToolAi) — thiếu quyền thì công cụ bị loại khỏi lượt chat.
  *
  * Key: Gemini của cửa hàng (hoặc GEMINI_API_KEY env) + DeepSeek dự phòng (lib/keyAi).
  * Chưa có key nào → 503.
@@ -78,6 +81,21 @@ router.post('/chat', authMiddleware, async (req: AuthRequest, res: Response) => 
         return
     }
 
+    /* KHOÁ QUYỀN (01/12/2026). Trước đó ai đăng nhập cũng được AI đọc hộ tờ khai, sổ sách, quyết toán TNCN từng nhân viên —
+     * menu «Trợ Lý AI» không khoá, và chuDe 'thue' nạp nguyên bộ công cụ thuế. Nay công cụ thuế / sổ sách / lương đòi đúng
+     * quyền của trang web (lib/quyenToolAi): chế độ thường thì loại công cụ thiếu quyền; chế độ thuế mà không còn công cụ
+     * thuế nào ⇒ 403. Xét TRƯỚC khi đọc key AI để kết quả không phụ thuộc cửa hàng đã cấu hình AI hay chưa. */
+    const thue = req.body?.chuDe === 'thue'
+    const biChan = await toolAiBiChan(req)
+    const toolThue = TEN_TOOL_THUE.filter(t => !biChan.has(t))
+    if (thue && !toolThue.some(t => QUYEN_TOOL_AI[t])) {
+        res.status(403).json({
+            success: false,
+            error: 'Bạn chưa được cấp quyền xem Thuế / Hoá đơn điện tử / Lương nên chưa hỏi AI về thuế được — nhờ chủ cửa hàng cấp quyền «Thuế › Xem» (Cài đặt › Nhân viên).',
+        })
+        return
+    }
+
     // Key theo TỪNG CỬA HÀNG (admin cấu hình trong Cài đặt) → fallback env dùng chung.
     // DeepSeek là dự phòng: Gemini hết hạn mức / quá tải thì câu trả lời vẫn ra.
     const key = await layKeyAi(prisma)
@@ -91,7 +109,6 @@ router.post('/chat', authMiddleware, async (req: AuthRequest, res: Response) => 
     if (!message) { res.status(400).json({ success: false, error: 'Thiếu message' }); return }
 
     const role = String(req.user?.role || '')
-    const thue = req.body?.chuDe === 'thue'
     // Chế độ thuế CHỈ ĐỌC dù người hỏi có quyền ghi
     const canWrite = !thue && WRITE_ROLES.includes(role)
     const ctx: ToolCtx = {
@@ -112,6 +129,14 @@ router.post('/chat', authMiddleware, async (req: AuthRequest, res: Response) => 
             .map((m: any) => ({ role: m.role, parts: [{ text: m.text }] }))
         : []
 
+    /* Đã ẩn công cụ ⇒ nói cho model biết vì sao, để nó bảo người hỏi xin quyền thay vì ước đoán số (system prompt còn
+     * nhắc tên các công cụ đã bị ẩn). */
+    const ghiChuQuyen = biChan.size
+        ? ` Người đang hỏi CHƯA được cấp quyền xem một phần số liệu — các công cụ sau đã bị ẩn: ${[...biChan].join(', ')}. ` +
+          'Được hỏi tới thuế, tờ khai, hoá đơn điện tử, sổ sách kế toán hay quyết toán thuế TNCN mà không còn công cụ tương ứng ' +
+          'thì nói rõ họ cần được chủ cửa hàng cấp quyền — TUYỆT ĐỐI không ước đoán hay bịa số.'
+        : ''
+
     try {
         // Dùng CHUNG vòng lặp với trợ lý tự động (services/aiAgentRunner) — trước
         // đây hai nơi có hai bản sao, sửa một chỗ là lệch nhau.
@@ -120,7 +145,7 @@ router.post('/chat', authMiddleware, async (req: AuthRequest, res: Response) => 
         const kq = await chayAgent({
             apiKey,
             deepseekKey: key.deepseek,
-            systemPrompt: thue ? SYSTEM_PROMPT_THUE : SYSTEM_PROMPT,
+            systemPrompt: (thue ? SYSTEM_PROMPT_THUE : SYSTEM_PROMPT) + ghiChuQuyen,
             ctx,
             message,
             history,
@@ -128,6 +153,8 @@ router.post('/chat', authMiddleware, async (req: AuthRequest, res: Response) => 
             maxSteps: thue ? 8 : MAX_STEPS,
             allowWrite: canWrite,
             ...(thue ? { allowedTools: TEN_TOOL_THUE } : {}),
+            // Công cụ thiếu quyền bị loại TRƯỚC allowedTools (aiAgentRunner.chonTool) — cả hai chế độ
+            boTool: [...biChan],
             giamSat: true,
         })
         res.json({
