@@ -15,7 +15,7 @@ import fs from 'fs'
 import path from 'path'
 import {
     xepLoaiChu, tachUngVien, quyetDinhKiem, laTinCuaMay, laLenhKhac, laCauHoiGoi, docThan, gonDon, xepTrangThai,
-    traMa, soanTraLoi, dongTraLoi, gioVN, kiemTinNhan, demTong, DAU_TRA_LOI, TOI_DA_MA,
+    traMa, soanTraLoi, dongTraLoi, gioVN, kiemTinNhan, demTong, DAU_TRA_LOI, TOI_DA_MA, TOI_DA_KY_TU,
 } from '../src/lib/kiemGoiVanDon'
 
 let dat = 0, hong = 0
@@ -220,6 +220,29 @@ async function main() {
     ok('8q đã gói MII có trạm', /GTEST008 — đã gói · Lan/.test(tra))
     ok('8r dòng "đã gói" của đơn huỷ có cả khi đã lấy ⇒ chờ hàng hoàn',
         /chờ hàng hoàn/.test(dongTraLoi({ ma: 'X', trangThai: 'da_goi_don_huy', lanDong: L, don: don('CANCELLED', U(2026, 11, 30)) }, BAY_GIO)))
+
+    // Trần độ dài: 50 mã mỗi mã một dòng đủ ~4.000 ký tự — Zalo từ chối là cả nhóm không nhận được gì
+    const maGia = (i: number) => `SPXVN${String(i).padStart(11, '0')}B`
+    const goiDai = (i: number) => ({ ma: maGia(i), trangThai: 'da_goi' as const, lanDong: [{ nguoiDong: 'Nguyễn Thị Lan Anh', luc: U(2026, 12, 1, 3) }], don: don('PROCESSED') })
+    const chuaDai = (i: number) => ({ ma: maGia(i), trangThai: 'chua_goi' as const, lanDong: [], don: gonDon({ status: 'READY_TO_SHIP', platform: 'shopee', trackingNumber: maGia(i), shipByDate: U(2026, 12, 2, 16, 59) }) })
+    const ds50 = [...Array.from({ length: 45 }, (_, i) => goiDai(i)), ...Array.from({ length: 5 }, (_, i) => chuaDai(100 + i))]
+    const tra50 = soanTraLoi(ds50, 3, BAY_GIO)
+    const d50 = tra50.split('\n')
+    ok(`8s 50 mã ⇒ câu trả lời ≤ ${TOI_DA_KY_TU} ký tự`, tra50.length <= TOI_DA_KY_TU, tra50.length)
+    ok('8t dài ⇒ «đã gói» gộp MỘT dòng, đủ 45 mã', d50.filter(x => x.startsWith('✅')).length === 1 && ds50.slice(0, 45).every(k => tra50.includes(k.ma)), d50.filter(x => x.startsWith('✅')).map(x => x.length))
+    ok('8u dài ⇒ 5 dòng CHƯA GÓI vẫn đủ chi tiết (hạn giao)', d50.filter(x => /^❌ .* — CHƯA GÓI · Shopee · chờ xử lý · hạn giao ĐVVC 23:59 02\/12$/.test(x)).length === 5)
+    ok('8v dòng đầu vẫn đếm ĐỦ 50 mã', d50[0] === `${DAU_TRA_LOI} — 50 mã: 45 đã gói, 5 chưa gói`, d50[0])
+    ok('8w vẫn giữ dòng dặn mã vượt trần', /còn 3 mã chưa kiểm/.test(d50[d50.length - 1]), d50[d50.length - 1])
+    const ds50xau = Array.from({ length: 50 }, (_, i) => chuaDai(200 + i))
+    const traXau = soanTraLoi(ds50xau, 0, BAY_GIO)
+    const dXau = traXau.split('\n')
+    const hien = dXau.filter(x => x.startsWith('❌')).length
+    const baoCat = dXau.find(x => /^… còn \d+ dòng chưa hiện/.test(x))
+    ok(`8x 50 mã CHƯA GÓI ⇒ vẫn ≤ ${TOI_DA_KY_TU} ký tự`, traXau.length <= TOI_DA_KY_TU, traXau.length)
+    ok('8y cắt thì NÓI RÕ còn bao nhiêu dòng — hiện + còn = 50', !!baoCat && hien + Number(baoCat.match(/còn (\d+)/)![1]) === 50 && hien > 5, { hien, baoCat })
+    ok('8z dòng đầu của tin bị cắt vẫn đếm 50 chưa gói', dXau[0] === `${DAU_TRA_LOI} — 50 mã: 50 chưa gói`, dXau[0])
+    const ngan = soanTraLoi(ds50.slice(40, 47), 0, BAY_GIO)
+    ok('8z2 ít mã ⇒ KHÔNG gộp (mỗi mã đã gói một dòng có người đóng)', ngan.split('\n').filter(x => x.startsWith('✅')).length === 5 && /Nguyễn Thị Lan Anh/.test(ngan))
 
     console.log('\n9. Trọn một lượt (n8n gửi nguyên item)')
     const g1 = giaSp({ don: DON, dong: DONG, nguoi: NGUOI })

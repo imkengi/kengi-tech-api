@@ -23,6 +23,13 @@
 export const TOI_DA_MA = 50
 /** Câu trả lời của chính máy mở đầu bằng chữ này — tin của máy quay lại (n8n nghe cả tin mình gửi) thì bỏ qua */
 export const DAU_TRA_LOI = '📦 Kengi kiểm đóng gói'
+/**
+ * Độ dài tối đa của câu trả lời. Zalo không công bố trần cho tin của tài khoản cá nhân, và zca-js không tự chặn.
+ * 50 mã mỗi mã một dòng đầy đủ là ~4.000 ký tự; nếu Zalo từ chối thì nhóm không nhận được gì cả.
+ * Vì vậy giữ dưới 2.000: dài quá thì gộp dòng «đã gói» thành MỘT dòng chỉ ghi mã. Vẫn dài thì cắt và NÓI RÕ còn bao nhiêu
+ * dòng. Dòng đầu luôn đếm ĐỦ mọi mã.
+ */
+export const TOI_DA_KY_TU = 1900
 
 export type LoaiMa = 'manh' | 'yeu'
 /** Một chuỗi trong tin trông giống mã. 'manh' = chắc là mã (luôn trả lời, kể cả "không thấy"); 'yeu' = chỉ báo khi
@@ -328,12 +335,34 @@ export function soanTraLoi(ds: KetQuaMa[], conLai = 0, bayGio = new Date()): str
         t.khongThay ? `${t.khongThay} không thấy` : '',
     ].filter(Boolean)
     const dau = ds.length === 1 ? DAU_TRA_LOI : `${DAU_TRA_LOI} — ${ds.length} mã: ${phan.join(', ')}`
-    const dong = ds
+    const xep = ds
         .map((k, i) => ({ k, i }))
         .sort((a, b) => THU_TU[a.k.trangThai] - THU_TU[b.k.trangThai] || a.i - b.i)
-        .map(x => dongTraLoi(x.k, bayGio))
-    if (conLai > 0) dong.push(`… còn ${conLai} mã chưa kiểm — mỗi tin tối đa ${TOI_DA_MA} mã, gửi phần còn lại thành tin khác.`)
-    return [dau, ...dong].join('\n')
+        .map(x => x.k)
+    const duoi = conLai > 0 ? [`… còn ${conLai} mã chưa kiểm — mỗi tin tối đa ${TOI_DA_MA} mã, gửi phần còn lại thành tin khác.`] : []
+    const ghep = (dong: string[]) => [dau, ...dong, ...duoi].join('\n')
+
+    const day = xep.map(k => dongTraLoi(k, bayGio))
+    if (ghep(day).length <= TOI_DA_KY_TU) return ghep(day)
+
+    // Dài quá ⇒ «đã gói» gộp MỘT dòng chỉ ghi mã; việc cần làm (chưa gói, huỷ…) vẫn giữ đủ chi tiết
+    const daGoi = xep.filter(k => k.trangThai === 'da_goi')
+    const gon = [
+        ...xep.filter(k => k.trangThai !== 'da_goi').map(k => dongTraLoi(k, bayGio)),
+        ...(daGoi.length ? [`✅ Đã gói ${daGoi.length} mã: ${daGoi.map(k => k.ma).join(', ')}`] : []),
+    ]
+    if (ghep(gon).length <= TOI_DA_KY_TU) return ghep(gon)
+
+    // Vẫn dài (rất nhiều mã có vấn đề) ⇒ giữ các dòng đầu, nói RÕ còn bao nhiêu dòng — không cắt âm thầm
+    const giu: string[] = []
+    for (const d of gon) {
+        const conSau = gon.length - giu.length - 1
+        const baoCat = conSau > 0 ? [`… còn ${conSau} dòng chưa hiện (tin dài quá) — gửi ít mã hơn để xem đủ.`] : []
+        if (ghep([...giu, d, ...baoCat]).length > TOI_DA_KY_TU) break
+        giu.push(d)
+    }
+    const conDong = gon.length - giu.length
+    return ghep(conDong > 0 ? [...giu, `… còn ${conDong} dòng chưa hiện (tin dài quá) — gửi ít mã hơn để xem đủ.`] : giu)
 }
 
 // ─── Một lượt trọn: tin vào → kết quả ────────────────────────────────────────
