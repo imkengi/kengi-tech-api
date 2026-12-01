@@ -7323,6 +7323,29 @@ router.get('/do-viec-can-lam', async (req: Request, res: Response) => {
     }
 })
 
+/* ─── ĐO "SƠ ĐỒ QUY TRÌNH" CỦA MỘT CỬA HÀNG (chỉ đọc, 01/12/2026) ─────────────
+ * Chạy ĐÚNG lõi lib/soDoQuyTrinh như trang /workflow (kèm bộ luật Việc cần làm và hàng đợi hoá đơn) — nghiệm thu bằng
+ * số thật mà không cần đăng nhập thay chủ shop. GET /admin/do-so-do-quy-trinh?ma=KENGISTORE[&tu=YYYY-MM-DD&den=YYYY-MM-DD] */
+router.get('/do-so-do-quy-trinh', async (req: Request, res: Response) => {
+    try {
+        const ma = String(req.query.ma || 'KENGISTORE').trim()
+        const store = await prisma.store.findFirst({ where: { code: { equals: ma, mode: 'insensitive' } }, select: { schema: true } })
+        if (!store) { res.status(404).json({ success: false, error: 'store?' }); return }
+        const sp = getStorePrisma(store.schema)
+        const { tinhViecCanLam } = await import('../lib/viecCanLam')
+        const { tinhSoDoQuyTrinh, kySoDo } = await import('../lib/soDoQuyTrinh')
+        const { phepDemHangDoiHoaDon } = await import('./dashboard')
+        const ky = kySoDo({ tu: req.query.tu, den: req.query.den })
+        const t0 = Date.now()
+        const viec = await tinhViecCanLam(sp).catch(() => null)
+        const msViec = Date.now() - t0
+        const kq = await tinhSoDoQuyTrinh(sp, { tu: ky.tu, den: ky.den, viec, hangDoiHoaDon: await phepDemHangDoiHoaDon(sp) })
+        res.json({ success: true, data: { ...kq, tu: ky.tuNgay, den: ky.denNgay, viecDocDuoc: !!viec, msViec, msChay: Date.now() - t0 } })
+    } catch (err: any) {
+        res.status(500).json({ success: false, error: String(err?.message || err).slice(0, 400) })
+    }
+})
+
 router.get('/do-phieu-tra-shopee', async (req: Request, res: Response) => {
     try {
         const storeCode = String(req.query.storeCode || 'KENGISTORE').trim()

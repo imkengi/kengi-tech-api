@@ -2,7 +2,9 @@ import { Router, Response } from 'express'
 import { authMiddleware, AuthRequest, getBranchFilter } from '../middleware/auth'
 import { cacheGet, cacheSet } from '../lib/cache'
 import { getDashboardStats, getRevenueByDays, getTopProducts, getRecentActivity, DashboardPeriod } from '../lib/queries'
-import { tinhViecCanLam } from '../lib/viecCanLam'
+import { tinhViecCanLam, type KetQuaViecCanLam } from '../lib/viecCanLam'
+import { tinhSoDoQuyTrinh, kySoDo } from '../lib/soDoQuyTrinh'
+import { getActiveConfig, parseConfigExtra, invoiceQueueStats } from './einvoice'
 
 const router = Router()
 
@@ -25,6 +27,57 @@ router.get('/viec-can-lam', authMiddleware, async (req: AuthRequest, res: Respon
         res.json({ success: true, data, source: 'prisma' })
     } catch (err) {
         console.error('Get viec-can-lam error:', err)
+        res.status(500).json({ success: false, error: 'Internal server error' })
+    }
+})
+
+/**
+ * Phép đếm «phiếu đã giao chưa có hoá đơn» để bơm vào lib/soDoQuyTrinh — cùng cửa sổ với trang HĐĐT › Hàng đợi
+ * (từ mốc bật tự xuất; không có mốc thì 30 ngày gần nhất). Cửa hàng chưa cấu hình nhà cung cấp HĐĐT thì không có hàng đợi
+ * ⇒ trả undefined, sơ đồ không vẽ khâu đó. Dùng chung cho route dưới đây và bộ đo /admin/do-so-do-quy-trinh.
+ */
+export async function phepDemHangDoiHoaDon(prisma: any): Promise<(() => Promise<number>) | undefined> {
+    const cauHinh = await getActiveConfig(prisma)
+    if (!cauHinh) return undefined
+    return async () => {
+        const moc = parseConfigExtra(cauHinh).autoIssueSince
+        const tu = moc ? new Date(moc) : new Date(Date.now() - 30 * 86400_000)
+        const tk: any = await invoiceQueueStats(prisma, tu, new Date())
+        const n = Number(tk?.totals?.n)
+        if (!Number.isFinite(n)) throw new Error('hàng đợi không trả số')
+        return n
+    }
+}
+
+// ─── GET /api/dashboard/so-do-quy-trinh?tu=YYYY-MM-DD&den=YYYY-MM-DD ─────────
+// Sơ đồ quy trình của CẢ cửa hàng (trang /workflow): mỗi quy trình vài khâu, mỗi khâu một con số + một màu.
+// Luật ở lib/soDoQuyTrinh. «Việc phải làm» lấy từ CÙNG bộ đệm với /viec-can-lam ở trên — hai trang không thể nói khác nhau.
+router.get('/so-do-quy-trinh', authMiddleware, async (req: AuthRequest, res: Response) => {
+    try {
+        const schema = req.user?.storeSchema || 'unknown'
+        const cacheBranch = req.user?.isMainBranch ? 'all' : (req.user?.branchId || 'none')
+        const ky = kySoDo({ tu: req.query.tu, den: req.query.den })
+        const cacheKey = `${schema}:${cacheBranch}:dashboard:so-do-quy-trinh:${ky.tuNgay}:${ky.denNgay}`
+        const lamMoi = req.query.fresh === '1'
+        const cached = lamMoi ? null : await cacheGet(cacheKey)
+        if (cached) return res.json({ success: true, data: cached, source: 'cache' })
+
+        const prisma = req.storePrisma!
+        const branchFilter = getBranchFilter(req)
+        const khoaViec = `${schema}:${cacheBranch}:dashboard:viec-can-lam`
+        let viec: KetQuaViecCanLam | null = lamMoi ? null : await cacheGet<KetQuaViecCanLam>(khoaViec)
+        if (!viec) {
+            // hỏng thì sơ đồ vẫn vẽ, các khâu lấy từ «Việc cần làm» hiện "chưa đọc được" — không phải 0
+            viec = await tinhViecCanLam(prisma, { branchFilter }).catch(err => { console.error('so-do-quy-trinh: viec-can-lam hỏng:', err); return null })
+            if (viec) await cacheSet(khoaViec, viec, 120)
+        }
+        const hangDoiHoaDon = await phepDemHangDoiHoaDon(prisma)
+        const ketQua = await tinhSoDoQuyTrinh(prisma, { tu: ky.tu, den: ky.den, branchFilter, viec, hangDoiHoaDon })
+        const data = { ...ketQua, tu: ky.tuNgay, den: ky.denNgay }
+        await cacheSet(cacheKey, data, 120)
+        res.json({ success: true, data, source: 'prisma' })
+    } catch (err) {
+        console.error('Get so-do-quy-trinh error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })
     }
 })
