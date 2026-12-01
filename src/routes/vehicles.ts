@@ -102,7 +102,8 @@ router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
         const { search, status, type } = req.query
         const where: any = {}
         // lọc 'available' bắt cả dòng cũ 'active' (cùng nghĩa — lib/xeCo.ts)
-        if (status && status !== 'all') where.status = status === 'available' ? { in: ['available', 'active'] } : status
+        // 'active' = chip «Hoạt động» của app Android ≤ 1.0.58 — cùng nghĩa 'available'
+        if (status && status !== 'all') where.status = status === 'available' || status === 'active' ? { in: ['available', 'active'] } : status
         if (type && type !== 'all') where.type = type
         if (search) {
             const q = String(search)
