@@ -270,6 +270,10 @@ async function main() {
     ok('10b GET /kiem-goi có đăng nhập + quyền', /router\.get\('\/kiem-goi', authMiddleware, requirePermission\(/.test(route))
     ok('10c POST /kiem-goi có đăng nhập + quyền', /router\.post\('\/kiem-goi', authMiddleware, requirePermission\(/.test(route))
     ok('10d log tuyến không in mã / nội dung tin', /\[kiem-goi\]/.test(route) && !/console\.log\([^)]*(noiDung|traLoi|ketQua\b)/.test(route))
+    // Khoá CHỈ ĐỌC được POST tuyến này (phamViKhoaApi) — chỉ an toàn chừng nào handler không ghi gì
+    const handler = route.slice(route.indexOf('async function kiemGoi('), route.indexOf("router.get('/kiem-goi'"))
+    ok('10d2 handler kiemGoi CHỈ ĐỌC (khoá chỉ-đọc được POST vào đây)', handler.length > 200
+        && !/\.(create|createMany|update|updateMany|delete|deleteMany|upsert)\(|\$executeRaw|\$transaction/.test(handler), handler.length)
     const idx = fs.readFileSync(path.join(goc, 'src/index.ts'), 'utf8')
     ok('10e router đóng gói vẫn gắn ở /api/packing-logs', /app\.use\('\/api\/packing-logs', packingLogRoutes\)/.test(idx))
 

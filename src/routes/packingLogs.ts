@@ -177,7 +177,8 @@ router.get('/kiem-trung', authMiddleware, requirePermission('packing.view', 'onl
  * Luồng: n8n nghe tin nhóm Zalo ⇒ chuyển NGUYÊN tin vào đây ⇒ n8n gửi `data.traLoi` lại vào nhóm khi `data.kiem`.
  * Lõi + lý do từng luật: lib/kiemGoiVanDon.ts.
  *   POST thân: nguyên item của node Zalo trong n8n ({threadId, type, data:{content}}), hoặc {noiDung} / {ma}.
- *   GET  ?noiDung=… hoặc ?ma=A,B. Khoá API chỉ-đọc chỉ gọi được GET (lyDoChanGhi) — handler như nhau.
+ *   GET  ?noiDung=… hoặc ?ma=A,B — handler như nhau. Khoá API CHỈ ĐỌC gọi được cả POST (lối riêng trong lyDoChanGhi)
+ *   ⇒ handler này KHÔNG ĐƯỢC ghi gì (check-kiem-goi-van-don soát).
  *   ?cheDo=check ⇒ chỉ trả lời tin hỏi chuyện gói («check …», «… gói chưa»). Mặc định: mọi tin có mã vận đơn.
  * CHỈ ĐỌC: không ghi gì, không tự gửi Zalo.
  */

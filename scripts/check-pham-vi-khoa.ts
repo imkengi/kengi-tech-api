@@ -44,6 +44,15 @@ dung('khoá chatbot POST /api/chatbot/webhook được (lối riêng, chỉ đư
     && !!lyDoChanGhi('chatbot', 'PUT', '/api/chatbot/webhook') && !!lyDoChanGhi('chatbot', 'DELETE', '/api/chatbot/webhook')
     && !!lyDoChanGhi('chatbot', 'POST', '/api/chatbot/webhook/x') && !!lyDoChanGhi('chatbot', 'POST', '/api/chatbot/shops') && !!lyDoChanGhi('chatbot', 'POST', '/api/chatbot/san-pham'))
 dung('lối webhook KHÔNG mở cho khoá read (chỉ scope chatbot)', !!lyDoChanGhi('read', 'POST', '/api/chatbot/webhook') && !!lyDoChanGhi('', 'POST', '/api/chatbot/webhook'))
+// 01/12/2026: n8n hỏi mã vận đơn đã gói chưa bằng khoá CHỈ ĐỌC — handler chỉ đọc (check-kiem-goi-van-don soát)
+dung('khoá read POST /api/packing-logs/kiem-goi được (chỉ đúng đường này, chỉ POST)',
+    ['/api/packing-logs/kiem-goi', '/api/packing-logs/kiem-goi/', '/api/packing-logs/kiem-goi?cheDo=check'].every(u => lyDoChanGhi('read', 'POST', u) === null)
+    && lyDoChanGhi('', 'POST', '/api/packing-logs/kiem-goi') === null)
+dung('lối kiem-goi KHÔNG mở đường ghi nhật ký đóng gói hay đường na ná',
+    ['/api/packing-logs', '/api/packing-logs/', '/api/packing-logs/kiem-goi-x', '/api/packing-logs/kiem-goi/1', '/api/x/api/packing-logs/kiem-goi', '/api/packing-logs/kiem-trung']
+        .every(u => !!lyDoChanGhi('read', 'POST', u))
+    && ['PUT', 'PATCH', 'DELETE', 'post'].every(m => !!lyDoChanGhi('read', m, '/api/packing-logs/kiem-goi')))
+dung('khoá chatbot vẫn KHÔNG gọi được kiem-goi (phạm vi đường chặn trước)', !!lyDoChanKhoa('chatbot', '/api/packing-logs/kiem-goi'))
 dung('khoá chatbot qua cả hai lớp ở /webhook (phạm vi đường + luật ghi); /shops (kho kiến thức) bị chặn cả đọc lẫn ghi',
     (lyDoChanKhoa('chatbot', '/api/chatbot/webhook') ?? lyDoChanGhi('chatbot', 'POST', '/api/chatbot/webhook')) === null
     && !!lyDoChanKhoa('chatbot', '/api/chatbot/shops') && !!(lyDoChanKhoa('chatbot', '/api/chatbot/shops/a') ?? lyDoChanGhi('chatbot', 'PUT', '/api/chatbot/shops/a')))
@@ -222,6 +231,10 @@ dung('jsonwebtoken chỉ import mặc định (import jwt from …) — import t
     dung('chạy thật: JWT khoá read GET ⇒ qua, gắn viaApiKey + scope read', d.qua && d.viaKey === true && d.scope === 'read', d)
     const e = await chay({ apiKeyScopes: 'read' }, 'POST', '/api/mcp')
     dung('chạy thật: JWT khoá read POST /api/mcp ⇒ qua với scope read (mcp.ts chặn tool ghi)', e.qua && e.scope === 'read', e)
+    const e2 = await chay({ apiKeyScopes: 'read' }, 'POST', '/api/packing-logs/kiem-goi')
+    const e3 = await chay({ apiKeyScopes: 'read' }, 'POST', '/api/packing-logs')
+    dung('chạy thật: khoá read POST /api/packing-logs/kiem-goi ⇒ qua; POST /api/packing-logs (ghi nhật ký) ⇒ 403',
+        e2.qua && e2.scope === 'read' && !e3.qua && e3.ma === 403, { e2, e3 })
     const f = await chay({ apiKeyScopes: 'admin' }, 'DELETE', '/api/products/x')
     dung('chạy thật: JWT khoá admin (khoá "API Secret") DELETE ⇒ qua như cũ', f.qua && f.scope === 'admin', f)
     const g = await chay({ apiKeyScopes: '' }, 'PUT', '/api/products/x')

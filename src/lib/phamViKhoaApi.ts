@@ -18,6 +18,9 @@ export function lyDoChanKhoa(scopes: unknown, url: unknown): string | null {
  * cờ tool.write + scope — chặn ở đây thì khoá chỉ-đọc không gọi được tool nào (đo thật 15/08).
  * Trừ khoá 'chatbot' POST /api/chatbot/webhook: n8n chuyển tin nhắn khách để kengi.vn soạn câu trả lời — việc CHÍNH của
  * khoá này, mà handler chỉ đọc (agent scopes 'read', 2 công cụ tra cứu). Thiếu lối này thì webhook 403 với chính khoá đó.
+ * Trừ POST /api/packing-logs/kiem-goi (01/12/2026): n8n chuyển nguyên tin nhóm Zalo để hỏi mã vận đơn đã gói chưa. Handler
+ * CHỈ ĐỌC (check-kiem-goi-van-don soát cả lõi lẫn handler không ghi). Đi POST để chữ của tin không nằm trong URL, vì log
+ * Cloud Run ghi cả URL. Có lối này thì khoá chỉ-đọc là đủ cho n8n, không phải đưa khoá admin vào.
  * Trả lý do chặn hoặc null = cho qua.
  */
 export function lyDoChanGhi(scopes: unknown, method: unknown, url: unknown): string | null {
@@ -25,6 +28,7 @@ export function lyDoChanGhi(scopes: unknown, method: unknown, url: unknown): str
     if (['GET', 'HEAD', 'OPTIONS'].includes(String(method ?? ''))) return null
     const duong = String(url ?? '').split('?')[0]
     if (/^\/api\/mcp\/?$/.test(duong)) return null
+    if (method === 'POST' && /^\/api\/packing-logs\/kiem-goi\/?$/.test(duong)) return null
     if (String(scopes ?? '').trim().toLowerCase() === 'chatbot' && method === 'POST' && /^\/api\/chatbot\/webhook\/?$/.test(duong)) return null
     return 'API key chỉ có quyền đọc — không thể ghi/sửa/xóa (scope=read)'
 }
