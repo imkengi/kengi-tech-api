@@ -69,7 +69,11 @@ router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
         }
         const where: any = {}
         if (userId) where.userId = String(userId)
-        if (shift && shift !== 'all') where.shift = String(shift)
+        if (shift && shift !== 'all') {
+            // Chip «Cả ngày» của app Android ≤ 1.0.58 lọc 'fullday' — ca đó lưu là 'full'
+            const ca = String(shift).trim().toLowerCase()
+            where.shift = ca === 'fullday' ? 'full' : ca
+        }
         if (date) {
             const n = docNgayLich(String(date))
             if (!n) return res.status(400).json({ success: false, error: 'date phải dạng YYYY-MM-DD' })
