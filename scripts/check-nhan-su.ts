@@ -377,6 +377,38 @@ async function main() {
         const y = await goi(vehiclesRouter, 'delete', '/:id', p2, { params: { id: 'khong-co' } })
         dung('xoá xe không có ⇒ 404', y.ma === 404, y)
     }
+    {
+        // Tài xế tự cập nhật xe MÌNH phụ trách (thẻ «Phương tiện phụ trách» app Android): khoá vehicles.edit ở 8cc70f8
+        // làm nút «Cập nhật» của tài xế 403 — app ≤ 1.0.58 còn "lưu" tại chỗ như thành công.
+        const nguoi: NguoiDung[] = [...nguoiDung(),
+            { id: 'tx', name: 'Phạm Tài Xế', role: 'driver', email: 'tx@x.vn', employeeStatus: 'active', branchId: null },
+            { id: 'tx2', name: 'Tài Xế Khác', role: 'driver', email: 'tx2@x.vn', employeeStatus: 'active', branchId: null }]
+        const xeTx = () => ({ id: 'v1', code: 'XE-001', name: 'Xe tải', licensePlate: '51C-123', type: 'truck', currentKm: 20000, lastOilChangeKm: 18000, inspectionExpiry: new Date('2027-03-01'), insuranceExpiry: new Date('2027-01-01'), notes: null, status: 'broken', branchId: null, assignedDriverId: 'tx', assignedDriverName: null, createdAt: new Date(0) })
+        const xeTen = { ...xeTx(), id: 'v2', code: 'XE-002', assignedDriverId: 'id-bang-driver-cu', assignedDriverName: ' phạm tài xế ', status: 'in_use' }
+        const { prisma } = taoPrisma({ vehicle: bang('vehicle', [xeTx(), xeTen]) }, nguoi)
+        const v = (id: string) => (prisma.vehicle.rows as Dong[]).find((x) => x.id === id)!
+        const thanApp = { name: 'Đổi tên', type: 'car', licensePlate: '99A-999', brand: null, model: null, year: null, color: null, currentKm: 20600, lastOilChangeKm: 20000, inspectionExpiry: '2027-06-01', insuranceExpiry: null, notes: 'phanh kêu', status: 'available' }
+        const t1 = await goi(vehiclesRouter, 'put', '/:id', prisma, { ai: 'tx', params: { id: 'v1' }, body: thanApp })
+        dung('tài xế sửa xe MÌNH (khớp id) ⇒ 200: km, km thay dầu, hạn, ghi chú, «Sẵn sàng»; tên / biển số / loại GIỮ',
+            t1.ma === 200 && v('v1').currentKm === 20600 && v('v1').lastOilChangeKm === 20000 && iso(v('v1').inspectionExpiry) === new Date('2027-06-01').toISOString()
+            && iso(v('v1').insuranceExpiry) === new Date('2027-01-01').toISOString() && v('v1').notes === 'phanh kêu' && v('v1').status === 'available'
+            && v('v1').name === 'Xe tải' && v('v1').licensePlate === '51C-123' && v('v1').type === 'truck' && t1.than?.data?.status === 'available', { t1, xe: v('v1') })
+        const t2 = await goi(vehiclesRouter, 'put', '/:id', prisma, { ai: 'tx', params: { id: 'v2' }, body: { ...thanApp, currentKm: 30000, status: 'in_use' } })
+        dung('tài xế sửa xe gán theo TÊN (khác hoa thường, thừa cách) đang chạy chuyến ⇒ 200, km đổi, "in_use" gửi kèm thì giữ, không báo lỗi',
+            t2.ma === 200 && v('v2').currentKm === 30000 && v('v2').status === 'in_use', { t2, xe: v('v2') })
+        const t3 = await goi(vehiclesRouter, 'put', '/:id', prisma, { ai: 'tx', params: { id: 'v2' }, body: { status: 'inactive' } })
+        dung('tài xế tự đặt «Tạm dừng» ⇒ 400 nói rõ, trạng thái không đổi', t3.ma === 400 && /Tài xế/.test(t3.than?.error || '') && v('v2').status === 'in_use', t3)
+        const t4 = await goi(vehiclesRouter, 'put', '/:id', prisma, { ai: 'tx2', params: { id: 'v1' }, body: { currentKm: 1 } })
+        dung('tài xế KHÁC sửa xe không phải của mình ⇒ 403, km không đổi', t4.ma === 403 && v('v1').currentKm === 20600, t4)
+        const t5 = await goi(vehiclesRouter, 'put', '/:id', prisma, { ai: 'tx', params: { id: 'khong-co' }, body: { currentKm: 1 } })
+        dung('tài xế sửa xe không có ⇒ 403 (không lộ xe có hay không)', t5.ma === 403, t5)
+        const t6 = await goi(vehiclesRouter, 'put', '/:id', prisma, { ai: 'tx', params: { id: 'v1' }, body: { assignedDriverId: 'tx2', assignedDriverName: 'Tài Xế Khác', branchId: 'cn9' } })
+        dung('tài xế đổi người phụ trách / chi nhánh ⇒ bỏ qua (xe vẫn của mình)', t6.ma === 200 && v('v1').assignedDriverId === 'tx' && v('v1').branchId === null, { t6, xe: v('v1') })
+        const t7 = await goi(vehiclesRouter, 'put', '/:id', prisma, { ai: 'tn', params: { id: 'v1' }, body: { currentKm: 1 } })
+        dung('thu ngân (không phụ trách xe) ⇒ vẫn 403', t7.ma === 403 && v('v1').currentKm === 20600, t7)
+        const t8 = await goi(vehiclesRouter, 'put', '/:id', prisma, { ai: 'ql', params: { id: 'v2' }, body: { status: 'inactive', name: 'Xe tải 2' } })
+        dung('quản lý (vehicles theo vai trò) vẫn sửa mọi trường', t8.ma === 200 && v('v2').status === 'inactive' && v('v2').name === 'Xe tải 2', t8)
+    }
 
     // ══ GIÁM SÁT SALES ════════════════════════════════════════════════════════════════════════════════════
     nhom('Giám sát sales')

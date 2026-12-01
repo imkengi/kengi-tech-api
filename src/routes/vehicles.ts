@@ -1,8 +1,8 @@
 import { Router, Response } from 'express'
 import { authMiddleware, AuthRequest, canAccessBranch } from '../middleware/auth'
-import { requirePermission } from '../middleware/permissionMiddleware'
+import { requirePermission, coQuyen } from '../middleware/permissionMiddleware'
 import { nextCode, withCodeCollisionRetry } from '../lib/codeGenerator'
-import { chuanTrangThaiXe, trangThaiXeHien, docThanSuaXe, laLoiXe, capNhatXeTheoNhatKy } from '../lib/xeCo'
+import { chuanTrangThaiXe, trangThaiXeHien, docThanSuaXe, laLoiXe, capNhatXeTheoNhatKy, laXeCuaTaiXe, locSuaCuaTaiXe } from '../lib/xeCo'
 
 const router = Router()
 
@@ -11,6 +11,7 @@ const router = Router()
  *    GHI cần khoá vehicles.*: thêm xe vehicles.create, sửa vehicles.edit, xoá vehicles.delete, bảo dưỡng
  *    vehicles.log_maintenance, nhiên liệu vehicles.log_fuel, giấy tờ vehicles.manage_documents (hoặc vehicles.edit).
  *    Trước 01/12 mọi route chỉ cần đăng nhập — tài xế, thu ngân xoá được xe.
+ *    NGOẠI LỆ: tài xế sửa xe MÌNH phụ trách (km, hạn giấy tờ, ghi chú, Sẵn sàng/Bảo trì/Hỏng) — xem PUT /:id.
  *  - BỎ ĐỆM 300 giây của danh sách xe (đệm trong bộ nhớ từng bản Cloud Run — xoá đệm chỉ xoá một bản).
  *  - Trạng thái hiện: dòng cũ 'active' (app Android tạo) ⇒ 'available'.
  */
@@ -176,15 +177,30 @@ router.post('/', authMiddleware, requirePermission('vehicles.create'), async (re
     } catch (err) { console.error('Create vehicle error:', err); res.status(500).json({ success: false, error: 'Internal server error' }) }
 })
 
-// PUT /api/vehicles/:id — chỉ ghi những gì THẬT SỰ đổi (lib/xeCo.ts docThanSuaXe: null của app Android = giữ nguyên)
-router.put('/:id', authMiddleware, requirePermission('vehicles.edit'), async (req: AuthRequest, res: Response) => {
+// PUT /api/vehicles/:id — chỉ ghi những gì THẬT SỰ đổi (lib/xeCo.ts docThanSuaXe: null của app Android = giữ nguyên).
+// Quyền: vehicles.edit sửa mọi trường; KHÔNG có mà là xe mình phụ trách ⇒ chỉ phần tài xế (lib/xeCo.ts locSuaCuaTaiXe).
+router.put('/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const id = String(req.params.id)
-        const d = docThanSuaXe(req.body)
-        if (laLoiXe(d)) return res.status(400).json({ success: false, error: d.loi })
-        const xe = await prisma.vehicle.findUnique({ where: { id }, select: { id: true, branchId: true } })
+        const quyenSua = await coQuyen(req, 'vehicles.edit')
+        const xe = await prisma.vehicle.findUnique({
+            where: { id }, select: { id: true, branchId: true, status: true, assignedDriverId: true, assignedDriverName: true },
+        })
+        if (!quyenSua) {
+            const toiId = String(req.user?.userId || '')
+            let cuaToi = !!xe && laXeCuaTaiXe(xe, { id: toiId })
+            if (!cuaToi && xe?.assignedDriverName && toiId) {
+                const toi = await prisma.user.findUnique({ where: { id: toiId }, select: { name: true } })
+                cuaToi = laXeCuaTaiXe(xe, { id: toiId, name: toi?.name })
+            }
+            if (!cuaToi) return res.status(403).json({ success: false, error: 'Không có quyền truy cập' })
+        }
         if (!xe || !canAccessBranch(req, xe.branchId)) return res.status(404).json({ success: false, error: 'Vehicle not found' })
+        const doc = docThanSuaXe(req.body)
+        if (laLoiXe(doc)) return res.status(400).json({ success: false, error: doc.loi })
+        const d = quyenSua ? doc : locSuaCuaTaiXe(doc, xe.status)
+        if (laLoiXe(d)) return res.status(400).json({ success: false, error: d.loi })
         const data = Object.keys(d).length
             ? await prisma.vehicle.update({ where: { id }, data: d as any })
             : await prisma.vehicle.findUnique({ where: { id } })

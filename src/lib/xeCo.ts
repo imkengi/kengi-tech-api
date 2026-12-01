@@ -102,6 +102,41 @@ export function docThanSuaXe(body: unknown): Record<string, unknown> | Loi {
     return d
 }
 
+/*
+ * TÀI XẾ tự cập nhật xe MÌNH phụ trách (thẻ «Phương tiện phụ trách» màn chính app Android) — 01/12/2026.
+ * Khoá vehicles.edit cho PUT (8cc70f8) làm tài xế bấm «Cập nhật» bị 403 — app ≤ 1.0.58 còn "lưu" tại chỗ như thành
+ * công. Nay: không có vehicles.edit nhưng là xe của mình ⇒ chỉ ghi km, km thay dầu, hạn đăng kiểm / bảo hiểm, ghi chú
+ * và trạng thái Sẵn sàng / Bảo trì / Hỏng; tên, biển số, loại xe, người phụ trách… app gửi kèm thì BỎ QUA.
+ */
+export const TRUONG_TAI_XE_SUA = ['currentKm', 'lastOilChangeKm', 'inspectionExpiry', 'insuranceExpiry', 'notes', 'status'] as const
+/** 'in_use' do chuyến xe đặt, 'inactive' (Tạm dừng) do quản lý đặt — tài xế không tự đặt. */
+export const TRANG_THAI_TAI_XE_DAT = ['available', 'maintenance', 'broken'] as const
+
+/** Xe gán cho người này: khớp id người dùng, HOẶC khớp tên (không phân biệt hoa thường) — đúng luật app Android tìm xe. */
+export function laXeCuaTaiXe(
+    xe: { assignedDriverId?: string | null; assignedDriverName?: string | null },
+    nguoi: { id: string; name?: string | null },
+): boolean {
+    if (xe.assignedDriverId && nguoi.id && xe.assignedDriverId === nguoi.id) return true
+    const a = String(xe.assignedDriverName ?? '').trim().toLowerCase()
+    return !!a && a === String(nguoi.name ?? '').trim().toLowerCase()
+}
+
+/**
+ * Dữ liệu sửa (đã qua docThanSuaXe) ⇒ phần tài xế được ghi. Trạng thái GIỮ NGUYÊN (vd xe đang 'in_use' mà tài xế chỉ
+ * sửa km — app gửi kèm trạng thái đang có) thì bỏ, không báo lỗi; đổi sang trạng thái ngoài 3 từ ⇒ lỗi.
+ */
+export function locSuaCuaTaiXe(d: Record<string, unknown>, trangThaiDangCo: string | null | undefined): Record<string, unknown> | Loi {
+    const r: Record<string, unknown> = {}
+    for (const k of TRUONG_TAI_XE_SUA) if (k in d) r[k] = d[k]
+    if (r.status !== undefined) {
+        if (r.status === trangThaiXeHien(trangThaiDangCo)) delete r.status
+        else if (!(TRANG_THAI_TAI_XE_DAT as readonly string[]).includes(String(r.status)))
+            return { loi: 'Tài xế chỉ đặt được trạng thái Sẵn sàng / Bảo trì / Hỏng — trạng thái khác do quản lý đặt' }
+    }
+    return r
+}
+
 /**
  * Cập nhật xe kéo theo một dòng nhật ký (bảo dưỡng / đổ nhiên liệu / giấy tờ) — CHỈ TIẾN:
  *  - km: lấy số lớn hơn số đang có;
