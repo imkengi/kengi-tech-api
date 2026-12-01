@@ -5145,7 +5145,8 @@ router.get('/returns/theo-van-don', authMiddleware, async (req: AuthRequest, res
 
 // POST /online-orders/returns/nhan-hang-hoan {ma, tinhTrang, ghiChu?, tenVideo?, haiGiaiDoan?}
 // Ghi LẦN NHẬN kiện hoàn + tình trạng hàng vào phiếu trả (hoặc ghi chú nội bộ của đơn giao thất bại).
-// Nguyên vẹn: không đụng tồn (tồn đã cộng lại lúc sàn hoàn tiền / huỷ đơn). KHÔNG nguyên vẹn: chờ
+// Nguyên vẹn: không đụng tồn (tồn đã cộng lại lúc sàn hoàn tiền / huỷ đơn) — TRỪ phiếu bán đã đảo theo chế độ
+// "chờ hàng về" (services/daoPhieuDonHoanTien.ts, 01/12/2026): lúc này mới cộng kho + đảo giá vốn. KHÔNG nguyên vẹn: chờ
 // khiếu nại thắng mới vào kho hư hỏng (lib/hangHoanHu.ts) — thắng sẵn thì chuyển ngay.
 router.post('/returns/nhan-hang-hoan', authMiddleware, async (req: AuthRequest, res: Response) => {
     try {
@@ -5180,10 +5181,25 @@ router.post('/returns/nhan-hang-hoan', authMiddleware, async (req: AuthRequest, 
         const { daVaoKhoHu } = await import('../lib/nhanHangHoan')
         const { ketQuaKhieuNai, moTaKhieuNai } = await import('../lib/viecVuTra')
         const kieuMon = (ds: { sl: number; sku: string; ten: string }[]) => ds.map(x => `${x.sl}×${x.sku || x.ten}`).join(', ')
+        /* Phiếu bán đã đảo vì sàn hoàn tiền mà CHƯA cộng kho (chế độ 'khi-hang-ve' — services/daoPhieuDonHoanTien.ts) ⇒
+         * hàng về NGUYÊN VẸN thì giờ mới cộng kho + đảo giá vốn. Phiếu không mang dấu chờ thì hàm không đụng gì (tồn đã
+         * cộng lúc đảo như trước). Hỏng ở đây không được chặn việc ghi lần nhận. */
+        const congKhoNeuCho = async (maDon: string | null, returnOrderId?: string) => {
+            if (!nguyenVen) return null
+            try {
+                const { congKhoKhiHangVeNguyenVen } = await import('../services/daoPhieuDonHoanTien')
+                return await congKhoKhiHangVeNguyenVen(prisma, maDon, { returnOrderId })
+            } catch (e: any) {
+                console.error(`[Trạm quay] cộng kho hàng hoàn ${maDon}:`, e?.message || e)
+                return { loi: String(e?.message || e).slice(0, 200) }
+            }
+        }
         if (phieu) {
             const notesMoi = `${phieu.notes || ''}\n${dong}`
             await prisma.returnOrder.update({ where: { id: phieu.id }, data: { notes: notesMoi } })
             if (tt.condition) await prisma.returnItem.updateMany({ where: { returnOrderId: phieu.id }, data: { condition: tt.condition } }).catch(() => null)
+            const { maDonTuPhieuTra } = await import('../lib/donHoanTienSan')
+            const khoHoan = await congKhoNeuCho(maDonTuPhieuTra(String(phieu.code || ''), String(phieu.originalInvoice || '')), phieu.id)
             let khoHu: any = null
             let choKhieuNai = false
             if (!nguyenVen && !daVaoKhoHu(notesMoi)) {
@@ -5205,18 +5221,19 @@ router.post('/returns/nhan-hang-hoan', authMiddleware, async (req: AuthRequest, 
                         `Đơn ${phieu.originalInvoice} · ${moTaKhieuNai(notesMoi, phieu.status === 'refunded')}. Hàng chỉ vào Kho Hư Hỏng khi khiếu nại thắng — khiếu nại ngay kèm video mở hàng${tenVideo ? ` ${tenVideo}` : ''}. Đã đưa vào Việc cần làm.`)
                 }
             }
-            res.json({ success: true, data: { ghiVao: 'phieu', ma: phieu.code, tinhTrang: nhanTT, choKhieuNai, khoHu } })
+            res.json({ success: true, data: { ghiVao: 'phieu', ma: phieu.code, tinhTrang: nhanTT, choKhieuNai, khoHu, khoHoan } })
             return
         }
         const ghiMoi = `${don.internalNote ? don.internalNote + '\n' : ''}${dong}`
         await prisma.onlineOrder.update({ where: { id: don.id }, data: { internalNote: ghiMoi } })
+        const khoHoanDon = await congKhoNeuCho(don.orderNumber || null)
         // Giao thất bại: không có phiếu trả nên hệ thống không đọc được kết quả khiếu nại — luôn chờ người bấm
         const choKhieuNaiDon = !nguyenVen && !daVaoKhoHu(ghiMoi)
         if (choKhieuNaiDon) {
             await baoHangHoanHu(prisma, `⚖️ Cần khiếu nại: hàng hoàn ${nhanTT} — đơn ${don.orderNumber}`,
                 `Kiện giao thất bại về shop với tình trạng "${nhanTT}". Khiếu nại với sàn / đơn vị vận chuyển kèm video mở hàng${tenVideo ? ` ${tenVideo}` : ''}; xong thì bấm "Đưa vào kho hư hỏng" ở Việc cần làm.`)
         }
-        res.json({ success: true, data: { ghiVao: 'don', ma: don.orderNumber, tinhTrang: nhanTT, choKhieuNai: choKhieuNaiDon, khoHu: null } })
+        res.json({ success: true, data: { ghiVao: 'don', ma: don.orderNumber, tinhTrang: nhanTT, choKhieuNai: choKhieuNaiDon, khoHu: null, khoHoan: khoHoanDon } })
     } catch (e: any) {
         res.status(500).json({ success: false, error: String(e?.message || e).slice(0, 300) })
     }

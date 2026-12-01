@@ -1,0 +1,355 @@
+/**
+ * Kiểm ĐẢO PHIẾU BÁN CỦA ĐƠN SÀN ĐÃ HOÀN TIỀN — npx tsx scripts/check-don-hoan-tien.ts
+ *
+ * Đường GHI vào sổ thật (huỷ phiếu, đảo bút toán, cộng kho). Bộ này canh:
+ *   - nhận diện bằng TIỀN: chỉ hoàn TOÀN BỘ mới đảo; sàn bồi thường / hoàn một phần / chưa rõ ⇒ giữ phiếu;
+ *   - chế độ 'khi-hang-ve': KHÔNG cộng kho, GIỮ giá vốn; trạm quay nhận nguyên vẹn mới cộng + đảo giá vốn (một lần);
+ *   - chế độ 'cong-kho': cộng đúng phần còn âm của thẻ kho, lý do thẻ kho TRÙNG chuỗi lib/hangHoanHu đọc;
+ *   - chạy lại không cộng / không đảo thêm; phiếu huỷ bởi đường khác thì không đụng; đơn còn trong bảng thì giành cờ;
+ *   - công tắc DAO_PHIEU_HOAN_TIEN tắt ⇒ lượt tự động KHÔNG ghi gì;
+ *   - không câu nào ghi vào EInvoice.
+ * Số liệu đều là số giả.
+ */
+import fs from 'fs'
+import path from 'path'
+import {
+    phanLoaiTienHoanShopee, phanLoaiTienHoanTikTok, hangVeTuGhiChu, quyetDinhDaoPhieu, refCanDao, cheDoKhoTuBien, maDonTuPhieuTra,
+    LY_DO_HOAN_KHO, DAU_DAO_HOAN_TIEN, DAU_CHO_HANG_VE, DAU_DA_CONG_KHO, type DauVaoDao,
+} from '../src/lib/donHoanTienSan'
+import { daoMotPhieu, congKhoKhiHangVeNguyenVen, soatTienHoanShopeeTheoLich, daoPhieuTikTokDaHoan } from '../src/services/daoPhieuDonHoanTien'
+import { DAU_NHAN_HOAN, DAU_VAO_KHO_HU } from '../src/lib/nhanHangHoan'
+
+let dat = 0, hong = 0
+function ok(ten: string, dk: boolean, thucTe?: any) {
+    if (dk) { dat++; console.log(`  ✓ ${ten}`) }
+    else { hong++; console.log(`  ✗ ${ten}${thucTe !== undefined ? ` — ${JSON.stringify(thucTe)}` : ''}`) }
+}
+
+// ── Sổ giả: mỗi bảng một mảng; mọi lần ghi được đếm ─────────────────────────
+type Row = Record<string, any>
+function chon(r: Row | undefined | null, select?: Record<string, any>) {
+    if (!r) return null
+    if (!select) return { ...r }
+    const o: Row = {}
+    for (const k of Object.keys(select)) if (select[k]) o[k] = r[k]
+    return o
+}
+const khop = (r: Row, where: Row = {}) => Object.entries(where).every(([k, v]) => {
+    if (v && typeof v === 'object' && !Array.isArray(v) && !(v instanceof Date)) {
+        if ('in' in v) return (v.in as any[]).includes(r[k])
+        if ('startsWith' in v) return String(r[k] ?? '').startsWith(v.startsWith)
+        if ('not' in v) return r[k] !== v.not
+        return false
+    }
+    return (r[k] ?? null) === (v ?? null)
+})
+
+function soGia(init: Partial<Record<'tx' | 'don' | 'the' | 'hang' | 'bt' | 'tra' | 'traItem', Row[]>> & { khoa?: Row | null } = {}) {
+    const db = {
+        tx: init.tx || [], don: init.don || [], the: init.the || [], hang: init.hang || [], bt: init.bt || [],
+        tra: init.tra || [], traItem: init.traItem || [], tin: [] as Row[],
+    }
+    const ghi = { tx: 0, don: 0, the: 0, bt: 0, traItem: 0, einvoice: 0, chinhKho: [] as Array<{ productId: string; sl: number }> }
+    const sp: any = {
+        transaction: {
+            findFirst: async ({ where, select }: any) => chon(db.tx.find(r => khop(r, where)), select),
+            findMany: async ({ where, select }: any) => db.tx.filter(r => khop(r, where)).map(r => chon(r, select)),
+            updateMany: async ({ where, data }: any) => {
+                const ds = db.tx.filter(r => khop(r, where))
+                for (const r of ds) Object.assign(r, data)
+                ghi.tx += ds.length
+                return { count: ds.length }
+            },
+        },
+        onlineOrder: {
+            findFirst: async ({ where, select }: any) => chon(db.don.find(r => khop(r, where)), select),
+            updateMany: async ({ where, data }: any) => {
+                const ds = db.don.filter(r => khop(r, where))
+                for (const r of ds) Object.assign(r, data)
+                ghi.don += ds.length
+                return { count: ds.length }
+            },
+        },
+        inventoryTransaction: {
+            groupBy: async ({ where }: any) => {
+                const m = new Map<string, number>()
+                for (const r of db.the.filter(r => khop(r, where))) m.set(r.productId, (m.get(r.productId) || 0) + r.quantity)
+                return [...m].map(([productId, q]) => ({ productId, _sum: { quantity: q } }))
+            },
+            aggregate: async ({ where }: any) => ({ _sum: { quantity: db.the.filter(r => khop(r, where)).reduce((s, r) => s + r.quantity, 0) } }),
+            findFirst: async ({ where, select }: any) => chon(db.the.find(r => khop(r, where)), select),
+            create: async ({ data }: any) => { db.the.push({ ...data }); ghi.the++; return data },
+        },
+        product: { findMany: async ({ where, select }: any) => db.hang.filter(r => khop(r, where)).map(r => chon(r, select)) },
+        journalEntry: {
+            findMany: async ({ where }: any) => db.bt.filter(r => khop(r, where)).map(r => ({ ...r })),
+            count: async ({ where }: any) => db.bt.filter(r => khop(r, where)).length,
+            create: async ({ data }: any) => {
+                if (db.bt.some(r => r.reference === data.reference)) throw Object.assign(new Error('trùng'), { code: 'P2002' })
+                db.bt.push({ ...data }); ghi.bt++
+                return data
+            },
+        },
+        returnOrder: { findMany: async ({ where, select }: any) => db.tra.filter(r => khop(r, where)).map(r => chon(r, select)) },
+        returnItem: {
+            updateMany: async ({ where, data }: any) => {
+                const ds = db.traItem.filter(r => khop(r, where))
+                for (const r of ds) Object.assign(r, data)
+                ghi.traItem += ds.length
+                return { count: ds.length }
+            },
+        },
+        periodLock: { findFirst: async () => init.khoa ?? null },
+        storeSettings: { findFirst: async () => ({ khoMeMa: null }) },
+        notification: { create: async ({ data }: any) => { db.tin.push(data); return { id: `n${db.tin.length}` } } },
+        // Mọi lời gọi tới EInvoice ngoài ĐỌC đều là lỗi
+        eInvoice: new Proxy({}, { get: (_t, k) => (k === 'findMany' || k === 'count') ? async () => (k === 'count' ? 0 : []) : async () => { ghi.einvoice++; return null } }),
+        $transaction: async (fn: any) => fn(sp),
+        $queryRawUnsafe: async (sql: string, ...p: any[]) => {
+            // Ứng viên lượt soát tiền Shopee: vụ trả của gian, approved/refunded/rejected, trong cửa sổ, phiếu còn sống
+            if (/FROM "ReturnOrder" r\s+JOIN "Transaction" t/.test(sql)) {
+                const tu = new Date(p[1]).getTime()
+                const ra: Row[] = []
+                for (const r of db.tra) {
+                    if (!String(r.code).startsWith('RTN-SH-') || r.channelId !== p[0] || !['approved', 'refunded', 'rejected'].includes(r.status)) continue
+                    if (!(new Date(r.createdAt).getTime() > tu)) continue
+                    const so = String(r.originalInvoice).startsWith('SPE-') ? `ONLINE-${r.originalInvoice}` : `ONLINE-SPE-${r.originalInvoice}`
+                    const t = db.tx.find(x => x.receiptNumber === so && !['voided', 'returned'].includes(x.status))
+                    if (!t) continue
+                    const duyet = ['approved', 'refunded'].includes(r.status)
+                    const co = ra.find(x => x.receiptNumber === so)
+                    if (co) co.daDuyet = co.daDuyet || duyet
+                    else ra.push({ id: t.id, receiptNumber: so, status: t.status, ngay: t.transactionDate, daDuyet: duyet })
+                }
+                return ra.sort((a, b) => a.receiptNumber.localeCompare(b.receiptNumber))
+            }
+            throw new Error(`SQL lạ trong sổ giả: ${sql.slice(0, 80)}`)
+        },
+    }
+    const chinhKho: any = async (_c: any, productId: string, _b: any, sl: number) => { ghi.chinhKho.push({ productId, sl }) }
+    return { sp, db, ghi, chinhKho }
+}
+
+const bt = (ref: string, no: string, co: string, tien: number) =>
+    ({ reference: ref, debitAccount: no, debitAccountName: no, creditAccount: co, creditAccountName: co, amount: tien, referenceType: 'online', branchId: null, date: '2026-08-20' })
+const ngay = new Date('2026-08-20T03:00:00Z')
+/** Một đơn Shopee đã bán: phiếu 100k, thẻ kho trừ 2 cái p1 + 1 cái p2 (đã GỘP sang mã khác), bút toán đủ bộ. */
+function donMau(ma: string, o: { conDon?: boolean; stockDeducted?: boolean; status?: string; notes?: string | null } = {}) {
+    const so = `ONLINE-${ma}`
+    return {
+        tx: [{ id: `t-${ma}`, receiptNumber: so, status: o.status ?? 'completed', notes: o.notes ?? null, total: 100000, transactionDate: ngay, createdAt: ngay }],
+        don: o.conDon ? [{ id: `d-${ma}`, orderNumber: ma, channelId: 'g1', internalNote: null, stockDeducted: o.stockDeducted ?? true, status: 'COMPLETED' }] : [],
+        the: [
+            { referenceId: so, productId: 'p1', quantity: -2, productName: 'Mũi vít', productSku: 'MV', reason: 'Bán hàng online' },
+            { referenceId: so, productId: 'p2', quantity: -1, productName: 'Hàng cũ', productSku: 'HC', reason: 'Bán hàng online' },
+        ],
+        hang: [{ id: 'p1', mergedIntoId: null }, { id: 'p2', mergedIntoId: 'p9' }],
+        bt: [
+            bt(`SALE-${so}`, '131-SHOPEE', '511', 90000), bt(`VAT-${so}`, '131-SHOPEE', '33311', 10000),
+            bt(`COGS-${so}`, '632', '156', 60000),
+        ],
+    }
+}
+
+async function main() {
+    console.log('\n[1] Phân nhóm theo TIỀN — Shopee')
+    const A1 = phanLoaiTienHoanShopee({ escrowAmount: -2700, totalFees: 0, affiliateFee: 0, escrowSauDieuChinh: -2700, dieuChinh: 0, giaBan: 0, hoanTien: -100000 })
+    ok('escrow −2.700, giá bán về 0 ⇒ hoàn toàn bộ', A1.nhom === 'hoan-toan-bo' && A1.thucNhan === -2700, A1)
+    const A2 = phanLoaiTienHoanShopee({ escrowAmount: 80000, totalFees: 20000, affiliateFee: 0, escrowSauDieuChinh: -5000, dieuChinh: -85000, giaBan: 0, hoanTien: 0, lyDoDieuChinh: ['Trả hàng/ Hoàn tiền: -85000'] })
+    ok('escrow DƯƠNG + điều chỉnh âm lớn hơn, giá bán 0 ⇒ hoàn toàn bộ', A2.nhom === 'hoan-toan-bo' && A2.thucNhan === -5000, A2)
+    const B = phanLoaiTienHoanShopee({ escrowAmount: 80000, totalFees: 0, affiliateFee: 0, escrowSauDieuChinh: 82000, dieuChinh: 2000, giaBan: 0, hoanTien: 0 })
+    ok('giá bán 0 mà thực nhận > 0 ⇒ sàn bồi thường, GIỮ phiếu', B.nhom === 'boi-thuong', B)
+    const C = phanLoaiTienHoanShopee({ escrowAmount: 60000, totalFees: 0, affiliateFee: 0, escrowSauDieuChinh: 60000, dieuChinh: 0, giaBan: 70000, hoanTien: -30000 })
+    ok('giá bán còn > 0, thực nhận > 0 ⇒ hoàn một phần, GIỮ phiếu', C.nhom === 'hoan-mot-phan', C)
+    const C0 = phanLoaiTienHoanShopee({ escrowAmount: 60000, totalFees: 0, affiliateFee: 0, escrowSauDieuChinh: -1000, dieuChinh: -61000, giaBan: 70000, hoanTien: 0 })
+    ok('giá bán còn > 0 mà thực nhận ≤ 0 ⇒ chưa rõ (xem tay), không đảo', C0.nhom === 'chua-ro', C0)
+    ok('không có số quyết toán ⇒ chưa rõ', phanLoaiTienHoanShopee(null).nhom === 'chua-ro')
+    ok('bản đọc thiếu giá bán ⇒ chưa rõ (không đoán)', phanLoaiTienHoanShopee({ escrowAmount: -2700, totalFees: 0, affiliateFee: 0, escrowSauDieuChinh: -2700, dieuChinh: 0, hoanTien: -100000 }).nhom === 'chua-ro')
+    const T = phanLoaiTienHoanShopee({ escrowAmount: 85000, totalFees: 15000, affiliateFee: 0, escrowSauDieuChinh: 85000, dieuChinh: 0, giaBan: 100000, hoanTien: 0 })
+    ok('đơn thường ⇒ không hoàn', T.nhom === 'khong-hoan', T)
+
+    console.log('\n[2] Phân nhóm theo TIỀN — TikTok')
+    ok('vụ trả chưa refunded ⇒ không hoàn', phanLoaiTienHoanTikTok({ trangThaiVuTra: 'approved', tienHoan: 100000, tienPhieu: 100000 }).nhom === 'khong-hoan')
+    ok('refunded đủ tiền phiếu ⇒ hoàn toàn bộ', phanLoaiTienHoanTikTok({ trangThaiVuTra: 'refunded', tienHoan: 100500, tienPhieu: 100000 }).nhom === 'hoan-toan-bo')
+    ok('refunded lệch dưới 1.000đ vẫn là trọn đơn', phanLoaiTienHoanTikTok({ trangThaiVuTra: 'refunded', tienHoan: 99200, tienPhieu: 100000 }).nhom === 'hoan-toan-bo')
+    ok('refunded ít hơn tiền phiếu ⇒ một phần, GIỮ phiếu', phanLoaiTienHoanTikTok({ trangThaiVuTra: 'refunded', tienHoan: 40000, tienPhieu: 100000 }).nhom === 'hoan-mot-phan')
+    ok('refunded không ghi tiền ⇒ chưa rõ', phanLoaiTienHoanTikTok({ trangThaiVuTra: 'refunded', tienHoan: null, tienPhieu: 100000 }).nhom === 'chua-ro')
+
+    console.log('\n[3] Hàng về chưa (dòng trạm quay)')
+    ok('không dòng nào ⇒ chưa', hangVeTuGhiChu([null, 'ghi chú khác']) === 'chua')
+    ok('nhận nguyên vẹn ⇒ nguyen-ven', hangVeTuGhiChu([`${DAU_NHAN_HOAN} 01/12 10:00 — Nguyên vẹn — a@b`]) === 'nguyen-ven')
+    ok('nhận vỡ ⇒ khac', hangVeTuGhiChu([`${DAU_NHAN_HOAN} 01/12 10:00 — Vỡ, hư hỏng`]) === 'khac')
+    ok('một phiếu nguyên vẹn + một phiếu vỡ ⇒ khac (không cộng tồn bán được)', hangVeTuGhiChu([`${DAU_NHAN_HOAN} x — Nguyên vẹn`, `${DAU_NHAN_HOAN} y — Vỡ, hư hỏng`]) === 'khac')
+    ok('đã vào kho hư ⇒ kho-hu', hangVeTuGhiChu([`${DAU_NHAN_HOAN} x — Vỡ, hư hỏng\n${DAU_VAO_KHO_HU} …`]) === 'kho-hu')
+
+    console.log('\n[4] Quyết định')
+    const q = (x: Partial<DauVaoDao>) => quyetDinhDaoPhieu({ nhom: 'hoan-toan-bo', lyDoNhom: 'hoàn', trangThaiPhieu: 'completed', ngayPhieu: '2026-08-20', ngayKhoaSo: null, cheDoKho: 'khi-hang-ve', hangVe: 'chua', daCoButToanTraHang: false, ...x })
+    let r = q({})
+    ok('khi-hang-ve + hàng chưa về ⇒ đảo phiếu, KHÔNG cộng kho', r.hanhDong === 'dao-phieu-cho-hang' && !r.congKho && r.daoDoanhThu, r)
+    r = q({ hangVe: 'nguyen-ven' })
+    ok('khi-hang-ve + trạm quay nhận nguyên vẹn ⇒ cộng kho', r.hanhDong === 'dao-phieu-cong-kho' && r.congKho, r)
+    r = q({ hangVe: 'khac' })
+    ok('khi-hang-ve + hàng về vỡ ⇒ không cộng tồn bán được', r.hanhDong === 'dao-phieu-cho-hang' && !r.congKho, r)
+    r = q({ cheDoKho: 'cong-kho' })
+    ok('cong-kho ⇒ cộng kho ngay', r.hanhDong === 'dao-phieu-cong-kho', r)
+    r = q({ cheDoKho: 'cong-kho', hangVe: 'kho-hu' })
+    ok('cong-kho nhưng hàng đã vào Kho Hư Hỏng ⇒ KHÔNG cộng tồn bán được', r.hanhDong === 'dao-phieu-cho-hang' && !r.congKho, r)
+    ok('phiếu đã huỷ ⇒ bỏ qua', q({ trangThaiPhieu: 'voided' }).hanhDong === 'bo-qua')
+    ok('sàn bồi thường ⇒ bỏ qua', q({ nhom: 'boi-thuong' }).hanhDong === 'bo-qua')
+    ok('hoàn một phần ⇒ bỏ qua', q({ nhom: 'hoan-mot-phan' }).hanhDong === 'bo-qua')
+    ok('kỳ đã khoá sổ (khoá ≥ ngày phiếu) ⇒ bỏ qua', q({ ngayKhoaSo: '2026-08-31' }).hanhDong === 'bo-qua')
+    ok('khoá sổ TRƯỚC ngày phiếu ⇒ vẫn đảo', q({ ngayKhoaSo: '2026-07-31' }).hanhDong !== 'bo-qua')
+    r = q({ daCoButToanTraHang: true })
+    ok('đã có bút toán trả hàng RET- ⇒ KHÔNG đảo doanh thu lần hai', r.hanhDong !== 'bo-qua' && !r.daoDoanhThu, r)
+
+    console.log('\n[5] Bút toán sẽ đảo + công tắc + mã')
+    const co = new Set(['SALE-ONLINE-SPE-X', 'VAT-ONLINE-SPE-X', 'COGS-ONLINE-SPE-X', 'DISC-ONLINE-SPE-X', 'REV-DISC-ONLINE-SPE-X'])
+    const r1 = refCanDao('ONLINE-SPE-X', co, { daoDoanhThu: true, daoGiaVon: false })
+    ok('chờ hàng về: đảo SALE/VAT, GIỮ COGS, bỏ DISC đã đảo', r1.join() === 'SALE-ONLINE-SPE-X,VAT-ONLINE-SPE-X', r1)
+    const r2 = refCanDao('ONLINE-SPE-X', co, { daoDoanhThu: true, daoGiaVon: true })
+    ok('cộng kho: đảo cả COGS', r2.includes('COGS-ONLINE-SPE-X') && r2.length === 3, r2)
+    ok('RET- đã có: chỉ còn COGS (khi cộng kho)', refCanDao('ONLINE-SPE-X', co, { daoDoanhThu: false, daoGiaVon: true }).join() === 'COGS-ONLINE-SPE-X')
+    ok('công tắc: rỗng / "1" ⇒ tắt', cheDoKhoTuBien(undefined) === null && cheDoKhoTuBien('') === null && cheDoKhoTuBien('1') === null)
+    ok('công tắc: hai giá trị hợp lệ', cheDoKhoTuBien('khi-hang-ve') === 'khi-hang-ve' && cheDoKhoTuBien(' cong-kho ') === 'cong-kho')
+    ok('mã đơn từ phiếu trả', maDonTuPhieuTra('RTN-SH-9', 'ABC') === 'SPE-ABC' && maDonTuPhieuTra('RTN-TT-9', '123') === 'TIK-123'
+        && maDonTuPhieuTra('RTN-SH-9', 'SPE-ABC') === 'SPE-ABC' && maDonTuPhieuTra('RTN-9', 'X') === null)
+    const goc = path.resolve(__dirname, '..')
+    const docNguon = (f: string) => fs.readFileSync(path.join(goc, f), 'utf8')
+    ok('lý do thẻ kho TRÙNG chuỗi onlineOrderReversal ghi', docNguon('src/services/onlineOrderReversal.ts').includes(`reason: '${LY_DO_HOAN_KHO}'`))
+    ok('lý do thẻ kho TRÙNG chuỗi lib/hangHoanHu đọc (món đã nằm trong tồn bán được)', docNguon('src/lib/hangHoanHu.ts').includes(`reason: '${LY_DO_HOAN_KHO}'`))
+    ok('returnSync gọi lượt soát tiền Shopee + đường TikTok đơn đã dọn', /soatTienHoanShopeeTheoLich\(/.test(docNguon('src/services/returnSync.ts')) && (docNguon('src/services/returnSync.ts').match(/daoPhieuTikTokDaHoan\(/g) || []).length === 2)
+    ok('route admin: ghi thật bắt buộc nói cheDoKho', /if \(apply && !cheDoKho\)/.test(docNguon('src/routes/admin.ts')))
+    ok('trạm quay gọi cộng kho khi hàng về nguyên vẹn', /congKhoKhiHangVeNguyenVen\(/.test(docNguon('src/routes/onlineOrders.ts')))
+
+    console.log('\n[6] Đảo một phiếu — chế độ chờ hàng về (đơn đã bị dọn)')
+    {
+        const s = soGia(donMau('SPE-A'))
+        const kq = await daoMotPhieu(s.sp, { ma: 'SPE-A', soPhieu: 'ONLINE-SPE-A', congKho: false, daoDoanhThu: true, lyDo: 'hoàn', homNay: '2026-12-01' }, { chinhKho: s.chinhKho })
+        const t = s.db.tx[0]!
+        ok('phiếu huỷ, ghi dấu đảo + dấu CHỜ', kq.huyPhieu && t.status === 'voided' && t.notes.includes(DAU_DAO_HOAN_TIEN) && t.notes.includes(DAU_CHO_HANG_VE) && !t.notes.includes(DAU_DA_CONG_KHO), { kq, notes: t.notes })
+        ok('KHÔNG cộng kho, không thêm thẻ kho', s.ghi.chinhKho.length === 0 && s.ghi.the === 0)
+        ok('đảo SALE + VAT, GIỮ COGS', s.db.bt.some(b => b.reference === 'REV-SALE-ONLINE-SPE-A') && s.db.bt.some(b => b.reference === 'REV-VAT-ONLINE-SPE-A') && !s.db.bt.some(b => b.reference === 'REV-COGS-ONLINE-SPE-A'))
+        const dao = s.db.bt.find(b => b.reference === 'REV-SALE-ONLINE-SPE-A')!
+        ok('bút toán đảo đổi chỗ Nợ/Có, cùng số tiền, ngày hôm nay', dao.debitAccount === '511' && dao.creditAccount === '131-SHOPEE' && dao.amount === 90000 && dao.date === '2026-12-01')
+        ok('không ghi EInvoice', s.ghi.einvoice === 0)
+
+        console.log('\n[7] Trạm quay nhận hàng NGUYÊN VẸN sau đó')
+        s.db.traItem.push({ returnOrderId: 'r1', restocked: false })
+        const k1 = await congKhoKhiHangVeNguyenVen(s.sp, 'SPE-A', { returnOrderId: 'r1', homNay: '2026-12-05' }, { chinhKho: s.chinhKho })
+        ok('cộng đúng phần còn âm (2 cái p1), bỏ hàng đã gộp kèm lý do', k1?.congKho === 2 && s.ghi.chinhKho.length === 1 && s.ghi.chinhKho[0]!.sl === 2 && (k1?.boQua || []).some(x => /gộp/.test(x)), k1)
+        const dongThe = s.db.the.find(x => x.quantity > 0)
+        ok('thẻ kho: lý do chuẩn, tham chiếu ONLINE-, loại in', dongThe?.reason === LY_DO_HOAN_KHO && dongThe?.referenceId === 'ONLINE-SPE-A' && dongThe?.type === 'in', dongThe)
+        ok('đảo giá vốn COGS lúc hàng về', s.db.bt.some(b => b.reference === 'REV-COGS-ONLINE-SPE-A'))
+        ok('dòng phiếu trả đánh dấu đã nhập kho (nút Trả hàng khỏi cộng lần hai)', s.db.traItem[0]!.restocked === true)
+        ok('phiếu mang dấu ĐÃ cộng', String(s.db.tx[0]!.notes).includes(DAU_DA_CONG_KHO))
+        const k2 = await congKhoKhiHangVeNguyenVen(s.sp, 'SPE-A', { homNay: '2026-12-06' }, { chinhKho: s.chinhKho })
+        ok('quét lần hai ⇒ không làm gì', k2 === null && s.ghi.chinhKho.length === 1)
+        const btTruoc = s.db.bt.length
+        const lai = await daoMotPhieu(s.sp, { ma: 'SPE-A', soPhieu: 'ONLINE-SPE-A', congKho: true, daoDoanhThu: true, lyDo: 'hoàn' }, { chinhKho: s.chinhKho })
+        ok('chạy lại đảo phiếu ⇒ làm nốt, không cộng / không đảo thêm', lai.lamNot && lai.congKho === 0 && lai.daoButToan === 0 && s.db.bt.length === btTruoc && s.ghi.chinhKho.length === 1, lai)
+    }
+
+    console.log('\n[8] Trạm quay với phiếu KHÔNG mang dấu chờ')
+    {
+        const s = soGia(donMau('SPE-B', { status: 'voided', notes: 'huỷ tay' }))
+        const k = await congKhoKhiHangVeNguyenVen(s.sp, 'SPE-B', {}, { chinhKho: s.chinhKho })
+        ok('không đụng gì (tồn đã cộng lúc đảo theo đường cũ)', k === null && s.ghi.chinhKho.length === 0 && s.ghi.tx === 0 && s.ghi.bt === 0)
+        const kq = await daoMotPhieu(s.sp, { ma: 'SPE-B', soPhieu: 'ONLINE-SPE-B', congKho: true, daoDoanhThu: true, lyDo: 'hoàn' }, { chinhKho: s.chinhKho })
+        ok('đảo phiếu đã huỷ bởi đường KHÁC ⇒ không đụng', !!kq.loi && /đường khác/.test(kq.loi) && s.ghi.tx === 0 && s.ghi.bt === 0 && s.ghi.chinhKho.length === 0, kq)
+    }
+
+    console.log('\n[9] Chế độ cộng kho ngay — đơn còn trong bảng')
+    {
+        const s = soGia(donMau('SPE-C', { conDon: true, stockDeducted: true }))
+        const kq = await daoMotPhieu(s.sp, { ma: 'SPE-C', soPhieu: 'ONLINE-SPE-C', congKho: true, daoDoanhThu: true, lyDo: 'hoàn' }, { chinhKho: s.chinhKho })
+        ok('giành cờ stockDeducted rồi cộng 2 cái p1', kq.congKho === 2 && s.db.don[0]!.stockDeducted === false, kq)
+        ok('đảo đủ SALE/VAT/COGS', ['SALE', 'VAT', 'COGS'].every(p => s.db.bt.some(b => b.reference === `REV-${p}-ONLINE-SPE-C`)))
+        ok('phiếu mang dấu ĐÃ cộng, không mang dấu chờ', String(s.db.tx[0]!.notes).includes(DAU_DA_CONG_KHO) && !String(s.db.tx[0]!.notes).includes(DAU_CHO_HANG_VE))
+        const k = await congKhoKhiHangVeNguyenVen(s.sp, 'SPE-C', {}, { chinhKho: s.chinhKho })
+        ok('trạm quay sau đó không cộng thêm', k === null && s.ghi.chinhKho.length === 1)
+    }
+    {
+        const s = soGia(donMau('SPE-D', { conDon: true, stockDeducted: false }))
+        s.db.bt.push(bt('REV-COGS-ONLINE-SPE-D', '156', '632', 60000))
+        const kq = await daoMotPhieu(s.sp, { ma: 'SPE-D', soPhieu: 'ONLINE-SPE-D', congKho: true, daoDoanhThu: true, lyDo: 'hoàn' }, { chinhKho: s.chinhKho })
+        ok('cờ đã nhả (đường khác đã hoàn kho) ⇒ KHÔNG cộng lần hai, báo lý do', kq.congKho === 0 && s.ghi.chinhKho.length === 0 && kq.khoBoQua.some(x => /stockDeducted/.test(x)), kq)
+        ok('COGS đã đảo từ trước ⇒ không đảo thêm', s.db.bt.filter(b => b.reference === 'REV-COGS-ONLINE-SPE-D').length === 1)
+    }
+    {
+        const s = soGia(donMau('SPE-E'))
+        const kq = await daoMotPhieu(s.sp, { ma: 'SPE-E', soPhieu: 'ONLINE-SPE-E', congKho: false, daoDoanhThu: false, lyDo: 'hoàn' }, { chinhKho: s.chinhKho })
+        ok('đã có RET- ⇒ huỷ phiếu nhưng KHÔNG đảo doanh thu', kq.huyPhieu && kq.daoButToan === 0 && s.ghi.bt === 0, kq)
+    }
+
+    console.log('\n[10] Lượt tự động Shopee — công tắc')
+    const tao = () => {
+        const s = soGia({
+            ...donMau('SPE-F'),
+            tra: [{ id: 'r-f', code: 'RTN-SH-F1', status: 'approved', refundAmount: 100000, totalRefund: 100000, channelId: 'g1', notes: '[Shopee] Status: ACCEPTED', originalInvoice: 'F', createdAt: new Date('2026-11-25T00:00:00Z') }],
+        })
+        // phiếu mẫu là SPE-F; vụ trả lưu mã TRẦN 'F' như đơn đã dọn
+        return s
+    }
+    const escrowHoan = async () => ({ escrowAmount: -2700, totalFees: 0, affiliateFee: 0, escrowSauDieuChinh: -2700, dieuChinh: 0, giaBan: 0, hoanTien: -100000 })
+    const bayGio = new Date('2026-12-01T00:00:00Z').getTime()
+    const tinGia: any = async () => null
+    {
+        const s = tao()
+        const r0 = await soatTienHoanShopeeTheoLich(s.sp, { id: 'g1', name: 'Gian 1' }, escrowHoan, { cheDo: null, bayGio, guiTin: tinGia })
+        ok('công tắc TẮT ⇒ chỉ đếm "sẽ đảo", KHÔNG ghi gì', r0.xet === 1 && r0.seDao === 1 && r0.daDao === 0 && s.ghi.tx === 0 && s.ghi.bt === 0 && s.ghi.chinhKho.length === 0, r0)
+        const r1 = await soatTienHoanShopeeTheoLich(s.sp, { id: 'g1', name: 'Gian 1' }, escrowHoan, { cheDo: 'khi-hang-ve', bayGio: bayGio + 3600_000, guiTin: tinGia })
+        ok('soát lại trong 6 giờ ⇒ bỏ (không hỏi Shopee dồn dập)', r1.xet === 0, r1)
+    }
+    {
+        const s = tao()
+        const r = await soatTienHoanShopeeTheoLich(s.sp, { id: 'g1', name: 'Gian 1' }, escrowHoan, { cheDo: 'khi-hang-ve', bayGio: bayGio + 10 * 3600_000, guiTin: tinGia, chinhKho: s.chinhKho })
+        ok('công tắc BẬT khi-hang-ve ⇒ đảo phiếu, không cộng kho, giữ COGS', r.daDao === 1 && s.db.tx[0]!.status === 'voided' && s.ghi.chinhKho.length === 0 && !s.db.bt.some(b => b.reference === 'REV-COGS-ONLINE-SPE-F'), r)
+        ok('báo tin cho cửa hàng', s.db.tin.length === 1 && /Đã huỷ 1 phiếu bán/.test(s.db.tin[0]!.title))
+    }
+    {
+        const s = tao()
+        const r = await soatTienHoanShopeeTheoLich(s.sp, { id: 'g1', name: 'Gian 1' }, async () => ({ escrowAmount: 80000, totalFees: 0, affiliateFee: 0, escrowSauDieuChinh: 82000, dieuChinh: 2000, giaBan: 0, hoanTien: 0 }), { cheDo: 'cong-kho', bayGio: bayGio + 20 * 3600_000, guiTin: tinGia })
+        ok('sàn bồi thường ⇒ không đảo dù công tắc bật', r.daDao === 0 && s.ghi.tx === 0, r)
+    }
+    {
+        const s = tao()
+        const r = await soatTienHoanShopeeTheoLich(s.sp, { id: 'g1', name: 'Gian 1' }, async () => { throw new Error('Shopee error_auth: token') }, { cheDo: 'cong-kho', bayGio: bayGio + 30 * 3600_000, guiTin: tinGia })
+        ok('lỗi hỏi Shopee ⇒ đếm lỗi, không ghi', r.loi === 1 && s.ghi.tx === 0, r)
+    }
+
+    {
+        // Vụ bị từ chối mà Shopee vẫn hoàn tiền: vẫn soát, nhưng soát lại sau 24 giờ thay vì 6
+        const s = soGia({
+            ...donMau('SPE-H'),
+            tra: [{ id: 'r-h', code: 'RTN-SH-H1', status: 'rejected', refundAmount: 100000, totalRefund: 100000, channelId: 'g9', notes: '', originalInvoice: 'H', createdAt: new Date('2026-11-25T00:00:00Z') }],
+        })
+        const r0 = await soatTienHoanShopeeTheoLich(s.sp, { id: 'g9', name: 'Gian 9' }, escrowHoan, { cheDo: null, bayGio, guiTin: tinGia })
+        const r1 = await soatTienHoanShopeeTheoLich(s.sp, { id: 'g9', name: 'Gian 9' }, escrowHoan, { cheDo: null, bayGio: bayGio + 10 * 3600_000, guiTin: tinGia })
+        const r2 = await soatTienHoanShopeeTheoLich(s.sp, { id: 'g9', name: 'Gian 9' }, escrowHoan, { cheDo: null, bayGio: bayGio + 25 * 3600_000, guiTin: tinGia })
+        ok('vụ trả bị TỪ CHỐI vẫn được soát tiền; soát lại sau 24 giờ (không phải 6)', r0.seDao === 1 && r1.xet === 0 && r2.xet === 1 && s.ghi.tx === 0, { r0, r1, r2 })
+    }
+
+    console.log('\n[11] TikTok — vụ trả refunded mà đơn đã bị dọn')
+    {
+        const s = soGia(donMau('TIK-777'))
+        const r0 = await daoPhieuTikTokDaHoan(s.sp, { orderSn: '777', tienHoan: 100000, nhan: 'Gian TT' }, { cheDo: null, guiTin: tinGia })
+        ok('công tắc tắt ⇒ sẽ đảo, không ghi', r0 === 'se-dao' && s.ghi.tx === 0)
+        const r1 = await daoPhieuTikTokDaHoan(s.sp, { orderSn: '777', tienHoan: 30000, nhan: 'Gian TT' }, { cheDo: 'cong-kho', guiTin: tinGia, chinhKho: s.chinhKho })
+        ok('hoàn một phần ⇒ bỏ qua', r1 === 'bo-qua' && s.ghi.tx === 0)
+        const r2 = await daoPhieuTikTokDaHoan(s.sp, { orderSn: '777', tienHoan: 100000, nhan: 'Gian TT' }, { cheDo: 'cong-kho', guiTin: tinGia, chinhKho: s.chinhKho })
+        ok('hoàn đủ + cộng kho ngay ⇒ huỷ phiếu, cộng 2 cái', r2 === 'da-dao' && s.db.tx[0]!.status === 'voided' && s.ghi.chinhKho.reduce((a, x) => a + x.sl, 0) === 2)
+        const r3 = await daoPhieuTikTokDaHoan(s.sp, { orderSn: '777', tienHoan: 100000, nhan: 'Gian TT' }, { cheDo: 'cong-kho', guiTin: tinGia, chinhKho: s.chinhKho })
+        ok('gọi lại ⇒ bỏ qua (phiếu đã huỷ)', r3 === 'bo-qua' && s.ghi.chinhKho.length === 1)
+    }
+    {
+        const s = soGia({ ...donMau('SPE-G'), khoa: { lockDate: '2026-08-31', isActive: true } })
+        s.db.tra.push({ id: 'r-g', code: 'RTN-SH-G1', status: 'approved', refundAmount: 1, totalRefund: 1, channelId: 'g1', notes: '', originalInvoice: 'G', createdAt: new Date('2026-11-25T00:00:00Z') })
+        const r = await soatTienHoanShopeeTheoLich(s.sp, { id: 'g1', name: 'Gian 1' }, escrowHoan, { cheDo: 'cong-kho', bayGio: bayGio + 40 * 3600_000, guiTin: tinGia })
+        ok('kỳ đã khoá sổ ⇒ không đảo', r.daDao === 0 && s.ghi.tx === 0, r)
+    }
+
+    console.log(`\n${dat}/${dat + hong} ca đạt`)
+    if (hong) process.exit(1)
+}
+
+main().catch(e => { console.error(e); process.exit(1) })

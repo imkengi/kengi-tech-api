@@ -9,6 +9,7 @@ import { postReturnJournal } from '../lib/autoJournalPurchase'
 import { PLATFORM_AR } from '../lib/autoJournal'
 import { thuGhiSo, sanCuaDon } from '../lib/ghiSoDongBo'
 import { reverseOnlineOrderEffects } from './onlineOrderReversal'
+import { soatTienHoanShopeeTheoLich, daoPhieuTikTokDaHoan } from './daoPhieuDonHoanTien'
 import { dichLyDoTraHang } from '../lib/lyDoTraHang'
 import { vongKhieuNai, ketQuaKhieuNai } from '../lib/viecVuTra'
 import { choKhieuNaiThang } from '../lib/nhanHangHoan'
@@ -306,6 +307,10 @@ export async function syncChannelReturns(prisma: any, channel: any, since: Date,
                             } catch (revErr: any) {
                                 console.error(`[Sync Returns] Reversal failed for ${order.orderNumber}:`, revErr.message)
                             }
+                        } else if (isTikTok) {
+                            // Đơn gốc đã bị cron dọn ⇒ đảo theo số phiếu ONLINE-TIK-… (01/12/2026). Shopee đi lượt soát tiền cuối hàm.
+                            await daoPhieuTikTokDaHoan(prisma, { orderSn: ret.orderSn, tienHoan: ret.refundAmount, nhan: String(channel.name || channel.id) })
+                                .catch((e: any) => console.error(`[Sync Returns] đảo phiếu đơn đã dọn ${ret.orderSn}:`, e?.message || e))
                         }
                     }
                 } else if (notesDoi) {
@@ -426,6 +431,10 @@ export async function syncChannelReturns(prisma: any, channel: any, since: Date,
                 } catch (revErr: any) {
                     console.error(`[Sync Returns] Reversal failed for ${order.orderNumber}:`, revErr.message)
                 }
+            } else if (!order && ret.status === 'refunded' && isTikTok) {
+                // Đơn gốc đã bị cron dọn — trước 01/12/2026 nhánh này bỏ qua lặng lẽ, phiếu bán sống mãi
+                await daoPhieuTikTokDaHoan(prisma, { orderSn: ret.orderSn, tienHoan: refundAmount, nhan: String(channel.name || channel.id) })
+                    .catch((e: any) => console.error(`[Sync Returns] đảo phiếu đơn đã dọn ${ret.orderSn}:`, e?.message || e))
             }
 
             vuMoi.push({
@@ -438,6 +447,17 @@ export async function syncChannelReturns(prisma: any, channel: any, since: Date,
         } catch (itemErr: any) {
             errors.push(`Return ${ret.returnSn}: ${itemErr.message}`)
         }
+    }
+
+    /* SOÁT TIỀN HOÀN SHOPEE (01/12/2026): Shopee để phần lớn vụ trả ở ACCEPTED ('approved') dù tiền đã hoàn, và đơn
+     * vẫn COMPLETED ⇒ không đường nào đảo phiếu bán. Hỏi số quyết toán cuối của vài đơn mỗi lượt; hoàn TOÀN BỘ thì đảo
+     * theo số phiếu (đơn đã dọn cũng được). Chỉ ghi khi bật DAO_PHIEU_HOAN_TIEN — tắt thì in log "SẼ đảo". Hỏng ở đây
+     * không được làm hỏng lượt sync. Xem services/daoPhieuDonHoanTien.ts. */
+    if (!isTikTok && service instanceof ShopeeService) {
+        const svc = service as ShopeeService
+        await soatTienHoanShopeeTheoLich(prisma, channel, sn => svc.getEscrowDetail(sn, { nemLoi: true, imLang: true }))
+            .then(r => { if (r.xet) console.log(`[Sync Returns] ${channel.name}: soát tiền hoàn ${r.xet} đơn — đảo ${r.daDao}, sẽ đảo (công tắc tắt) ${r.seDao}, lỗi ${r.loi}`) })
+            .catch((e: any) => console.error(`[Sync Returns] ${channel.name}: soát tiền hoàn hỏng —`, e?.message || e))
     }
 
     // Báo sau cùng — thông báo hỏng KHÔNG được làm hỏng lượt sync

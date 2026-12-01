@@ -10738,6 +10738,70 @@ router.post('/sua-phieu-don-da-xoa', async (req: Request, res: Response) => {
     }
 })
 
+// ─── POST /admin/dao-phieu-don-hoan-tien ─────────────────────────────────────
+// ĐƠN SÀN ĐÃ HOÀN TIỀN TOÀN BỘ MÀ PHIẾU BÁN `ONLINE-<mã>` CÒN SỐNG (01/12/2026) — services/daoPhieuDonHoanTien.ts.
+// Nhận diện bằng TIỀN, không bằng trạng thái vụ trả: Shopee — số quyết toán cuối (giá bán về 0 VÀ thực nhận ≤ 0);
+// TikTok — vụ trả 'refunded' đủ tiền phiếu. Sàn bồi thường / hoàn một phần ⇒ giữ phiếu. Đơn đã bị cron dọn vẫn xét được.
+// ⚠ MẶC ĐỊNH CHẠY THỬ: hỏi sàn thật, in TỪNG đơn kèm hành động, lý do, bút toán sẽ đảo, dòng kho, hoá đơn điện tử —
+// KHÔNG ghi gì. {"apply":true} mới ghi, CHỈ sau khi chủ shop duyệt bản chạy thử, và PHẢI nói cheDoKho:
+//   'khi-hang-ve' — huỷ phiếu + đảo doanh thu; kho chỉ cộng (và giá vốn chỉ đảo) khi trạm quay nhận hàng NGUYÊN VẸN
+//   'cong-kho'    — huỷ phiếu + đảo mọi bút toán + cộng kho ngay (như công cụ 21/10)
+// KHÔNG đụng hoá đơn điện tử (trả danh sách để kế toán lập HĐ điều chỉnh), giá, phí sàn, OnlineOrder.status.
+// Body: { storeCode, apply?, cheDoKho?, ma? (mảng SPE-…/TIK-…), lamNot? (làm nốt phiếu chính công cụ đã huỷ),
+//         sau? (= data.tiepTheo lượt trước), limit? (150, tối đa 400), songSong? (1–3, mặc định 2), chiHanhDong? }
+// Gọi lặp với sau = data.tiepTheo tới khi data.xong = true. Chạy lại vô hại.
+router.post('/dao-phieu-don-hoan-tien', async (req: Request, res: Response) => {
+    let nha: (() => void) | null = null
+    try {
+        const b = req.body || {}
+        const storeCode = String(b.storeCode || '').trim()
+        const sai = (m: string) => { res.status(400).json({ success: false, error: m }) }
+        if (!storeCode) return sai('Thiếu storeCode')
+        const apply = b.apply === true
+        const cheDoKho = b.cheDoKho == null || b.cheDoKho === '' ? null : String(b.cheDoKho)
+        if (cheDoKho != null && cheDoKho !== 'khi-hang-ve' && cheDoKho !== 'cong-kho') return sai("cheDoKho phải là 'khi-hang-ve' hoặc 'cong-kho'")
+        if (apply && !cheDoKho) return sai('Ghi thật phải nói rõ cheDoKho — chủ shop chọn')
+        if (b.ma != null && (!Array.isArray(b.ma) || b.ma.some((x: any) => typeof x !== 'string'))) return sai('ma phải là mảng chuỗi')
+        const limit = Math.min(Math.max(1, Math.floor(Number(b.limit) || 150)), 400)
+        const songSong = Math.min(Math.max(1, Number(b.songSong) || 2), 3)
+        const sau = b.sau == null || b.sau === '' ? null : String(b.sau)
+        const ma: string[] | null = Array.isArray(b.ma) ? b.ma.map((x: string) => x.trim()).filter(Boolean).slice(0, 500) : null
+        const store = await prisma.store.findFirst({ where: { code: storeCode }, select: { schema: true } })
+        if (!store) { res.status(404).json({ success: false, error: 'Không tìm thấy cửa hàng' }); return }
+        nha = giuClient(store.schema)   // lượt dài ~4 phút: đừng để client cửa hàng bị thải giữa chừng
+        const sp = getStorePrisma(store.schema) as any
+
+        const { ShopeeService } = await import('../services/platforms')
+        const { xepGianTheoSoDon } = await import('../lib/phiSanGiuLai')
+        const { soatDonHoanTien } = await import('../services/daoPhieuDonHoanTien')
+        const kenh = await sp.onlineChannel.findMany({ where: { platform: 'shopee', status: 'active', accessToken: { not: null } } })
+        const dem: any[] = await sp.onlineOrder.groupBy({ by: ['channelId'], _count: { _all: true } })
+        const soDon = new Map<string, number>(dem.filter(d => d.channelId).map(d => [String(d.channelId), d._count._all]))
+        const gian = xepGianTheoSoDon(kenh as any[], soDon).map((ch: any) => {
+            const svc = new ShopeeService({
+                apiKey: ch.apiKey || '', apiSecret: ch.apiSecret || '',
+                accessToken: ch.accessToken || undefined, refreshToken: ch.refreshToken || undefined,
+                shopId: ch.shopId || undefined,
+            })
+            // nemLoi: token chết / bị bóp hạn mức ⇒ "lỗi" (không đảo), không lẫn vào "Shopee chưa có số"; imLang: hỏi nhầm gian là thường
+            return { id: String(ch.id), ten: String(ch.name || ch.id), docEscrow: (sn: string) => svc.getEscrowDetail(sn, { nemLoi: true, imLang: true }) }
+        })
+        const kq = await soatDonHoanTien(sp, gian, {
+            apply, cheDoKho: (cheDoKho || 'khi-hang-ve') as 'khi-hang-ve' | 'cong-kho', ma, lamNot: b.lamNot === true,
+            sau, gioiHan: limit, hanMs: 220_000, songSong, chayDongThoi: mapWithConcurrency,
+        })
+        res.json({
+            success: true,
+            data: { ...kq, gian: gian.map(g => g.ten), dong: b.chiHanhDong === true ? kq.dong.filter(d => d.hanhDong !== 'bo-qua') : kq.dong },
+        })
+    } catch (err: any) {
+        console.error('Admin dao-phieu-don-hoan-tien error:', err)
+        res.status(500).json({ success: false, error: err?.message || 'Internal server error' })
+    } finally {
+        nha?.()
+    }
+})
+
 // ─── GET /admin/order-trace?code=… ───────────────────────────────────────────
 // CHỈ ĐỌC: tra trọn vòng đời 1 đơn sàn — đơn gốc, phiếu bán, phiếu trả hàng,
 // hoá đơn điện tử. Nhận mã đơn sàn có/không prefix (260703PVMJ7K94 hoặc
