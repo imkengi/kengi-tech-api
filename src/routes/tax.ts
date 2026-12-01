@@ -1,10 +1,10 @@
-import { Router, Request, Response } from 'express'
+import { Router, Request, Response, NextFunction } from 'express'
 import { conLaiPhieu, congNoHienThi } from '../lib/congNoNcc'
 import { phanBoTuoiNoFifo, roRong, doVaoRo, tuoiNgay } from '../lib/tuoiNoFifo'
 import { errMsg } from '../lib/errorResponse'
 import { authMiddleware, getBranchFilter, AuthRequest, getBranchId } from '../middleware/auth'
 import { requireRole } from '../middleware/roleMiddleware'
-import { requirePermission } from '../middleware/permissionMiddleware'
+import { requirePermission, coQuyen } from '../middleware/permissionMiddleware'
 import { chayTheoDot } from '../lib/poolGuard'
 import { docTheoLo, xepTheoNgayChungTu, tinhSoS2c, CHON_PHIEU_S2C, CHON_PHIEU_S2D, CHON_PHIEU_TON, CHON_HANG_DONG_NHAP } from '../lib/soHoKinhDoanh'
 import { createJournalEntriesForTransaction, AUTO_JOURNAL_REF_TYPES, PLATFORM_AR, tienGiamGiaPhieu } from '../lib/autoJournal'
@@ -37,12 +37,42 @@ const router = Router()
 const XEM_LUONG_THUE = requirePermission('payroll.view', 'tax.view')
 const GHI_QUYET_TOAN = requirePermission('payroll.edit', 'tax.edit', 'tax.file_pit')
 
+/* Thuế & Kế toán (01/12/2026): trước đây 126/131 route ở đây chỉ cần đăng nhập ⇒ thu ngân / nhân viên / tài xế đọc và SỬA
+ * được tờ khai, sổ thuế, bút toán, cấu hình thuế của cả tiệm. Khoá theo danh mục quyền «Thuế & Kế toán» (tax.*) ở Cài đặt:
+ *  - ĐỌC ⇒ tax.view — đúng khoá menu web đang dùng cho MỌI trang thuế / kế toán (Tổng quan thuế, sổ HKD, nhật ký, sổ cái,
+ *    TSCĐ, Lương KT…), và app Android chỉ mở màn «Cấu hình thuế» cho người có quyền "tax". Vai trò manager chưa gán quyền lẻ
+ *    có cả module 'tax' nên vẫn qua; owner/admin/superadmin luôn qua.
+ *  - GHI ⇒ luôn kèm tax.edit (ai đang sửa được thì vẫn sửa được) + action chuyên biệt của danh mục để quyền lẻ HẸP vẫn làm
+ *    đúng việc của mình: kê khai GTGT/TNDN, tạo / sửa bút toán, quản lý hệ thống tài khoản, xuất XML / Excel.
+ *  - Ngoại lệ cố ý: GET /store-info MỞ cho mọi người đăng nhập (bố cục dashboard, lệnh in phiếu, trang nhập hàng, Cài đặt đều
+ *    đọc tên / địa chỉ / MST / loại hình) — chỉ giấu số CCCD chủ hộ với người không có quyền thuế / sửa thông tin cửa hàng.
+ * Đo prod 01/12/2026: 120 ngày qua chỉ admin từng GHI vào /api/tax; 2 tài khoản có quyền lẻ tax.* đều đủ bộ.
+ * Bộ soát: npm run check:quyen-thue (mọi route của /api/tax phải có khoá, trừ danh sách ngoại lệ ở đó). */
+const XEM_THUE = requirePermission('tax.view')
+/** Cấu hình thuế suất (Android «Cấu hình thuế» + trang Thuế): ai sửa được thì cũng phải xem được danh sách mình đang sửa. */
+const XEM_CAU_HINH_THUE = requirePermission('tax.view', 'tax.edit')
+const SUA_THUE = requirePermission('tax.edit')
+const KHAI_GTGT = requirePermission('tax.edit', 'tax.file_vat')
+const KHAI_TNDN = requirePermission('tax.edit', 'tax.file_cit')
+/** Đánh dấu đã nộp một mốc nghĩa vụ (GTGT / TNDN / TNCN…) — ai có quyền kê khai loại nào cũng đánh dấu được. */
+const KHAI_BAT_KY = requirePermission('tax.edit', 'tax.file_vat', 'tax.file_cit', 'tax.file_pit')
+const TAO_BUT_TOAN = requirePermission('tax.edit', 'tax.create_entry')
+const SUA_BUT_TOAN = requirePermission('tax.edit', 'tax.edit_entry')
+const QUAN_LY_TAI_KHOAN = requirePermission('tax.edit', 'tax.manage_accounts')
+const XUAT_XML = requirePermission('tax.view', 'tax.export_xml')
+const XUAT_EXCEL = requirePermission('tax.view', 'tax.export_excel')
+/** Thông tin cửa hàng (tên, MST, loại hình — đổi loại hình là đổi cả chế độ thuế): trang Cài đặt gửi PUT này. */
+const SUA_THONG_TIN_CH = requirePermission('settings.edit_store', 'tax.edit')
+/** Ai được thấy số CCCD chủ hộ: người sửa được thông tin cửa hàng (form Cài đặt gửi lại CẢ thân — giấu với họ là lần Lưu
+ *  sau xoá trắng số thật) + người làm thuế. Thu ngân / nhân viên chỉ cần tên, địa chỉ, MST để in phiếu. */
+const thayCccdChuHo = (req: AuthRequest) => coQuyen(req, 'settings.edit_store', 'tax.view', 'tax.edit')
+
 // ═══════════════════════════════════════════════════════════════════════════════
 //  TAX CONFIG (existing CRUD)
 // ═══════════════════════════════════════════════════════════════════════════════
 
 // GET /api/tax
-router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/', authMiddleware, XEM_CAU_HINH_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const data = await prisma.taxConfig.findMany({ where: { ...getBranchFilter(req as any) } })
@@ -51,7 +81,7 @@ router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
 })
 
 // POST /api/tax
-router.post('/', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/', authMiddleware, SUA_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const { name, rate, description, isDefault } = req.body
@@ -65,10 +95,14 @@ router.post('/', authMiddleware, async (req: AuthRequest, res: Response) => {
 // ─── Store Info (for tax declarations) ──────────────────────────────────────
 
 // GET /api/tax/store-info
+/* CỐ Ý chỉ cần đăng nhập: bố cục dashboard gọi cho MỌI người lúc mở app (loại hình HKD/DN + tên/ĐC/SĐT lên thanh tiêu đề
+ * và vào lệnh in phiếu — lib/stores/thongTinCongTy.ts), trang Nhập hàng đọc loại hình để tính giá có VAT. Khoá route này là
+ * thu ngân mở app không in được tên cửa hàng. Chỉ số CCCD chủ hộ là giấu (thayCccdChuHo). */
 router.get('/store-info', authMiddleware, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const store = await prisma.storeSettings.findFirst() as any
+        const thayCccd = await thayCccdChuHo(req)
         res.json({
             success: true,
             data: {
@@ -80,7 +114,8 @@ router.get('/store-info', authMiddleware, async (req: AuthRequest, res: Response
                 businessType: store?.businessType || 'company',
                 taxCode: store?.taxCode || '',
                 ownerName: store?.ownerName || '',
-                ownerIdNumber: store?.ownerIdNumber || '',
+                // Không quyền ⇒ BỎ HẲN trường (không trả ''): người này cũng không PUT được nên form không gửi rỗng đè số thật.
+                ...(thayCccd ? { ownerIdNumber: store?.ownerIdNumber || '' } : {}),
                 representativeName: store?.representativeName || '',
             }
         })
@@ -91,7 +126,7 @@ router.get('/store-info', authMiddleware, async (req: AuthRequest, res: Response
 })
 
 // PUT /api/tax/store-info
-router.put('/store-info', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.put('/store-info', authMiddleware, SUA_THONG_TIN_CH, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const { name, address, phone, email, website, businessType, taxCode, ownerName, ownerIdNumber, representativeName } = req.body
@@ -137,7 +172,7 @@ router.put('/store-info', authMiddleware, async (req: AuthRequest, res: Response
 // --- HKD Revenue Entries ---
 
 // GET /api/tax/hkd-revenue
-router.get('/hkd-revenue', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/hkd-revenue', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const p = req.storePrisma! as any
         const year = Number(req.query.year) || new Date().getFullYear()
@@ -154,7 +189,7 @@ router.get('/hkd-revenue', authMiddleware, async (req: AuthRequest, res: Respons
 })
 
 // POST /api/tax/hkd-revenue
-router.post('/hkd-revenue', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/hkd-revenue', authMiddleware, TAO_BUT_TOAN, async (req: AuthRequest, res: Response) => {
     try {
         const p = req.storePrisma! as any
         const { date, soChungTu, dienGiai, doanhThu, chietKhau, thueGTGT, phuongThucTT, ghiChu } = req.body
@@ -168,7 +203,7 @@ router.post('/hkd-revenue', authMiddleware, async (req: AuthRequest, res: Respon
 })
 
 // PUT /api/tax/hkd-revenue/:id
-router.put('/hkd-revenue/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.put('/hkd-revenue/:id', authMiddleware, SUA_BUT_TOAN, async (req: AuthRequest, res: Response) => {
     try {
         const p = req.storePrisma! as any
         const { date, soChungTu, dienGiai, doanhThu, chietKhau, thueGTGT, phuongThucTT, ghiChu } = req.body
@@ -180,7 +215,7 @@ router.put('/hkd-revenue/:id', authMiddleware, async (req: AuthRequest, res: Res
 })
 
 // DELETE /api/tax/hkd-revenue/:id
-router.delete('/hkd-revenue/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.delete('/hkd-revenue/:id', authMiddleware, SUA_BUT_TOAN, async (req: AuthRequest, res: Response) => {
     try {
         const p = req.storePrisma! as any
         await p.hkdRevenueEntry.delete({ where: { id: req.params.id } })
@@ -188,7 +223,7 @@ router.delete('/hkd-revenue/:id', authMiddleware, async (req: AuthRequest, res: 
     } catch (err) { console.error('HKD revenue DELETE:', err); res.status(500).json({ success: false, error: 'Server error' }) }
 })
 // PUT /api/tax/:id
-router.put('/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.put('/:id', authMiddleware, SUA_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const { name, rate, description, isDefault, status } = req.body
@@ -203,11 +238,17 @@ router.put('/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
 // trước nên trước đây NUỐT hết (xoá phí sàn/đối soát/bút toán tự động luôn trả 500
 // và không xoá gì). Gặp các tên này thì next() cho Express chạy tiếp xuống route thật.
 const TAX_LITERAL_DELETE = new Set(['platform-fee-invoice', 'platform-settlement', 'auto-journal'])
+/* Nhường cho route tên cố định TRƯỚC khi xét quyền (01/12/2026): khoá của cấu hình thuế đứng trước thì chặn oan lệnh xoá
+ * phí sàn / đối soát / bút toán tự động — các route đó có khoá riêng (SUA_BUT_TOAN). next('route') bỏ qua phần còn lại của
+ * route `/:id` (cả khoá lẫn handler) để Express đi tiếp xuống route thật. */
+const nhuongTenCoDinh = (req: AuthRequest, _res: Response, next: NextFunction) => {
+    const id0 = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id
+    return TAX_LITERAL_DELETE.has(String(id0)) ? next('route') : next()
+}
 
 // DELETE /api/tax/:id
-router.delete('/:id', authMiddleware, async (req: AuthRequest, res: Response, next) => {
+router.delete('/:id', authMiddleware, nhuongTenCoDinh, SUA_THUE, async (req: AuthRequest, res: Response) => {
     const id0 = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id
-    if (TAX_LITERAL_DELETE.has(String(id0))) return next()
     try {
         const prisma = req.storePrisma!
         const id = id0
@@ -220,7 +261,7 @@ router.delete('/:id', authMiddleware, async (req: AuthRequest, res: Response, ne
 // ═══════════════════════════════════════════════════════════════════════════════
 
 // GET /api/tax/revenue-check?year=2026
-router.get('/revenue-check', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/revenue-check', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const year = Number(req.query.year) || new Date().getFullYear()
@@ -254,7 +295,7 @@ router.get('/revenue-check', authMiddleware, async (req: AuthRequest, res: Respo
 })
 
 // GET /api/tax/invoices?year=2026&month=2&vatOnly=true
-router.get('/invoices', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/invoices', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const year = Number(req.query.year) || new Date().getFullYear()
@@ -649,7 +690,7 @@ function build01CNKD_Xml(decl: any): string {
 }
 
 // ── GET /api/tax/declarations ───────────────────────────────────────────────
-router.get('/declarations', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/declarations', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const data = await prisma.taxDeclaration.findMany({ orderBy: { createdAt: 'desc' } })
@@ -661,7 +702,7 @@ router.get('/declarations', authMiddleware, async (req: AuthRequest, res: Respon
 })
 
 // ── POST /api/tax/declarations ──────────────────────────────────────────────
-router.post('/declarations', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/declarations', authMiddleware, KHAI_GTGT, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const { periodType = 'month', taxCode, companyName, companyAddress, transactionIds, businessType: reqBusinessType } = req.body
@@ -818,7 +859,7 @@ router.post('/declarations', authMiddleware, async (req: AuthRequest, res: Respo
 })
 
 // ── PUT /api/tax/declarations/:id ───────────────────────────────────────────
-router.put('/declarations/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.put('/declarations/:id', authMiddleware, KHAI_GTGT, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id
@@ -878,7 +919,7 @@ router.put('/declarations/:id', authMiddleware, async (req: AuthRequest, res: Re
 })
 
 // ── DELETE /api/tax/declarations/:id ────────────────────────────────────────
-router.delete('/declarations/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.delete('/declarations/:id', authMiddleware, KHAI_GTGT, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id
@@ -891,7 +932,7 @@ router.delete('/declarations/:id', authMiddleware, async (req: AuthRequest, res:
 })
 
 // ── GET /api/tax/declarations/:id/xml ───────────────────────────────────────
-router.get('/declarations/:id/xml', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/declarations/:id/xml', authMiddleware, XUAT_XML, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id
@@ -957,7 +998,7 @@ function buildVatDiff(originalSnap: Record<string, number>, amendment: Record<st
 }
 
 // POST /api/tax/vat-amendment - create amendment for an existing VAT declaration
-router.post('/vat-amendment', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/vat-amendment', authMiddleware, KHAI_GTGT, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const { originalId, amendmentReason, fields } = req.body as {
@@ -1037,7 +1078,7 @@ router.post('/vat-amendment', authMiddleware, async (req: AuthRequest, res: Resp
 })
 
 // GET /api/tax/vat-amendment?year=&month= - list amendments for a period
-router.get('/vat-amendment', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/vat-amendment', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const where: any = { formType: '01_GTGT_BS' }
@@ -1058,7 +1099,7 @@ router.get('/vat-amendment', authMiddleware, async (req: AuthRequest, res: Respo
 })
 
 // GET /api/tax/vat-amendment/:id - single amendment with diff vs original
-router.get('/vat-amendment/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/vat-amendment/:id', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id
@@ -1096,7 +1137,7 @@ router.get('/vat-amendment/:id', authMiddleware, async (req: AuthRequest, res: R
 })
 
 // GET /api/tax/vat-amendment/:id/diff - field-by-field diff
-router.get('/vat-amendment/:id/diff', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/vat-amendment/:id/diff', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id
@@ -1139,7 +1180,7 @@ router.get('/vat-amendment/:id/diff', authMiddleware, async (req: AuthRequest, r
  * kèm (Điều 47 Luật QLT; TT 80/2021), và TIỀN CHẬM NỘP 0,03%/ngày mà người nộp
  * thuế phải TỰ tính tự nộp chứ không chờ cơ quan thuế ra thông báo (Điều 59).
  */
-router.get('/vat-amendment/:id/explanation', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/vat-amendment/:id/explanation', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id
@@ -1183,7 +1224,7 @@ router.get('/vat-amendment/:id/explanation', authMiddleware, async (req: AuthReq
 })
 
 // POST /api/tax/vat-amendment/:id/submit - finalize an amendment
-router.post('/vat-amendment/:id/submit', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/vat-amendment/:id/submit', authMiddleware, KHAI_GTGT, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id
@@ -1237,7 +1278,7 @@ router.post('/vat-amendment/:id/submit', authMiddleware, async (req: AuthRequest
 // ═══════════════════════════════════════════════════════════════════════════════
 
 // ── GET /api/tax/summary?year=2026 (Dashboard KPI — Enhanced) ───────────────
-router.get('/summary', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/summary', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const year = Number(req.query.year) || new Date().getFullYear()
@@ -1320,7 +1361,7 @@ router.get('/summary', authMiddleware, async (req: AuthRequest, res: Response) =
 // ── JOURNAL ENTRIES CRUD ────────────────────────────────────────────────────
 
 // GET /api/tax/journal-entries?year=2026&month=3
-router.get('/journal-entries', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/journal-entries', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const year = Number(req.query.year) || new Date().getFullYear()
@@ -1338,7 +1379,7 @@ router.get('/journal-entries', authMiddleware, async (req: AuthRequest, res: Res
 })
 
 // POST /api/tax/journal-entries
-router.post('/journal-entries', authMiddleware, enforcePeriodLock('date'), async (req: AuthRequest, res: Response) => {
+router.post('/journal-entries', authMiddleware, TAO_BUT_TOAN, enforcePeriodLock('date'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const { date, description, debitAccount, debitAccountName, creditAccount, creditAccountName, amount, debitAmount, creditAmount, reference, referenceType, notes } = req.body
@@ -1381,7 +1422,7 @@ router.post('/journal-entries', authMiddleware, enforcePeriodLock('date'), async
 // PUT /api/tax/journal-entries/:id — kế toán chỉnh sửa bút toán (đổi TK Nợ/Có,
 // số tiền, diễn giải, ngày). Áp dụng cho cả bút toán tự sinh lẫn nhập tay —
 // chặn sửa trong kỳ đã khóa sổ (cả ngày cũ lẫn ngày mới), ghi audit log.
-router.put('/journal-entries/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.put('/journal-entries/:id', authMiddleware, SUA_BUT_TOAN, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id
@@ -1463,7 +1504,7 @@ router.put('/journal-entries/:id', authMiddleware, async (req: AuthRequest, res:
 })
 
 // DELETE /api/tax/journal-entries/:id
-router.delete('/journal-entries/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.delete('/journal-entries/:id', authMiddleware, SUA_BUT_TOAN, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id
@@ -1501,7 +1542,7 @@ function feeInvoiceRefs(platformKey: string, key: string) {
 }
 
 // GET /api/tax/platform-fee-invoices?year=&month= — liệt kê hoá đơn phí đã nhập
-router.get('/platform-fee-invoices', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/platform-fee-invoices', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const entries = await prisma.journalEntry.findMany({
@@ -1520,7 +1561,7 @@ router.get('/platform-fee-invoices', authMiddleware, async (req: AuthRequest, re
 
 // POST /api/tax/platform-fee-invoice — nhập/ghi đè 1 hoá đơn phí sàn
 //   body: { platform, period?|invoiceNo?, date, totalAmount, taxRate=10, amountIncludesVat=true, notes? }
-router.post('/platform-fee-invoice', authMiddleware, enforcePeriodLock('date'), async (req: AuthRequest, res: Response) => {
+router.post('/platform-fee-invoice', authMiddleware, TAO_BUT_TOAN, enforcePeriodLock('date'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const b = req.body || {}
@@ -1573,7 +1614,7 @@ router.post('/platform-fee-invoice', authMiddleware, enforcePeriodLock('date'), 
 })
 
 // DELETE /api/tax/platform-fee-invoice?platform=&key= — xoá 1 hoá đơn phí (cả 2 dòng)
-router.delete('/platform-fee-invoice', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.delete('/platform-fee-invoice', authMiddleware, SUA_BUT_TOAN, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const platformKey = platformKeyOf(req.query.platform as string)
@@ -1606,7 +1647,7 @@ function settlementRef(platformKey: string, key: string) {
 }
 
 // GET /api/tax/platform-settlements — liệt kê các phiếu quyết toán sàn đã nhập
-router.get('/platform-settlements', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/platform-settlements', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const entries = await prisma.journalEntry.findMany({
@@ -1623,7 +1664,7 @@ router.get('/platform-settlements', authMiddleware, async (req: AuthRequest, res
 
 // POST /api/tax/platform-settlement — nhập/ghi đè 1 phiếu quyết toán sàn
 //   body: { platform, date(YYYY-MM-DD), amount, reference?(số sao kê), notes? }
-router.post('/platform-settlement', authMiddleware, enforcePeriodLock('date'), async (req: AuthRequest, res: Response) => {
+router.post('/platform-settlement', authMiddleware, TAO_BUT_TOAN, enforcePeriodLock('date'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const b = req.body || {}
@@ -1657,7 +1698,7 @@ router.post('/platform-settlement', authMiddleware, enforcePeriodLock('date'), a
 })
 
 // DELETE /api/tax/platform-settlement?platform=&key= — xoá 1 phiếu quyết toán
-router.delete('/platform-settlement', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.delete('/platform-settlement', authMiddleware, SUA_BUT_TOAN, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const platformKey = platformKeyOf(req.query.platform as string)
@@ -1681,7 +1722,7 @@ router.delete('/platform-settlement', authMiddleware, async (req: AuthRequest, r
 // ── LEDGER (Sổ Cái) ────────────────────────────────────────────────────────
 
 // GET /api/tax/ledger?account=111&year=2026&month=3
-router.get('/ledger', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/ledger', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const account = req.query.account as string
@@ -1751,7 +1792,7 @@ router.get('/ledger', authMiddleware, async (req: AuthRequest, res: Response) =>
 // ── TRIAL BALANCE (Bảng Cân Đối PS) ────────────────────────────────────────
 
 // GET /api/tax/trial-balance?year=2026&month=3
-router.get('/trial-balance', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/trial-balance', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const year = Number(req.query.year) || new Date().getFullYear()
@@ -1792,7 +1833,7 @@ router.get('/trial-balance', authMiddleware, async (req: AuthRequest, res: Respo
 // ── CASH BOOK (Sổ Quỹ Tiền Mặt) ───────────────────────────────────────────
 
 // GET /api/tax/cash-book?year=2026&month=3
-router.get('/cash-book', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/cash-book', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const year = Number(req.query.year) || new Date().getFullYear()
@@ -1887,7 +1928,7 @@ router.get('/cash-book', authMiddleware, async (req: AuthRequest, res: Response)
  * không có phiếu → >90 kèm cờ. Bản cũ chỉ cộng phiếu chưa trả nên tổng (20,46 tỷ ở HUTI)
  * lệch danh sách NCC (20,15 tỷ) vì có NCC đã trả nhưng chưa gắn phiếu.
  */
-router.get('/debt-aging', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/debt-aging', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const debtType = (req.query.type as string) || 'receivable'
@@ -2057,7 +2098,7 @@ function recalcAsset(asset: any, asOf: Date = new Date()): any {
 // ─── FIXED ASSETS (TSCĐ + Khấu Hao) ──────────────────────────────────────────
 
 // GET /api/tax/fixed-assets/summary — totals + count by category
-router.get('/fixed-assets/summary', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/fixed-assets/summary', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
         const assets = await prisma.fixedAsset.findMany()
@@ -2092,7 +2133,7 @@ router.get('/fixed-assets/summary', authMiddleware, async (req: AuthRequest, res
 })
 
 // POST /api/tax/fixed-assets/depreciation/run?year=&month= — run monthly depreciation
-router.post('/fixed-assets/depreciation/run', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/fixed-assets/depreciation/run', authMiddleware, TAO_BUT_TOAN, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
         const year = Number(req.query.year) || new Date().getFullYear()
@@ -2202,7 +2243,7 @@ router.post('/fixed-assets/depreciation/run', authMiddleware, async (req: AuthRe
 })
 
 // GET /api/tax/fixed-assets — list with optional filters (?category=&status=)
-router.get('/fixed-assets', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/fixed-assets', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
         const category = (req.query.category as string) || undefined
@@ -2228,7 +2269,7 @@ router.get('/fixed-assets', authMiddleware, async (req: AuthRequest, res: Respon
 })
 
 // POST /api/tax/fixed-assets — create
-router.post('/fixed-assets', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/fixed-assets', authMiddleware, SUA_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
         const {
@@ -2280,7 +2321,7 @@ router.post('/fixed-assets', authMiddleware, async (req: AuthRequest, res: Respo
 })
 
 // GET /api/tax/fixed-assets/:id/depreciation — full depreciation schedule
-router.get('/fixed-assets/:id/depreciation', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/fixed-assets/:id/depreciation', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
         const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id
@@ -2307,7 +2348,7 @@ router.get('/fixed-assets/:id/depreciation', authMiddleware, async (req: AuthReq
 })
 
 // GET /api/tax/fixed-assets/:id — single asset (with depreciation schedule)
-router.get('/fixed-assets/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/fixed-assets/:id', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
         const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id
@@ -2322,7 +2363,7 @@ router.get('/fixed-assets/:id', authMiddleware, async (req: AuthRequest, res: Re
 })
 
 // PUT /api/tax/fixed-assets/:id — update asset details
-router.put('/fixed-assets/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.put('/fixed-assets/:id', authMiddleware, SUA_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
         const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id
@@ -2393,7 +2434,7 @@ router.put('/fixed-assets/:id', authMiddleware, async (req: AuthRequest, res: Re
 })
 
 // DELETE /api/tax/fixed-assets/:id — soft delete (mark as disposed)
-router.delete('/fixed-assets/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.delete('/fixed-assets/:id', authMiddleware, SUA_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
         const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id
@@ -2460,7 +2501,7 @@ router.get('/payroll-accounting', authMiddleware, XEM_LUONG_THUE, async (req: Au
 // ── REVENUE ANALYSIS (Phân Tích Thu Chi) ────────────────────────────────────
 
 // GET /api/tax/revenue-analysis?year=2026
-router.get('/revenue-analysis', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/revenue-analysis', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const year = Number(req.query.year) || new Date().getFullYear()
@@ -2541,7 +2582,7 @@ router.get('/revenue-analysis', authMiddleware, async (req: AuthRequest, res: Re
 
 // POST /api/tax/auto-journal?year=2026&month=3
 // Generates journal entries from Transaction, Expense, ImportReceipt, PayrollRecord
-router.post('/auto-journal', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/auto-journal', authMiddleware, TAO_BUT_TOAN, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const year = Number(req.query.year) || new Date().getFullYear()
@@ -2887,7 +2928,7 @@ router.post('/auto-journal', authMiddleware, async (req: AuthRequest, res: Respo
 // whose referenceType is in AUTO_JOURNAL_REF_TYPES. Manual entries (default
 // referenceType = 'manual') and closing entries are preserved. Lets the user
 // "undo" a batch run so they can re-run after fixing source data.
-router.delete('/auto-journal', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.delete('/auto-journal', authMiddleware, SUA_BUT_TOAN, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const year = Number(req.query.year) || new Date().getFullYear()
@@ -3015,7 +3056,7 @@ function buildClosingPlan(entries: { debitAccount: string; creditAccount: string
 
 // GET /api/tax/closing-entries/preview?year=2026&month=3
 // Returns the planned closing entries without persisting them.
-router.get('/closing-entries/preview', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/closing-entries/preview', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const year = Number(req.query.year) || new Date().getFullYear()
@@ -3040,7 +3081,7 @@ router.get('/closing-entries/preview', authMiddleware, async (req: AuthRequest, 
 
 // POST /api/tax/closing-entries?year=2026&month=3
 // Calculates and creates period-end closing entries (kết chuyển cuối kỳ TK911).
-router.post('/closing-entries', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/closing-entries', authMiddleware, TAO_BUT_TOAN, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const year = Number(req.query.year) || new Date().getFullYear()
@@ -3126,7 +3167,7 @@ router.post('/closing-entries', authMiddleware, async (req: AuthRequest, res: Re
 
 // ── BALANCE SHEET (Bảng Cân Đối Kế Toán) ───────────────────────────────────
 
-router.get('/balance-sheet', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/balance-sheet', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const year = Number(req.query.year) || new Date().getFullYear()
         const month = req.query.month ? Number(req.query.month) : undefined
@@ -3180,7 +3221,7 @@ router.get('/balance-sheet', authMiddleware, async (req: AuthRequest, res: Respo
 
 // ── INCOME STATEMENT (Báo Cáo Kết Quả Kinh Doanh) ──────────────────────────
 
-router.get('/income-statement', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/income-statement', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const year = Number(req.query.year) || new Date().getFullYear()
@@ -3257,7 +3298,7 @@ router.get('/income-statement', authMiddleware, async (req: AuthRequest, res: Re
 
 // ── ACCOUNT BALANCES (Số dư tài khoản) ──────────────────────────────────────
 
-router.get('/account-balances', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/account-balances', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const year = Number(req.query.year) || new Date().getFullYear()
@@ -3287,7 +3328,7 @@ router.get('/account-balances', authMiddleware, async (req: AuthRequest, res: Re
 
 // ── CASH FLOW STATEMENT (Báo Cáo Lưu Chuyển Tiền Tệ) ───────────────────────
 
-router.get('/cash-flow', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/cash-flow', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const year = Number(req.query.year) || new Date().getFullYear()
         const month = req.query.month ? Number(req.query.month) : undefined
@@ -3944,7 +3985,7 @@ function hkdDateRange(year: number, month?: number) {
 const fmtDate = (d: any) => { try { return new Date(d).toLocaleDateString('en-CA') } catch { return '' } } // en-CA = YYYY-MM-DD format, uses local timezone
 
 // S1: Doanh thu
-router.get('/hkd/s1', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/hkd/s1', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const p = req.storePrisma! as any
         const year = Number(req.query.year) || new Date().getFullYear()
@@ -4035,7 +4076,7 @@ router.get('/hkd/s1', authMiddleware, async (req: AuthRequest, res: Response) =>
 })
 
 // S2: Hang hoa — Nhật ký giao dịch (nhập/xuất chi tiết từng dòng)
-router.get('/hkd/s2', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/hkd/s2', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const p = req.storePrisma! as any
         const year = Number(req.query.year) || new Date().getFullYear()
@@ -4136,7 +4177,7 @@ router.get('/hkd/s2', authMiddleware, async (req: AuthRequest, res: Response) =>
 })
 
 // S2 Tổng hợp theo mã hàng: đầu kỳ / nhập / xuất / tồn cuối kỳ
-router.get('/hkd/s2-summary', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/hkd/s2-summary', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const p = req.storePrisma! as any
         const year = Number(req.query.year) || new Date().getFullYear()
@@ -4188,7 +4229,7 @@ router.get('/hkd/s2-summary', authMiddleware, async (req: AuthRequest, res: Resp
 })
 
 // S3: Chi tiet doanh thu, chi phi
-router.get('/hkd/s3', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/hkd/s3', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const p = req.storePrisma! as any
         const year = Number(req.query.year) || new Date().getFullYear()
@@ -4207,7 +4248,7 @@ router.get('/hkd/s3', authMiddleware, async (req: AuthRequest, res: Response) =>
 })
 
 // S4: Nghia vu thue — fields phai khop voi frontend S4View
-router.get('/hkd/s4', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/hkd/s4', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const p = req.storePrisma! as any
         const year = Number(req.query.year) || new Date().getFullYear()
@@ -4288,7 +4329,7 @@ router.get('/hkd/s4', authMiddleware, async (req: AuthRequest, res: Response) =>
 })
 
 // S5: Luong — su dung PayrollRecord neu co, fallback sang User.salary
-router.get('/hkd/s5', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/hkd/s5', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const p = req.storePrisma! as any
         const year = Number(req.query.year) || new Date().getFullYear()
@@ -4388,14 +4429,14 @@ router.get('/hkd/s5', authMiddleware, async (req: AuthRequest, res: Response) =>
 })
 
 // ═══ Bank Account CRUD ═══════════════════════════════════════════════════════
-router.get('/hkd/bank-accounts', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/hkd/bank-accounts', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const p = req.storePrisma! as any
         const accounts = await p.bankAccount.findMany({ orderBy: { createdAt: 'asc' } })
         res.json({ success: true, data: accounts })
     } catch (err) { console.error('GET /bank-accounts:', err); res.status(500).json({ success: false, error: 'Internal server error' }) }
 })
-router.post('/hkd/bank-accounts', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/hkd/bank-accounts', authMiddleware, SUA_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const p = req.storePrisma! as any
         const { bankName, accountNumber, accountName, isDefault } = req.body
@@ -4405,7 +4446,7 @@ router.post('/hkd/bank-accounts', authMiddleware, async (req: AuthRequest, res: 
         res.status(201).json({ success: true, data: acc })
     } catch (err) { res.status(500).json({ success: false, error: 'Internal server error' }) }
 })
-router.put('/hkd/bank-accounts/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.put('/hkd/bank-accounts/:id', authMiddleware, SUA_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const p = req.storePrisma! as any
         const { bankName, accountNumber, accountName, isDefault } = req.body
@@ -4414,7 +4455,7 @@ router.put('/hkd/bank-accounts/:id', authMiddleware, async (req: AuthRequest, re
         res.json({ success: true, data: acc })
     } catch (err) { res.status(500).json({ success: false, error: 'Internal server error' }) }
 })
-router.delete('/hkd/bank-accounts/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.delete('/hkd/bank-accounts/:id', authMiddleware, SUA_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const p = req.storePrisma! as any
         await p.bankAccount.delete({ where: { id: req.params.id } })
@@ -4423,7 +4464,7 @@ router.delete('/hkd/bank-accounts/:id', authMiddleware, async (req: AuthRequest,
 })
 
 // ═══ Bank Transaction CRUD ═══════════════════════════════════════════════════
-router.get('/hkd/bank-transactions', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/hkd/bank-transactions', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const p = req.storePrisma! as any
         const year = Number(req.query.year) || new Date().getFullYear()
@@ -4440,7 +4481,7 @@ router.get('/hkd/bank-transactions', authMiddleware, async (req: AuthRequest, re
 const chuanHoaLoaiBankTx = (t: any): 'debit' | 'credit' =>
     ['debit', 'withdraw', 'chi', 'out'].includes(String(t || '').toLowerCase()) ? 'debit' : 'credit'
 
-router.post('/hkd/bank-transactions', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/hkd/bank-transactions', authMiddleware, TAO_BUT_TOAN, async (req: AuthRequest, res: Response) => {
     try {
         const p = req.storePrisma! as any
         const { bankAccountId, type, amount, description, reference, date } = req.body
@@ -4450,7 +4491,7 @@ router.post('/hkd/bank-transactions', authMiddleware, async (req: AuthRequest, r
         res.status(201).json({ success: true, data: tx })
     } catch (err) { console.error('POST /bank-transactions:', err); res.status(500).json({ success: false, error: 'Internal server error' }) }
 })
-router.put('/hkd/bank-transactions/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.put('/hkd/bank-transactions/:id', authMiddleware, SUA_BUT_TOAN, async (req: AuthRequest, res: Response) => {
     try {
         const p = req.storePrisma! as any
         const { bankAccountId, type, amount, description, reference, date } = req.body
@@ -4458,7 +4499,7 @@ router.put('/hkd/bank-transactions/:id', authMiddleware, async (req: AuthRequest
         res.json({ success: true, data: tx })
     } catch (err) { res.status(500).json({ success: false, error: 'Internal server error' }) }
 })
-router.delete('/hkd/bank-transactions/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.delete('/hkd/bank-transactions/:id', authMiddleware, SUA_BUT_TOAN, async (req: AuthRequest, res: Response) => {
     try {
         const p = req.storePrisma! as any
         await p.bankTransaction.delete({ where: { id: req.params.id } })
@@ -4467,7 +4508,7 @@ router.delete('/hkd/bank-transactions/:id', authMiddleware, async (req: AuthRequ
 })
 
 // S6: Sổ chi tiết tiền (S2e) — Tiền mặt auto, Tiền gửi từ BankTransaction
-router.get('/hkd/s6', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/hkd/s6', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const p = req.storePrisma! as any
         const year = Number(req.query.year) || new Date().getFullYear()
@@ -4592,7 +4633,7 @@ router.get('/hkd/s6', authMiddleware, async (req: AuthRequest, res: Response) =>
 })
 
 // S6 CRUD — Thêm/Sửa/Xóa entry sổ quỹ thủ công
-router.post('/hkd/s6', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/hkd/s6', authMiddleware, TAO_BUT_TOAN, async (req: AuthRequest, res: Response) => {
     try {
         const p = req.storePrisma! as any
         const { ngay, soChungTu, dienGiai, thu, chi, phuongThucTT } = req.body
@@ -4609,7 +4650,7 @@ router.post('/hkd/s6', authMiddleware, async (req: AuthRequest, res: Response) =
     } catch (err) { console.error('POST /hkd/s6:', err); res.status(500).json({ success: false, error: 'Internal server error' }) }
 })
 
-router.put('/hkd/s6/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.put('/hkd/s6/:id', authMiddleware, SUA_BUT_TOAN, async (req: AuthRequest, res: Response) => {
     try {
         const p = req.storePrisma! as any
         const { ngay, soChungTu, dienGiai, thu, chi, phuongThucTT } = req.body
@@ -4624,7 +4665,7 @@ router.put('/hkd/s6/:id', authMiddleware, async (req: AuthRequest, res: Response
     } catch (err) { res.status(500).json({ success: false, error: 'Internal server error' }) }
 })
 
-router.delete('/hkd/s6/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.delete('/hkd/s6/:id', authMiddleware, SUA_BUT_TOAN, async (req: AuthRequest, res: Response) => {
     try {
         const p = req.storePrisma! as any
         await p.expense.delete({ where: { id: req.params.id } })
@@ -4633,7 +4674,7 @@ router.delete('/hkd/s6/:id', authMiddleware, async (req: AuthRequest, res: Respo
 })
 
 // S7: Nhat ky thu chi tien gui ngan hang — fix Promise.all
-router.get('/hkd/s7', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/hkd/s7', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const p = req.storePrisma! as any
         const year = Number(req.query.year) || new Date().getFullYear()
@@ -4708,7 +4749,7 @@ async function nextInventoryCountCode(prisma: any, dateStr: string): Promise<str
 }
 
 // POST /api/tax/inventory-count — create a new count session and auto-populate items
-router.post('/inventory-count', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/inventory-count', authMiddleware, SUA_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
         const { countDate, type, warehouseId, notes } = req.body
@@ -4810,7 +4851,7 @@ router.post('/inventory-count', authMiddleware, async (req: AuthRequest, res: Re
 })
 
 // GET /api/tax/inventory-count — list with filters (?type=&status=&from=&to=)
-router.get('/inventory-count', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/inventory-count', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
         const type = req.query.type as string | undefined
@@ -4839,7 +4880,7 @@ router.get('/inventory-count', authMiddleware, async (req: AuthRequest, res: Res
 })
 
 // GET /api/tax/inventory-count/:id — single count session with items
-router.get('/inventory-count/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/inventory-count/:id', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
         const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id
@@ -4856,7 +4897,7 @@ router.get('/inventory-count/:id', authMiddleware, async (req: AuthRequest, res:
 })
 
 // PUT /api/tax/inventory-count/:id/items — bulk-update counted quantities (+ variance)
-router.put('/inventory-count/:id/items', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.put('/inventory-count/:id/items', authMiddleware, SUA_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
         const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id
@@ -4902,7 +4943,7 @@ router.put('/inventory-count/:id/items', authMiddleware, async (req: AuthRequest
 })
 
 // POST /api/tax/inventory-count/:id/finalize — lock + generate adjustment journal entries
-router.post('/inventory-count/:id/finalize', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/inventory-count/:id/finalize', authMiddleware, SUA_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
         const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id
@@ -5067,7 +5108,7 @@ router.post('/inventory-count/:id/finalize', authMiddleware, async (req: AuthReq
 })
 
 // GET /api/tax/inventory-count/:id/report — BC26-BH (goods) or D02-TS (fixed-assets)
-router.get('/inventory-count/:id/report', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/inventory-count/:id/report', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
         const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id
@@ -5211,7 +5252,7 @@ function zReportDayKey(input: any): Date | null {
 // Returns calculated values for the frontend to review before persisting.
 // NOTE: Transaction has no registerId column today, so `registerId` is echoed
 // back but does not filter the orders query — date + branch isolation only.
-router.get('/z-reports/calculate', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/z-reports/calculate', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
         const dateStr = req.query.date as string | undefined
@@ -5288,7 +5329,7 @@ router.get('/z-reports/calculate', authMiddleware, async (req: AuthRequest, res:
 })
 
 // GET /api/tax/z-reports?from=&to=&registerId=
-router.get('/z-reports', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/z-reports', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
         const from = req.query.from ? zReportDayKey(req.query.from) : null
@@ -5312,7 +5353,7 @@ router.get('/z-reports', authMiddleware, async (req: AuthRequest, res: Response)
 })
 
 // GET /api/tax/z-reports/:id
-router.get('/z-reports/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/z-reports/:id', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
         const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id
@@ -5326,7 +5367,7 @@ router.get('/z-reports/:id', authMiddleware, async (req: AuthRequest, res: Respo
 })
 
 // POST /api/tax/z-reports
-router.post('/z-reports', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/z-reports', authMiddleware, SUA_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
         const {
@@ -5448,7 +5489,7 @@ async function computeCitLines(prisma: any, year: number, quarter: number) {
 }
 
 // GET /api/tax/cit-declaration/calculate?year=2026&quarter=1
-router.get('/cit-declaration/calculate', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/cit-declaration/calculate', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
         const year = Number(req.query.year) || new Date().getFullYear()
@@ -5465,7 +5506,7 @@ router.get('/cit-declaration/calculate', authMiddleware, async (req: AuthRequest
 })
 
 // GET /api/tax/cit-declaration?year=2026 — list CIT declarations for the year
-router.get('/cit-declaration', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/cit-declaration', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const year = Number(req.query.year) || new Date().getFullYear()
@@ -5492,7 +5533,7 @@ router.get('/cit-declaration', authMiddleware, async (req: AuthRequest, res: Res
 })
 
 // POST /api/tax/cit-declaration — persist a CIT declaration (one per year+quarter)
-router.post('/cit-declaration', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/cit-declaration', authMiddleware, KHAI_TNDN, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
         const year = Number(req.body.year)
@@ -5567,7 +5608,7 @@ router.post('/cit-declaration', authMiddleware, async (req: AuthRequest, res: Re
 
 // GET /api/tax/cit-declaration/appendix/pl01-1?year=&quarter=
 // PL01-1: chi tiết doanh thu — nhóm theo danh mục sản phẩm (Category)
-router.get('/cit-declaration/appendix/pl01-1', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/cit-declaration/appendix/pl01-1', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
         const year = Number(req.query.year) || new Date().getFullYear()
@@ -5638,7 +5679,7 @@ router.get('/cit-declaration/appendix/pl01-1', authMiddleware, async (req: AuthR
 
 // GET /api/tax/cit-declaration/appendix/pl01-2?year=&quarter=
 // PL01-2: chi tiết chi phí — nhóm theo tài khoản chi phí (TK632, TK635, TK641, TK642, TK811)
-router.get('/cit-declaration/appendix/pl01-2', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/cit-declaration/appendix/pl01-2', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
         const year = Number(req.query.year) || new Date().getFullYear()
@@ -5906,7 +5947,7 @@ function totalsFromItems(items: any[]): { subtotal: number; vatAmount: number; t
 }
 
 // POST /api/tax/adjustment-invoices — create draft adjustment invoice
-router.post('/adjustment-invoices', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/adjustment-invoices', authMiddleware, SUA_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
         const {
@@ -5975,7 +6016,7 @@ router.post('/adjustment-invoices', authMiddleware, async (req: AuthRequest, res
 })
 
 // GET /api/tax/adjustment-invoices?from=&to=&type=&originalInvoiceId=&status=
-router.get('/adjustment-invoices', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/adjustment-invoices', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
         const from = req.query.from as string | undefined
@@ -6006,7 +6047,7 @@ router.get('/adjustment-invoices', authMiddleware, async (req: AuthRequest, res:
 })
 
 // GET /api/tax/adjustment-invoices/:id — single adjustment invoice with items
-router.get('/adjustment-invoices/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/adjustment-invoices/:id', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
         const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id
@@ -6023,7 +6064,7 @@ router.get('/adjustment-invoices/:id', authMiddleware, async (req: AuthRequest, 
 })
 
 // PUT /api/tax/adjustment-invoices/:id — update draft (cannot edit approved invoice)
-router.put('/adjustment-invoices/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.put('/adjustment-invoices/:id', authMiddleware, SUA_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
         const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id
@@ -6116,7 +6157,7 @@ router.put('/adjustment-invoices/:id', authMiddleware, async (req: AuthRequest, 
 //     Nợ 511 / Có 131   |subtotal|
 //     Nợ 3331 / Có 131  |vatAmount|
 //   info_correction: không phát sinh bút toán tài chính
-router.post('/adjustment-invoices/:id/approve', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/adjustment-invoices/:id/approve', authMiddleware, SUA_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
         const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id
@@ -6387,7 +6428,7 @@ async function computeCashFlow(prisma: any, year: number, month?: number) {
 }
 
 // GET /api/tax/cash-flow-statement?year=&month=
-router.get('/cash-flow-statement', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/cash-flow-statement', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const year = Number(req.query.year) || new Date().getFullYear()
@@ -6422,7 +6463,7 @@ router.get('/cash-flow-statement', authMiddleware, async (req: AuthRequest, res:
 // --- Chart of Accounts (Thong tu 99/2025/TT-BTC) — seed shared from lib --------
 
 // POST /api/tax/chart-of-accounts/seed
-router.post('/chart-of-accounts/seed', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/chart-of-accounts/seed', authMiddleware, QUAN_LY_TAI_KHOAN, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma
         if (!prisma) {
@@ -6483,7 +6524,7 @@ router.post('/chart-of-accounts/seed', authMiddleware, async (req: AuthRequest, 
 })
 
 // GET /api/tax/chart-of-accounts
-router.get('/chart-of-accounts', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/chart-of-accounts', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const where: any = {}
@@ -6510,7 +6551,7 @@ router.get('/chart-of-accounts', authMiddleware, async (req: AuthRequest, res: R
 })
 
 // GET /api/tax/chart-of-accounts/tree
-router.get('/chart-of-accounts/tree', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/chart-of-accounts/tree', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const rows = await prisma.chartOfAccount.findMany({
@@ -6537,7 +6578,7 @@ router.get('/chart-of-accounts/tree', authMiddleware, async (req: AuthRequest, r
 })
 
 // GET /api/tax/chart-of-accounts/:code
-router.get('/chart-of-accounts/:code', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/chart-of-accounts/:code', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const code = Array.isArray(req.params.code) ? req.params.code[0] : req.params.code
@@ -6551,7 +6592,7 @@ router.get('/chart-of-accounts/:code', authMiddleware, async (req: AuthRequest, 
 })
 
 // POST /api/tax/chart-of-accounts
-router.post('/chart-of-accounts', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/chart-of-accounts', authMiddleware, QUAN_LY_TAI_KHOAN, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const { code, name, nameEn, level, parentCode, type, nature, description, isActive } = req.body || {}
@@ -6588,7 +6629,7 @@ router.post('/chart-of-accounts', authMiddleware, async (req: AuthRequest, res: 
 })
 
 // PUT /api/tax/chart-of-accounts/:code
-router.put('/chart-of-accounts/:code', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.put('/chart-of-accounts/:code', authMiddleware, QUAN_LY_TAI_KHOAN, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const code = Array.isArray(req.params.code) ? req.params.code[0] : req.params.code
@@ -6615,7 +6656,7 @@ router.put('/chart-of-accounts/:code', authMiddleware, async (req: AuthRequest, 
 })
 
 // DELETE /api/tax/chart-of-accounts/:code - soft delete
-router.delete('/chart-of-accounts/:code', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.delete('/chart-of-accounts/:code', authMiddleware, QUAN_LY_TAI_KHOAN, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const code = Array.isArray(req.params.code) ? req.params.code[0] : req.params.code
@@ -6634,7 +6675,7 @@ router.delete('/chart-of-accounts/:code', authMiddleware, async (req: AuthReques
 
 // --- Exchange Rates + FX revaluation ----------------------------------------
 
-router.get('/exchange-rates', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/exchange-rates', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const where: any = {}
@@ -6658,7 +6699,7 @@ router.get('/exchange-rates', authMiddleware, async (req: AuthRequest, res: Resp
     }
 })
 
-router.get('/exchange-rates/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/exchange-rates/:id', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id
@@ -6671,7 +6712,7 @@ router.get('/exchange-rates/:id', authMiddleware, async (req: AuthRequest, res: 
     }
 })
 
-router.post('/exchange-rates', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/exchange-rates', authMiddleware, SUA_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const { date, fromCurrency, toCurrency, rate, source, notes } = req.body || {}
@@ -6707,7 +6748,7 @@ router.post('/exchange-rates', authMiddleware, async (req: AuthRequest, res: Res
     }
 })
 
-router.put('/exchange-rates/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.put('/exchange-rates/:id', authMiddleware, SUA_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id
@@ -6724,7 +6765,7 @@ router.put('/exchange-rates/:id', authMiddleware, async (req: AuthRequest, res: 
     }
 })
 
-router.delete('/exchange-rates/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.delete('/exchange-rates/:id', authMiddleware, SUA_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id
@@ -6737,7 +6778,7 @@ router.delete('/exchange-rates/:id', authMiddleware, async (req: AuthRequest, re
 })
 
 // POST /api/tax/exchange-rates/revalue - month-end FX revaluation for TK112/131/331 via TK413
-router.post('/exchange-rates/revalue', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/exchange-rates/revalue', authMiddleware, TAO_BUT_TOAN, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const { date, fromCurrency, toCurrency, newRate, balances } = req.body || {}
@@ -6866,7 +6907,7 @@ function fmtDateYMD(y: number, m1to12: number, d: number): string {
 
 
 // GET /api/tax/deadlines?year= - list (auto-seed for year if missing)
-router.get('/deadlines', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/deadlines', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         // Gieo mốc theo hồ sơ cửa hàng, gắn số tiền / căn cứ — CHUNG hàm với công cụ AI tax_deadlines
@@ -6879,7 +6920,7 @@ router.get('/deadlines', authMiddleware, async (req: AuthRequest, res: Response)
 })
 
 // POST /api/tax/deadlines/:id/submit — đánh dấu đã nộp (FE TaxDeadlinesTab)
-router.post('/deadlines/:id/submit', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/deadlines/:id/submit', authMiddleware, KHAI_BAT_KY, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id
@@ -6901,7 +6942,7 @@ router.post('/deadlines/:id/submit', authMiddleware, async (req: AuthRequest, re
 })
 
 // GET /api/tax/deadlines/overdue - list overdue items
-router.get('/deadlines/overdue', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/deadlines/overdue', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const today = new Date().toISOString().slice(0, 10)
@@ -6933,7 +6974,7 @@ router.get('/deadlines/overdue', authMiddleware, async (req: AuthRequest, res: R
  * khai, chưa có ngày nộp, chưa có ghi chú. Mốc đã đánh dấu nộp hay đã gắn tờ
  * khai là bằng chứng công việc; xoá nó là xoá dấu vết tuân thủ, và người dùng
  * bấm nhầm thì không dựng lại được. Cùng bộ điều kiện với `mocCanDon`. */
-router.delete('/deadlines/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.delete('/deadlines/:id', authMiddleware, SUA_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id
@@ -6965,7 +7006,7 @@ router.delete('/deadlines/:id', authMiddleware, async (req: AuthRequest, res: Re
 })
 
 // PUT /api/tax/deadlines/:id - mark as submitted (or other status update)
-router.put('/deadlines/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.put('/deadlines/:id', authMiddleware, KHAI_BAT_KY, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id
@@ -7005,7 +7046,7 @@ router.put('/deadlines/:id', authMiddleware, async (req: AuthRequest, res: Respo
 // --- Audit Log endpoints ----------------------------------------------------
 
 // GET /api/tax/audit-log?from=&to=&entityType=&userId=
-router.get('/audit-log', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/audit-log', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const where: any = {}
@@ -7034,7 +7075,7 @@ router.get('/audit-log', authMiddleware, async (req: AuthRequest, res: Response)
 })
 
 // POST /api/tax/audit-log - manual log entry
-router.post('/audit-log', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/audit-log', authMiddleware, SUA_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const { action, entityType, entityId, changes } = req.body || {}
@@ -7052,7 +7093,7 @@ router.post('/audit-log', authMiddleware, async (req: AuthRequest, res: Response
 // --- Tax Budget --------------------------------------------------------------
 
 // GET /api/tax/budget?year=&month=&accountCode=
-router.get('/budget', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/budget', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const where: any = {}
@@ -7072,7 +7113,7 @@ router.get('/budget', authMiddleware, async (req: AuthRequest, res: Response) =>
 })
 
 // POST /api/tax/budget - upsert budget
-router.post('/budget', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/budget', authMiddleware, SUA_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const { accountCode, year, month, amount, notes } = req.body || {}
@@ -7114,7 +7155,7 @@ router.post('/budget', authMiddleware, async (req: AuthRequest, res: Response) =
 })
 
 // PUT /api/tax/budget/:id
-router.put('/budget/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.put('/budget/:id', authMiddleware, SUA_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id
@@ -7134,7 +7175,7 @@ router.put('/budget/:id', authMiddleware, async (req: AuthRequest, res: Response
 })
 
 // DELETE /api/tax/budget/:id
-router.delete('/budget/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.delete('/budget/:id', authMiddleware, SUA_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id
@@ -7148,7 +7189,7 @@ router.delete('/budget/:id', authMiddleware, async (req: AuthRequest, res: Respo
 })
 
 // GET /api/tax/budget-vs-actual?year=&month= - compare budget vs actual
-router.get('/budget-vs-actual', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/budget-vs-actual', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const year = Number(req.query.year) || new Date().getFullYear()
@@ -7282,7 +7323,7 @@ function balanceForCode(entries: LedgerEntry[], code: string, nature: string | n
 }
 
 // GET /api/tax/reports/summary?year=
-router.get('/reports/summary', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/reports/summary', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const year = Number(req.query.year) || new Date().getFullYear()
@@ -7374,7 +7415,7 @@ router.get('/reports/summary', authMiddleware, async (req: AuthRequest, res: Res
 })
 
 // GET /api/tax/reports/tax-obligations?year= - upcoming tax payments
-router.get('/reports/tax-obligations', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/reports/tax-obligations', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const year = Number(req.query.year) || new Date().getFullYear()
@@ -7423,7 +7464,7 @@ router.get('/reports/tax-obligations', authMiddleware, async (req: AuthRequest, 
 // --- Exports (data only — frontend handles rendering) -----------------------
 
 // GET /api/tax/export/trial-balance?year=&month=
-router.get('/export/trial-balance', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/export/trial-balance', authMiddleware, XUAT_EXCEL, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const year = Number(req.query.year) || new Date().getFullYear()
@@ -7531,7 +7572,7 @@ router.get('/export/trial-balance', authMiddleware, async (req: AuthRequest, res
 })
 
 // GET /api/tax/export/general-ledger?accountCode=&year=&month=
-router.get('/export/general-ledger', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/export/general-ledger', authMiddleware, XUAT_EXCEL, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const accountCode = String(req.query.accountCode || '').trim()
@@ -7622,7 +7663,7 @@ router.get('/export/general-ledger', authMiddleware, async (req: AuthRequest, re
 })
 
 // GET /api/tax/export/journal-book?year=&month=
-router.get('/export/journal-book', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/export/journal-book', authMiddleware, XUAT_EXCEL, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const year = Number(req.query.year) || new Date().getFullYear()

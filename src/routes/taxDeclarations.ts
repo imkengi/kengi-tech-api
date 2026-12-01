@@ -15,10 +15,16 @@
 
 import { Router, Response } from 'express'
 import { authMiddleware, AuthRequest, getBranchFilter } from '../middleware/auth'
+import { requirePermission } from '../middleware/permissionMiddleware'
 import { errMsg } from '../lib/errorResponse'
 import { pad2, resolvePeriod, sideSum, tinhToKhaiGtgt, type Entry } from '../lib/toKhaiGtgt'
 
 const router = Router()
+
+/* Quyền (01/12/2026): trước đây 6 route tờ khai chỉ cần đăng nhập. Cùng luật với routes/tax.ts: đọc ⇒ tax.view (khoá menu
+ * «Tờ Khai GTGT» / «Thuế TNDN»); POST /export-xml chỉ DỰNG tệp, không ghi gì ⇒ tax.view hoặc quyền lẻ «Xuất XML». */
+const XEM_THUE = requirePermission('tax.view')
+const XUAT_XML = requirePermission('tax.view', 'tax.export_xml')
 
 const CIT_RATE = 0.20 // Thuế suất TNDN phổ thông 20%
 
@@ -39,7 +45,7 @@ async function defaultVatRate(prisma: any, req: AuthRequest): Promise<number> {
 // ═════════════════════════════════════════════════════════════════════════════
 
 // GET /api/tax/vat-return?month=&year=  (or ?quarter=&year=)
-router.get('/vat-return', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/vat-return', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         // CHUNG hàm với công cụ AI tax_vat_return (lib/toKhaiGtgt)
@@ -55,7 +61,7 @@ router.get('/vat-return', authMiddleware, async (req: AuthRequest, res: Response
 // ═════════════════════════════════════════════════════════════════════════════
 
 // GET /api/tax/vat-purchase-list?month=&year=  (or ?quarter=&year=)
-router.get('/vat-purchase-list', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/vat-purchase-list', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const p = resolvePeriod(req.query)
@@ -117,7 +123,7 @@ router.get('/vat-purchase-list', authMiddleware, async (req: AuthRequest, res: R
 // ═════════════════════════════════════════════════════════════════════════════
 
 // GET /api/tax/vat-sales-list?month=&year=  (or ?quarter=&year=)
-router.get('/vat-sales-list', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/vat-sales-list', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const p = resolvePeriod(req.query)
@@ -218,7 +224,7 @@ async function citForPeriod(prisma: any, gte: string, lte: string) {
 }
 
 // GET /api/tax/cit-return?year=
-router.get('/cit-return', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/cit-return', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const p = resolvePeriod({ year: req.query.year })
@@ -240,7 +246,7 @@ router.get('/cit-return', authMiddleware, async (req: AuthRequest, res: Response
 })
 
 // GET /api/tax/cit-quarterly?quarter=&year=
-router.get('/cit-quarterly', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/cit-quarterly', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const quarter = Number(req.query.quarter) || Math.floor(new Date().getMonth() / 3) + 1
@@ -317,7 +323,7 @@ async function vatFigures(prisma: any, gte: string, lte: string) {
 }
 
 // POST /api/tax/export-xml  { type: 'vat'|'cit'|'pit', year, month?, quarter? }
-router.post('/export-xml', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/export-xml', authMiddleware, XUAT_XML, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const body = req.body || {}

@@ -14,6 +14,7 @@
 import { Router, Response } from 'express'
 import { authMiddleware, AuthRequest } from '../middleware/auth'
 import { requireRole } from '../middleware/roleMiddleware'
+import { requirePermission } from '../middleware/permissionMiddleware'
 import { errMsg } from '../lib/errorResponse'
 import { kiemTraThue, type KhoangKy } from '../lib/taxAudit'
 import { boHoSoThanhTra, sangCsv, truyVetChungTu } from '../lib/auditPack'
@@ -25,6 +26,16 @@ import { lapKeHoachKhacPhuc } from '../lib/remediationPlan'
 import { quyetToanTndn, layLaiLoTheoNam, layThueDaTamNop, THUE_SUAT_TNDN } from '../lib/citAdjustment'
 
 const router = Router()
+
+/* Quyền (01/12/2026): trước đây cả 15 route chỉ cần đăng nhập ⇒ thu ngân xem được điểm rủi ro thanh tra, số truy thu ước
+ * tính, bộ hồ sơ chứng từ. Cùng luật với routes/tax.ts (đọc ⇒ tax.view — khoá menu «Sẵn Sàng Thanh Tra»; ghi ⇒ tax.edit). */
+const XEM_THUE = requirePermission('tax.view')
+const SUA_THUE = requirePermission('tax.edit')
+/** Bảng lỗi HĐĐT (EInvoiceErrorPanel) nằm ở trang Hóa Đơn VAT của mảng thuế, nhưng dữ liệu là của hoá đơn điện tử —
+ *  người giữ HĐĐT (einvoice.view, đã xem được mọi hoá đơn ở /api/einvoice) cũng xem được. */
+const XEM_LOI_HDDT = requirePermission('tax.view', 'einvoice.view')
+/** Ghi bù số HĐ kẹt «Fkey đã được sử dụng» — ghi vào sổ hoá đơn ⇒ quyền phát hành HĐĐT hoặc sửa thuế. */
+const GHI_BU_HDDT = requirePermission('einvoice.issue', 'einvoice.config', 'tax.edit')
 
 const p2 = (n: number) => String(n).padStart(2, '0')
 
@@ -85,7 +96,7 @@ function dungKy(q: any): KhoangKy {
  * Sức khoẻ dữ liệu — đọc báo cáo nào cũng nên liếc qua đây trước. Mặc định 90
  * ngày gần nhất.
  */
-router.get('/data-health', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/data-health', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const q = req.query as any
         const hopLe = (s: any) => /^\d{4}-\d{2}-\d{2}$/.test(String(s || ''))
@@ -120,7 +131,7 @@ router.get('/data-health', authMiddleware, async (req: AuthRequest, res: Respons
  * cấp từ chối…). Liệt kê 68 dòng giống nhau thì người đọc không biết bắt đầu
  * từ đâu.
  */
-router.get('/einvoice-errors', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/einvoice-errors', authMiddleware, XEM_LOI_HDDT, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const q = req.query as any
@@ -221,7 +232,9 @@ router.get('/einvoice-errors', authMiddleware, async (req: AuthRequest, res: Res
  * Chỉ điền phần CÒN TRỐNG và chỉ chuyển sang SENT khi nhà cung cấp xác nhận cơ
  * quan thuế đã cấp mã. Không ghi đè dữ liệu đang có.
  */
-router.post('/einvoice-fkey-repair', authMiddleware, requireRole('admin', 'manager'), async (req: AuthRequest, res: Response) => {
+/* 01/12/2026: requireRole chỉ nhìn VAI TRÒ — quản lý có quyền lẻ không gồm HĐĐT / thuế vẫn ghi được sổ hoá đơn. Thêm khoá
+ * quyền đứng trước (chỉ SIẾT thêm, vai trò vẫn phải là admin / manager như cũ). */
+router.post('/einvoice-fkey-repair', authMiddleware, GHI_BU_HDDT, requireRole('admin', 'manager'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const q = req.query as any
@@ -306,7 +319,7 @@ router.post('/einvoice-fkey-repair', authMiddleware, requireRole('admin', 'manag
  * tra làm. Mặc định tháng trước liền kề, vì đó là kỳ vừa chốt sổ và còn kịp
  * khai bổ sung nếu phát hiện lệch.
  */
-router.get('/reconcile-3way', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/reconcile-3way', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const q = req.query as any
@@ -343,7 +356,7 @@ router.get('/reconcile-3way', authMiddleware, async (req: AuthRequest, res: Resp
  * Bỏ thuế khoán từ 2026 (NQ 198/2025): hộ kinh doanh phải nộp bao nhiêu theo
  * kê khai, và chênh bao nhiêu so với mức khoán đang đóng.
  */
-router.get('/hkd-transition', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/hkd-transition', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const q = req.query as any
         const nam = Number(q.year) || new Date(Date.now() + 7 * 3600_000).getUTCFullYear()
@@ -367,7 +380,7 @@ router.get('/hkd-transition', authMiddleware, async (req: AuthRequest, res: Resp
     }
 })
 
-router.get('/audit-year', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/audit-year', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const nay = new Date()
@@ -415,7 +428,7 @@ router.get('/audit-year', authMiddleware, async (req: AuthRequest, res: Response
     }
 })
 
-router.get('/audit-check', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/audit-check', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const data = await kiemTraThue(prisma, dungKy(req.query))
@@ -438,7 +451,7 @@ router.get('/audit-check', authMiddleware, async (req: AuthRequest, res: Respons
  * ═══════════════════════════════════════════════════════════════════════════ */
 
 // POST /audit-save — chạy soát rồi lưu kết quả tóm tắt
-router.post('/audit-save', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/audit-save', authMiddleware, SUA_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const ky = dungKy(req.body || {})
@@ -477,7 +490,7 @@ router.post('/audit-save', authMiddleware, async (req: AuthRequest, res: Respons
 })
 
 // GET /audit-history?year= — các lần đã soát
-router.get('/audit-history', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/audit-history', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const year = Number(req.query.year) || new Date().getFullYear()
@@ -524,7 +537,7 @@ router.get('/audit-history', authMiddleware, async (req: AuthRequest, res: Respo
  * toàn bộ dòng: một kỳ vài nghìn bút toán mà nhét hết vào JSON là trang treo.
  * Muốn xem/tải chi tiết thì gọi kèm ?doc=<mã> để lấy CSV.
  */
-router.get('/audit-pack', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/audit-pack', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const ky = dungKy(req.query)
@@ -577,7 +590,7 @@ router.get('/audit-pack', authMiddleware, async (req: AuthRequest, res: Response
  * Đúng thao tác đoàn thanh tra hay làm: chọn ngẫu nhiên vài số hóa đơn rồi bắt
  * đi hết đường đi của nó. Đứt mắt xích nào thì hỏi vào đúng chỗ đó.
  */
-router.get('/trace', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/trace', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const ma = String(req.query.ma || '').trim()
@@ -602,7 +615,7 @@ router.get('/trace', authMiddleware, async (req: AuthRequest, res: Response) => 
  * thật của kỳ và chứng từ phải chìa ra. Khác /audit-check ở chỗ: audit-check
  * nói "sai chỗ nào", drill nói "họ hỏi gì và trả lời ra sao".
  */
-router.get('/audit-drill', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/audit-drill', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const kq = await moPhongThanhTra(prisma, dungKy(req.query))
@@ -621,7 +634,7 @@ router.get('/audit-drill', authMiddleware, async (req: AuthRequest, res: Respons
  * ước tính số thuế nếu bị ấn định. Con số ở đây là minh họa mức thiệt hại, không
  * phải dự báo số cơ quan thuế sẽ ra — điều đó ghi thẳng trong phần trả về.
  */
-router.get('/audit-assessment', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/audit-assessment', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const nganhQ = String(req.query.nganh || '')
@@ -647,7 +660,7 @@ router.get('/audit-assessment', authMiddleware, async (req: AuthRequest, res: Re
  * Chạy hai phép quét TUẦN TỰ (soát rồi mới tới ấn định) — pool Prisma mỗi cửa
  * hàng rất nhỏ, chạy song song là cạn kết nối lúc người khác đang bán hàng.
  */
-router.get('/audit-plan', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/audit-plan', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const ky = dungKy(req.query)
@@ -671,7 +684,7 @@ router.get('/audit-plan', authMiddleware, async (req: AuthRequest, res: Response
  * trừ lỗ được chuyển (Điều 9 TT 78/2014) — hai dòng đó chính là chỗ chênh lệch
  * lớn nhất giữa số tự khai và số cơ quan thuế tính.
  */
-router.get('/cit-adjustment', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/cit-adjustment', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const nam = Number(req.query.year) || new Date().getFullYear()

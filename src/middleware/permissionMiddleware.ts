@@ -44,7 +44,7 @@ export async function coQuyen(req: AuthRequest, ...permissionKeys: string[]): Pr
 }
 
 export function requirePermission(...permissionKeys: string[]) {
-    return async (req: AuthRequest, res: Response, next: NextFunction): Promise<void> => {
+    const chan = async (req: AuthRequest, res: Response, next: NextFunction): Promise<void> => {
         const user = req.user
         if (!user) {
             res.status(401).json({ success: false, error: 'Authentication required' })
@@ -86,4 +86,7 @@ export function requirePermission(...permissionKeys: string[]) {
             res.status(500).json({ success: false, error: 'Internal server error' })
         }
     }
+    /* Ghi kèm danh sách khoá lên chính hàm chặn để bộ soát đọc được route nào đòi quyền gì mà không cần chạy handler
+     * (scripts/check-quyen-thue.ts kiểm từng route của /api/tax). Không ảnh hưởng khi chạy thật. */
+    return Object.assign(chan, { quyenCan: permissionKeys })
 }
