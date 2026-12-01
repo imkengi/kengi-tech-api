@@ -49,6 +49,14 @@ export function cheDoKhoTuBien(v?: string | null): CheDoKho | null {
     return s === 'khi-hang-ve' || s === 'cong-kho' ? s : null
 }
 
+/** Lỗi MẤT KẾT NỐI CSDL (bản Cloud Run bị cắt CPU, pool kẹt) — khác lỗi dữ liệu: dừng lượt, lượt sau hỏi lại. Cùng bộ mã
+ *  lib/prisma.ts coi là mất kết nối + hết chờ pool. Đo prod 01/12/2026: lượt tự động gặp P1001 ngay câu đọc khoá sổ.
+ *  Nhận chuỗi đã qua moTaLoi ("code=P1001 | …"). */
+export function laLoiKetNoiCsdl(m: string | null | undefined): boolean {
+    return /\bP1001\b|\bP1017\b|\bP2024\b|Can't reach database server|Server has closed the connection|Connection reset by peer|Timed out fetching a new connection/i
+        .test(String(m ?? ''))
+}
+
 export interface PhanLoaiTien { nhom: NhomHoan; thucNhan: number | null; giaBan: number | null; lyDo: string }
 
 /** Shopee — phân nhóm theo số quyết toán cuối (getEscrowDetail). Thiếu số / thiếu giá bán thì 'chua-ro', không đoán. */

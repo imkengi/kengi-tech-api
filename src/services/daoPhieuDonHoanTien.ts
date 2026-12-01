@@ -10,19 +10,22 @@
  *  3. Trạm quay nhận hàng NGUYÊN VẸN (POST /online-orders/returns/nhan-hang-hoan) — phiếu đã đảo mà còn dấu "chờ hàng
  *     về" thì giờ mới cộng kho + đảo giá vốn (congKhoKhiHangVeNguyenVen).
  *
- * Mọi bước chạy lại vô hại: huỷ phiếu có điều kiện; kho cộng đúng phần CÒN ÂM của thẻ kho ONLINE-<mã>, đọc lại và ghi
- * trong MỘT giao dịch DB từng hàng; bút toán đảo mang ref 'REV-<ref>' unique (P2002 = đã đảo).
+ * Mọi bước chạy lại vô hại: huỷ phiếu có điều kiện; kho cộng đúng phần CÒN ÂM của thẻ kho ONLINE-<mã> cộng thẻ kho các
+ * phiếu trả của đơn (món đã «Nhập lại kho» tay không cộng lần hai), đọc lại và ghi trong MỘT giao dịch DB từng hàng; bút
+ * toán đảo mang ref 'REV-<ref>' unique (P2002 = đã đảo). Lượt tự động gặp lỗi mất CSDL thì dừng, phiếu đã huỷ mà gãy giữa
+ * chừng thì lượt sau làm nốt.
  * KHÔNG ghi EInvoice, giá, phí sàn, OnlineOrder.status.
  */
 import {
     phanLoaiTienHoanShopee, phanLoaiTienHoanTikTok, hangVeTuGhiChu, quyetDinhDaoPhieu, refCanDao, butToanDaoHoan, cheDoKhoTuBien,
-    LY_DO_HOAN_KHO, DAU_DAO_HOAN_TIEN, DAU_CHO_HANG_VE, DAU_DA_CONG_KHO, TIEN_TO_DOANH_THU, TIEN_TO_GIA_VON,
+    laLoiKetNoiCsdl, LY_DO_HOAN_KHO, DAU_DAO_HOAN_TIEN, DAU_CHO_HANG_VE, DAU_DA_CONG_KHO, TIEN_TO_DOANH_THU, TIEN_TO_GIA_VON,
     type CheDoKho, type NhomHoan, type HanhDongHoan, type HangVe, type PhanLoaiTien, type QuyetDinhDao,
 } from '../lib/donHoanTienSan'
 import type { EscrowGon } from '../lib/phiShopeeHoanTat'
 import { dongKhoCanCong } from '../lib/suaPhieuDonDaXoa'
 import { adjustSellableStock } from '../lib/warehouseHelper'
 import { moTaLoi } from '../lib/gomLoi'
+import { nenNghiLichNen } from '../lib/trangThaiCsdl'
 
 type Sp = any
 type ChinhKho = typeof adjustSellableStock
@@ -58,9 +61,19 @@ async function dangDungKhoMe(sp: Sp): Promise<boolean> {
     }
 }
 
-/** Phần CÒN ÂM của thẻ kho 'ONLINE-<mã>' từng hàng (hàng đã xoá / đã gộp ⇒ bỏ, báo lý do). */
-async function dongKhoConAm(sp: Sp, soPhieu: string) {
-    const nhom: any[] = await sp.inventoryTransaction.groupBy({ by: ['productId'], where: { referenceId: soPhieu }, _sum: { quantity: true } })
+/** Mã MỌI phiếu trả của đơn: phiếu sàn RTN-SH-/RTN-TT- lưu mã đơn trần hoặc có tiền tố, phiếu trả tại quầy lưu số phiếu. */
+async function maPhieuTraCuaDon(sp: Sp, ma: string, soPhieu: string): Promise<string[]> {
+    const tran = ma.replace(/^(SPE|TIK|LZD)-/, '')
+    const ds: any[] = await sp.returnOrder.findMany({ where: { originalInvoice: { in: [ma, tran, soPhieu] } }, select: { code: true } })
+    return [...new Set(ds.map(r => String(r.code || '')).filter(Boolean))]
+}
+
+/** Phần CÒN ÂM từng hàng, tính trên thẻ kho của PHIẾU BÁN 'ONLINE-<mã>' CỘNG thẻ kho các PHIẾU TRẢ của đơn. Nút «Nhập lại
+ *  kho» / «Huỷ hàng trả» ở tab Trả hàng (routes/returns.ts) và lúc duyệt trả hàng đơn sàn (bán tiếp / vào kho hư,
+ *  routes/onlineOrders.ts) đều ghi thẻ kho theo MÃ PHIẾU TRẢ, số dương — chỉ nhìn phiếu bán là cộng lần hai món đã nhập
+ *  tay, hoặc cộng vào tồn bán được món đã huỷ / đã vào kho hư. Hàng đã xoá / đã gộp ⇒ bỏ, báo lý do. */
+async function dongKhoConAm(sp: Sp, soPhieu: string, maTra: string[] = []) {
+    const nhom: any[] = await sp.inventoryTransaction.groupBy({ by: ['productId'], where: { referenceId: { in: [soPhieu, ...maTra] } }, _sum: { quantity: true } })
     const ids = nhom.map(g => g.productId).filter(Boolean)
     const hang: any[] = ids.length ? await sp.product.findMany({ where: { id: { in: ids } }, select: { id: true, mergedIntoId: true } }) : []
     const theoId = new Map(hang.map(h => [h.id, h]))
@@ -72,12 +85,12 @@ async function dongKhoConAm(sp: Sp, soPhieu: string) {
 
 /** Cộng lại kho đúng phần còn âm — đọc lại + ghi thẻ kho + chỉnh tồn trong MỘT giao dịch DB cho từng hàng. Lý do thẻ
  *  kho = LY_DO_HOAN_KHO để lib/hangHoanHu biết món đã nằm trong tồn bán được. */
-async function congKhoTheoTheKho(sp: Sp, soPhieu: string, ghiChu: string, chinhKho: ChinhKho) {
-    const { cong, boQua } = await dongKhoConAm(sp, soPhieu)
+async function congKhoTheoTheKho(sp: Sp, soPhieu: string, maTra: string[], ghiChu: string, chinhKho: ChinhKho) {
+    const { cong, boQua } = await dongKhoConAm(sp, soPhieu, maTra)
     let soCai = 0
     for (const dong of cong) {
         soCai += await sp.$transaction(async (tx: any) => {
-            const r = await tx.inventoryTransaction.aggregate({ where: { referenceId: soPhieu, productId: dong.productId }, _sum: { quantity: true } })
+            const r = await tx.inventoryTransaction.aggregate({ where: { referenceId: { in: [soPhieu, ...maTra] }, productId: dong.productId }, _sum: { quantity: true } })
             const sl = -Math.round(Number(r?._sum?.quantity) || 0)
             if (sl <= 0) return 0
             const mau = await tx.inventoryTransaction.findFirst({
@@ -129,9 +142,11 @@ export interface KetQuaDao {
  * Phiếu đã huỷ bởi đường KHÁC thì không đụng. Đơn gốc còn trong bảng thì giành cờ stockDeducted trước khi cộng —
  * đường đảo theo trạng thái (onlineOrderReversal) cũng giành cờ này, nên hai đường không cộng kho hai lần.
  */
+export interface ThamSoDao { ma: string; soPhieu: string; congKho: boolean; daoDoanhThu: boolean; lyDo: string; homNay?: string }
+
 export async function daoMotPhieu(
     sp: Sp,
-    k: { ma: string; soPhieu: string; congKho: boolean; daoDoanhThu: boolean; lyDo: string; homNay?: string },
+    k: ThamSoDao,
     deps: { chinhKho?: ChinhKho } = {},
 ): Promise<KetQuaDao> {
     const homNay = k.homNay || ngayVN(new Date())
@@ -169,7 +184,8 @@ export async function daoMotPhieu(
                 }
             }
             if (duocCong) {
-                const r = await congKhoTheoTheKho(sp, k.soPhieu, `${k.ma}: sàn hoàn tiền toàn bộ`, deps.chinhKho || adjustSellableStock)
+                const maTra = await maPhieuTraCuaDon(sp, k.ma, k.soPhieu)
+                const r = await congKhoTheoTheKho(sp, k.soPhieu, maTra, `${k.ma}: sàn hoàn tiền toàn bộ`, deps.chinhKho || adjustSellableStock)
                 kq.congKho = r.soCai
                 kq.khoBoQua.push(...r.boQua)
             }
@@ -213,7 +229,8 @@ export async function congKhoKhiHangVeNguyenVen(
     }
     let congKho = 0
     if (duocCong) {
-        const r = await congKhoTheoTheKho(sp, soPhieu, `${maDon}: hàng hoàn về nguyên vẹn`, deps.chinhKho || adjustSellableStock)
+        const maTra = await maPhieuTraCuaDon(sp, maDon, soPhieu)
+        const r = await congKhoTheoTheKho(sp, soPhieu, maTra, `${maDon}: hàng hoàn về nguyên vẹn`, deps.chinhKho || adjustSellableStock)
         congKho = r.soCai
         boQua.push(...r.boQua)
     }
@@ -339,7 +356,7 @@ export async function soatDonHoanTien(
         const laShopee = String(t.ma).startsWith('SPE-')
         if (lamNot) {
             const congKho = String(t.notes || '').includes(DAU_DA_CONG_KHO)
-            const { cong, boQua } = congKho ? await dongKhoConAm(sp, t.receiptNumber) : { cong: [], boQua: [] as string[] }
+            const { cong, boQua } = congKho ? await dongKhoConAm(sp, t.receiptNumber, await maPhieuTraCuaDon(sp, t.ma, t.receiptNumber)) : { cong: [], boQua: [] as string[] }
             const daoDoanhThu = !bc.daCoButToanTraHang
             return {
                 ma: t.ma, soPhieu: t.receiptNumber, san: laShopee ? 'Shopee' : 'TikTok', gian: null,
@@ -380,7 +397,7 @@ export async function soatDonHoanTien(
         }
         const qd = quyetDinhTu(pl, { status: t.status, ngay: t.ngay }, bc, opts.cheDoKho, ngayKhoaSo)
         const kia = quyetDinhTu(pl, { status: t.status, ngay: t.ngay }, bc, opts.cheDoKho === 'cong-kho' ? 'khi-hang-ve' : 'cong-kho', ngayKhoaSo)
-        const { cong, boQua } = qd.hanhDong === 'bo-qua' ? { cong: [], boQua: [] as string[] } : await dongKhoConAm(sp, t.receiptNumber)
+        const { cong, boQua } = qd.hanhDong === 'bo-qua' ? { cong: [], boQua: [] as string[] } : await dongKhoConAm(sp, t.receiptNumber, await maPhieuTraCuaDon(sp, t.ma, t.receiptNumber))
         const cogs = bc.butToan.get(`${TIEN_TO_GIA_VON}${t.receiptNumber}`)
         const daDaoCogs = bc.butToan.has(`REV-${TIEN_TO_GIA_VON}${t.receiptNumber}`)
         const hoaDon: any[] = sp.eInvoice
@@ -454,15 +471,26 @@ const GIO_SOAT_LAI = 6 * 3600_000
 const GIO_SOAT_LAI_TU_CHOI = 24 * 3600_000
 const TRAN_MOI_LUOT = 8
 
+/** Phiếu đã HUỶ mà gãy giữa chừng (kho / bút toán chưa xong — thường là mất CSDL) ⇒ lượt tự động sau làm nốt. Theo client
+ *  cửa hàng, trong MỘT bản chạy: bản tắt thì mất danh sách, khi đó còn công cụ admin `lamNot: true` (log có ghi). */
+const CAN_LAM_NOT = new WeakMap<object, Map<string, { k: ThamSoDao; lan: number }>>()
+const LAM_NOT_TOI_DA = 5
+
+type KetQuaTuDong = 'da-dao' | 'se-dao' | 'bo-qua' | 'loi' | 'loi-csdl'
+
 async function xuLyDonDaHoan(
     sp: Sp, nhan: string,
     t: { id: string; receiptNumber: string; status: string; ngay: any },
     pl: PhanLoaiTien, cheDo: CheDoKho | null, chinhKho?: ChinhKho,
-): Promise<'da-dao' | 'se-dao' | 'bo-qua' | 'loi'> {
+): Promise<KetQuaTuDong> {
     const ma = String(t.receiptNumber).slice('ONLINE-'.length)
     if (pl.nhom !== 'hoan-toan-bo') return 'bo-qua'
     let ngayKhoaSo: string | null
-    try { ngayKhoaSo = await docNgayKhoaSo(sp, true) } catch (e) { console.warn(`[HoanTien] ${nhan}: ${moTaLoi(e)}`); return 'loi' }
+    try { ngayKhoaSo = await docNgayKhoaSo(sp, true) } catch (e) {
+        const m = moTaLoi(e)
+        console.warn(`[HoanTien] ${nhan}: ${m}`)
+        return laLoiKetNoiCsdl(m) ? 'loi-csdl' : 'loi'
+    }
     const bc = await docBoiCanh(sp, ma, t.receiptNumber)
     const qd = quyetDinhTu(pl, t, bc, cheDo || 'khi-hang-ve', ngayKhoaSo)
     if (qd.hanhDong === 'bo-qua') {
@@ -473,10 +501,45 @@ async function xuLyDonDaHoan(
         console.log(`[HoanTien] ${nhan}: SẼ ${qd.hanhDong} ${t.receiptNumber} — ${qd.lyDo} (DAO_PHIEU_HOAN_TIEN đang tắt: chưa ghi)`)
         return 'se-dao'
     }
-    const kq = await daoMotPhieu(sp, { ma, soPhieu: t.receiptNumber, congKho: qd.congKho, daoDoanhThu: qd.daoDoanhThu, lyDo: qd.lyDo }, { chinhKho })
-    if (kq.loi) { console.warn(`[HoanTien] ${nhan}: ${t.receiptNumber} — ${kq.loi}`); return 'loi' }
+    const k: ThamSoDao = { ma, soPhieu: t.receiptNumber, congKho: qd.congKho, daoDoanhThu: qd.daoDoanhThu, lyDo: qd.lyDo }
+    const kq = await daoMotPhieu(sp, k, { chinhKho })
+    if (kq.loi) {
+        if (kq.huyPhieu || kq.lamNot) {
+            // Phiếu đã huỷ (không còn là ứng viên của lượt soát) mà kho / bút toán chưa xong ⇒ ghi lại để lượt sau làm nốt
+            let ds = CAN_LAM_NOT.get(sp)
+            if (!ds) CAN_LAM_NOT.set(sp, ds = new Map())
+            ds.set(t.receiptNumber, { k, lan: 0 })
+            console.warn(`[HoanTien] ${nhan}: ${t.receiptNumber} đã huỷ phiếu nhưng GÃY giữa chừng — ${kq.loi} (lượt sau làm nốt; bản tắt trước đó thì chạy công cụ admin lamNot)`)
+        } else console.warn(`[HoanTien] ${nhan}: ${t.receiptNumber} — ${kq.loi}`)
+        return laLoiKetNoiCsdl(kq.loi) ? 'loi-csdl' : 'loi'
+    }
     console.log(`[HoanTien] ${nhan}: đã đảo ${t.receiptNumber} (${qd.hanhDong}) · kho +${kq.congKho} · ${kq.daoButToan} bút toán — ${qd.lyDo}`)
     return 'da-dao'
+}
+
+/** Làm nốt các phiếu đã huỷ mà gãy giữa chừng (CAN_LAM_NOT). Trả true nếu gặp lỗi mất CSDL (lượt nên dừng). */
+async function lamNotPhieuGay(sp: Sp, nhan: string, chinhKho?: ChinhKho): Promise<boolean> {
+    const ds = CAN_LAM_NOT.get(sp)
+    if (!ds?.size) return false
+    for (const [soPhieu, x] of [...ds].slice(0, TRAN_MOI_LUOT)) {
+        const kq = await daoMotPhieu(sp, x.k, { chinhKho })
+        if (!kq.loi) {
+            ds.delete(soPhieu)
+            console.log(`[HoanTien] ${nhan}: đã làm nốt ${soPhieu} · kho +${kq.congKho} · ${kq.daoButToan} bút toán`)
+            continue
+        }
+        if (laLoiKetNoiCsdl(kq.loi)) {
+            // Mất CSDL không phải lỗi của phiếu ⇒ không tính lượt, dừng cả lượt
+            console.warn(`[HoanTien] ${nhan}: ${soPhieu} làm nốt gặp mất CSDL — lượt sau làm tiếp: ${kq.loi}`)
+            return true
+        }
+        x.lan++
+        if (x.lan >= LAM_NOT_TOI_DA) {
+            ds.delete(soPhieu)
+            console.warn(`[HoanTien] ${nhan}: ${soPhieu} làm nốt hỏng ${x.lan} lần — ${kq.loi} — THÔI tự làm, chạy công cụ admin lamNot`)
+        } else console.warn(`[HoanTien] ${nhan}: ${soPhieu} làm nốt hỏng (lần ${x.lan}) — ${kq.loi}`)
+    }
+    return false
 }
 
 /** Đẩy tin (push app) — bộ kiểm thay bằng bản giả để khỏi nạp routes/notifications. */
@@ -514,6 +577,10 @@ export async function soatTienHoanShopeeTheoLich(
     const cheDo = o.cheDo !== undefined ? o.cheDo : cheDoKhoTuBien(process.env.DAO_PHIEU_HOAN_TIEN)
     const bayGio = o.bayGio ?? Date.now()
     const nhan = String(channel.name || channel.id)
+    const ra = { xet: 0, daDao: 0, seDao: 0, loi: 0 }
+    // Bản này vừa mất CSDL mà không phục vụ request nào (bị cắt CPU) ⇒ hỏi Shopee cũng chỉ để gãy ở câu ghi đầu tiên
+    if (nenNghiLichNen()) { console.log(`[HoanTien] ${nhan}: bỏ lượt soát tiền hoàn — bản này vừa mất CSDL, đang không có request`); return ra }
+    if (cheDo && await lamNotPhieuGay(sp, nhan, o.chinhKho)) { ra.loi++; return ra }
     const ung: any[] = await sp.$queryRawUnsafe(`
         SELECT t.id, t."receiptNumber", t.status, COALESCE(t."transactionDate", t."createdAt") AS ngay,
                bool_or(r.status IN ('approved', 'refunded')) AS "daDuyet"
@@ -529,7 +596,6 @@ export async function soatTienHoanShopeeTheoLich(
     const chon = ung
         .filter(t => (DA_SOAT.get(t.receiptNumber) ?? 0) < bayGio - (t.daDuyet ? GIO_SOAT_LAI : GIO_SOAT_LAI_TU_CHOI))
         .slice(0, TRAN_MOI_LUOT)
-    const ra = { xet: 0, daDao: 0, seDao: 0, loi: 0 }
     const daDao: string[] = []
     for (const t of chon) {
         DA_SOAT.set(t.receiptNumber, bayGio)
@@ -543,13 +609,19 @@ export async function soatTienHoanShopeeTheoLich(
             if (/từ chối kênh|error_auth|access_token|thất bại sau/i.test(m)) break   // kênh chết thì đơn sau cũng vậy
             continue
         }
-        const kq = await xuLyDonDaHoan(sp, nhan, t, phanLoaiTienHoanShopee(e), cheDo, o.chinhKho).catch(err => {
-            console.warn(`[HoanTien] ${nhan}: ${t.receiptNumber} — ${moTaLoi(err)}`)
-            return 'loi' as const
+        const kq: KetQuaTuDong = await xuLyDonDaHoan(sp, nhan, t, phanLoaiTienHoanShopee(e), cheDo, o.chinhKho).catch(err => {
+            const m = moTaLoi(err)
+            console.warn(`[HoanTien] ${nhan}: ${t.receiptNumber} — ${m}`)
+            return laLoiKetNoiCsdl(m) ? 'loi-csdl' as const : 'loi' as const
         })
         if (kq === 'da-dao') { ra.daDao++; daDao.push(t.receiptNumber) }
         else if (kq === 'se-dao') ra.seDao++
-        else if (kq === 'loi') ra.loi++
+        else if (kq === 'loi' || kq === 'loi-csdl') ra.loi++
+        if (kq === 'loi-csdl') {
+            // Mất CSDL: đơn này chưa được xét thật ⇒ không ghi nhớ "đã soát"; dừng lượt — đơn sau cũng sẽ gãy y vậy
+            DA_SOAT.delete(t.receiptNumber)
+            break
+        }
     }
     await baoDaDao(sp, `${nhan} (Shopee)`, daDao, o.guiTin)
     return ra
@@ -559,7 +631,7 @@ export async function soatTienHoanShopeeTheoLich(
 export async function daoPhieuTikTokDaHoan(
     sp: Sp, d: { orderSn: string; tienHoan: number | null | undefined; nhan: string },
     o: { cheDo?: CheDoKho | null; guiTin?: GuiTin; chinhKho?: ChinhKho } = {},
-): Promise<'da-dao' | 'se-dao' | 'bo-qua' | 'loi'> {
+): Promise<KetQuaTuDong> {
     const cheDo = o.cheDo !== undefined ? o.cheDo : cheDoKhoTuBien(process.env.DAO_PHIEU_HOAN_TIEN)
     const soPhieu = `ONLINE-TIK-${String(d.orderSn).replace(/^TIK-/, '')}`
     const t = await sp.transaction.findFirst({

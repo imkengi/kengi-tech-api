@@ -14,7 +14,7 @@ import fs from 'fs'
 import path from 'path'
 import {
     phanLoaiTienHoanShopee, phanLoaiTienHoanTikTok, hangVeTuGhiChu, quyetDinhDaoPhieu, refCanDao, cheDoKhoTuBien, maDonTuPhieuTra,
-    LY_DO_HOAN_KHO, DAU_DAO_HOAN_TIEN, DAU_CHO_HANG_VE, DAU_DA_CONG_KHO, type DauVaoDao,
+    laLoiKetNoiCsdl, LY_DO_HOAN_KHO, DAU_DAO_HOAN_TIEN, DAU_CHO_HANG_VE, DAU_DA_CONG_KHO, type DauVaoDao,
 } from '../src/lib/donHoanTienSan'
 import { daoMotPhieu, congKhoKhiHangVeNguyenVen, soatTienHoanShopeeTheoLich, daoPhieuTikTokDaHoan } from '../src/services/daoPhieuDonHoanTien'
 import { DAU_NHAN_HOAN, DAU_VAO_KHO_HU } from '../src/lib/nhanHangHoan'
@@ -213,6 +213,9 @@ async function main() {
     ok('công tắc: hai giá trị hợp lệ', cheDoKhoTuBien('khi-hang-ve') === 'khi-hang-ve' && cheDoKhoTuBien(' cong-kho ') === 'cong-kho')
     ok('mã đơn từ phiếu trả', maDonTuPhieuTra('RTN-SH-9', 'ABC') === 'SPE-ABC' && maDonTuPhieuTra('RTN-TT-9', '123') === 'TIK-123'
         && maDonTuPhieuTra('RTN-SH-9', 'SPE-ABC') === 'SPE-ABC' && maDonTuPhieuTra('RTN-9', 'X') === null)
+    ok('lỗi mất CSDL (P1001 / hết chờ pool) ⇒ có; lỗi dữ liệu / lỗi sàn ⇒ không',
+        laLoiKetNoiCsdl("code=P1001 | Can't reach database server at `/cloudsql/x`") && laLoiKetNoiCsdl('code=P2024 | Timed out fetching a new connection from the connection pool')
+        && !laLoiKetNoiCsdl('code=P2002 | Unique constraint failed') && !laLoiKetNoiCsdl('Shopee error_auth: token') && !laLoiKetNoiCsdl(null))
     const goc = path.resolve(__dirname, '..')
     const docNguon = (f: string) => fs.readFileSync(path.join(goc, f), 'utf8')
     ok('lý do thẻ kho TRÙNG chuỗi onlineOrderReversal ghi', docNguon('src/services/onlineOrderReversal.ts').includes(`reason: '${LY_DO_HOAN_KHO}'`))
@@ -346,6 +349,84 @@ async function main() {
         s.db.tra.push({ id: 'r-g', code: 'RTN-SH-G1', status: 'approved', refundAmount: 1, totalRefund: 1, channelId: 'g1', notes: '', originalInvoice: 'G', createdAt: new Date('2026-11-25T00:00:00Z') })
         const r = await soatTienHoanShopeeTheoLich(s.sp, { id: 'g1', name: 'Gian 1' }, escrowHoan, { cheDo: 'cong-kho', bayGio: bayGio + 40 * 3600_000, guiTin: tinGia })
         ok('kỳ đã khoá sổ ⇒ không đảo', r.daDao === 0 && s.ghi.tx === 0, r)
+    }
+
+    console.log('\n[12] Kho — món đã «Nhập lại kho» / «Huỷ hàng trả» (thẻ kho theo MÃ PHIẾU TRẢ) không cộng lần hai')
+    const traMau = (id: string, code: string, goc: string) => ({ id, code, status: 'approved', channelId: 'g1', notes: '', originalInvoice: goc, createdAt: ngay })
+    {
+        const s = soGia({ ...donMau('SPE-K'), tra: [traMau('r-k', 'RTN-SH-K1', 'K')] })
+        s.db.the.push({ referenceId: 'RTN-SH-K1', productId: 'p1', quantity: 2, type: 'import', reason: 'Nhập lại kho từ đơn trả hàng RTN-SH-K1' })
+        const kq = await daoMotPhieu(s.sp, { ma: 'SPE-K', soPhieu: 'ONLINE-SPE-K', congKho: true, daoDoanhThu: true, lyDo: 'hoàn' }, { chinhKho: s.chinhKho })
+        ok('đã nhập tay đủ ⇒ không cộng lần hai (vẫn huỷ phiếu + đảo bút toán)',
+            kq.huyPhieu && kq.congKho === 0 && s.ghi.chinhKho.length === 0 && s.db.bt.some(b => b.reference === 'REV-SALE-ONLINE-SPE-K'), kq)
+    }
+    {
+        const s = soGia({ ...donMau('SPE-L'), tra: [traMau('r-l', 'RTN-SH-L1', 'SPE-L')] })
+        s.db.the.push({ referenceId: 'RTN-SH-L1', productId: 'p1', quantity: 1, type: 'import', reason: 'Nhập lại kho từ đơn trả hàng RTN-SH-L1' })
+        const kq = await daoMotPhieu(s.sp, { ma: 'SPE-L', soPhieu: 'ONLINE-SPE-L', congKho: true, daoDoanhThu: true, lyDo: 'hoàn' }, { chinhKho: s.chinhKho })
+        ok('nhập tay 1/2 (phiếu trả lưu mã có tiền tố) ⇒ chỉ cộng 1 cái còn thiếu', kq.congKho === 1 && s.ghi.chinhKho.length === 1 && s.ghi.chinhKho[0]!.sl === 1, kq)
+    }
+    {
+        const s = soGia({ ...donMau('SPE-N'), tra: [traMau('r-n', 'RTN-SH-N1', 'N')] })
+        s.db.the.push({ referenceId: 'RTN-SH-N1', productId: 'p1', quantity: 2, type: 'dispose', reason: 'Huỷ hàng trả không dùng lại được — phiếu RTN-SH-N1' })
+        const kq = await daoMotPhieu(s.sp, { ma: 'SPE-N', soPhieu: 'ONLINE-SPE-N', congKho: true, daoDoanhThu: true, lyDo: 'hoàn' }, { chinhKho: s.chinhKho })
+        ok('hàng trả đã huỷ ⇒ không cộng vào tồn bán được', kq.congKho === 0 && s.ghi.chinhKho.length === 0, kq)
+    }
+    {
+        const s = soGia({ ...donMau('SPE-Q'), tra: [traMau('r-q', 'RTN-SH-Q1', 'Q')] })
+        await daoMotPhieu(s.sp, { ma: 'SPE-Q', soPhieu: 'ONLINE-SPE-Q', congKho: false, daoDoanhThu: true, lyDo: 'hoàn', homNay: '2026-12-01' }, { chinhKho: s.chinhKho })
+        s.db.the.push({ referenceId: 'RTN-SH-Q1', productId: 'p1', quantity: 2, type: 'import', reason: 'Nhập lại kho từ đơn trả hàng RTN-SH-Q1' })
+        const k = await congKhoKhiHangVeNguyenVen(s.sp, 'SPE-Q', { returnOrderId: 'r-q', homNay: '2026-12-03' }, { chinhKho: s.chinhKho })
+        ok('chờ hàng về → nhập tay → trạm quay nguyên vẹn ⇒ không cộng lần hai, vẫn đảo giá vốn',
+            k?.congKho === 0 && s.ghi.chinhKho.length === 0 && s.db.bt.some(b => b.reference === 'REV-COGS-ONLINE-SPE-Q'), k)
+    }
+    ok('nút nhập / huỷ hàng trả + duyệt trả đơn sàn VẪN ghi thẻ kho theo mã phiếu trả (bộ cộng kho dựa vào đó)',
+        (docNguon('src/routes/returns.ts').match(/referenceId: returnOrder\.code/g) || []).length >= 2 && docNguon('src/routes/onlineOrders.ts').includes('referenceId: returnOrder.code'))
+
+    console.log('\n[13] Lượt tự động — mất CSDL thì dừng; phiếu đã huỷ mà gãy giữa chừng thì lượt sau làm nốt')
+    const loiCsdl = () => Object.assign(new Error("Can't reach database server at `/cloudsql/x`"), { code: 'P1001' })
+    const vuTra = (id: string, code: string, goc: string, kenh: string) =>
+        ({ id, code, status: 'approved', refundAmount: 100000, totalRefund: 100000, channelId: kenh, notes: '', originalInvoice: goc, createdAt: new Date('2026-11-25T00:00:00Z') })
+    {
+        const m1 = donMau('SPE-M1'), m2 = donMau('SPE-M2')
+        const s = soGia({ tx: [...m1.tx, ...m2.tx], the: [...m1.the, ...m2.the], hang: m1.hang, bt: [...m1.bt, ...m2.bt], tra: [vuTra('r-m1', 'RTN-SH-M1', 'M1', 'g5'), vuTra('r-m2', 'RTN-SH-M2', 'M2', 'g5')] })
+        let hoi = 0
+        const escrowDem = async () => { hoi++; return escrowHoan() }
+        const docKhoa = s.sp.periodLock.findFirst
+        s.sp.periodLock.findFirst = async () => { throw loiCsdl() }
+        const r0 = await soatTienHoanShopeeTheoLich(s.sp, { id: 'g5', name: 'Gian 5' }, escrowDem, { cheDo: 'khi-hang-ve', bayGio, guiTin: tinGia, chinhKho: s.chinhKho })
+        ok('mất CSDL ⇒ dừng ngay ở đơn đầu (không hỏi Shopee đơn sau), không ghi gì', r0.loi === 1 && r0.xet === 1 && hoi === 1 && s.ghi.tx === 0 && s.ghi.bt === 0, { r0, hoi })
+        s.sp.periodLock.findFirst = docKhoa
+        const r1 = await soatTienHoanShopeeTheoLich(s.sp, { id: 'g5', name: 'Gian 5' }, escrowDem, { cheDo: 'khi-hang-ve', bayGio: bayGio + 60_000, guiTin: tinGia, chinhKho: s.chinhKho })
+        ok('lượt sau (chưa tới 6 giờ) xét lại đơn vừa gãy + đơn chưa tới lượt', r1.daDao === 2 && s.db.tx.every(t => t.status === 'voided'), r1)
+    }
+    {
+        const s = soGia({ ...donMau('SPE-P'), tra: [vuTra('r-p', 'RTN-SH-P1', 'P', 'g6')] })
+        const taoBt = s.sp.journalEntry.create
+        let gay = 1
+        s.sp.journalEntry.create = async (x: any) => { if (gay-- > 0) throw loiCsdl(); return taoBt(x) }
+        const r0 = await soatTienHoanShopeeTheoLich(s.sp, { id: 'g6', name: 'Gian 6' }, escrowHoan, { cheDo: 'khi-hang-ve', bayGio, guiTin: tinGia, chinhKho: s.chinhKho })
+        ok('gãy sau khi huỷ phiếu: phiếu đã huỷ, doanh thu chưa đảo, đếm lỗi',
+            r0.loi === 1 && s.db.tx[0]!.status === 'voided' && !s.db.bt.some(b => b.reference === 'REV-SALE-ONLINE-SPE-P'), { r0, bt: s.db.bt.map(b => b.reference) })
+        const ghiTx = s.ghi.tx
+        const r1 = await soatTienHoanShopeeTheoLich(s.sp, { id: 'g6', name: 'Gian 6' }, escrowHoan, { cheDo: 'khi-hang-ve', bayGio: bayGio + 60_000, guiTin: tinGia, chinhKho: s.chinhKho })
+        ok('lượt sau làm nốt: đảo SALE + VAT, GIỮ COGS, không huỷ lại phiếu',
+            ['SALE', 'VAT'].every(p => s.db.bt.some(b => b.reference === `REV-${p}-ONLINE-SPE-P`)) && !s.db.bt.some(b => b.reference === 'REV-COGS-ONLINE-SPE-P')
+            && s.ghi.tx === ghiTx && r1.xet === 0, { r1, bt: s.db.bt.map(b => b.reference) })
+        const soBt = s.db.bt.length
+        await soatTienHoanShopeeTheoLich(s.sp, { id: 'g6', name: 'Gian 6' }, escrowHoan, { cheDo: 'khi-hang-ve', bayGio: bayGio + 120_000, guiTin: tinGia, chinhKho: s.chinhKho })
+        ok('lượt sau nữa không làm gì thêm', s.db.bt.length === soBt)
+    }
+    {
+        // Công tắc tắt: phiếu gãy KHÔNG được làm nốt bằng đường tự động (tắt = không ghi) — còn công cụ admin lamNot
+        const s = soGia({ ...donMau('SPE-R'), tra: [vuTra('r-r', 'RTN-SH-R1', 'R', 'g8')] })
+        const taoBt = s.sp.journalEntry.create
+        let gay = 1
+        s.sp.journalEntry.create = async (x: any) => { if (gay-- > 0) throw loiCsdl(); return taoBt(x) }
+        await soatTienHoanShopeeTheoLich(s.sp, { id: 'g8', name: 'Gian 8' }, escrowHoan, { cheDo: 'cong-kho', bayGio, guiTin: tinGia, chinhKho: s.chinhKho })
+        const soBt = s.db.bt.length, soKho = s.ghi.chinhKho.length
+        await soatTienHoanShopeeTheoLich(s.sp, { id: 'g8', name: 'Gian 8' }, escrowHoan, { cheDo: null, bayGio: bayGio + 60_000, guiTin: tinGia, chinhKho: s.chinhKho })
+        ok('công tắc tắt sau đó ⇒ không làm nốt (không ghi)', s.db.bt.length === soBt && s.ghi.chinhKho.length === soKho)
     }
 
     console.log(`\n${dat}/${dat + hong} ca đạt`)
