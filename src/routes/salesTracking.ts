@@ -36,11 +36,16 @@ router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
 
         const { userId, from, to, type } = req.query
         const chinhMinh = typeof userId === 'string' && !!userId && userId === req.user?.userId
-        if (!chinhMinh && !(await coQuyen(req, 'employees_sales.view'))) {
+        const xemHet = chinhMinh || await coQuyen(req, 'employees_sales.view')
+        /* Không có quyền mà HỎI ĐÍCH DANH người khác ⇒ 403. Không nêu ai ⇒ chỉ trả lượt CỦA MÌNH (không 403):
+         * app Android ≤ 1.0.58 gọi danh sách chung không kèm userId — 403 thì nhân viên bán hàng thấy dòng thời
+         * gian trống và tưởng mình chưa check-in (01/12/2026). */
+        if (!xemHet && userId) {
             return res.status(403).json({ success: false, error: 'Không có quyền xem vị trí của nhân viên khác' })
         }
         const where: any = {}
         if (userId) where.userId = String(userId)
+        else if (!xemHet) where.userId = req.user?.userId || '__khong_ai__'
         if (type) where.type = String(type)
         if (from || to) {
             where.createdAt = {}
@@ -64,23 +69,26 @@ router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
 })
 
 // ─── GET /api/sales-tracking/active — Currently checked-in staff ────────────
-router.get('/active', authMiddleware, requirePermission('employees_sales.view'), async (req: AuthRequest, res: Response) => {
+router.get('/active', authMiddleware, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
+        /* Không có quyền giám sát ⇒ chỉ thấy CHÍNH MÌNH (đang trong ca hay không) thay vì 403: app Android ≤ 1.0.58
+         * dựa vào danh sách này để biết nhân viên đã check-in chưa — 403 thì nút Check-out biến mất (01/12/2026). */
+        const xemHet = await coQuyen(req, 'employees_sales.view')
 
-        const today = new Date()
-        today.setHours(0, 0, 0, 0)
-        const tomorrow = new Date(today)
-        tomorrow.setDate(tomorrow.getDate() + 1)
-
-        // Get today's records
+        /* "Đang hoạt động" = đang có PHIÊN MỞ theo đúng luật check-in/check-out ở trên (lượt cuối là check-in chưa quá
+         * 16 giờ) — không cắt theo nửa đêm: check-in 22:00 hôm qua mà chưa check-out vẫn là đang trong ca, nếu không
+         * app báo "chưa check-in", bấm Check-in lại thì máy chủ trả 409 vì phiên cũ còn mở (01/12/2026). */
         const todayRecords = await prisma.salesCheckin.findMany({
-            where: { createdAt: { gte: today, lt: tomorrow } },
+            where: {
+                createdAt: { gte: new Date(Date.now() - PHIEN_TOI_DA_MS) },
+                ...(xemHet ? {} : { userId: req.user?.userId || '__khong_ai__' }),
+            },
             orderBy: { createdAt: 'desc' },
             include: { user: { select: userSelect } },
         })
 
-        // Build active staff: users whose LAST record today is a checkin
+        // Build active staff: users whose LAST record (trong 16 giờ qua) is a checkin
         const userLastRecord = new Map<string, any>()
         for (const r of todayRecords) {
             if (!userLastRecord.has(r.userId)) {

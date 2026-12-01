@@ -405,8 +405,13 @@ async function main() {
         const q3 = await goi(salesRouter, 'get', '/active', prisma, { ai: 'tn' })
         const q4 = await goi(salesRouter, 'get', '/:userId/history', prisma, { ai: 'tn', params: { userId: 'tn' } })
         const q5 = await goi(salesRouter, 'get', '/:userId/history', prisma, { ai: 'tn', params: { userId: 'an' } })
-        dung('thu ngân: xem lượt của MÌNH được; vị trí GPS / lịch sử người khác ⇒ 403',
-            q1.ma === 200 && q2.ma === 403 && q3.ma === 403 && q4.ma === 200 && q5.ma === 403, { q1: q1.ma, q2: q2.ma, q3: q3.ma, q4: q4.ma, q5: q5.ma })
+        const q6 = await goi(salesRouter, 'get', '/', prisma, { ai: 'tn', query: { userId: 'an' } })
+        const chiCuaMinh = (r: any) => r.ma === 200 && Array.isArray(r.than?.data) && r.than.data.every((x: any) => x.userId === 'tn')
+        dung('thu ngân: lượt / lịch sử của MÌNH được; hỏi ĐÍCH DANH người khác ⇒ 403',
+            q1.ma === 200 && q4.ma === 200 && q5.ma === 403 && q6.ma === 403, { q1: q1.ma, q4: q4.ma, q5: q5.ma, q6: q6.ma })
+        dung('thu ngân gọi danh sách chung / "đang hoạt động" KHÔNG kèm userId (app Android ≤ 1.0.58) ⇒ 200, chỉ thấy của MÌNH (trước: 403 ⇒ app mất nút Check-out)',
+            chiCuaMinh(q2) && q2.than.data.length > 0 && q3.ma === 200 && Array.isArray(q3.than?.data) && q3.than.data.every((x: any) => x.id === 'tn'),
+            { q2: q2.than?.data?.map((x: any) => x.userId), q3: q3.than?.data?.map((x: any) => x.id) })
 
         const s = await goi(salesRouter, 'get', '/stats', prisma)
         const ten = new Set((s.than?.data?.uncheckedIn || []).map((x: any) => x.id))
@@ -423,6 +428,14 @@ async function main() {
         dung('bảng xếp hạng: days kẹp ≤ 366', iso(goiTho[1]?.[1]) === khoangNgayVN(congNgay(ngayVN(new Date()), -365)).gte.toISOString(), goiTho[1]?.[1])
         const b2 = await goi(salesRouter, 'get', '/leaderboard', prisma, { ai: 'tn' })
         dung('bảng xếp hạng: thu ngân ⇒ 403', b2.ma === 403, b2)
+
+        // "Đang hoạt động" = phiên mở theo luật 16 giờ, không cắt nửa đêm (đặt SAU /stats: các lượt này có thể rơi vào hôm nay)
+        lan.push({ id: 'dem', userId: 'binh1', type: 'checkin', latitude: 1, longitude: 1, createdAt: new Date(Date.now() - 10 * 3600_000) })
+        lan.push({ id: 'quen', userId: 'cu', type: 'checkin', latitude: 1, longitude: 1, createdAt: new Date(Date.now() - 20 * 3600_000) })
+        const q7 = await goi(salesRouter, 'get', '/active', prisma)
+        const dangLam = new Set((q7.than?.data || []).map((x: any) => x.id))
+        dung('quản lý: "đang hoạt động" gồm người check-in 10 giờ trước chưa check-out (có thể là tối qua) + người vừa check-in; KHÔNG gồm người đã check-out / quên check-out quá 16 giờ',
+            q7.ma === 200 && dangLam.has('binh1') && dangLam.has('an') && !dangLam.has('tn') && !dangLam.has('cu'), [...dangLam])
     }
 
     // ══ NHÂN VIÊN ═════════════════════════════════════════════════════════════════════════════════════════
