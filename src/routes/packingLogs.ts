@@ -23,6 +23,7 @@ import { Router, Response } from 'express'
 import { authMiddleware, AuthRequest, getBranchId } from '../middleware/auth'
 import { requirePermission } from '../middleware/permissionMiddleware'
 import { guiLoi } from '../lib/errorResponse'
+import { kiemTinNhan } from '../lib/kiemGoiVanDon'
 
 const router = Router()
 
@@ -168,6 +169,36 @@ router.get('/kiem-trung', authMiddleware, requirePermission('packing.view', 'onl
             guiLoi(res, err, 'GET /packing-logs/kiem-trung lỗi:')
         }
     })
+
+/**
+ * KIỂM MÃ VẬN ĐƠN ĐÃ GÓI CHƯA — GET|POST /packing-logs/kiem-goi   (01/12/2026)
+ *
+ * Chủ shop: "t muốn dùng n8n check xem mvđ gửi vào nhóm trong zalo xem đã gói hay chưa".
+ * Luồng: n8n nghe tin nhóm Zalo ⇒ chuyển NGUYÊN tin vào đây ⇒ n8n gửi `data.traLoi` lại vào nhóm khi `data.kiem`.
+ * Lõi + lý do từng luật: lib/kiemGoiVanDon.ts.
+ *   POST thân: nguyên item của node Zalo trong n8n ({threadId, type, data:{content}}), hoặc {noiDung} / {ma}.
+ *   GET  ?noiDung=… hoặc ?ma=A,B. Khoá API chỉ-đọc chỉ gọi được GET (lyDoChanGhi) — handler như nhau.
+ *   ?cheDo=check ⇒ chỉ trả lời tin hỏi chuyện gói («check …», «… gói chưa»). Mặc định: mọi tin có mã vận đơn.
+ * CHỈ ĐỌC: không ghi gì, không tự gửi Zalo.
+ */
+async function kiemGoi(req: AuthRequest, res: Response): Promise<void> {
+    try {
+        const prisma: any = req.storePrisma!
+        const than = req.method === 'GET' ? { noiDung: req.query?.noiDung ?? req.query?.ma } : req.body
+        const cheDo = String(req.query?.cheDo ?? req.body?.cheDo ?? '') === 'check' ? 'check' : 'tatCa'
+        const t0 = Date.now()
+        const kq = await kiemTinNhan(prisma, than, { cheDo })
+        // KHÔNG in mã vận đơn / nội dung tin ra log — chỉ số đếm, đủ để soát n8n có gọi tới và kết quả ra sao
+        console.log(`[kiem-goi] ${kq.kiem
+            ? `${kq.soMa} mã: ${kq.tong.daGoi} đã gói, ${kq.tong.chuaGoi} chưa, ${kq.tong.daLayKhongNhatKy} ĐVVC lấy không nhật ký, ${kq.tong.donHuy} huỷ, ${kq.tong.khongThay} không thấy`
+            : `bỏ qua — ${kq.lyDo}`} · ${Date.now() - t0}ms`)
+        res.json({ success: true, data: kq })
+    } catch (err: any) {
+        guiLoi(res, err, 'kiem-goi lỗi:')
+    }
+}
+router.get('/kiem-goi', authMiddleware, requirePermission('packing.view', 'online_orders.view', 'orders.view'), kiemGoi)
+router.post('/kiem-goi', authMiddleware, requirePermission('packing.view', 'online_orders.view', 'orders.view'), kiemGoi)
 
 // ─── GET /thong-ke — đếm theo nhân viên, theo ngày ───────────────────────────
 router.get('/thong-ke', authMiddleware, requirePermission('packing.view', 'online_orders.view', 'orders.view'),
