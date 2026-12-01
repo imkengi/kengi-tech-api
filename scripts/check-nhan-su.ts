@@ -218,6 +218,8 @@ async function main() {
     dung('thân Android (employeeId null, notes null) ⇒ theo tên, ca "night", ghi chú KHÔNG đổi', !laLoiLichCa(and) && !and.userId && and.userName === 'An' && and.shift === 'night' && !('notes' in and), and)
     dung('thiếu ca ⇒ lỗi', laLoiLichCa(docThanLichCa({ employeeId: 'an', date: '2026-12-01' }, true)))
     dung('ca lạ ⇒ lỗi', laLoiLichCa(docThanLichCa({ employeeId: 'an', date: '2026-12-01', shift: 'sáng' }, true)))
+    const caNgay = docThanLichCa({ employeeId: null, employeeName: 'An', date: '2026-12-01', shift: 'fullday' }, true)
+    dung('Android «Cả ngày» gửi "fullday" ⇒ nhận, lưu "full" (trước đây 400 «Ca không hợp lệ»)', !laLoiLichCa(caNgay) && caNgay.shift === 'full', caNgay)
     dung('ngày hỏng ⇒ lỗi', laLoiLichCa(docThanLichCa({ employeeId: 'an', date: '2026-13-01', shift: 'off' }, true)))
     dung('thiếu người ⇒ lỗi', laLoiLichCa(docThanLichCa({ date: '2026-12-01', shift: 'off' }, true)))
     dung('PUT chỉ đổi ca ⇒ không đòi người / ngày', !laLoiLichCa(docThanLichCa({ shift: 'evening' }, false)))

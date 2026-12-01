@@ -90,7 +90,9 @@ export function docThanLichCa(body: unknown, tao: boolean): ThanLichCa | { loi: 
 
     const ca = x.shift ?? x.shiftType
     if (ca !== undefined && ca !== null && ca !== '') {
-        const c = String(ca).trim().toLowerCase()
+        const tho = String(ca).trim().toLowerCase()
+        // App Android ≤ 1.0.58 gửi «Cả ngày» là 'fullday' — cùng nghĩa 'full' (01/12/2026)
+        const c = tho === 'fullday' ? 'full' : tho
         if (!(CA_HOP_LE as readonly string[]).includes(c)) {
             return { loi: `Ca không hợp lệ: "${String(ca).slice(0, 20)}" — dùng một trong: ${CA_HOP_LE.join(', ')}` }
         }
