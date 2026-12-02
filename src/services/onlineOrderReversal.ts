@@ -16,6 +16,7 @@
 
 import { adjustSellableStock } from '../lib/warehouseHelper'
 import { moTaLoi } from '../lib/gomLoi'
+import { cheDoKhoTuBien } from '../lib/donHoanTienSan'
 
 type StorePrisma = any
 
@@ -23,8 +24,30 @@ type StorePrisma = any
 // — chưa đảo (sàn có thể từ chối, đơn quay lại trạng thái cũ).
 const REVERSAL_STATUSES = new Set(['CANCELLED', 'cancelled', 'TO_RETURN', 'returned'])
 
-export function isReversalStatus(status?: string | null): boolean {
+/** Đơn đã huỷ / hoàn hoặc đang trả hàng — chỉ để NHẬN DIỆN (vd phiếu nhặt hàng báo "đơn đã huỷ"), KHÔNG quyết định
+ *  đảo sổ. Đảo hay không thì hỏi isReversalStatus. */
+export function laTrangThaiHuyHoan(status?: string | null): boolean {
     return !!status && REVERSAL_STATUSES.has(status)
+}
+
+/**
+ * Có ĐẢO SỔ đơn sàn khi đơn mang trạng thái này không.
+ *
+ * TO_RETURN (đổi 02/12/2026): TO_RETURN = khách MỚI YÊU CẦU trả — vụ còn có thể bị sàn đóng, khiếu nại thắng, hay
+ * chỉ trả một phần. Đảo cả đơn ngay lúc đó đã làm sai trên dữ liệu thật (đo 22/10/2026): có đơn KHÔNG được hoàn mà
+ * vẫn bị đảo, đơn bị đảo sớm khi vụ còn mở, đơn chỉ trả một phần món mà bị đảo cả đơn; và vụ kết thúc không hoàn
+ * thì không có đường ghi lại doanh thu.
+ * Đường đúng là đảo theo TIỀN sàn hoàn thật (services/daoPhieuDonHoanTien) — đường đó chỉ GHI khi bật công tắc
+ * DAO_PHIEU_HOAN_TIEN=khi-hang-ve|cong-kho. Nên:
+ *   - công tắc BẬT ⇒ TO_RETURN KHÔNG đảo nữa (đường tiền lo, đúng đơn đúng lúc);
+ *   - công tắc TẮT ⇒ giữ cách cũ: với Shopee đây là đường DUY NHẤT tới đảo (không có REFUND_PAID) — bỏ khi công tắc
+ *     còn tắt thì đơn hoàn tiền thật giữ nguyên doanh thu.
+ * Bật công tắc = chuyển hẳn sang đảo theo tiền, một bước. `env` truyền vào được chỉ cho bộ soát.
+ */
+export function isReversalStatus(status?: string | null, env: string | null | undefined = process.env.DAO_PHIEU_HOAN_TIEN): boolean {
+    if (!status) return false
+    if (status === 'TO_RETURN') return cheDoKhoTuBien(env) === null
+    return REVERSAL_STATUSES.has(status)
 }
 
 // Các prefix bút toán tự sinh cho 1 receiptNumber (xem src/lib/autoJournal.ts —

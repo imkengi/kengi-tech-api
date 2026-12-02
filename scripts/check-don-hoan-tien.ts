@@ -18,6 +18,7 @@ import {
 } from '../src/lib/donHoanTienSan'
 import { daoMotPhieu, congKhoKhiHangVeNguyenVen, soatTienHoanShopeeTheoLich, daoPhieuTikTokDaHoan } from '../src/services/daoPhieuDonHoanTien'
 import { DAU_NHAN_HOAN, DAU_VAO_KHO_HU } from '../src/lib/nhanHangHoan'
+import { isReversalStatus, laTrangThaiHuyHoan } from '../src/services/onlineOrderReversal'
 
 let dat = 0, hong = 0
 function ok(ten: string, dk: boolean, thucTe?: any) {
@@ -152,6 +153,32 @@ function donMau(ma: string, o: { conDon?: boolean; stockDeducted?: boolean; stat
 }
 
 async function main() {
+    console.log('\n[0] Đảo sổ lúc TO_RETURN gắn với công tắc đảo theo tiền (02/12/2026, mục 1f)')
+    // null = công tắc tắt (undefined sẽ rơi về process.env — ca riêng bên dưới)
+    ok('TO_RETURN + công tắc TẮT ⇒ vẫn đảo như cũ (Shopee không có đường nào khác tới đảo)', isReversalStatus('TO_RETURN', null) === true)
+    ok('TO_RETURN + công tắc rỗng / giá trị lạ ⇒ coi là tắt, vẫn đảo', isReversalStatus('TO_RETURN', '') && isReversalStatus('TO_RETURN', 'bat'))
+    ok('TO_RETURN + khi-hang-ve ⇒ KHÔNG đảo (đường tiền hoàn lo)', isReversalStatus('TO_RETURN', 'khi-hang-ve') === false)
+    ok('TO_RETURN + cong-kho ⇒ KHÔNG đảo', isReversalStatus('TO_RETURN', 'cong-kho') === false)
+    ok('CANCELLED / cancelled / returned vẫn đảo dù công tắc bật hay tắt',
+        ['CANCELLED', 'cancelled', 'returned'].every(s => isReversalStatus(s, 'cong-kho') && isReversalStatus(s, 'khi-hang-ve') && isReversalStatus(s, null)))
+    ok('IN_CANCEL / cancelling / COMPLETED / rỗng ⇒ không đảo',
+        !isReversalStatus('IN_CANCEL', null) && !isReversalStatus('cancelling', null) && !isReversalStatus('COMPLETED', 'cong-kho') && !isReversalStatus(null) && !isReversalStatus(''))
+    {
+        const cu = process.env.DAO_PHIEU_HOAN_TIEN
+        try {
+            process.env.DAO_PHIEU_HOAN_TIEN = 'khi-hang-ve'
+            const batThi = isReversalStatus('TO_RETURN')
+            delete process.env.DAO_PHIEU_HOAN_TIEN
+            const tatThi = isReversalStatus('TO_RETURN')
+            ok('không truyền công tắc ⇒ đọc process.env LÚC GỌI (bật: không đảo, tắt: đảo)', batThi === false && tatThi === true, { batThi, tatThi })
+        } finally {
+            if (cu === undefined) delete process.env.DAO_PHIEU_HOAN_TIEN
+            else process.env.DAO_PHIEU_HOAN_TIEN = cu
+        }
+    }
+    ok('nhận diện huỷ/hoàn (phiếu nhặt hàng) vẫn tính TO_RETURN, không theo công tắc',
+        laTrangThaiHuyHoan('TO_RETURN') && laTrangThaiHuyHoan('CANCELLED') && laTrangThaiHuyHoan('returned') && !laTrangThaiHuyHoan('COMPLETED') && !laTrangThaiHuyHoan(null))
+
     console.log('\n[1] Phân nhóm theo TIỀN — Shopee')
     const A1 = phanLoaiTienHoanShopee({ escrowAmount: -2700, totalFees: 0, affiliateFee: 0, escrowSauDieuChinh: -2700, dieuChinh: 0, giaBan: 0, hoanTien: -100000 })
     ok('escrow −2.700, giá bán về 0 ⇒ hoàn toàn bộ', A1.nhom === 'hoan-toan-bo' && A1.thucNhan === -2700, A1)

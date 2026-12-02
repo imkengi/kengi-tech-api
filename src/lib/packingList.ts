@@ -22,7 +22,7 @@
 import { khoangNgayVN, ngayVN } from './vnTime'
 import { ganAnhDongHang } from './anhDongHang'
 import { khoaNhomDVVC } from './dvvc'
-import { isReversalStatus } from '../services/onlineOrderReversal'
+import { laTrangThaiHuyHoan } from '../services/onlineOrderReversal'
 
 /** Trần đơn/ngày. Ngày đông nhất đo được ~400 đơn; đây là lưới cho bộ nhớ 512Mi. */
 const TRAN = 2000
@@ -243,7 +243,7 @@ export async function dungPackingList(prisma: any, ts: ThamSoPackingList) {
     }
 
     for (const o of orders) {
-        if (isReversalStatus(o.status)) donDaHuy.push(o.orderNumber)
+        if (laTrangThaiHuyHoan(o.status)) donDaHuy.push(o.orderNumber)
         const kKenh = o.channelId || '(không kênh)'
         if (!theoKenh.has(kKenh)) theoKenh.set(kKenh, { channelId: o.channelId, soDon: new Set(), soLuong: 0 })
         const tk = theoKenh.get(kKenh)!
