@@ -23,6 +23,8 @@
 export const TOI_DA_MA = 50
 /** Câu trả lời của chính máy mở đầu bằng chữ này — tin của máy quay lại (n8n nghe cả tin mình gửi) thì bỏ qua */
 export const DAU_TRA_LOI = '📦 Kengi kiểm đóng gói'
+/** Tin nhắc hạn giao (lib/nhacDonSapTre, n8n gửi theo lịch vào CÙNG nhóm) — cũng là tin của máy, đầy mã vận đơn ⇒ đừng kiểm */
+export const DAU_NHAC_HAN_GIAO = '⏰ Kengi nhắc hạn giao'
 /**
  * Độ dài tối đa của câu trả lời. Zalo không công bố trần cho tin của tài khoản cá nhân, và zca-js không tự chặn.
  * 50 mã mỗi mã một dòng đầy đủ là ~4.000 ký tự; nếu Zalo từ chối thì nhóm không nhận được gì cả.
@@ -116,10 +118,10 @@ export function tachUngVien(noiDung: string, toiDa = TOI_DA_MA): { ds: UngVien[]
 
 // ─── Có nên trả lời tin này không ────────────────────────────────────────────
 
-/** Câu trả lời của chính máy, hoặc của bot Drive cũ ("Đã đóng gói DON_…" / "Chưa thấy đóng gói") */
+/** Câu trả lời của chính máy, tin nhắc hạn giao, hoặc của bot Drive cũ ("Đã đóng gói DON_…" / "Chưa thấy đóng gói") */
 export function laTinCuaMay(noiDung: string): boolean {
     const t = String(noiDung || '').trim()
-    return t.startsWith(DAU_TRA_LOI) || /^(đã đóng gói|chưa thấy đóng gói)/i.test(t.normalize('NFC'))
+    return t.startsWith(DAU_TRA_LOI) || t.startsWith(DAU_NHAC_HAN_GIAO) || /^(đã đóng gói|chưa thấy đóng gói)/i.test(t.normalize('NFC'))
 }
 
 /** Lệnh của nhánh khác trong workflow nhóm đóng gói (khiếu nại / link video / unbox / lệnh "/") — để nhánh đó lo */

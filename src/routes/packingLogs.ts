@@ -24,6 +24,7 @@ import { authMiddleware, AuthRequest, getBranchId } from '../middleware/auth'
 import { requirePermission } from '../middleware/permissionMiddleware'
 import { guiLoi } from '../lib/errorResponse'
 import { kiemTinNhan } from '../lib/kiemGoiVanDon'
+import { docDonSapTre } from '../lib/nhacDonSapTre'
 
 const router = Router()
 
@@ -200,6 +201,32 @@ async function kiemGoi(req: AuthRequest, res: Response): Promise<void> {
 }
 router.get('/kiem-goi', authMiddleware, requirePermission('packing.view', 'online_orders.view', 'orders.view'), kiemGoi)
 router.post('/kiem-goi', authMiddleware, requirePermission('packing.view', 'online_orders.view', 'orders.view'), kiemGoi)
+
+/**
+ * NHẮC ĐƠN SẮP TRỄ HẠN GIAO — GET /packing-logs/sap-tre?gioToi=0   (02/12/2026)
+ *
+ * n8n theo lịch gọi ⇒ `data.coViec` thì gửi `data.traLoi` vào nhóm Zalo đóng gói. Lõi + số đo: lib/nhacDonSapTre.ts.
+ *   Mặc định: đơn có hạn bàn giao ĐVVC trong HÔM NAY (giờ VN) + đơn đã quá hạn ≤ 3 ngày mà ĐVVC chưa lấy.
+ *   ?gioToi=N (0–48): lấy thêm đơn có hạn trong N giờ tới (vd lượt tối nhắc trước cho sáng mai).
+ * CHỈ ĐỌC (check-nhac-don-sap-tre soát): không ghi gì, không tự gửi Zalo.
+ */
+router.get('/sap-tre', authMiddleware, requirePermission('packing.view', 'online_orders.view', 'orders.view'),
+    async (req: AuthRequest, res: Response) => {
+        try {
+            const prisma: any = req.storePrisma!
+            const t0 = Date.now()
+            const kq = await docDonSapTre(prisma, { gioToi: req.query?.gioToi })
+            const t = kq.tong
+            // KHÔNG in mã vận đơn / mã đơn ra log — chỉ số đếm
+            console.log(`[sap-tre] quá hạn ${t.quaHan} (chưa vđ ${t.quaHanChuaVd}, chưa gói ${t.quaHanChuaGoi}, đã gói ${t.quaHanDaGoi})`
+                + ` · sắp tới ${t.sapToi} (chưa vđ ${t.sapToiChuaVd}, chưa gói ${t.sapToiChuaGoi}, đã gói ${t.sapToiDaGoi})`
+                + ` · quá hạn cũ ${t.quaHanCu} · TikTok chờ ${t.tiktokChoGui}${kq.chamTran ? ' · CHẠM TRẦN' : ''}`
+                + ` · ${kq.coViec ? 'có việc' : 'im'} · ${Date.now() - t0}ms`)
+            res.json({ success: true, data: kq })
+        } catch (err: any) {
+            guiLoi(res, err, 'GET /packing-logs/sap-tre lỗi:')
+        }
+    })
 
 // ─── GET /thong-ke — đếm theo nhân viên, theo ngày ───────────────────────────
 router.get('/thong-ke', authMiddleware, requirePermission('packing.view', 'online_orders.view', 'orders.view'),
