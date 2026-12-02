@@ -224,11 +224,12 @@ async function main() {
         ok('4b. người lệch nhiều nhất lên đầu (An)', kq.nhanVien?.[0]?.ten === 'An', kq.nhanVien?.map((n: any) => n.ten))
         ok('4c. năm 2025 dùng mức cũ là ĐÚNG ⇒ không cảnh báo', !('canhBaoMucGiamTru' in kq))
         /* 14/11/2026: bộ tính đã theo năm (lib/giamTruGiaCanh) ⇒ năm 2026 TÍNH bằng mức mới, không còn
-         * "cảnh báo bộ tính dùng mức cũ". An 12 × 30tr: 2025 trừ 132tr ⇒ 228tr ⇒ 25,8tr; 2026 trừ 186tr ⇒ 174tr ⇒ 17,1tr. */
+         * "cảnh báo bộ tính dùng mức cũ". An 12 × 30tr: 2025 trừ 132tr ⇒ 228tr ⇒ 25,8tr; 2026 trừ 186tr ⇒ 174tr ⇒ 11,4tr
+         * (02/12/2026: kỳ 2026 dùng biểu 5 bậc Luật 109/2025 — 120tr × 5% + 54tr × 10%; biểu 7 bậc cũ ra 17,1tr). */
         const kq26: any = await tool('tax_pit').run({ year: 2026 }, ctx(p(records)))
-        ok('4d. năm 2026 tính THẲNG bằng mức mới 15.500.000đ / 6.200.000đ (NQ 110/2025) ⇒ thuế An 17,1tr (2025: 25,8tr), không cảnh báo',
+        ok('4d. năm 2026 tính THẲNG bằng mức mới 15.500.000đ / 6.200.000đ (NQ 110/2025) + biểu 5 bậc ⇒ thuế An 11,4tr (2025: 25,8tr), không cảnh báo',
             !('canhBaoMucGiamTru' in kq26) && kq26.giamTruTheoLuat?.banThanMoiThang === 15_500_000 && kq26.giamTruTheoLuat?.moiNguoiPhuThuocMoiThang === 6_200_000
-            && /110\/2025/.test(kq26.giamTruTheoLuat?.canCu) && kq26.tongHop?.thuePhaiNop === 17_100_000 && kq.tongHop?.thuePhaiNop === 25_800_000,
+            && /110\/2025/.test(kq26.giamTruTheoLuat?.canCu) && kq26.tongHop?.thuePhaiNop === 11_400_000 && kq.tongHop?.thuePhaiNop === 25_800_000,
             { canhBao: kq26.canhBaoMucGiamTru, gt: kq26.giamTruTheoLuat, thue26: kq26.tongHop?.thuePhaiNop, thue25: kq.tongHop?.thuePhaiNop })
         const luu26 = { id: 'd26', status: 'draft', notes: JSON.stringify({ __pit: true, employees: [{ employeeId: 'x', employeeCode: null, name: 'Chi', department: null, monthsWorked: 12, totalIncome: 360_000_000, totalInsurance: 0, selfDeduction: 132_000_000, dependentDeduction: 0, deductions: 132_000_000, taxableIncome: 228_000_000, taxAmount: 25_800_000, pitWithheld: 0, balanceDue: 25_800_000 }] }) }
         const kqLuu26: any = await tool('tax_pit').run({ year: 2026 }, ctx(p([], luu26)))

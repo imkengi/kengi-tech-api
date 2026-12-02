@@ -638,6 +638,9 @@ async function main() {
         dung('ngày công chuẩn 26 → 24: người đủ công theo chuẩn mới (24), người đã nhập 20 ngày giữ 20; tính lại sau đó vẫn 24 (lưu ở kỳ)',
             t2b.ma === 200 && t2c.ma === 200 && ky().standardDays === 24 && dongNv('e2')?.workDays === 24 && dongNv('e1')?.workDays === 20 && dongNv('e1')?.baseSalary === 25_000_000,
             { ky: ky(), e1: dongNv('e1'), e2: dongNv('e2') })
+        const ds = await goi(payrollRouter, 'get', '/periods/:id/entries', prisma, { params: { id: 'p1' } })
+        dung('GET /periods/:id/entries trả kèm caiDat { ngày công chuẩn 24, vùng 1 } — trang bảng công điền lại ô nhập',
+            ds.ma === 200 && ds.than?.data?.length === 3 && ds.than?.caiDat?.standardDays === 24 && ds.than?.caiDat?.vung === 1, ds.than?.caiDat)
         const sai = await Promise.all([
             goi(payrollRouter, 'post', '/periods/:id/calculate', prisma, { params: { id: 'p1' }, body: { standardDays: 40 } }),
             goi(payrollRouter, 'post', '/periods/:id/calculate', prisma, { params: { id: 'p1' }, body: { vung: 5 } }),

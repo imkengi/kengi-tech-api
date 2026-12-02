@@ -889,7 +889,8 @@ router.get('/periods/:id/entries', authMiddleware, XEM, async (req: AuthRequest,
         const period = await prisma.payrollPeriod.findUnique({ where: { id } }).catch(() => null)
         if (!period) return res.status(404).json({ success: false, error: 'Không tìm thấy kỳ lương' })
         const entries = await prisma.payrollEntry.findMany({ where: { periodId: id }, orderBy: { employeeCode: 'asc' } })
-        res.json({ success: true, data: entries })
+        // caiDat: ngày công chuẩn + vùng đã lưu của kỳ (cột thô, không có trong model) — trang bảng công điền lại ô nhập
+        res.json({ success: true, data: entries, caiDat: await docCaiDatKy(prisma, id) })
     } catch (err: any) {
         console.error('GET /payroll/periods/:id/entries error:', err)
         guiLoi(res, err)
