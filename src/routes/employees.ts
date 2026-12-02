@@ -8,6 +8,17 @@ import { validate } from '../middleware/validate'
 import { CreateEmployeeSchema, UpdateEmployeeSchema } from '../schemas'
 import { nextCode } from '../lib/codeGenerator'
 import { CHON_NHAN_VIEN_AN_TOAN } from '../lib/nhanVienAnToan'
+import { lyDoChanQuanLyTaiKhoan, truongCoMat } from '../lib/phamViKhoaApi'
+
+/* Mọi tuyến tạo / khoá / xoá / phân quyền / đặt mật khẩu nhân viên = quản lý tài khoản đăng nhập ⇒ khoá API (kể cả
+ * "API Secret" vai trò admin) KHÔNG làm được, chỉ người đăng nhập kengi.vn (02/12/2026, lyDoChanQuanLyTaiKhoan). PUT /:id
+ * vẫn cho khoá sửa tên / SĐT / lương / ghi chú / chi nhánh. */
+function chanKhoa(req: AuthRequest, res: Response, viec: string): boolean {
+    const lyDo = lyDoChanQuanLyTaiKhoan((req as any).viaApiKey, req.user, viec)
+    if (!lyDo) return false
+    res.status(403).json({ success: false, error: lyDo })
+    return true
+}
 
 const router = Router()
 
@@ -122,6 +133,7 @@ router.get('/:id', authMiddleware, requirePermission('employees.view'), async (r
 // POST /api/employees
 router.post('/', authMiddleware, requirePermission('employees.create'), validate(CreateEmployeeSchema), async (req: AuthRequest, res: Response) => {
     try {
+        if (chanKhoa(req, res, 'tạo được tài khoản nhân viên')) return
         const prisma = req.storePrisma!
         const { name, phone, email, role, salary, notes, branchId: assignBranchId, password: customPassword, username } = req.body
         if (!name?.trim()) return res.status(400).json({ success: false, error: 'Name required' })
@@ -170,6 +182,9 @@ router.post('/', authMiddleware, requirePermission('employees.create'), validate
 // PUT /api/employees/:id
 router.put('/:id', authMiddleware, requirePermission('employees.edit'), validate(UpdateEmployeeSchema), async (req: AuthRequest, res: Response) => {
     try {
+        // Email / tên đăng nhập = ô đăng nhập; vai trò = quyền; trạng thái nghỉ việc = khoá cửa ⇒ khoá API không đụng được
+        const nhay = truongCoMat(req.body, ['email', 'username', 'role', 'employeeStatus'])
+        if (nhay.length && chanKhoa(req, res, `đổi được ${nhay.join(', ')} của nhân viên`)) return
         const prisma = req.storePrisma!
         const { name, phone, email, role, salary, notes, employeeStatus, branchId: newBranchId, username } = req.body
         const empId = String(req.params.id)
@@ -232,6 +247,8 @@ router.put('/:id', authMiddleware, requirePermission('employees.edit'), validate
 // PUT /api/employees/:id/reset-password
 router.put('/:id/reset-password', authMiddleware, requireRole('admin', 'manager'), async (req: AuthRequest, res: Response) => {
     try {
+        // Tuyến này TRẢ mật khẩu mới về cho người gọi ⇒ khoá API gọi được là chiếm thẳng tài khoản (kể cả chính chủ)
+        if (chanKhoa(req, res, 'đặt lại được mật khẩu')) return
         const prisma = req.storePrisma!
         const { password } = req.body
         const empId = String(req.params.id)
@@ -257,6 +274,7 @@ router.put('/:id/reset-password', authMiddleware, requireRole('admin', 'manager'
 // PUT /api/employees/:id/toggle-status
 router.put('/:id/toggle-status', authMiddleware, requireRole('admin', 'manager'), async (req: AuthRequest, res: Response) => {
     try {
+        if (chanKhoa(req, res, 'khoá / mở được tài khoản')) return
         const prisma = req.storePrisma!
         const user = await prisma.user.findFirst({ where: { id: String(req.params.id) } })
         if (!user) return res.status(404).json({ success: false, error: 'Not found' })
@@ -281,6 +299,7 @@ router.put('/:id/toggle-status', authMiddleware, requireRole('admin', 'manager')
 // DELETE /api/employees/:id
 router.delete('/:id', authMiddleware, requireRole('admin'), async (req: AuthRequest, res: Response) => {
     try {
+        if (chanKhoa(req, res, 'xoá được tài khoản')) return
         const prisma = req.storePrisma!
         const target = await prisma.user.findFirst({ where: { id: String(req.params.id) } })
         if (!target) return res.status(404).json({ success: false, error: 'Not found' })
@@ -329,6 +348,7 @@ router.get('/:id/permissions', authMiddleware, requireRole('admin'), async (req:
 // ─── PUT /api/employees/:id/permissions ───────────────────────────────────────
 router.put('/:id/permissions', authMiddleware, requireRole('admin'), async (req: AuthRequest, res: Response) => {
     try {
+        if (chanKhoa(req, res, 'phân quyền được cho tài khoản')) return
         const prisma = req.storePrisma!
         const { permissions } = req.body
         if (!Array.isArray(permissions)) {

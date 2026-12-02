@@ -12,7 +12,7 @@ import {
     layTokenThietBi, timThietBi, chamThietBi, themThietBi, boThietBi, thietBiCongKhai, THIET_BI_TIN_CAY,
 } from '../lib/trustedDevice'
 import { sendEmail, buildOtpEmail } from '../services/emailService'
-import { khoaDoiDuocToken, lyDoChanDucPhien, lyDoChanDoiThongTinDangNhap, diBangKhoaApi } from '../lib/phamViKhoaApi'
+import { khoaDoiDuocToken, lyDoChanDucPhien, lyDoChanDoiThongTinDangNhap, diBangKhoaApi, lyDoChanQuanLyTaiKhoan, truongCoMat } from '../lib/phamViKhoaApi'
 
 const router = Router()
 const JWT_SECRET = process.env.JWT_SECRET || ''
@@ -1086,6 +1086,9 @@ router.get('/users', authMiddleware, requireRole('admin', 'manager'), async (req
 // ─── POST /api/auth/register — Create new user (admin-only) ─────────────────
 router.post('/register', authMiddleware, requireRole('admin', 'manager'), async (req: AuthRequest, res: Response) => {
     try {
+        // Khoá API tạo tài khoản kèm mật khẩu tự chọn = cửa sau sống sau khi thu hồi khoá (lyDoChanQuanLyTaiKhoan)
+        const lyDoKhoa = lyDoChanQuanLyTaiKhoan((req as any).viaApiKey, req.user, 'tạo được tài khoản đăng nhập')
+        if (lyDoKhoa) { res.status(403).json({ success: false, error: lyDoKhoa }); return }
         const storePrisma = req.storePrisma!
         const { email, name, password, role, phone, code, branchId } = req.body
         if (!email?.trim() || !name?.trim() || !password) {
@@ -1115,6 +1118,13 @@ router.post('/register', authMiddleware, requireRole('admin', 'manager'), async 
 // ─── PUT /api/auth/users/:id ─────────────────────────────────────────────────
 router.put('/users/:id', authMiddleware, requireRole('admin'), async (req: AuthRequest, res: Response) => {
     try {
+        /* Khoá API chỉ còn sửa được tên / SĐT / mã / chi nhánh. Email, mật khẩu, vai trò, khoá, trạng thái = chìa khoá vào
+         * tài khoản (id = chính chủ cũng được) ⇒ chỉ người đăng nhập (lyDoChanQuanLyTaiKhoan). */
+        const nhay = truongCoMat(req.body, ['email', 'password', 'role', 'isLocked', 'employeeStatus'])
+        if (nhay.length) {
+            const lyDoKhoa = lyDoChanQuanLyTaiKhoan((req as any).viaApiKey, req.user, `đổi được ${nhay.join(', ')} của tài khoản`)
+            if (lyDoKhoa) { res.status(403).json({ success: false, error: lyDoKhoa }); return }
+        }
         const storePrisma = req.storePrisma!
         const { name, email, phone, role, code, branchId, isLocked, employeeStatus, password } = req.body
         const data: any = {}
@@ -1139,6 +1149,9 @@ router.put('/users/:id', authMiddleware, requireRole('admin'), async (req: AuthR
 // ─── DELETE /api/auth/users/:id ──────────────────────────────────────────────
 router.delete('/users/:id', authMiddleware, requireRole('admin'), async (req: AuthRequest, res: Response) => {
     try {
+        // "Xoá" = khoá tài khoản (isLocked) ⇒ khoá API mà gọi được là khoá chủ ở ngoài
+        const lyDoKhoa = lyDoChanQuanLyTaiKhoan((req as any).viaApiKey, req.user, 'khoá / xoá được tài khoản')
+        if (lyDoKhoa) { res.status(403).json({ success: false, error: lyDoKhoa }); return }
         const storePrisma = req.storePrisma!
         await storePrisma.user.update({ where: { id: String(req.params.id) }, data: { employeeStatus: 'inactive', isLocked: true } })
         res.json({ success: true })
@@ -1151,6 +1164,9 @@ router.delete('/users/:id', authMiddleware, requireRole('admin'), async (req: Au
 // ─── PUT /api/auth/change-password ───────────────────────────────────────────
 router.put('/change-password', authMiddleware, async (req: AuthRequest, res: Response) => {
     try {
+        // Khoá API vốn đi KHÔNG qua 2FA ⇒ khoá + mật khẩu cũ bị lộ không được đổi mật khẩu (lyDoChanQuanLyTaiKhoan)
+        const lyDoKhoa = lyDoChanQuanLyTaiKhoan((req as any).viaApiKey, req.user, 'đổi được mật khẩu')
+        if (lyDoKhoa) { res.status(403).json({ success: false, error: lyDoKhoa }); return }
         const storePrisma = req.storePrisma!
         const { oldPassword, newPassword } = req.body
         if (!oldPassword || !newPassword) {
@@ -1271,6 +1287,10 @@ async function timChoBatEmail(userId: string, storeId: string): Promise<Pending2
 // code } bật 2FA KHÔNG hạt ⇒ từ đó /login hỏi mã email. Bước này không ghi gì vào User; gọi lại sau 60 giây = gửi lại mã.
 router.post('/setup-2fa', authMiddleware, async (req: AuthRequest, res: Response) => {
     try {
+        /* 02/12/2026: chặn khoá API ở MỌI cách bật, không riêng email — khoá gài được hạt TOTP của kẻ cầm khoá (setup +
+         * confirm) là chủ tài khoản bị khoá ở ngoài cổng /login (lyDoChanQuanLyTaiKhoan trong lib/phamViKhoaApi). */
+        const chanKhoaMoiCach = lyDoChanBat2FAQuaKhoa(req)
+        if (chanKhoaMoiCach) { res.status(403).json({ success: false, error: chanKhoaMoiCach }); return }
         const method = req.body?.method ?? 'totp'
         if (method !== 'totp' && method !== 'email') {
             res.status(400).json({ success: false, error: "method phải là 'totp' hoặc 'email'" })
@@ -1357,6 +1377,8 @@ router.post('/setup-2fa', authMiddleware, async (req: AuthRequest, res: Response
 // method 'email' vừa gửi; nhận cả `totpCode` thay `code`).
 router.post('/confirm-2fa', authMiddleware, async (req: AuthRequest, res: Response) => {
     try {
+        const chanKhoaMoiCach = lyDoChanBat2FAQuaKhoa(req)   // mọi cách bật — xem setup-2fa
+        if (chanKhoaMoiCach) { res.status(403).json({ success: false, error: chanKhoaMoiCach }); return }
         const storePrisma = req.storePrisma!
         const laEmail = req.body?.method === 'email'
         const ma = laEmail ? (req.body?.code ?? req.body?.totpCode) : req.body?.totpCode
@@ -1430,6 +1452,9 @@ async function tat2FA(
 // ─── DELETE /api/auth/disable-2fa — Disable 2FA (requires password) ──────────
 router.delete('/disable-2fa', authMiddleware, async (req: AuthRequest, res: Response) => {
     try {
+        // Khoá API + mật khẩu lộ không được tắt 2FA (lyDoChanQuanLyTaiKhoan)
+        const lyDoKhoa = lyDoChanQuanLyTaiKhoan((req as any).viaApiKey, req.user, 'tắt được xác thực 2 lớp')
+        if (lyDoKhoa) { res.status(403).json({ success: false, error: lyDoKhoa }); return }
         const chan = await tat2FA(req.storePrisma!, req.user!.userId, req.body?.password)
         if (chan) { res.status(chan.ma).json({ success: false, error: chan.loi }); return }
         res.json({ success: true, message: 'Đã tắt 2FA' })
@@ -1487,6 +1512,8 @@ router.delete('/trusted-devices/:id', authMiddleware, async (req: AuthRequest, r
  * hiện tại ⇒ không đổi gì); không có thì lật như cũ — web bản cũ còn trong trình duyệt gọi không body. */
 router.put('/toggle-2fa', authMiddleware, async (req: AuthRequest, res: Response) => {
     try {
+        const lyDoKhoa = lyDoChanQuanLyTaiKhoan((req as any).viaApiKey, req.user, 'bật / tắt được xác thực 2 lớp')
+        if (lyDoKhoa) { res.status(403).json({ success: false, error: lyDoKhoa }); return }
         const storePrisma = req.storePrisma!
         const userId = req.user!.userId
         const user = await storePrisma.user.findUnique({ where: { id: userId }, select: { twoFactorEnabled: true } })

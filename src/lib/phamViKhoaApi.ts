@@ -79,6 +79,31 @@ export function lyDoChanDoiThongTinDangNhap(viaApiKey: unknown, payload: unknown
 }
 
 /**
+ * QUẢN LÝ TÀI KHOẢN ĐĂNG NHẬP (02/12/2026) — tạo tài khoản; đổi email / mật khẩu / tên đăng nhập / vai trò / quyền /
+ * trạng thái; khoá, mở, xoá tài khoản; bật, tắt 2FA: chỉ NGƯỜI đăng nhập kengi.vn, KHÔNG cho khoá API (X-API-Key hay
+ * JWT đổi từ khoá). Trước ngày này khoá "API Secret" (vai trò admin) đặt được mật khẩu / email của CHÍNH CHỦ qua
+ * PUT /auth/users/:id, PUT /employees/:id/reset-password (trả luôn mật khẩu mới), PUT /employees/:id; tạo được tài khoản
+ * admin mới (POST /auth/register, POST /employees); gài hạt TOTP của mình (setup-2fa + confirm-2fa) để khoá chủ ở ngoài;
+ * tắt 2FA bằng khoá + mật khẩu lộ. Mọi quyền đó SỐNG TIẾP sau khi thu hồi khoá. Log Cloud Run 30 ngày (đo 02/12/2026):
+ * 0 lượt ghi tới các tuyến này, bằng khoá hay bằng tay ⇒ chặn không làm gãy máy nào. `viec` = cụm động từ, vd
+ * "tạo được tài khoản đăng nhập". Trả lý do chặn hoặc null = cho qua. Soát ở scripts/check-khoa-quan-ly-tai-khoan.ts.
+ */
+export function lyDoChanQuanLyTaiKhoan(viaApiKey: unknown, payload: unknown, viec: string): string | null {
+    if (!diBangKhoaApi(viaApiKey, payload)) return null
+    return `Khoá API không ${viec} — việc này phải đăng nhập kengi.vn bằng tài khoản, để ai cầm được khoá cũng không chiếm được tài khoản`
+}
+
+/** Những trường trong `truong` có mặt trong thân request. Chỉ undefined / null mới là "không đụng": chuỗi rỗng VẪN tính, vì
+ *  vài tuyến ghi thẳng '' (PUT /auth/users/:id đặt email = '' là khoá chủ khỏi ô đăng nhập). */
+export function truongCoMat(than: unknown, truong: readonly string[]): string[] {
+    if (!than || typeof than !== 'object') return []
+    return truong.filter(k => {
+        const v = (than as Record<string, unknown>)[k]
+        return v !== undefined && v !== null
+    })
+}
+
+/**
  * Khoá này có được đổi lấy JWT ở POST /api/auth/token không? Nay JWT ở đó mang scope (apiKeyScopes) nhưng không phải
  * mọi chỗ nhận JWT đều chạy qua authMiddleware (websocket, livestream…) ⇒ khoá chatbot vẫn KHÔNG cho đổi: nó không có
  * lý do gì cần token. Chỉ chặn 'chatbot' — các scope khác đổi được, quyền ghi bị giới hạn theo lyDoChanJwtKhoa.
