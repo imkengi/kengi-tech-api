@@ -37,6 +37,11 @@ import type { EInvoiceProviderConfig, EInvoiceData } from '../services/einvoice'
 import { moTaLoi } from '../lib/gomLoi'
 import { hoaDonCuaKhach, mstHopLe } from '../lib/hoaDonKhach'
 import { traMst } from '../lib/traMst'
+import {
+    CO_CHO_DUYET, TRAN_PHIEU_MOI_DEM, mocQuetDem, boPhieuCoTraHang, locPhieuXuatDem,
+    khoaMaCuaDong, thieuTonThue, moPhongXuatDem, gomMaChan, demKetQua,
+} from '../lib/maChanHoaDon'
+import type { TonThue, PhieuMoPhong, KetQuaPhieu, MaChan } from '../lib/maChanHoaDon'
 
 const router = Router()
 
@@ -290,7 +295,15 @@ function normalizeConfig(c: any) {
     }
 }
 
-export async function getActiveConfig(prisma: any) {
+export async function getActiveConfig(prisma: any, opts: { nemLoi?: boolean } = {}) {
+    /* nemLoi: đọc hỏng thì NÉM, không coi là "chưa cấu hình" — cho màn chỉ-đọc cần phân biệt
+     * "không có cấu hình" với "không đọc được" (thà báo lỗi còn hơn báo sai). Mặc định giữ
+     * nguyên cách cũ vì hàng chục nơi đang dựa vào null. */
+    if (opts.nemLoi) {
+        const active = await prisma.eInvoiceConfig.findFirst({ where: { active: true } })
+        if (active) return active
+        return prisma.eInvoiceConfig.findFirst()
+    }
     const active = await prisma.eInvoiceConfig.findFirst({ where: { active: true } }).catch(() => null)
     if (active) return active
     return prisma.eInvoiceConfig.findFirst().catch(() => null)
@@ -739,6 +752,10 @@ router.get('/history', einvoiceAuth, async (req: AuthRequest, res: Response) => 
  * hàng đợi xuất theo ngày (tự động khi khách NHẬN HÀNG thành công — yêu cầu CQT).
  * Idempotent: đã có HĐ issued/SENT thì trả skipped.
  */
+/** Bản ghi HĐ ở các trạng thái này mà ĐÃ CÓ SỐ ⇒ phiếu đã có hoá đơn thật, không xuất nữa
+ *  (chốt chống trùng của issueInvoiceForTransaction; màn «Mã đang chặn hoá đơn» đọc cùng danh sách). */
+const TRANG_THAI_HD_DA_CO_SO = ['ISSUING', 'issued', 'SIGNED', 'SENT']
+
 export async function issueInvoiceForTransaction(
     prisma: any,
     txId: string,
@@ -772,7 +789,7 @@ export async function issueInvoiceForTransaction(
     const existing = await prisma.eInvoice.findFirst({
         where: {
             transactionId: txId,
-            status: { in: ['ISSUING', 'issued', 'SIGNED', 'SENT'] },
+            status: { in: TRANG_THAI_HD_DA_CO_SO },
             invoiceNumber: { not: null },
         },
     })
@@ -1255,8 +1272,16 @@ async function taxStockShortages(
     prisma: any,
     items: { sku?: string | null; productName?: string | null; quantity?: number | null }[]
 ): Promise<{ sku: string; name: string; thieu: number }[]> {
-    const skus = [...new Set(items.map(i => String(i.sku || '').trim().toLowerCase()).filter(Boolean))]
+    const skus = khoaMaCuaDong(items)
     if (skus.length === 0) return []
+    // Luật so tồn nằm ở lib/maChanHoaDon (thieuTonThue) — màn «Mã đang chặn hoá đơn» gọi
+    // CÙNG hàm đó, nên màn hình và lượt xuất đêm không thể bất đồng.
+    return thieuTonThue(items, await docTonKhoThue(prisma, skus))
+}
+
+/** Đọc tồn kho thuế của các mã (khoá chữ thường) — ba vế nhập / đã xuất HĐ / trả lại đã điều chỉnh. */
+async function docTonKhoThue(prisma: any, skus: string[]): Promise<TonThue> {
+    if (skus.length === 0) return { imp: {}, out: {}, back: {} }
     const [inRows, outRows, backRows] = await Promise.all([
         prisma.$queryRawUnsafe(
             // CHỈ tính phiếu nhập CÓ HOÁ ĐƠN VAT (hasVatInvoice=true) — nhập trôi
@@ -1278,23 +1303,7 @@ async function taxStockShortages(
     const imp: Record<string, number> = Object.fromEntries((inRows as any[]).map((r: any) => [r.k, Number(r.q)]))
     const out: Record<string, number> = Object.fromEntries((outRows as any[]).map((r: any) => [r.k, Number(r.q)]))
     const back: Record<string, number> = Object.fromEntries((backRows as any[]).map((r: any) => [r.k, Number(r.q)]))
-    // Nhu cầu của CHÍNH phiếu đang xuất (gộp theo mã)
-    const need: Record<string, { qty: number; sku: string; name: string }> = {}
-    for (const it of items) {
-        const k = String(it.sku || '').trim().toLowerCase()
-        if (!k) continue
-        if (!need[k]) need[k] = { qty: 0, sku: String(it.sku).trim(), name: it.productName || '' }
-        // baseQuantity = số lượng theo ĐƠN VỊ GỐC (bán 1 vỉ = 10 cái). Bản ghi cũ
-        // chưa có thì rơi về quantity.
-        need[k].qty += Number((it as any).baseQuantity) || Number(it.quantity) || 0
-    }
-    const shortages: { sku: string; name: string; thieu: number }[] = []
-    for (const [k, n] of Object.entries(need)) {
-        // tồn kho thuế khả dụng = nhập có HĐ VAT − đã bán (đã xuất HĐ) + trả lại (đã điều chỉnh HĐ)
-        const conLai = (imp[k] || 0) - (out[k] || 0) + (back[k] || 0)
-        if (conLai < n.qty) shortages.push({ sku: n.sku, name: n.name, thieu: n.qty - conLai })
-    }
-    return shortages
+    return { imp, out, back }
 }
 
 // GET /einvoice/tax-stock-debug?sku=… — MỔ XẺ tồn kho thuế của MỘT mã: từng
@@ -1750,6 +1759,146 @@ export async function findInvoiceQueue(
     )
 }
 
+/** Phiếu (trong danh sách id) mang cờ thông tin HĐ CHỜ DUYỆT. ĐỌC HỎNG THÌ NÉM: cron bắt lỗi và để
+ *  lại mọi phiếu có thông tin người mua; màn chỉ-đọc thì báo lỗi chứ không đoán. */
+export async function docPhieuChoDuyet(prisma: any, ids: string[]): Promise<Set<string>> {
+    if (!ids.length) return new Set()
+    const ds: any[] = await prisma.transaction.findMany({
+        where: { id: { in: ids }, vatBuyerInfo: { contains: CO_CHO_DUYET } }, select: { id: true },
+    })
+    return new Set(ds.map((x: any) => String(x.id)))
+}
+
+/** Đúng các trường đường xuất HĐ đọc từ dòng hàng khi BUNG COMBO (expandComboItems) và CHỐT TỒN
+ *  (thieuTonThue) — đọc thiếu trường là mô phỏng lệch đêm thật. */
+const CHON_DONG_HANG_CHOT_TON = {
+    transactionId: true, sku: true, productName: true, quantity: true, baseQuantity: true,
+    lineTotal: true, unitPrice: true,
+    product: { select: { bundleId: true, name: true } },
+}
+
+export interface KetQuaMaChanHoaDon {
+    /** ok | chưa cấu hình NCC (đêm không chạy) | NCC không hỗ trợ xuất qua API (mọi phiếu hỏng trước khi tới chốt tồn) */
+    trangThai: 'ok' | 'chua-cau-hinh' | 'ncc-khong-ho-tro'
+    nhaCungCap: string | null
+    /** Tự xuất toàn cục đang bật (có mốc bật) — tắt thì đêm chỉ xuất phiếu khách yêu cầu HĐ. */
+    tuXuatBat: boolean
+    tuXuatTu: string | null
+    quetTu: string | null
+    luc: string
+    tran: number
+    /** Hàng đợi chạm trần: lượt đêm (và màn này) chỉ xét `tran` phiếu giao sớm nhất. Phiếu bị chặn
+     *  vẫn nằm lại hàng đợi, nên phiếu giao sau có thể chưa tới lượt — đừng hứa "đêm sau sẽ xét". */
+    chamTran: boolean
+    soPhieuHangDoi: number
+    soPhieuCoTraHang: number
+    soPhieuChoDuyet: number
+    /** Không đủ điều kiện tự xuất đêm nay (tự xuất tắt / giao trước mốc bật, không có thông tin người mua). */
+    soPhieuNgoaiDieuKien: number
+    soPhieuKiem: number
+    soPhieuBiChan: number
+    soPhieuDu: number
+    soPhieuDaCoHoaDon: number
+    ma: MaChan[]
+    /** Kết quả từng phiếu theo thứ tự lượt đêm — cho bộ soát; route KHÔNG trả ra. */
+    phieu: KetQuaPhieu[]
+}
+
+/**
+ * MÃ ĐANG CHẶN HOÁ ĐƠN — chạy lại lượt tự xuất 20:30 TRÊN GIẤY, CHỈ ĐỌC.
+ *
+ * Cùng hàng đợi (findInvoiceQueue, cùng mốc quét + trần), cùng bộ lọc (bỏ phiếu có trả hàng,
+ * để lại phiếu chờ duyệt, chỉ phiếu đủ điều kiện), cùng chốt chống trùng, cùng bung combo
+ * (expandComboItems) và cùng luật tồn (thieuTonThue) như cron/einvoiceQueue.ts →
+ * issueInvoiceForTransaction; phiếu qua chốt thì trừ tồn cho phiếu sau như đêm thật.
+ *
+ * KHÔNG: xuất hoá đơn, ghi bất cứ gì, gọi ensureEInvoiceTablesFor (CREATE/ALTER), hỏi Shopee.
+ * Đọc hỏng ở bất kỳ bước nào ⇒ NÉM — thà báo lỗi còn hơn trả "0 mã" giả.
+ */
+export async function maChanHoaDon(prisma: any, opts: { now?: Date } = {}): Promise<KetQuaMaChanHoaDon> {
+    const now = opts.now || new Date()
+    const rong: KetQuaMaChanHoaDon = {
+        trangThai: 'ok', nhaCungCap: null, tuXuatBat: false, tuXuatTu: null, quetTu: null,
+        luc: now.toISOString(), tran: TRAN_PHIEU_MOI_DEM, chamTran: false,
+        soPhieuHangDoi: 0, soPhieuCoTraHang: 0, soPhieuChoDuyet: 0, soPhieuNgoaiDieuKien: 0,
+        soPhieuKiem: 0, soPhieuBiChan: 0, soPhieuDu: 0, soPhieuDaCoHoaDon: 0, ma: [], phieu: [],
+    }
+    const config = await getActiveConfig(prisma, { nemLoi: true })
+    // Đêm: không cấu hình ⇒ cron bỏ cửa hàng; NCC lạ ⇒ mọi phiếu hỏng ở bước NCC, chưa tới chốt tồn.
+    if (!config) return { ...rong, trangThai: 'chua-cau-hinh' }
+    const nhaCungCap = config.provider ? String(config.provider) : null
+    if (!getProvider(String(config.provider || '').toLowerCase())) return { ...rong, trangThai: 'ncc-khong-ho-tro', nhaCungCap }
+
+    const extra = parseConfigExtra(config)
+    const { autoFrom, sweepFrom } = mocQuetDem(extra, now)
+    const tuXuatBat = !!autoFrom && !Number.isNaN(autoFrom.getTime())
+    const all: any[] = await findInvoiceQueue(prisma, { from: sweepFrom, to: now, limit: TRAN_PHIEU_MOI_DEM })
+    const clean = boPhieuCoTraHang(all)
+    const choDuyet = await docPhieuChoDuyet(prisma, clean.filter((r: any) => r.hasBuyerInfo).map((r: any) => String(r.id)))
+    const rows = locPhieuXuatDem(clean, { autoFrom, choDuyet, docCoHong: false })
+    const soChoDuyet = clean.filter((r: any) => r.hasBuyerInfo && choDuyet.has(String(r.id))).length
+
+    const ids = [...new Set(rows.map((r: any) => String(r.id)))]
+    const daCoSo = new Set<string>()
+    const dongTheoPhieu = new Map<string, any[]>()
+    if (ids.length) {
+        // Tuần tự, không Promise.all — pool mỗi cửa hàng rất nhỏ (xem invoiceQueueStats).
+        const hd: any[] = await prisma.eInvoice.findMany({
+            where: { transactionId: { in: ids }, status: { in: TRANG_THAI_HD_DA_CO_SO }, invoiceNumber: { not: null } },
+            select: { transactionId: true },
+        })
+        for (const h of hd) daCoSo.add(String(h.transactionId))
+        const canDong = ids.filter(id => !daCoSo.has(id))
+        if (canDong.length) {
+            const dong: any[] = await prisma.transactionItem.findMany({
+                where: { transactionId: { in: canDong } }, select: CHON_DONG_HANG_CHOT_TON,
+            })
+            for (const d of dong) {
+                const k = String(d.transactionId)
+                const ds = dongTheoPhieu.get(k)
+                if (ds) ds.push(d)
+                else dongTheoPhieu.set(k, [d])
+            }
+        }
+    }
+    // Bung combo MỖI phiếu một lần — đúng hàm đường xuất dùng (phiếu đã có số thì đường xuất
+    // dừng trước bước này, mô phỏng cũng vậy).
+    const daBung = new Map<string, any[]>()
+    const phieu: PhieuMoPhong[] = []
+    for (const r of rows) {
+        const id = String(r.id)
+        const coSo = daCoSo.has(id)
+        const itemsGoc = dongTheoPhieu.get(id) || []
+        let itemsXuat = daBung.get(id)
+        if (!itemsXuat) {
+            itemsXuat = coSo ? [] : await expandComboItems(prisma, itemsGoc)
+            daBung.set(id, itemsXuat)
+        }
+        phieu.push({ id, receiptNumber: r.receiptNumber ?? null, daCoSo: coSo, itemsGoc, itemsXuat })
+    }
+    const ton = await docTonKhoThue(prisma, khoaMaCuaDong(phieu.flatMap(p => p.itemsXuat)))
+    const { ketQua, tonSau } = moPhongXuatDem(phieu, ton)
+    const dem = demKetQua(ketQua)
+    return {
+        ...rong,
+        nhaCungCap,
+        tuXuatBat,
+        tuXuatTu: tuXuatBat ? autoFrom!.toISOString() : null,
+        quetTu: sweepFrom.toISOString(),
+        chamTran: all.length >= TRAN_PHIEU_MOI_DEM,
+        soPhieuHangDoi: all.length,
+        soPhieuCoTraHang: all.length - clean.length,
+        soPhieuChoDuyet: soChoDuyet,
+        soPhieuNgoaiDieuKien: clean.length - rows.length - soChoDuyet,
+        soPhieuKiem: dem.kiem,
+        soPhieuBiChan: dem.chan,
+        soPhieuDu: dem.du,
+        soPhieuDaCoHoaDon: dem.daCoSo,
+        ma: gomMaChan(ketQua, phieu, tonSau),
+        phieu: ketQua,
+    }
+}
+
 /** Thống kê hàng đợi: tổng, theo sàn, theo NGÀY giao (cho chế độ "Gom theo ngày"). */
 export async function invoiceQueueStats(prisma: any, from: Date, to: Date, platform?: string, day?: string) {
     // totals + byDay theo BỘ LỌC SÀN (để tổng/phân trang khớp danh sách đang xem);
@@ -1833,6 +1982,23 @@ router.get('/queue', einvoiceAuth, async (req: AuthRequest, res: Response) => {
     } catch (err: any) {
         console.error('[EInvoiceQueue route]', err?.message || err)
         res.status(500).json({ success: false, error: errMsg(err) })
+    }
+})
+
+// GET /einvoice/ma-chan-hoa-don — «MÃ ĐANG CHẶN HOÁ ĐƠN»: mã hàng còn thiếu chứng từ đầu vào khiến
+// lượt tự xuất 20:30 chặn phiếu, xem được bất cứ lúc nào (maChanHoaDon — cùng luật với cron).
+// CHỈ ĐỌC: không xuất, không ghi, KHÔNG gọi ensureTables (CREATE TABLE/ALTER). Quyền y như
+// GET /queue (einvoiceAuth). Đọc hỏng ⇒ 500, không bao giờ trả "0 mã" giả.
+router.get('/ma-chan-hoa-don', einvoiceAuth, async (req: AuthRequest, res: Response) => {
+    try {
+        const kq = await maChanHoaDon(req.storePrisma! as any)
+        // Kết quả từng phiếu chỉ để bộ soát đối chiếu — không gửi xuống trình duyệt.
+        const data: Partial<KetQuaMaChanHoaDon> = { ...kq }
+        delete data.phieu
+        res.json({ success: true, data })
+    } catch (err: any) {
+        console.error('[ma-chan-hoa-don]', err?.message || err)
+        res.status(500).json({ success: false, error: errMsg(err, 'Không đọc được dữ liệu để xét mã đang chặn hoá đơn') })
     }
 })
 

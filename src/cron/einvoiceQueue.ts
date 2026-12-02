@@ -4,8 +4,9 @@ import { gomThieuTonThue, moTaThieuTonThue } from '../lib/gomThieuTonThue'
 import { layHoaDonKhachShopee } from '../lib/hoaDonKhachShopee'
 import {
     ensureEInvoiceTablesFor, getActiveConfig, parseConfigExtra,
-    findInvoiceQueue, issueInvoiceForTransaction,
+    findInvoiceQueue, issueInvoiceForTransaction, docPhieuChoDuyet,
 } from '../routes/einvoice'
+import { TRAN_PHIEU_MOI_DEM, mocQuetDem, boPhieuCoTraHang, locPhieuXuatDem } from '../lib/maChanHoaDon'
 
 /**
  * HÀNG ĐỢI XUẤT HOÁ ĐƠN THEO NGÀY — yêu cầu cơ quan thuế: chỉ xuất hoá đơn khi
@@ -23,15 +24,18 @@ import {
 
 const RUN_HOUR_UTC = 13   // 20h30 VN — sau giờ các sàn chốt trạng thái giao trong ngày
 const RUN_MINUTE = 30
-const LOOKBACK_DAYS = 7
-const PER_STORE_CAP = 300
+// Cửa sổ 7 ngày, trần 300 phiếu/đêm và mọi bộ lọc phiếu đủ điều kiện dùng CHUNG với màn
+// «Mã đang chặn hoá đơn» (lib/maChanHoaDon, GET /einvoice/ma-chan-hoa-don) — đổi luật ở đó,
+// đừng chép lại ở đây, kẻo màn hình nói một đằng mà đêm xuất một nẻo.
+const PER_STORE_CAP = TRAN_PHIEU_MOI_DEM
 
 let timer: NodeJS.Timeout | null = null
 let lastRunDate = ''       // YYYY-MM-DD UTC — chống chạy lặp trong ngày
 let running = false
 
-async function runQueueForStore(schema: string, storeName: string): Promise<void> {
-    const prisma = getStorePrisma(schema)
+/** `prisma` truyền vào được chỉ để bộ soát (scripts/check-ma-chan-hoa-don.ts) chạy CHÍNH lượt đêm
+ *  trên CSDL giả và đối chiếu với màn «Mã đang chặn hoá đơn»; cron luôn để mặc định. */
+export async function runQueueForStore(schema: string, storeName: string, prisma: any = getStorePrisma(schema)): Promise<void> {
     await ensureEInvoiceTablesFor(prisma, schema)
 
     const config = await getActiveConfig(prisma)
@@ -45,21 +49,14 @@ async function runQueueForStore(schema: string, storeName: string): Promise<void
     // 1) auto TOÀN CỤC (autoIssueOnDelivery): xuất mọi đơn giao xong từ mốc bật.
     // 2) đơn KHÁCH YÊU CẦU HĐ (vatBuyerInfo gắn trên phiếu): LUÔN tự xuất khi
     //    giao xong + gửi email — kể cả khi auto toàn cục tắt.
-    const lookback = new Date(Date.now() - LOOKBACK_DAYS * 86400_000)
-    const anchor = extra.autoIssueSince ? new Date(extra.autoIssueSince) : null
-    // Mốc đủ điều kiện = ĐÚNG lúc bật nút, KHÔNG kẹp về 7 ngày. Bản cũ kẹp
-    // `anchor > lookback ? anchor : lookback` rồi quét từ lookback → đơn giao
-    // xong muộn (trạng thái sàn về trễ), đêm cron lỗi, hay chạm trần vài đêm
-    // liền là rơi khỏi cửa sổ 7 ngày VĨNH VIỄN — sót hoá đơn với CQT.
-    const autoFrom = extra.autoIssueOnDelivery && anchor ? anchor : null
-
+    // Mốc đủ điều kiện = ĐÚNG lúc bật nút, KHÔNG kẹp về 7 ngày (lý do ở mocQuetDem).
     // Quét từ mốc bật nút để gom hết tồn đọng. findInvoiceQueue xếp ASC (cũ
     // trước) + trần 300/đêm nên tồn nhiều thì rút dần qua các đêm, không phình
     // một lượt chạy. Auto tắt thì giữ cửa sổ 7 ngày cho nhánh khách-yêu-cầu-HĐ.
-    const sweepFrom = autoFrom && autoFrom < lookback ? autoFrom : lookback
+    const { autoFrom, sweepFrom } = mocQuetDem(extra, new Date())
     const all = await findInvoiceQueue(prisma, { from: sweepFrom, limit: PER_STORE_CAP })
     // Đơn có trả hàng/hoàn tiền KHÔNG auto-xuất — chỉ hiện trên UI để xử lý tay
-    const clean = all.filter((r: any) => !r.hasReturn)
+    const clean = boPhieuCoTraHang(all)
     const returns = all.length - clean.length
     if (returns > 0) console.log(`[EInvoiceQueue] ${storeName}: bỏ qua ${returns} đơn có trả hàng/hoàn tiền`)
     /* THÔNG TIN HĐ KHÁCH KHAI TRÊN SHOPEE (15/10/2026) — hỏi NGAY TRƯỚC khi xuất (Shopee không có push cho yêu cầu hoá đơn):
@@ -87,20 +84,14 @@ async function runQueueForStore(schema: string, storeName: string): Promise<void
     const idsCoTt = clean.filter((r: any) => r.hasBuyerInfo).map((r: any) => String(r.id))
     if (idsCoTt.length) {
         try {
-            const ds: any[] = await (prisma as any).transaction.findMany({
-                where: { id: { in: idsCoTt }, vatBuyerInfo: { contains: '"choDuyet":true' } }, select: { id: true },
-            })
-            choDuyet = new Set(ds.map((x: any) => String(x.id)))
+            choDuyet = await docPhieuChoDuyet(prisma, idsCoTt)
         } catch (e: any) {
             docCoHong = true
             console.warn(`[EInvoiceQueue] ${storeName}: đọc cờ chờ duyệt hỏng — đêm nay để lại ${idsCoTt.length} phiếu có thông tin người mua:`, e?.message || e)
         }
     }
     if (choDuyet.size) console.log(`[EInvoiceQueue] ${storeName}: để lại ${choDuyet.size} phiếu thông tin HĐ có MST gửi qua kengi.vn/hoadon — chờ nhân viên duyệt`)
-    const rows = clean.filter((r: any) => {
-        if (r.hasBuyerInfo && (docCoHong || choDuyet.has(String(r.id)))) return false
-        return r.hasBuyerInfo || (autoFrom && new Date(r.deliveredAt || r.orderDate) >= autoFrom)
-    })
+    const rows = locPhieuXuatDem(clean, { autoFrom, choDuyet, docCoHong })
     if (rows.length === 0) return
 
     let issued = 0, failed = 0
