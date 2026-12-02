@@ -317,12 +317,18 @@ async function chayTuyen() {
         ['{ enabled: false } không mật khẩu', { enabled: false }, {}],
         ['mật khẩu rỗng', { password: '' }, {}],
         ['mật khẩu không phải chuỗi (số)', { password: 123456 }, {}],
-        ['token đổi từ khoá API admin, không mật khẩu', {}, { apiKeyScopes: 'admin' }],
     ] as Array<[string, any, Record<string, unknown>]>) {
         const kho = taoKho([nguoiDung()])
         const r = await goi('toggle', kho, body, claim)
         dung(`toggle-2fa tắt — ${ten} ⇒ 400 "Mật khẩu là bắt buộc", hạt + thiết bị tin cậy còn nguyên, không ghi`,
             r.ma === 400 && r.than?.error === 'Mật khẩu là bắt buộc' && nguyenVen(kho.hang()) && !kho.goi.includes('user.update'), { r, goi: kho.goi })
+    }
+    // 02/12/2026: request đi bằng khoá API bị chặn TRƯỚC mọi truy vấn, kể cả kèm đúng mật khẩu (lyDoChanQuanLyTaiKhoan)
+    for (const [ten, body] of [['không mật khẩu', {}], ['kèm ĐÚNG mật khẩu', { password: MAT_KHAU }]] as Array<[string, any]>) {
+        const kho = taoKho([nguoiDung()])
+        const r = await goi('toggle', kho, body, { apiKeyScopes: 'admin' })
+        dung(`toggle-2fa tắt — token đổi từ khoá API admin, ${ten} ⇒ 403 "Khoá API không …", hạt + thiết bị tin cậy còn nguyên, không chạm CSDL`,
+            r.ma === 403 && /^Khoá API không /.test(String(r.than?.error)) && nguyenVen(kho.hang()) && kho.goi.length === 0, { r, goi: kho.goi })
     }
     {
         const kho = taoKho([nguoiDung()])

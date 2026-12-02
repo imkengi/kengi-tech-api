@@ -848,6 +848,10 @@ async function main() {
     }
 
     /* ── J. Đọc lại phí Shopee khi đơn HOÀN TẤT (21/11/2026, lib/phiShopeeHoanTat) ───────────────────────────────────── */
+    /* Phần J soát LUẬT CŨ của lượt đọc lại (cửa sổ 45 ngày, chỉ đơn đã có phí). Từ 02/12/2026 công tắc DOC_LAI_PHI_SO_CUOI
+     * mặc định BẬT (luật số cuối — soát riêng ở check:phi-so-cuoi mục D) ⇒ phần này ép '0' rồi trả lại như cũ. */
+    const envSoCuoiJ = process.env.DOC_LAI_PHI_SO_CUOI
+    process.env.DOC_LAI_PHI_SO_CUOI = '0'
     {
         const NGAY = 86_400_000
         const donHT = (id: string, o: Partial<{ status: string; phi: number; tn: number; aff: number | null; tuoiNgay: number }> = {}) => ({
@@ -954,6 +958,7 @@ async function main() {
         delete process.env.DOC_LAI_PHI_HOAN_TAT
         dung('J8 công tắc DOC_LAI_PHI_HOAN_TAT=0 ⇒ không đụng gì', kq7.quet === 0 && sp7.cau.length === 0)
     }
+    if (envSoCuoiJ === undefined) delete process.env.DOC_LAI_PHI_SO_CUOI; else process.env.DOC_LAI_PHI_SO_CUOI = envSoCuoiJ
 
     /* ── F. Soát nguồn ─────────────────────────────────────────────────────────────────────────────────────────────────── */
     {
