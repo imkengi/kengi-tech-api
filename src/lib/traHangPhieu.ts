@@ -220,8 +220,10 @@ export function viecPhieuTra(
         // đã nhập kho / huỷ hàng ⇒ hàng đã ở lại cửa hàng, từ chối là kho lệch
         tu_choi: tay && TRANG_THAI_CHO_XU_LY.includes(st) && chuaDung,
         hoan_tien: tay && TRANG_THAI_CHO_XU_LY.includes(st),
-        nhap_kho: tay && st !== 'rejected' && conHang,
-        huy_hang: tay && st !== 'rejected' && conHang,
+        // phiếu từ chối / ĐÃ HUỶ ⇒ không có hàng nào thuộc cửa hàng để nhập / huỷ (03/12/2026: bản trước chỉ loại 'rejected'
+        // nên phiếu 'cancelled' vẫn hiện nút, bấm thì máy chủ 400 — routes/returns.ts restock + dispose chặn cả hai)
+        nhap_kho: tay && !PHIEU_TRA_KHONG_TINH.includes(st) && conHang,
+        huy_hang: tay && !PHIEU_TRA_KHONG_TINH.includes(st) && conHang,
         xoa: tay && (st === 'pending' || st === 'rejected') && chuaDung,
     }
 }

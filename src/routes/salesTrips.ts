@@ -537,8 +537,11 @@ router.get('/:id/summary', authMiddleware, async (req: AuthRequest, res: Respons
             const returned = Number(it.returnedQty) || 0
             const damaged = Number(it.damagedQty) || 0
             const actual = Number(it.actualQty) || 0
-            /* returnedQty đã bao gồm cả hàng hỏng (lúc đối soát ghi returned = tốt + hư), nên KHÔNG trừ damaged thêm lần nữa. */
-            const thieu = daDemHang ? Math.max(0, loaded - sold - returned) : 0
+            /* returnedQty đã bao gồm cả hàng hỏng (lúc đối soát ghi returned = tốt + hư), nên KHÔNG trừ damaged thêm lần nữa.
+             * Đang đối soát: CHỈ dòng đã đếm mới có returnedQty — dòng chưa đếm returned = 0 nên bản trước tính cả hàng còn
+             * nằm trên xe thành «thiếu» (03/12/2026). Đã đóng thì mọi dòng đều đã ghi số về (đóng lấy theo số máy). */
+            const daDemDong = String(trip.status) === 'closed' || soDem.has(String(it.productId))
+            const thieu = daDemHang && daDemDong ? Math.max(0, loaded - sold - returned) : 0
             return {
                 productId: String(it.productId),
                 productName: String(it.productName || ''),

@@ -89,7 +89,7 @@ function taoPrismaGia(goc: any, o: { huyDuoc?: boolean; traTruoc?: any; khach?: 
     return { prisma, ghi }
 }
 
-async function goi(method: 'post', duong: string, body: any, goc: any, o: Parameters<typeof taoPrismaGia>[1] = {}, user: any = {}) {
+async function goi(method: 'post' | 'put', duong: string, body: any, goc: any, o: Parameters<typeof taoPrismaGia>[1] = {}, user: any = {}) {
     const buoc = cacBuoc(transactionsRouter, method, duong)
     if (duong === '/:id/revise' && !('phieuMoi' in o)) o = { ...o, phieuMoi: phieuMoiGia() }
     const { prisma, ghi } = taoPrismaGia(goc, o)
@@ -199,6 +199,21 @@ async function main() {
     const s7 = await goi('post', '/', banSua({ customerId: 'c1', customerName: 'Chị Lan' }), no, { khach: { id: 'c1', name: 'Chị Lan', phone: '090', debt: 400000 }, daThuSauGianh: 150000 })
     dung('POST / có revisionOfId: thu nợ xen vào trước lúc giành ⇒ chỉ xoá nợ treo 50.000', s7.co('debtEntry.create', (x) => x?.data?.description === 'Hủy đơn HD-0001 - xóa nợ' && x?.data?.amount === 50000), s7.ghi.filter((g2) => g2.ten === 'debtEntry.create').map((g2) => g2.a?.data))
     dung('POST / có revisionOfId: giành quyền huỷ chặn cả phiếu vừa bị TRẢ HÀNG chen giữa (returnedAt null, notIn voided/returned)', a.co('transaction.updateMany', (x) => x?.where?.id === 'g1' && x?.where?.returnedAt === null && JSON.stringify(x?.where?.status) === JSON.stringify({ notIn: ['voided', 'returned'] })), a.ghi.filter((g2) => g2.ten === 'transaction.updateMany').map((g2) => g2.a?.where))
+
+    // 7. 03/12/2026 — PUT /:id (sửa ghi chú / tên khách): phiếu ĐÃ HUỶ giữ nguyên ghi chú (dấu huỷ, dấu cập nhật, dấu đảo hoàn tiền)
+    dung('tìm được PUT /:id', cacBuoc(transactionsRouter, 'put', '/:id').length === 3)
+    const DAU = '[Huỷ 10:00 01/12/2026 — Quản lý: Nhập sai]'
+    const u1 = await goi('put', '/:id', { notes: 'ghi đè cho gọn' }, phieuGoc({ status: 'voided', notes: DAU }))
+    dung('phiếu đã huỷ: sửa ghi chú ⇒ 409 PHIEU_HUY_GIU_GHI_CHU, KHÔNG ghi', u1.ma === 409 && u1.than?.code === 'PHIEU_HUY_GIU_GHI_CHU' && !u1.co('transaction.update'), { ma: u1.ma, than: u1.than })
+    const u2 = await goi('put', '/:id', { notes: '' }, phieuGoc({ status: 'voided', notes: '[Cập nhật] → HD-0001.1' }))
+    dung('phiếu đã huỷ: xoá trắng ghi chú (mất dấu [Cập nhật]) ⇒ 409, KHÔNG ghi', u2.ma === 409 && !u2.co('transaction.update'), { ma: u2.ma, than: u2.than })
+    const u3 = await goi('put', '/:id', { notes: DAU, customerName: 'Chị Lan' }, phieuGoc({ status: 'voided', notes: DAU }))
+    dung('phiếu đã huỷ: gửi lại ghi chú Y HỆT + đổi tên khách ⇒ 200, chỉ ghi tên (không đụng ghi chú)',
+        u3.ma === 200 && u3.co('transaction.update', (x) => x?.data?.customerName === 'Chị Lan' && !('notes' in (x?.data || {}))), { ma: u3.ma, than: u3.than })
+    const u4 = await goi('put', '/:id', { notes: 'Giao trước 10h' }, phieuGoc())
+    dung('phiếu còn hiệu lực: sửa ghi chú bình thường ⇒ 200, ghi ghi chú mới', u4.ma === 200 && u4.co('transaction.update', (x) => x?.data?.notes === 'Giao trước 10h'), { ma: u4.ma, than: u4.than })
+    const u5 = await goi('put', '/:id', { notes: 'x' }, phieuGoc({ status: 'voided', notes: DAU, branchId: 'b2' }), {}, { role: 'cashier', branchId: 'b1', isMainBranch: false })
+    dung('phiếu chi nhánh khác ⇒ 404 như GET (không lộ là phiếu huỷ)', u5.ma === 404 && !u5.co('transaction.update'), { ma: u5.ma, than: u5.than })
 
     console.log(`\n${tong - loi}/${tong} ca đạt${loi ? ` — ${loi} HỎNG` : ''}`)
     process.exit(loi ? 1 : 0)

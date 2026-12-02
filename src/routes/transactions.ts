@@ -2514,8 +2514,23 @@ router.put('/:id', authMiddleware, requirePermission('pos.create_order'), async 
             return
         }
 
+        /* ⛔ PHIẾU ĐÃ HUỶ GIỮ NGUYÊN GHI CHÚ (03/12/2026): ghi chú phiếu huỷ mang các dấu MÁY đọc lại —
+         *   `[Huỷ HH:mm dd/MM/yyyy — Tên: lý do]` (PUT /:id/void; nguonPhieu.docDauHuy: ai / lúc nào / vì sao),
+         *   `[Cập nhật] → <số mới>` (einvoice «Cần điều chỉnh» tìm phiếu thay thế; POST /:id/revise chống chạy hai lần),
+         *   `[Đảo do sàn hoàn tiền] …` + dấu chờ hàng về / đã cộng kho (services/daoPhieuDonHoanTien quyết CỘNG KHO theo dấu).
+         * Sửa đè là mất dấu ⇒ mất vết huỷ, HĐĐT không tìm ra phiếu thay, đơn sàn hoàn tiền không bao giờ cộng kho lại.
+         * Web đã khoá nút «Sửa ghi chú» với phiếu huỷ; chặn ở đây cho app / khoá API / MCP. Ghi chú gửi lên Y HỆT ⇒ bỏ qua. */
+        const doiGhiChu = notes !== undefined && String(notes ?? '') !== String(existing.notes ?? '')
+        if (doiGhiChu && existing.status === 'voided') {
+            res.status(409).json({
+                success: false, code: 'PHIEU_HUY_GIU_GHI_CHU',
+                error: `Phiếu ${existing.receiptNumber} đã huỷ — ghi chú đang giữ dấu huỷ (ai, lúc nào, lý do) nên không sửa được.`,
+            })
+            return
+        }
+
         const updateData: any = {}
-        if (notes !== undefined) updateData.notes = notes
+        if (doiGhiChu) updateData.notes = notes
         if (customerName !== undefined) updateData.customerName = customerName
         if (customerPhone !== undefined) updateData.customerPhone = customerPhone
 

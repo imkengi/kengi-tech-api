@@ -552,7 +552,7 @@ router.post('/:id/restock', authMiddleware, requirePermission('returns.edit', 'r
         const { r, nguon } = doc
         if (chanNeuKhoa(res, r, nguon)) return
         if (r.status === 'rejected' || r.status === 'cancelled') {
-            return res.status(400).json({ success: false, error: `Phiếu ${r.code} đã từ chối — không nhập kho.` })
+            return res.status(400).json({ success: false, error: `Phiếu ${r.code} đã ${r.status === 'cancelled' ? 'huỷ' : 'từ chối'} — không nhập kho.` })
         }
         const itemIds: string[] | null = Array.isArray(req.body?.itemIds) && req.body.itemIds.length ? req.body.itemIds.map(String) : null
         const chon = (r.items as any[]).filter(i => i.productId && !i.restocked && !i.disposed &&
@@ -612,6 +612,11 @@ router.post('/:id/dispose', authMiddleware, requirePermission('returns.edit', 'r
         if (!doc) return
         const { r, nguon } = doc
         if (chanNeuKhoa(res, r, nguon)) return
+        /* Phiếu từ chối / đã huỷ: hàng KHÔNG về cửa hàng ⇒ không có gì để huỷ (03/12/2026 — bản trước không chặn: ghi dấu
+         * 'dispose' theo mã phiếu trả cho hàng chưa từng nhận, giá trị huỷ vào báo cáo hư hỏng). Khớp viecPhieuTra.huy_hang. */
+        if (r.status === 'rejected' || r.status === 'cancelled') {
+            return res.status(400).json({ success: false, error: `Phiếu ${r.code} đã ${r.status === 'cancelled' ? 'huỷ' : 'từ chối'} — không huỷ hàng.` })
+        }
         const { itemIds, reason } = req.body || {}
         const chonIds: string[] | null = Array.isArray(itemIds) && itemIds.length ? itemIds.map(String) : null
         const canHuy = (r.items as any[]).filter(i => !i.restocked && !i.disposed &&

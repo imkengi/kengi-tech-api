@@ -260,6 +260,11 @@ async function main() {
     dung('việc: đã nhập kho một dòng ⇒ không Xoá, không Từ chối; vẫn nhập kho dòng còn lại', !vDaNhap.xoa && !vDaNhap.tu_choi && vDaNhap.nhap_kho && vDaNhap.hoan_tien, vDaNhap)
     const vXong = viecPhieuTra(phieuTra({ status: 'refunded' }))
     dung('việc: phiếu nhập tay đã hoàn ⇒ không Duyệt / Từ chối / Hoàn / Xoá', !vXong.duyet && !vXong.tu_choi && !vXong.hoan_tien && !vXong.xoa && vXong.nhap_kho, vXong)
+    // 03/12/2026: phiếu ĐÃ HUỶ cũng như từ chối — không nhập kho / huỷ hàng (bản trước chỉ loại 'rejected' ⇒ nút hiện, bấm 400)
+    for (const st of ['rejected', 'cancelled']) {
+        const v = viecPhieuTra(phieuTra({ status: st }))
+        dung(`việc: phiếu nhập tay '${st}' ⇒ không Nhập kho, không Huỷ hàng`, !v.nhap_kho && !v.huy_hang, v)
+    }
 
     const sch = UpdateReturnSchema.safeParse({ status: 'approved', notes: 'ok' })
     dung('lược đồ PUT giữ `status` (bản trước gọt mất ⇒ Duyệt không đổi gì)', sch.success && (sch as any).data.status === 'approved', sch)
@@ -554,6 +559,13 @@ async function main() {
         const db = taoCoSo({ phieu: [r] })
         const a = await goi(db, 'post', '/:id/dispose', { id: r.id, body: {} })
         dung('huỷ hàng phiếu sàn ⇒ 409 (xử lý ở Bán hàng online › kho hư hỏng)', a.ma === 409 && !db.phieu[0].items.some((i: any) => i.disposed), a.than)
+    }
+    for (const st of ['rejected', 'cancelled']) {
+        // 03/12/2026: bản trước KHÔNG chặn ⇒ ghi dấu 'dispose' theo mã phiếu trả cho hàng chưa từng nhận
+        const p = phieuTra({ status: st })
+        const db = taoCoSo({ phieu: [p] })
+        const a = await goi(db, 'post', '/:id/dispose', { id: p.id, body: {} })
+        dung(`huỷ hàng phiếu '${st}' ⇒ 400, không dòng nào disposed, không dấu thẻ kho`, a.ma === 400 && !db.phieu[0].items.some((i: any) => i.disposed) && !db.theKho.length, { ma: a.ma, than: a.than })
     }
 
     // ═══ I. Xoá ═════════════════════════════════════════════════════════════

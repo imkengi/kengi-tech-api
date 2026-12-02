@@ -591,6 +591,12 @@ async function main() {
         const r5 = await goi(db, 'put', '/:id/reconcile', { id: 'c1', body: { actualCash: 640000 } })
         dung('[E5] đếm lại tiền ⇒ lần sau cùng thắng (640.000); số đếm hàng giữ nguyên',
             r5.ma === 200 && ch(db, 'c1')!.actualCash === 640000 && dongCh(db, 'c1', 'p1')?.actualQty === 8, ch(db, 'c1'))
+        // 03/12/2026: đang đối soát, p2 / p3 CHƯA đếm (returnedQty = 0) — bản trước tính 5 + 4 hàng còn trên xe thành «thiếu»
+        const tk8 = await goi(db, 'get', '/:id/summary', { id: 'c1' })
+        const dong8 = theoMa(tk8.than?.data?.items)
+        dung('[E8] tổng kết lúc đang đối soát: dòng CHƯA đếm không tính thiếu (p2, p3 = 0); tổng thiếu = 0',
+            tk8.ma === 200 && dong8.p2?.shortage === 0 && dong8.p3?.shortage === 0 && dong8.p1?.shortage === 0 && tk8.than.data.totals.itemsShortage === 0,
+            { p1: dong8.p1, p2: dong8.p2, p3: dong8.p3, tong: tk8.than?.data?.totals?.itemsShortage })
     }
     {
         const db = taoCoSo()
