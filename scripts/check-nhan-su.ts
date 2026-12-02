@@ -46,6 +46,8 @@ function khopDieuKien(v: any, dk: any): boolean {
             return dk.mode === 'insensitive' ? String(v ?? '').toLowerCase() === String(dk.equals).toLowerCase() : v === dk.equals
         }
         if ('contains' in dk) return String(v ?? '').toLowerCase().includes(String(dk.contains).toLowerCase())
+        // SQL: NULL LIKE … ra NULL ⇒ dòng ghi chú NULL KHÔNG khớp startsWith, kể cả khi bọc NOT
+        if ('startsWith' in dk) return v !== null && v !== undefined && String(v).startsWith(dk.startsWith)
         if ('not' in dk) return v !== dk.not
         const x = soMoc(v)
         if (dk.gte !== undefined && !(x >= soMoc(dk.gte))) return false
@@ -56,9 +58,13 @@ function khopDieuKien(v: any, dk: any): boolean {
     }
     return v === dk
 }
+// SQL ba trị: startsWith (LIKE 'x%') trên cột NULL ra NULL, NOT(NULL) vẫn NULL ⇒ dòng bị LOẠI — muốn giữ dòng
+// ghi chú NULL thì truy vấn phải tự thêm nhánh `{ cot: null }` (như PUT /payroll/bulk-status).
+const nullTrongDieuKienChuoi = (r: Dong, where: any) => Object.entries(where || {}).some(([k, dk]: [string, any]) =>
+    !['NOT', 'OR', 'AND'].includes(k) && dk && typeof dk === 'object' && 'startsWith' in dk && (r[k] === null || r[k] === undefined))
 function khop(r: Dong, where: any): boolean {
     for (const [k, dk] of Object.entries(where || {})) {
-        if (k === 'NOT') { if (khop(r, dk)) return false; continue }
+        if (k === 'NOT') { if (nullTrongDieuKienChuoi(r, dk) || khop(r, dk)) return false; continue }
         if (k === 'OR') { if (!(dk as any[]).some((w) => khop(r, w))) return false; continue }
         if (k === 'AND') { if (!(dk as any[]).every((w) => khop(r, w))) return false; continue }
         if (!khopDieuKien(r[k], dk)) return false
@@ -127,6 +133,28 @@ function bang(ten: string, rows: Dong[] = [], loiGhi?: { delete?: any; deleteMan
             return { count: truoc - rows.length }
         },
         count: async (a: any = {}) => rows.filter((r) => khop(r, a.where)).length,
+        updateMany: async (a: any = {}) => {
+            let n = 0
+            for (const r of rows) if (khop(r, a.where)) { Object.assign(r, a.data, { updatedAt: new Date() }); n++ }
+            return { count: n }
+        },
+        upsert: async (a: any) => {
+            // khoá ghép { employeeId_year_month: { employeeId, year, month } } ⇒ trải ra thành điều kiện thường
+            const dk = Object.fromEntries(Object.entries(a.where).flatMap(([k, v]: [string, any]) =>
+                k.includes('_') && v && typeof v === 'object' && Object.keys(v).every((x) => k.split('_').includes(x)) ? Object.entries(v) : [[k, v]]))
+            const r = rows.find((x) => khop(x, dk))
+            if (r) { Object.assign(r, a.update, { updatedAt: new Date() }); return { ...r } }
+            const m = moi(a.create)
+            rows.push(m)
+            return { ...m }
+        },
+        aggregate: async (a: any = {}) => {
+            const ds = rows.filter((r) => khop(r, a.where))
+            const kq: any = {}
+            if (a._count) kq._count = { _all: ds.length }
+            if (a._sum) kq._sum = Object.fromEntries(Object.keys(a._sum).map((f) => [f, ds.length ? ds.reduce((s, r) => s + (Number(r[f]) || 0), 0) : null]))
+            return kq
+        },
         groupBy: async (a: any) => {
             const theo = new Map<string, Dong[]>()
             for (const r of rows.filter((x) => khop(x, a.where))) {
@@ -173,9 +201,27 @@ function taoPrisma(bangPhu: Record<string, any> = {}, nguoi: NguoiDung[] = nguoi
         employee: bang('employee'),
         payrollPeriod: bang('pp'),
         payrollEntry: bang('pe'),
+        payrollRecord: bang('pr'),
+        expense: bang('expense'),
         journalEntry: bang('je'),
-        $executeRawUnsafe: async () => 0,
-        $queryRawUnsafe: async (...a: any[]) => { goiTho.push(a); return [] },
+        // Cột thô của kỳ lương (ngày công chuẩn / vùng — routes/payroll ALTER TABLE, không có trong schema Prisma)
+        $executeRawUnsafe: async (sql: string, ...thamSo: any[]) => {
+            if (/UPDATE "PayrollPeriod" SET "standardDays"/.test(String(sql))) {
+                const [standardDays, vung, id] = thamSo
+                const r = (prisma.payrollPeriod.rows as Dong[]).find((x) => x.id === id)
+                if (r) Object.assign(r, { standardDays, vung })
+                return r ? 1 : 0
+            }
+            return 0
+        },
+        $queryRawUnsafe: async (...a: any[]) => {
+            if (/SELECT "standardDays", "vung" FROM "PayrollPeriod"/.test(String(a[0]))) {
+                const r = (prisma.payrollPeriod.rows as Dong[]).find((x) => x.id === a[1])
+                return r ? [{ standardDays: r.standardDays ?? null, vung: r.vung ?? null }] : []
+            }
+            goiTho.push(a)
+            return []
+        },
         $transaction: async (fn: any) => (typeof fn === 'function' ? fn(prisma) : Promise.all(fn)),
         ...bangPhu,
     }
@@ -531,45 +577,172 @@ async function main() {
         ngayCuoiKyLuong(2026, 12) === '2026-12-31' && ngayCuoiKyLuong(2026, 2) === '2026-02-28' && ngayCuoiKyLuong(2028, 2) === '2028-02-29' && ngayCuoiKyLuong(2026, 1) === '2026-01-31',
         [ngayCuoiKyLuong(2026, 12), ngayCuoiKyLuong(2026, 1)])
     {
+        /* Kỳ lương kế toán là bảng lương CHUẨN (02/12/2026): bảng công ⇒ máy chủ tính ⇒ xác nhận ghi bút toán trích
+         * lương + chép PayrollRecord ⇒ chi trả. Số liệu tổng hợp (không phải người thật). */
         const { prisma } = taoPrisma({
             payrollPeriod: bang('pp', [{ id: 'p1', month: 11, year: 2026, status: 'draft', totalGross: 0, totalDeductions: 0, totalNet: 0, createdAt: new Date(0) }]),
             employee: bang('employee', [
-                { id: 'e1', code: 'NV-001', name: 'Nhân viên A', baseSalary: 12_000_000, dependents: 0, status: 'active' },
+                { id: 'e1', code: 'NV-001', name: 'Nhân viên A', baseSalary: 30_000_000, dependents: 0, status: 'active' },
                 { id: 'e2', code: 'NV-002', name: 'Nhân viên B', baseSalary: 8_000_000, dependents: 1, status: 'active' },
                 { id: 'e3', code: 'NV-003', name: 'Đã nghỉ', baseSalary: 9_000_000, dependents: 0, status: 'inactive' },
+                { id: 'e4', code: 'NV-004', name: 'Nhân viên D', baseSalary: 60_000_000, dependents: 0, status: 'active' },
             ]),
+            expense: bang('expense', [
+                { id: 'x1', category: 'salary', status: 'active', amount: 5_000_000, date: new Date('2026-11-15T03:00:00Z') },
+                { id: 'x2', category: 'salary', status: 'cancelled', amount: 9_000_000, date: new Date('2026-11-16T03:00:00Z') },
+                { id: 'x3', category: 'salary', status: 'active', amount: 7_000_000, date: new Date('2026-12-01T03:00:00Z') },
+                { id: 'x4', category: 'rent', status: 'active', amount: 4_000_000, date: new Date('2026-11-10T03:00:00Z') },
+            ]),
+            // bảng «Tự sinh bút toán» (tax.ts /auto-journal) đọc thêm — để trống
+            storeSettings: bang('ss'), importReceipt: bang('ir'), product: bang('product'), returnOrder: bang('ro'),
+            onlineOrder: bang('oo'), fixedAsset: bang('fa'),
         })
         const ky = () => (prisma.payrollPeriod.rows as Dong[])[0]
+        const dongNv = (id: string) => (prisma.payrollEntry.rows as Dong[]).find((r) => r.employeeId === id)
         const l0 = await goi(payrollRouter, 'get', '/periods', prisma, { ai: 'tn' })
         dung('thu ngân xem kỳ lương ⇒ 403 (trước đây mở cho mọi vai trò ở vài route)', l0.ma === 403, l0)
         const l1 = await goi(payrollRouter, 'get', '/periods', prisma, { ai: 'ql' })
         dung('quản lý (theo vai trò) xem kỳ lương ⇒ 200', l1.ma === 200, l1)
 
         const t1 = await goi(payrollRouter, 'post', '/periods/:id/calculate', prisma, { params: { id: 'p1' }, body: {} })
-        dung('tính lương ⇒ kỳ chuyển "calculated" (trước đây kẹt "draft" ⇒ web không hiện nút Xác nhận)',
-            t1.ma === 200 && ky().status === 'calculated' && t1.than?.data?.count === 2, { ma: t1.ma, ky: ky(), loi: t1.than?.error })
-        const t2 = await goi(payrollRouter, 'post', '/periods/:id/calculate', prisma, { params: { id: 'p1' }, body: { standardDays: 26 } })
-        dung('tính LẠI kỳ "calculated" ⇒ được, không nhân đôi dòng', t2.ma === 200 && (prisma.payrollEntry.rows as Dong[]).length === 2, t2.than?.error)
+        dung('tính lương ⇒ kỳ chuyển "calculated" (trước đây kẹt "draft" ⇒ web không hiện nút Xác nhận), bỏ người đã nghỉ',
+            t1.ma === 200 && ky().status === 'calculated' && t1.than?.data?.count === 3 && !dongNv('e3'), { ma: t1.ma, ky: ky(), loi: t1.than?.error })
+        dung('mặc định: đủ công 26/26, vùng I — lưu vào kỳ', dongNv('e1')?.workDays === 26 && ky().standardDays === 26 && ky().vung === 1, { e1: dongNv('e1'), ky: ky() })
+        const gd = dongNv('e4')
+        // T11/2026: trần BHXH/BHYT = 20 × 2,53tr = 50,6tr (60tr VƯỢT); trần BHTN vùng I = 20 × 5,31tr = 106,2tr (chưa chạm)
+        dung('lương 60tr: BHXH/BHYT trên TRẦN 50,6tr (8% = 4.048.000, 1,5% = 759.000; DN 17,5% = 8.855.000), BHTN trên lương thật 600.000',
+            gd?.bhxhEmployee === 4_048_000 && gd.bhytEmployee === 759_000 && gd.bhtnEmployee === 600_000 && gd.bhxhEmployer === 8_855_000 && gd.bhtnEmployer === 600_000, gd)
+        // 60tr − 5.407.000 BH − 15,5tr ⇒ tính thuế 39.093.000 ⇒ biểu 5 bậc 2026: 500.000 + 2.000.000 + 9.093.000 × 20%
+        dung('thuế TNCN kỳ 2026 theo biểu 5 bậc: tính thuế 39.093.000 ⇒ 4.318.600 (biểu 7 bậc cũ ra 6.523.250)',
+            gd?.assessableIncome === 39_093_000 && gd.pitAmount === 4_318_600 && gd.netSalary === 60_000_000 - 5_407_000 - 4_318_600, gd)
+
+        const bc = await goi(payrollRouter, 'post', '/bang-cong', prisma, {
+            body: { year: 2026, month: 11, rows: [{ employeeId: 'e1', workDays: 20, allowances: 1_000_000 }, { employeeId: 'e2', dependents: 2 }] },
+        })
+        const hoSoB = (prisma.employee.rows as Dong[]).find((r) => r.id === 'e2')
+        dung('bảng công (POST /bang-cong) vào kỳ SẴN CÓ của tháng: ghi ngày công / phụ cấp; người phụ thuộc lưu vào HỒ SƠ nhân viên',
+            bc.ma === 200 && (prisma.payrollPeriod.rows as Dong[]).length === 1 && dongNv('e1')?.workDays === 20 && dongNv('e1')?.allowances === 1_000_000
+            && hoSoB?.dependents === 2 && dongNv('e2')?.dependents === 2 && dongNv('e2')?.dependentDeduction === 12_400_000,
+            { bc: bc.than?.error, e1: dongNv('e1'), hoSoB })
+        // 30tr × 20/26 = 23.076.923 + 1tr phụ cấp; BH trên lương HỢP ĐỒNG 30tr = 3.150.000; 20.926.923 − 15,5tr ⇒ 5.426.923 × 5%
+        const a = dongNv('e1')
+        dung('nghỉ 6 ngày: lương theo công 23.076.923 + phụ cấp ⇒ tổng 24.076.923; BH tính trên lương hợp đồng (3.150.000); TNCN 271.346',
+            a?.grossSalary === 24_076_923 && a.totalInsuranceEmployee === 3_150_000 && a.pitAmount === 271_346 && a.netSalary === 24_076_923 - 3_150_000 - 271_346, a)
+
+        const t2 = await goi(payrollRouter, 'post', '/periods/:id/calculate', prisma, { params: { id: 'p1' }, body: {} })
+        dung('bấm «Tính lương» LẠI ở Lương kế toán ⇒ GIỮ ngày công / phụ cấp đã nhập (trước 02/12 mọi người về 26/26, 0 phụ cấp), không nhân đôi dòng',
+            t2.ma === 200 && (prisma.payrollEntry.rows as Dong[]).length === 3 && dongNv('e1')?.workDays === 20 && dongNv('e1')?.allowances === 1_000_000 && dongNv('e2')?.dependents === 2,
+            { loi: t2.than?.error, e1: dongNv('e1') })
+        const t2b = await goi(payrollRouter, 'post', '/periods/:id/calculate', prisma, { params: { id: 'p1' }, body: { standardDays: 24 } })
+        const t2c = await goi(payrollRouter, 'post', '/periods/:id/calculate', prisma, { params: { id: 'p1' }, body: {} })
+        dung('ngày công chuẩn 26 → 24: người đủ công theo chuẩn mới (24), người đã nhập 20 ngày giữ 20; tính lại sau đó vẫn 24 (lưu ở kỳ)',
+            t2b.ma === 200 && t2c.ma === 200 && ky().standardDays === 24 && dongNv('e2')?.workDays === 24 && dongNv('e1')?.workDays === 20 && dongNv('e1')?.baseSalary === 25_000_000,
+            { ky: ky(), e1: dongNv('e1'), e2: dongNv('e2') })
+        const sai = await Promise.all([
+            goi(payrollRouter, 'post', '/periods/:id/calculate', prisma, { params: { id: 'p1' }, body: { standardDays: 40 } }),
+            goi(payrollRouter, 'post', '/periods/:id/calculate', prisma, { params: { id: 'p1' }, body: { vung: 5 } }),
+            goi(payrollRouter, 'post', '/bang-cong', prisma, { body: { year: 2026, month: 11, rows: [{ employeeId: 'e1', workDays: -1 }] } }),
+            goi(payrollRouter, 'post', '/bang-cong', prisma, { body: { year: 2026, month: 11, rows: [{ employeeId: 'e3', workDays: 10 }] } }),
+            goi(payrollRouter, 'post', '/bang-cong', prisma, { body: { year: 2026, month: 11, rows: [{ employeeId: 'e2', dependents: 1.5 }] } }),
+            goi(payrollRouter, 'post', '/bang-cong', prisma, { body: { year: 2026, month: 13, rows: [] } }),
+        ])
+        dung('nhập sai (ngày chuẩn 40, vùng 5, ngày công âm, người đã nghỉ, NPT lẻ, tháng 13) ⇒ 400, kỳ giữ nguyên',
+            sai.every((r) => r.ma === 400) && ky().standardDays === 24 && dongNv('e1')?.workDays === 20 && hoSoB?.dependents === 2, sai.map((r) => [r.ma, r.than?.error]))
 
         const l2 = await goi(payrollRouter, 'get', '/periods', prisma)
         const p = l2.than?.data?.[0]
         const dongs = prisma.payrollEntry.rows as Dong[]
-        const tongBh = dongs.reduce((s, r) => s + r.totalInsuranceEmployee, 0)
-        const tongChiPhi = dongs.reduce((s, r) => s + r.grossSalary + r.totalInsuranceEmployer, 0)
+        const tong = (f: string) => dongs.reduce((s, r) => s + (Number(r[f]) || 0), 0)
         dung('danh sách kỳ có số người / BH người LĐ / thuế TNCN / tổng chi phí (trước đây luôn 0)',
-            p?.employeeCount === 2 && p.totalInsurance === tongBh && p.totalCost === tongChiPhi && typeof p.totalPit === 'number', p)
+            p?.employeeCount === 3 && p.totalInsurance === tong('totalInsuranceEmployee') && p.totalCost === tong('grossSalary') + tong('totalInsuranceEmployer') && p.totalPit === tong('pitAmount'), p)
 
         const x0 = await goi(payrollRouter, 'post', '/periods/:id/confirm', prisma, { ai: 'tn', params: { id: 'p1' } })
         dung('thu ngân xác nhận kỳ lương ⇒ 403', x0.ma === 403 && ky().status === 'calculated', x0)
         const x1 = await goi(payrollRouter, 'post', '/periods/:id/confirm', prisma, { params: { id: 'p1' } })
-        dung('xác nhận kỳ "calculated" ⇒ "confirmed"', x1.ma === 200 && ky().status === 'confirmed', x1)
+        const butToan = () => prisma.journalEntry.rows as Dong[]
+        const ref = (r: string) => butToan().find((e) => e.reference === `PAYROLL-2026-11-${r}`)
+        dung('xác nhận ⇒ "confirmed" + 8 bút toán trích lương ngày 30/11: Nợ 6411/Có 334 = tổng thu nhập; BH DN Nợ 6411/Có 3383·3384·3386',
+            x1.ma === 200 && ky().status === 'confirmed' && x1.than?.data?.butToan === 8 && butToan().length === 8
+            && ref('LUONG')?.amount === tong('grossSalary') && ref('LUONG')?.debitAccount === '6411' && ref('LUONG')?.creditAccount === '334' && ref('LUONG')?.date === '2026-11-30'
+            && ref('BHXH-DN')?.amount === tong('bhxhEmployer') && ref('BHXH-DN')?.debitAccount === '6411' && ref('BHXH-DN')?.creditAccount === '3383'
+            && ref('BHYT-DN')?.creditAccount === '3384' && ref('BHTN-DN')?.creditAccount === '3386',
+            { ma: x1.ma, loi: x1.than?.error, refs: butToan().map((e) => [e.reference, e.debitAccount, e.creditAccount, e.amount]) })
+        dung('… BH trừ lương người LĐ Nợ 334/Có 3383·3384·3386, thuế TNCN khấu trừ Nợ 334/Có 3335',
+            ref('BHXH-NV')?.amount === tong('bhxhEmployee') && ref('BHXH-NV')?.debitAccount === '334' && ref('BHXH-NV')?.creditAccount === '3383'
+            && ref('BHYT-NV')?.creditAccount === '3384' && ref('BHTN-NV')?.creditAccount === '3386'
+            && ref('TNCN')?.amount === tong('pitAmount') && ref('TNCN')?.debitAccount === '334' && ref('TNCN')?.creditAccount === '3335',
+            { tncn: ref('TNCN'), bhxhNv: ref('BHXH-NV') })
+        const chep = prisma.payrollRecord.rows as Dong[]
+        const chepA = chep.find((r) => r.employeeId === 'e1')
+        dung('xác nhận ⇒ chép 3 dòng sang bảng lương (PayrollRecord, ghi chú "ky-luong:p1") — quyết toán TNCN / sổ lương đọc ĐÚNG số của kỳ',
+            chep.length === 3 && chep.every((r) => r.notes === 'ky-luong:p1' && r.status === 'pending' && r.year === 2026 && r.month === 11)
+            && chepA?.actualDays === 20 && chepA.workdays === 24 && chepA.actualGross === dongNv('e1')?.grossSalary && chepA.pit === dongNv('e1')?.pitAmount
+            && chepA.bhxh_er === dongNv('e1')?.bhxhEmployer && chepA.dependents === 0 && chep.find((r) => r.employeeId === 'e2')?.dependents === 2,
+            chep)
+        dung('tháng đã có phiếu chi loại «Lương» (bỏ phiếu huỷ, phiếu tháng khác, loại khác) ⇒ xác nhận kèm cảnh báo chi phí lương hai lần',
+            typeof x1.than?.data?.canhBao === 'string' && /1 phiếu chi/.test(x1.than.data.canhBao) && /5\.000\.000/.test(x1.than.data.canhBao), x1.than?.data?.canhBao)
+
+        const x2 = await goi(payrollRouter, 'post', '/periods/:id/confirm', prisma, { params: { id: 'p1' } })
         const t3 = await goi(payrollRouter, 'post', '/periods/:id/calculate', prisma, { params: { id: 'p1' }, body: {} })
-        dung('kỳ đã xác nhận ⇒ không tính lại được (400)', t3.ma === 400, t3)
+        const bc2 = await goi(payrollRouter, 'post', '/bang-cong', prisma, { body: { year: 2026, month: 11, rows: [{ employeeId: 'e1', workDays: 26 }] } })
+        dung('kỳ đã xác nhận: xác nhận lần hai 400, tính lại 400, bảng công 409 — không thêm bút toán, không đổi số',
+            x2.ma === 400 && t3.ma === 400 && bc2.ma === 409 && butToan().length === 8 && dongNv('e1')?.workDays === 20, [x2.ma, t3.ma, bc2.ma])
+
+        const cu = await goi(payrollRouter, 'post', '/', prisma, { body: { year: 2026, month: 11, records: [] } })
+        dung('POST /api/payroll (trang cũ tự tính trên trình duyệt rồi ghi đè bảng lương 26/26, 0 NPT) ⇒ 410, chỉ đường sang bảng công',
+            cu.ma === 410 && cu.than?.code === 'DA_CHUYEN_LUONG_KE_TOAN' && chep.length === 3, cu)
+        chep.push({ id: 'cu1', employeeId: 'u-cu', employeeName: 'Dòng cũ', year: 2026, month: 11, status: 'pending', notes: null,
+            grossSalary: 5_000_000, actualGross: 5_000_000, bhxh_er: 875_000, bhyt_er: 150_000, bhtn_er: 50_000, totalCost: 6_075_000 })
+        chep.push({ id: 'cu0', employeeId: 'u-0', employeeName: 'Dòng 0đ', year: 2026, month: 11, status: 'pending', notes: null, grossSalary: 0, actualGross: 0 })
+        const s1 = await goi(payrollRouter, 'put', '/:id/status', prisma, { params: { id: chepA?.id }, body: { status: 'paid' } })
+        const s2 = await goi(payrollRouter, 'put', '/bulk-status', prisma, { body: { year: 2026, month: 11, status: 'paid' } })
+        dung('dòng chép từ kỳ: đổi trạng thái lẻ ⇒ 409; «đánh dấu cả tháng» chỉ đụng dòng CŨ (ghi chú trống) — "đã trả" của dòng chép do kỳ quyết',
+            s1.ma === 409 && s2.ma === 200 && s2.than?.count === 2 && chep.filter((r) => r.notes === 'ky-luong:p1').every((r) => r.status === 'pending') && chep.find((r) => r.id === 'cu1')?.status === 'paid',
+            { s1: s1.ma, s2: s2.than, chep: chep.map((r) => [r.id, r.status]) })
+
+        const aj = await goi(taxRouter, 'post', '/auto-journal', prisma, { query: { year: '2026', month: '11' } })
+        const ghiLai = butToan().filter((e) => /^(PAY|BH)-e\d-/.test(String(e.reference || '')))
+        const luongCu = butToan().find((e) => e.reference === 'PAY-u-cu-2026-11'), bhCu = butToan().find((e) => e.reference === 'BH-u-cu-2026-11')
+        dung('«Tự sinh bút toán» (trang Thuế) BỎ dòng chép từ kỳ — chi phí lương đã ghi lúc xác nhận, không ghi lần hai',
+            aj.ma === 200 && ghiLai.length === 0 && !!luongCu, { ma: aj.ma, loi: aj.than?.error, ghiLai })
+        dung('… dòng bảng lương CŨ: Nợ 622/Có 334 = lương GỘP 5tr (trước đây totalCost 6.075.000 ⇒ BH doanh nghiệp vào sổ hai lần cùng dòng BH-) ; dòng 0đ không ghi',
+            luongCu?.amount === 5_000_000 && luongCu.debitAccount === '622' && bhCu?.amount === 1_075_000 && !butToan().some((e) => e.reference === 'PAY-u-0-2026-11'),
+            { luongCu, bhCu })
 
         const c1 = await goi(payrollRouter, 'post', '/periods/:id/pay', prisma, { params: { id: 'p1' } })
-        const but = (prisma.journalEntry.rows as Dong[])[0]
-        dung('chi lương T11/2026 ⇒ bút toán ngày 2026-11-30 (trước đây 29/11), số tiền = tổng thực lĩnh',
-            c1.ma === 200 && ky().status === 'paid' && but?.date === '2026-11-30' && but.amount === ky().totalNet && but.debitAccount === '334', { c1: c1.than, but })
+        const chi = ref('PAY')
+        const so334 = butToan().filter((e) => String(e.reference || '').startsWith('PAYROLL-2026-11-'))
+            .reduce((s, e) => s + (e.creditAccount === '334' ? e.amount : 0) - (e.debitAccount === '334' ? e.amount : 0), 0)
+        dung('chi lương T11/2026 ⇒ Nợ 334/Có 112 ngày 2026-11-30 = tổng thực lĩnh; TK 334 của kỳ về ĐÚNG 0; dòng chép ⇒ "paid"',
+            c1.ma === 200 && ky().status === 'paid' && chi?.date === '2026-11-30' && chi.amount === ky().totalNet && chi.amount === tong('netSalary')
+            && chi.debitAccount === '334' && chi.creditAccount === '112' && so334 === 0
+            && chep.filter((r) => r.notes === 'ky-luong:p1').every((r) => r.status === 'paid' && r.paidAt),
+            { c1: c1.than?.error, chi, so334 })
+
+        const b26 = await goi(payrollRouter, 'get', '/bieu-thue', prisma, { ai: 'tn', query: { nam: '2026', ky: '2026-07', vung: '2' } })
+        const b25 = await goi(payrollRouter, 'get', '/bieu-thue', prisma, { ai: 'tn', query: { nam: '2025' } })
+        dung('GET /bieu-thue (thu ngân xem được — chỉ là luật): 2026 = 5 bậc, trần BHXH T7/2026 50,6tr, BHTN vùng II 94,6tr; 2025 = 7 bậc',
+            b26.ma === 200 && b26.than?.data?.soBac === 5 && b26.than.data.tran?.tranBhxhBhyt === 50_600_000 && b26.than.data.tran?.tranBhtn === 94_600_000
+            && b25.ma === 200 && b25.than?.data?.soBac === 7 && b25.than.data.tran === null,
+            { b26: b26.than?.data?.tran, b25: b25.than?.data?.soBac })
+    }
+    {
+        const taoKy = (them: Record<string, any> = {}) => taoPrisma({
+            payrollPeriod: bang('pp', [{ id: 'p2', month: 10, year: 2026, status: 'draft', totalGross: 0, totalDeductions: 0, totalNet: 0, createdAt: new Date(0) }]),
+            employee: bang('employee', [{ id: 'e1', code: 'NV-001', name: 'Nhân viên A', baseSalary: 10_000_000, dependents: 0, status: 'active' }]),
+            ...them,
+        }).prisma
+        const pk = taoKy({ periodLock: bang('pl', [{ id: 'l1', isActive: true, branchId: null, lockDate: '2026-10-31', periodType: 'month', createdAt: new Date(0) }]) })
+        await goi(payrollRouter, 'post', '/periods/:id/calculate', pk, { params: { id: 'p2' }, body: {} })
+        const k1 = await goi(payrollRouter, 'post', '/periods/:id/confirm', pk, { params: { id: 'p2' } })
+        dung('đã khoá sổ tới 31/10 ⇒ xác nhận lương T10 bị chặn 423, kỳ vẫn "calculated", KHÔNG bút toán, không chép bảng lương',
+            k1.ma === 423 && k1.than?.code === 'PERIOD_LOCKED' && pk.payrollPeriod.rows[0].status === 'calculated' && pk.journalEntry.rows.length === 0 && pk.payrollRecord.rows.length === 0, k1)
+        const pt = taoKy()
+        await goi(payrollRouter, 'post', '/periods/:id/calculate', pt, { params: { id: 'p2' }, body: {} })
+        pt.payrollPeriod.updateMany = async () => ({ count: 0 })   // nơi khác vừa giành kỳ xong
+        const k2 = await goi(payrollRouter, 'post', '/periods/:id/confirm', pt, { params: { id: 'p2' } })
+        dung('hai lần bấm Xác nhận cùng lúc: lần thua giành kỳ ⇒ 409, không ghi bút toán thứ hai, không chép bảng lương',
+            k2.ma === 409 && pt.journalEntry.rows.length === 0 && pt.payrollRecord.rows.length === 0, k2)
     }
 
     // ══ THUẾ — phần lương ════════════════════════════════════════════════════════════════════════════════

@@ -3,7 +3,8 @@ import { authMiddleware, AuthRequest, getBranchId, getBranchFilter } from '../mi
 import { requirePermission } from '../middleware/permissionMiddleware'
 import { errMsg, guiLoi } from '../lib/errorResponse'
 import { khoaSoChan, loiKhoaSo } from '../lib/periodLock'
-import { giamTruThang, mucGiamTruGiaCanh, namKyTinhThueLuong } from '../lib/giamTruGiaCanh'
+import { mucGiamTruGiaCanh, namKyTinhThueLuong } from '../lib/giamTruGiaCanh'
+import { tinhDongLuong, tranDongBaoHiem, docVung, kyLuongCua, thongTinBieuThue, type Vung } from '../lib/tinhLuong'
 
 const router = Router()
 
@@ -58,84 +59,21 @@ router.get('/history', authMiddleware, XEM, async (req: AuthRequest, res: Respon
     }
 })
 
-// POST /api/payroll — save/upsert a full payroll run for a month
-router.post('/', authMiddleware, TINH, async (req: AuthRequest, res: Response) => {
-    try {
-        const prisma = req.storePrisma!
-        const { year, month, rows } = req.body
-
-        if (!year || !month || !Array.isArray(rows) || rows.length === 0) {
-            return res.status(400).json({ success: false, error: 'year, month and rows required' })
-        }
-
-        // Upsert each row (unique by employeeId+year+month)
-        const results = await Promise.all(
-            rows.map((row: any) =>
-                prisma.payrollRecord.upsert({
-                    where: {
-                        employeeId_year_month: {
-                            employeeId: row.id,
-                            year: Number(year),
-                            month: Number(month),
-                        },
-                    },
-                    create: {
-                        year: Number(year),
-                        month: Number(month),
-                        employeeId: row.id,
-                        employeeName: row.name,
-                        employeeCode: row.code || null,
-                        department: row.department || null,
-                        grossSalary: row.grossSalary || 0,
-                        workdays: row.workdays || 26,
-                        actualDays: row.actualDays || 26,
-                        bonus: row.bonus || 0,
-                        actualGross: row.actualGross || 0,
-                        bhxh_emp: row.bhxh_emp || 0,
-                        bhyt_emp: row.bhyt_emp || 0,
-                        bhtn_emp: row.bhtn_emp || 0,
-                        bhxh_er: row.bhxh_er || 0,
-                        bhyt_er: row.bhyt_er || 0,
-                        bhtn_er: row.bhtn_er || 0,
-                        pit: row.pit || 0,
-                        netSalary: row.netSalary || 0,
-                        totalCost: row.totalCost || 0,
-                        dependents: row.dependents || 0,
-                        status: row.status || 'draft',
-                    },
-                    update: {
-                        employeeName: row.name,
-                        employeeCode: row.code || null,
-                        department: row.department || null,
-                        grossSalary: row.grossSalary || 0,
-                        workdays: row.workdays || 26,
-                        actualDays: row.actualDays || 26,
-                        bonus: row.bonus || 0,
-                        actualGross: row.actualGross || 0,
-                        bhxh_emp: row.bhxh_emp || 0,
-                        bhyt_emp: row.bhyt_emp || 0,
-                        bhtn_emp: row.bhtn_emp || 0,
-                        bhxh_er: row.bhxh_er || 0,
-                        bhyt_er: row.bhyt_er || 0,
-                        bhtn_er: row.bhtn_er || 0,
-                        pit: row.pit || 0,
-                        netSalary: row.netSalary || 0,
-                        totalCost: row.totalCost || 0,
-                        dependents: row.dependents || 0,
-                        status: row.status || 'draft',
-                    },
-                })
-            )
-        )
-
-        res.json({ success: true, data: results, count: results.length })
-    } catch (err) {
-        console.error('Save payroll error:', err)
-        res.status(500).json({ success: false, error: 'Internal server error' })
-    }
+/* POST /api/payroll — NGỪNG (02/12/2026, chủ shop duyệt "Lương kế toán làm chuẩn").
+ * Trang "Bảng lương & BHXH" cũ tự TÍNH lương trên trình duyệt rồi gửi cả bảng số lên đây để ghi đè PayrollRecord:
+ * mỗi lần bấm Lưu là mọi người về 26/26 ngày công, 0 người phụ thuộc, 0 thưởng (trang không có ô nhập) — và bảng
+ * này nuôi quyết toán TNCN, sổ lương S5, bút toán lương. Nay bảng lương chỉ có MỘT đường ghi: kỳ lương kế toán
+ * (POST /bang-cong hoặc /periods/:id/calculate — máy chủ tính), xác nhận kỳ thì PayrollRecord được chép từ kỳ. */
+const DA_CHUYEN_LUONG_KE_TOAN = 'Bảng lương không còn lưu ở đây. Nhập ngày công, phụ cấp, người phụ thuộc ở «Bảng lương & BHXH» rồi bấm «Tính & chuyển sang Lương kế toán»; xác nhận, chi trả, phiếu lương ở «Lương kế toán».'
+router.post('/', authMiddleware, TINH, (_req: AuthRequest, res: Response) => {
+    res.status(410).json({ success: false, code: 'DA_CHUYEN_LUONG_KE_TOAN', error: DA_CHUYEN_LUONG_KE_TOAN })
 })
 
-// PUT /api/payroll/:id/status — mark as paid/pending/draft
+/** Dòng PayrollRecord chép từ kỳ lương kế toán mang ghi chú này — trạng thái của nó do kỳ lương quyết. */
+export const GHI_CHU_CHEP_TU_KY = 'ky-luong:'
+const laDongChepTuKy = (r: any) => String(r?.notes || '').startsWith(GHI_CHU_CHEP_TU_KY)
+
+// PUT /api/payroll/:id/status — mark as paid/pending/draft (chỉ dòng bảng lương CŨ; dòng chép từ kỳ ⇒ 409)
 router.put('/:id/status', authMiddleware, DOI_TRANG_THAI, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
@@ -143,6 +81,9 @@ router.put('/:id/status', authMiddleware, DOI_TRANG_THAI, async (req: AuthReques
         if (!TRANG_THAI_BANG_LUONG.includes(status)) {
             return res.status(400).json({ success: false, error: 'Invalid status' })
         }
+        const dong = await (prisma as any).payrollRecord.findUnique({ where: { id: String(req.params.id) } }).catch(() => null)
+        if (!dong) return res.status(404).json({ success: false, error: 'Không tìm thấy dòng bảng lương' })
+        if (laDongChepTuKy(dong)) return res.status(409).json({ success: false, error: 'Dòng này thuộc kỳ lương kế toán — xác nhận / chi trả ở «Lương kế toán»' })
         const record = await (prisma as any).payrollRecord.update({
             where: { id: String(req.params.id) },
             data: {
@@ -165,8 +106,13 @@ router.put('/bulk-status', authMiddleware, DOI_TRANG_THAI, async (req: AuthReque
         // Trước đây nhận MỌI chuỗi (vd 'Paid', 'done') ⇒ bảng lương mang trạng thái không màn nào hiểu
         if (!TRANG_THAI_BANG_LUONG.includes(status)) return res.status(400).json({ success: false, error: 'Invalid status' })
 
+        /* Bỏ dòng chép từ kỳ lương kế toán: "đã trả" của chúng đi theo POST /periods/:id/pay (bút toán chi).
+         * Ghi chú NULL phải nằm trong OR — NOT(notes LIKE …) với NULL ra NULL, SQL loại luôn dòng cũ. */
         const result = await (prisma as any).payrollRecord.updateMany({
-            where: { year: Number(year), month: Number(month) },
+            where: {
+                year: Number(year), month: Number(month),
+                OR: [{ notes: null }, { NOT: { notes: { startsWith: GHI_CHU_CHEP_TU_KY } } }],
+            },
             data: {
                 status,
                 paidAt: status === 'paid' ? new Date() : undefined,
@@ -181,19 +127,22 @@ router.put('/bulk-status', authMiddleware, DOI_TRANG_THAI, async (req: AuthReque
 // ═════════════════════════════════════════════════════════════════════════════
 //  Phase 4 — Tiền lương (rich model): Employee + PayrollPeriod + PayrollEntry
 //
-//  Flow: draft ──calculate──▶ entries ──confirm──▶ confirmed ──pay──▶ paid
-//  Pay generates journal: Nợ 334 (Phải trả người LĐ) / Có 112 (Tiền gửi NH).
+//  Flow: draft ──calculate / bang-cong──▶ calculated ──confirm──▶ confirmed ──pay──▶ paid
+//  LÀ BẢNG LƯƠNG CHUẨN (chủ shop duyệt 02/12/2026): trang "Bảng lương & BHXH" chỉ nhập ngày công / phụ cấp /
+//  người phụ thuộc rồi gửi POST /bang-cong vào đây; máy chủ tính MỌI con số (lib/tinhLuong).
+//  Xác nhận ⇒ bút toán trích lương (ngày cuối tháng kỳ lương):
+//    Nợ 6411 / Có 334   tổng thu nhập        Nợ 6411 / Có 3383·3384·3386   BH phần doanh nghiệp
+//    Nợ 334 / Có 3383·3384·3386   BH trừ lương người LĐ      Nợ 334 / Có 3335   thuế TNCN khấu trừ
+//  + chép từng dòng sang PayrollRecord (ghi chú "ky-luong:<id kỳ>") cho quyết toán TNCN, sổ lương, trang thuế.
+//  Chi trả ⇒ Nợ 334 / Có 112 tổng thực lĩnh ⇒ TK 334 của kỳ về 0.
 //
-//  PIT (thuế TNCN) — biểu thuế lũy tiến từng phần:
-//    0-5M:5% 5-10M:10% 10-18M:15% 18-32M:20% 32-52M:25% 52-80M:30% >80M:35%
-//  Giảm trừ gia cảnh theo NĂM KỲ TÍNH THUẾ — lib/giamTruGiaCanh (14/11/2026): kỳ ≤ 2025 bản thân
-//  11.000.000đ + 4.400.000đ/người phụ thuộc; từ kỳ 2026 là 15.500.000đ + 6.200.000đ. Năm kỳ tính thuế
-//  = năm của kỳ lương, trừ khi tính lương có gửi `ngayTraLuong` (lương T12 trả tháng 1 năm sau ⇒ năm sau).
-//  BHXH/BHYT/BHTN: người LĐ 8%/1.5%/1%; người SDLĐ 17.5%/3%/1%.
+//  Biểu thuế TNCN theo NĂM KỲ TÍNH THUẾ (lib/tinhLuong): kỳ ≤ 2025 biểu 7 bậc, từ kỳ 2026 biểu 5 bậc
+//  (Luật 109/2025/QH15). Giảm trừ gia cảnh theo năm (lib/giamTruGiaCanh): ≤ 2025 11tr + 4,4tr/NPT; từ 2026
+//  15,5tr + 6,2tr/NPT. Năm kỳ tính thuế = năm của kỳ lương, trừ khi có `ngayTraLuong` (lương T12 trả tháng 1
+//  năm sau ⇒ năm sau). BH người LĐ 8%/1,5%/1%, doanh nghiệp 17,5%/3%/1% trên lương hợp đồng, CÓ TRẦN theo tháng
+//  của kỳ (20 × lương cơ sở cho BHXH/BHYT, 20 × lương tối thiểu vùng cho BHTN — vùng lưu theo kỳ, mặc định I).
 // ═════════════════════════════════════════════════════════════════════════════
 
-const BHXH_EMP = 0.08, BHYT_EMP = 0.015, BHTN_EMP = 0.01
-const BHXH_ER = 0.175, BHYT_ER = 0.03, BHTN_ER = 0.01
 const pround = (v: any) => Math.round(Number(v) || 0)
 
 // ─── Table provisioning (per-schema, cached once per process) ────────────────
@@ -274,67 +223,119 @@ async function ensurePayrollTables(req: AuthRequest): Promise<void> {
         `)
         await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "PayrollEntry_periodId_idx" ON "PayrollEntry"("periodId")`).catch(() => {})
         await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "PayrollEntry_employeeId_idx" ON "PayrollEntry"("employeeId")`).catch(() => {})
+        /* Cài đặt của KỲ (02/12/2026): ngày công chuẩn + vùng lương tối thiểu. Không có hai cột này thì tính lại
+         * kỳ (từ trang nào cũng vậy) lấy lại mặc định 26 ngày / vùng I ⇒ số người khác ngày công chuẩn chia lại
+         * sai. Không khai trong schema Prisma (khỏi sinh lại client) — đọc / ghi bằng SQL ở docCaiDatKy/ghiCaiDatKy. */
+        await prisma.$executeRawUnsafe(`ALTER TABLE "PayrollPeriod" ADD COLUMN IF NOT EXISTS "standardDays" DOUBLE PRECISION`)
+        await prisma.$executeRawUnsafe(`ALTER TABLE "PayrollPeriod" ADD COLUMN IF NOT EXISTS "vung" INTEGER`)
         ensuredPayrollSchemas.add(key)
     } catch (e: any) {
         console.error('ensurePayrollTables error:', e?.message || e)
     }
 }
 
-// PIT (thuế TNCN lũy tiến). `base` = thu nhập tính thuế (sau BH + giảm trừ gia cảnh).
-function computePIT(base: number): number {
-    if (base <= 0) return 0
-    const brackets: Array<[number, number]> = [
-        [5_000_000, 0.05], [10_000_000, 0.10], [18_000_000, 0.15],
-        [32_000_000, 0.20], [52_000_000, 0.25], [80_000_000, 0.30], [Infinity, 0.35],
-    ]
-    let tax = 0, prev = 0
-    for (const [cap, rate] of brackets) {
-        if (base <= prev) break
-        tax += (Math.min(base, cap) - prev) * rate
-        prev = cap
-    }
-    return Math.round(tax)
-}
-
-// Compute a full payroll entry for one employee in a period.
-// `namKyTinhThue` quyết định mức giảm trừ gia cảnh — xem namKyTinhThueLuong ở lib/giamTruGiaCanh.
-export function computeEntry(emp: any, opts: { namKyTinhThue: number; workDays?: number; standardDays?: number; allowances?: number; overtimePay?: number; notes?: string }) {
-    const standardDays = Number(opts.standardDays) || 26
-    const workDays = opts.workDays != null ? Number(opts.workDays) : standardDays
-    const baseSalaryFull = Number(emp.baseSalary) || 0
-    const baseSalary = standardDays > 0 ? pround(baseSalaryFull * workDays / standardDays) : baseSalaryFull
-    const allowances = pround(opts.allowances)
-    const overtimePay = pround(opts.overtimePay)
-    const grossSalary = baseSalary + allowances + overtimePay
-
-    // Cơ sở đóng BH: lương cơ bản đầy đủ (lương đóng bảo hiểm).
-    const insBase = baseSalaryFull
-    const bhxhEmployee = pround(insBase * BHXH_EMP)
-    const bhytEmployee = pround(insBase * BHYT_EMP)
-    const bhtnEmployee = pround(insBase * BHTN_EMP)
-    const bhxhEmployer = pround(insBase * BHXH_ER)
-    const bhytEmployer = pround(insBase * BHYT_ER)
-    const bhtnEmployer = pround(insBase * BHTN_ER)
-    const totalInsuranceEmployee = bhxhEmployee + bhytEmployee + bhtnEmployee
-    const totalInsuranceEmployer = bhxhEmployer + bhytEmployer + bhtnEmployer
-
-    const taxableIncome = Math.max(0, grossSalary - totalInsuranceEmployee) // thu nhập chịu thuế
-    const dependents = Number(emp.dependents) || 0
-    const giamTru = giamTruThang(opts.namKyTinhThue, dependents)
-    const personalDeduction = giamTru.banThan
-    const dependentDeduction = giamTru.nguoiPhuThuoc
-    const assessableIncome = Math.max(0, taxableIncome - personalDeduction - dependentDeduction) // thu nhập tính thuế
-    const pitAmount = computePIT(assessableIncome)
-    const netSalary = grossSalary - totalInsuranceEmployee - pitAmount
-
+/**
+ * Một dòng lương của một nhân viên trong kỳ — MỌI con số từ lib/tinhLuong.tinhDongLuong (một bộ tính cho cả hệ).
+ * `namKyTinhThue` quyết định biểu thuế + mức giảm trừ (xem namKyTinhThueLuong ở lib/giamTruGiaCanh); `kyLuong`
+ * ('YYYY-MM') quyết định trần đóng BH của tháng; `vung` = vùng lương tối thiểu (trần BHTN), mặc định I.
+ * Trả đúng các cột của PayrollEntry (dòng lương lưu), không thêm cột lạ.
+ */
+export function computeEntry(emp: any, opts: { namKyTinhThue: number; kyLuong: string; vung?: Vung | null; workDays?: number | null; standardDays?: number | null; allowances?: number | null; overtimePay?: number | null; notes?: string | null }) {
+    const d = tinhDongLuong({
+        luongCoBan: Number(emp.baseSalary) || 0,
+        ngayCong: opts.workDays, ngayChuan: opts.standardDays,
+        phuCap: opts.allowances, lamThem: opts.overtimePay,
+        nguoiPhuThuoc: emp.dependents,
+        namKyTinhThue: opts.namKyTinhThue, kyLuong: opts.kyLuong, vung: opts.vung,
+    })
     return {
         employeeId: emp.id, employeeCode: emp.code || null, employeeName: emp.name || null,
-        workDays, baseSalary, allowances, overtimePay, grossSalary,
-        bhxhEmployee, bhytEmployee, bhtnEmployee, bhxhEmployer, bhytEmployer, bhtnEmployer,
-        totalInsuranceEmployee, totalInsuranceEmployer, totalInsuranceDeduction: totalInsuranceEmployee,
-        taxableIncome, personalDeduction, dependentDeduction, dependents, assessableIncome,
-        pitAmount, netSalary, bankTransferAmount: netSalary, notes: opts.notes ?? null,
+        workDays: d.ngayCong, baseSalary: d.luongTheoCong, allowances: d.phuCap, overtimePay: d.lamThem, grossSalary: d.tongThuNhap,
+        bhxhEmployee: d.bhxhNld, bhytEmployee: d.bhytNld, bhtnEmployee: d.bhtnNld,
+        bhxhEmployer: d.bhxhDn, bhytEmployer: d.bhytDn, bhtnEmployer: d.bhtnDn,
+        totalInsuranceEmployee: d.bhNld, totalInsuranceEmployer: d.bhDn, totalInsuranceDeduction: d.bhNld,
+        taxableIncome: d.sauBaoHiem, personalDeduction: d.giamTruBanThan, dependentDeduction: d.giamTruPhuThuoc,
+        dependents: d.nguoiPhuThuoc, assessableIncome: d.thuNhapTinhThue,
+        pitAmount: d.thue, netSalary: d.thucLinh, bankTransferAmount: d.thucLinh, notes: opts.notes ?? null,
     }
+}
+
+/** Ngày công chuẩn + vùng đã lưu của kỳ (null = chưa lưu). Đọc hỏng (bảng cũ chưa có cột) ⇒ null, không ném. */
+async function docCaiDatKy(prisma: any, periodId: string): Promise<{ standardDays: number | null; vung: Vung | null }> {
+    try {
+        const r: any[] = await prisma.$queryRawUnsafe(`SELECT "standardDays", "vung" FROM "PayrollPeriod" WHERE id = $1`, periodId)
+        const sd = Number(r?.[0]?.standardDays)
+        let vung: Vung | null = null
+        try { vung = docVung(r?.[0]?.vung) } catch { vung = null }
+        return { standardDays: sd > 0 ? sd : null, vung }
+    } catch {
+        return { standardDays: null, vung: null }
+    }
+}
+
+/** Số đọc từ thân request: trống ⇒ undefined (giữ số cũ / mặc định); không phải số, âm, hoặc > `toiDa` ⇒ NÉM. */
+function soKhongAm(v: unknown, ten: string, toiDa = Number.MAX_SAFE_INTEGER): number | undefined {
+    if (v === undefined || v === null || v === '') return undefined
+    const n = Number(v)
+    if (!Number.isFinite(n) || n < 0 || n > toiDa) throw new RangeError(`${ten} không hợp lệ: "${String(v)}"`)
+    return n
+}
+
+type DauVaoNhanVien = { workDays?: number; allowances?: number; overtimePay?: number; notes?: string | null }
+
+/**
+ * TÍNH (lại) MỘT KỲ LƯƠNG cho mọi nhân viên đang làm — chung cho POST /periods/:id/calculate và POST /bang-cong.
+ * Dữ liệu nhập của từng người lấy theo thứ tự: `overrides[employeeId]` gửi lên ⇒ dòng lương ĐANG CÓ của kỳ
+ * (tính lại không xoá ngày công / phụ cấp đã nhập — trước 02/12/2026 bấm "Tính lương" ở Lương kế toán là mọi
+ * người về đủ công, 0 phụ cấp) ⇒ mặc định (đủ công). Ngày công chuẩn / vùng: gửi lên ⇒ đã lưu ở kỳ ⇒ 26 / I.
+ * Người có số ngày công cũ = ngày công chuẩn cũ (đủ công) mà ngày chuẩn đổi ⇒ vẫn tính đủ công theo ngày chuẩn mới.
+ * Xoá + tạo dòng + đổi trạng thái trong MỘT giao dịch: hỏng giữa chừng không để lại kỳ nửa cũ nửa mới.
+ * Trả { loi } (400) hoặc kết quả.
+ */
+async function tinhKyLuong(prisma: any, req: AuthRequest, period: any, b: { standardDays?: unknown; vung?: unknown; ngayTraLuong?: unknown; overrides?: Record<string, DauVaoNhanVien> }) {
+    let namKyTinhThue: number, standardDays: number, vung: Vung, kyLuong: string
+    const caiDat = await docCaiDatKy(prisma, period.id)
+    try {
+        namKyTinhThue = namKyTinhThueLuong({ nam: Number(period.year), ngayTra: b.ngayTraLuong as any })
+        mucGiamTruGiaCanh(namKyTinhThue)
+        standardDays = soKhongAm(b.standardDays, 'Ngày công chuẩn', 31) || caiDat.standardDays || 26
+        vung = docVung(b.vung) ?? caiDat.vung ?? 1
+        kyLuong = kyLuongCua(Number(period.year), Number(period.month))
+        tranDongBaoHiem(kyLuong, vung)
+    } catch (e: any) {
+        return { loi: e.message as string }
+    }
+    const employees = await prisma.employee.findMany({ where: { status: 'active', ...getBranchFilter(req) } })
+    if (employees.length === 0) return { loi: 'Không có nhân viên đang làm việc để tính lương' }
+    const cu = new Map<string, any>((await prisma.payrollEntry.findMany({ where: { periodId: period.id } })).map((e: any) => [e.employeeId, e]))
+    const overrides = b.overrides || {}
+    const ngayChuanCu = caiDat.standardDays || 26
+    const created: any[] = []
+    const period2 = await prisma.$transaction(async (t: any) => {
+        /* KHÔNG nuốt lỗi ở lệnh XOÁ này (21/08/2026): xoá hỏng mà bị nuốt thì vòng dưới tạo dòng mới ĐÈ LÊN dòng
+         * cũ ⇒ kỳ lương TRÙNG dòng, tổng lương / BHXH / TNCN nhân đôi mà API vẫn báo thành công. */
+        await t.payrollEntry.deleteMany({ where: { periodId: period.id } })
+        for (const emp of employees) {
+            const ov = overrides[emp.id] || {}
+            const dongCu = cu.get(emp.id)
+            const congCu = dongCu && Number(dongCu.workDays) !== ngayChuanCu ? Number(dongCu.workDays) : undefined
+            const computed = computeEntry(emp, {
+                namKyTinhThue, kyLuong, vung, standardDays,
+                workDays: ov.workDays ?? congCu,
+                allowances: ov.allowances ?? dongCu?.allowances,
+                overtimePay: ov.overtimePay ?? dongCu?.overtimePay,
+                notes: ov.notes !== undefined ? ov.notes : (dongCu?.notes ?? null),
+            })
+            created.push(await t.payrollEntry.create({ data: { periodId: period.id, ...computed } }))
+        }
+        await t.$executeRawUnsafe(`UPDATE "PayrollPeriod" SET "standardDays" = $1, "vung" = $2 WHERE id = $3`, standardDays, vung, period.id)
+        /* Tính xong ⇒ 'calculated' (01/12/2026): trang Lương kế toán chỉ hiện nút "Xác nhận" khi kỳ ở 'calculated'. */
+        return t.payrollPeriod.update({ where: { id: period.id }, data: { status: 'calculated' } })
+    })
+    await recalcPeriodTotals(prisma, period.id)
+    const muc = mucGiamTruGiaCanh(namKyTinhThue)
+    const giamTru = { namKyTinhThue, banThanThang: muc.banThanThang, nguoiPhuThuocThang: muc.nguoiPhuThuocThang, canCu: muc.canCu }
+    return { period: period2, entries: created, count: created.length, standardDays, vung, giamTru, bieuThue: thongTinBieuThue(namKyTinhThue, kyLuong, vung) }
 }
 
 export async function recalcPeriodTotals(prisma: any, periodId: string) {
@@ -607,46 +608,147 @@ router.post('/periods/:id/calculate', authMiddleware, TINH, async (req: AuthRequ
         if (!period) return res.status(404).json({ success: false, error: 'Không tìm thấy kỳ lương' })
         if (!CHUA_CHOT.includes(period.status)) return res.status(400).json({ success: false, error: `Chỉ tính được kỳ lương chưa xác nhận. Trạng thái: ${period.status}` })
         const b = req.body || {}
-        let namKyTinhThue: number
-        try {
-            namKyTinhThue = namKyTinhThueLuong({ nam: Number(period.year), ngayTra: b.ngayTraLuong })
-            mucGiamTruGiaCanh(namKyTinhThue)
-        } catch (e: any) {
-            return res.status(400).json({ success: false, error: e.message })
-        }
-        const standardDays = Number(b.standardDays) || 26
-        const overrides = b.overrides || {}
-        const employees = await prisma.employee.findMany({ where: { status: 'active', ...getBranchFilter(req) } })
-        if (employees.length === 0) return res.status(400).json({ success: false, error: 'Không có nhân viên đang làm việc để tính lương' })
-        /* KHÔNG nuốt lỗi ở lệnh XOÁ này (21/08/2026).
-         * Route "tính lại" cố ý chạy được nhiều lần: xoá dòng cũ rồi tạo dòng mới. Nếu lệnh xoá
-         * hỏng mà bị nuốt, vòng dưới vẫn tạo dòng mới ĐÈ LÊN dòng cũ ⇒ **kỳ lương có bản ghi TRÙNG**,
-         * và `recalcPeriodTotals` cộng cả hai ⇒ tổng lương/BHXH/TNCN **nhân đôi**, mà API vẫn báo
-         * thành công. `deleteMany` không ném khi không có gì để xoá (trả count 0), nên ném ở đây
-         * nghĩa là lỗi thật — phải dừng, đừng tạo trùng. */
-        await prisma.payrollEntry.deleteMany({ where: { periodId: id } })
-        const created: any[] = []
-        for (const emp of employees) {
-            const ov = overrides[emp.id] || {}
-            const computed = computeEntry(emp, { namKyTinhThue, workDays: ov.workDays, standardDays, allowances: ov.allowances, overtimePay: ov.overtimePay, notes: ov.notes })
-            const entry = await prisma.payrollEntry.create({ data: { periodId: id, ...computed } })
-            created.push(entry)
-        }
-        await recalcPeriodTotals(prisma, id)
-        /* Tính xong ⇒ 'calculated' (01/12/2026). Trang Bảng lương kế toán chỉ hiện nút "Xác nhận" khi kỳ ở
-         * 'calculated' (dashboard-payroll-acc/page.tsx) mà máy chủ cứ để 'draft' ⇒ bấm Tính lương xong chỉ thấy lại
-         * nút Tính lương — kỳ lương KẸT, không bao giờ xác nhận / chi trả được. */
-        const period2 = await prisma.payrollPeriod.update({ where: { id }, data: { status: 'calculated' } })
-        const muc = mucGiamTruGiaCanh(namKyTinhThue)
-        const giamTru = { namKyTinhThue, banThanThang: muc.banThanThang, nguoiPhuThuocThang: muc.nguoiPhuThuocThang, canCu: muc.canCu }
-        res.json({ success: true, data: { period: period2, entries: created, count: created.length, giamTru } })
+        let overrides: Record<string, DauVaoNhanVien>
+        try { overrides = docDauVaoNhanVien(b.overrides) } catch (e: any) { return res.status(400).json({ success: false, error: e.message }) }
+        const kq = await tinhKyLuong(prisma, req, period, { standardDays: b.standardDays, vung: b.vung, ngayTraLuong: b.ngayTraLuong, overrides })
+        if ('loi' in kq) return res.status(400).json({ success: false, error: kq.loi })
+        res.json({ success: true, data: kq })
     } catch (err: any) {
         console.error('POST /payroll/periods/:id/calculate error:', err)
         guiLoi(res, err)
     }
 })
 
-// POST /api/payroll/periods/:id/confirm — draft|calculated → confirmed
+/** overrides = { [employeeId]: { workDays, allowances, overtimePay, notes } } — kiểm số, NÉM khi sai. */
+function docDauVaoNhanVien(raw: unknown): Record<string, DauVaoNhanVien> {
+    if (raw === undefined || raw === null) return {}
+    if (typeof raw !== 'object' || Array.isArray(raw)) throw new RangeError('overrides phải là object { employeeId: {...} }')
+    const ra: Record<string, DauVaoNhanVien> = {}
+    for (const [id, v] of Object.entries(raw as Record<string, any>)) {
+        if (!v || typeof v !== 'object') continue
+        ra[id] = {
+            workDays: soKhongAm(v.workDays, 'Ngày công', 31),
+            allowances: soKhongAm(v.allowances, 'Phụ cấp'),
+            overtimePay: soKhongAm(v.overtimePay, 'Tiền làm thêm'),
+            ...(v.notes !== undefined ? { notes: v.notes === null ? null : String(v.notes).slice(0, 500) } : {}),
+        }
+    }
+    return ra
+}
+
+/* POST /api/payroll/bang-cong — trang "Bảng lương & BHXH" gửi DỮ LIỆU NHẬP của một tháng (02/12/2026):
+ * { year, month, standardDays?, vung?, ngayTraLuong?, rows: [{ employeeId, workDays?, allowances?, overtimePay?,
+ *   dependents?, notes? }] }. Máy chủ: tìm / tạo kỳ lương của tháng (theo chi nhánh), cập nhật số người phụ thuộc
+ * vào hồ sơ nhân viên (giảm trừ gia cảnh là của NGƯỜI, không phải của tháng), rồi tính cả kỳ như nút Tính lương
+ * ở Lương kế toán. Người không có trong rows ⇒ giữ dữ liệu đã nhập / đủ công. Kỳ đã xác nhận ⇒ 409, không đụng. */
+router.post('/bang-cong', authMiddleware, TINH, async (req: AuthRequest, res: Response) => {
+    try {
+        await ensurePayrollTables(req)
+        const prisma = req.storePrisma! as any
+        const b = req.body || {}
+        const month = Number(b.month), year = Number(b.year)
+        if (!Number.isInteger(month) || month < 1 || month > 12) return res.status(400).json({ success: false, error: 'month (1-12) là bắt buộc' })
+        if (!Number.isInteger(year) || year < 2020 || year > 2100) return res.status(400).json({ success: false, error: 'year không hợp lệ' })
+        if (!Array.isArray(b.rows) || b.rows.length > 1000) return res.status(400).json({ success: false, error: 'rows phải là mảng (tối đa 1000 dòng)' })
+        const overridesTho: Record<string, any> = {}
+        const nguoiPhuThuoc = new Map<string, number>()
+        for (const r of b.rows) {
+            const eid = typeof r?.employeeId === 'string' ? r.employeeId.trim() : ''
+            if (!eid) return res.status(400).json({ success: false, error: 'Mỗi dòng cần employeeId' })
+            overridesTho[eid] = r
+            if (r.dependents !== undefined && r.dependents !== null && r.dependents !== '') {
+                const n = Number(r.dependents)
+                if (!Number.isInteger(n) || n < 0 || n > 20) return res.status(400).json({ success: false, error: `Số người phụ thuộc không hợp lệ: "${String(r.dependents)}"` })
+                nguoiPhuThuoc.set(eid, n)
+            }
+        }
+        let overrides: Record<string, DauVaoNhanVien>
+        try { overrides = docDauVaoNhanVien(overridesTho) } catch (e: any) { return res.status(400).json({ success: false, error: e.message }) }
+
+        const ids = Object.keys(overrides)
+        if (ids.length) {
+            const coThat = await prisma.employee.findMany({ where: { id: { in: ids }, status: 'active', ...getBranchFilter(req) }, select: { id: true, dependents: true } })
+            const biet = new Map<string, any>(coThat.map((e: any) => [e.id, e]))
+            const la = ids.filter(id => !biet.has(id))
+            if (la.length) return res.status(400).json({ success: false, error: `${la.length} dòng không phải nhân viên đang làm của chi nhánh này (đã nghỉ / bị xoá?) — tải lại trang`, data: { khongThay: la.slice(0, 20) } })
+            for (const [id, n] of nguoiPhuThuoc) {
+                if (Number(biet.get(id)?.dependents) !== n) await prisma.employee.update({ where: { id }, data: { dependents: n } })
+            }
+        }
+
+        const branchId = getBranchId(req) || null
+        let period = await prisma.payrollPeriod.findFirst({ where: { month, year, ...(branchId ? { branchId } : {}) } })
+        if (period && !CHUA_CHOT.includes(period.status)) {
+            return res.status(409).json({ success: false, error: `Kỳ lương T${month}/${year} đã ${period.status === 'paid' ? 'chi trả' : 'xác nhận'} — không sửa được nữa`, data: { period } })
+        }
+        if (!period) {
+            period = await prisma.payrollPeriod.create({ data: { month, year, status: 'draft', notes: null, branchId, createdBy: req.user?.userId || null } })
+        }
+        const kq = await tinhKyLuong(prisma, req, period, { standardDays: b.standardDays, vung: b.vung, ngayTraLuong: b.ngayTraLuong, overrides })
+        if ('loi' in kq) return res.status(400).json({ success: false, error: kq.loi })
+        res.json({ success: true, data: kq })
+    } catch (err: any) {
+        console.error('POST /payroll/bang-cong error:', err)
+        guiLoi(res, err)
+    }
+})
+
+/* GET /api/payroll/bieu-thue?nam=2026&ky=2026-07&vung=1 — biểu thuế TNCN tháng / năm, mức giảm trừ, tỷ lệ + trần
+ * đóng BH của kỳ. Chỉ là luật (không có số liệu cửa hàng) ⇒ chỉ cần đăng nhập: trang thuế cũng đọc. Trang web hiện
+ * biểu theo đây, KHÔNG chép tay biểu thuế (trước 02/12/2026 có 4 bản chép tay, đều 7 bậc). */
+router.get('/bieu-thue', authMiddleware, (req: AuthRequest, res: Response) => {
+    try {
+        const nam = Number(req.query.nam) || new Date(Date.now() + 7 * 3600_000).getUTCFullYear()
+        const ky = req.query.ky ? String(req.query.ky) : null
+        res.json({ success: true, data: thongTinBieuThue(nam, ky, docVung(req.query.vung)) })
+    } catch (e: any) {
+        res.status(400).json({ success: false, error: e?.message || 'Tham số không hợp lệ' })
+    }
+})
+
+/**
+ * Bút toán TRÍCH LƯƠNG của một kỳ (gộp cả kỳ) — dòng nào số 0 thì bỏ. Khoá tham chiếu `PAYROLL-YYYY-MM-<loại>`
+ * (chi trả có sẵn `-PAY`). Hai vế TK 334: Có = tổng thu nhập; Nợ = BH người LĐ + thuế TNCN (+ chi trả thực lĩnh lúc
+ * chi) ⇒ chi xong 334 của kỳ về đúng 0. Tài khoản 6411 "CP lương nhân viên" — trùng bộ map chi phí loại 'salary'
+ * (lib/autoJournalPurchase), 3383 / 3384 / 3386 / 3335 theo hệ thống tài khoản (lib/chartOfAccounts).
+ */
+export function butToanTrichLuong(period: { year: number; month: number }, entries: any[]) {
+    const tong = (f: string) => pround(entries.reduce((s, e) => s + (Number(e[f]) || 0), 0))
+    const nhan = `T${period.month}/${period.year}`
+    const ref = `PAYROLL-${period.year}-${String(period.month).padStart(2, '0')}`
+    const dong = [
+        { loai: 'LUONG', amount: tong('grossSalary'), description: `Trích lương ${nhan}`, no: ['6411', 'CP lương nhân viên'], co: ['334', 'Phải trả người lao động'] },
+        { loai: 'BHXH-DN', amount: tong('bhxhEmployer'), description: `BHXH doanh nghiệp đóng ${nhan}`, no: ['6411', 'CP lương nhân viên'], co: ['3383', 'Bảo hiểm xã hội'] },
+        { loai: 'BHYT-DN', amount: tong('bhytEmployer'), description: `BHYT doanh nghiệp đóng ${nhan}`, no: ['6411', 'CP lương nhân viên'], co: ['3384', 'Bảo hiểm y tế'] },
+        { loai: 'BHTN-DN', amount: tong('bhtnEmployer'), description: `BHTN doanh nghiệp đóng ${nhan}`, no: ['6411', 'CP lương nhân viên'], co: ['3386', 'Bảo hiểm thất nghiệp'] },
+        { loai: 'BHXH-NV', amount: tong('bhxhEmployee'), description: `BHXH trừ lương người lao động ${nhan}`, no: ['334', 'Phải trả người lao động'], co: ['3383', 'Bảo hiểm xã hội'] },
+        { loai: 'BHYT-NV', amount: tong('bhytEmployee'), description: `BHYT trừ lương người lao động ${nhan}`, no: ['334', 'Phải trả người lao động'], co: ['3384', 'Bảo hiểm y tế'] },
+        { loai: 'BHTN-NV', amount: tong('bhtnEmployee'), description: `BHTN trừ lương người lao động ${nhan}`, no: ['334', 'Phải trả người lao động'], co: ['3386', 'Bảo hiểm thất nghiệp'] },
+        { loai: 'TNCN', amount: tong('pitAmount'), description: `Thuế TNCN khấu trừ ${nhan}`, no: ['334', 'Phải trả người lao động'], co: ['3335', 'Thuế thu nhập cá nhân'] },
+    ]
+    return dong.filter(d => d.amount > 0).map(d => ({
+        description: d.description, amount: d.amount, reference: `${ref}-${d.loai}`, referenceType: 'payroll',
+        debitAccount: d.no[0], debitAccountName: d.no[1], creditAccount: d.co[0], creditAccountName: d.co[1],
+    }))
+}
+
+/** Dòng PayrollRecord chép từ một dòng lương kỳ kế toán — các trang đọc PayrollRecord (quyết toán TNCN, sổ lương,
+ *  thuế) thấy ĐÚNG số của kỳ. totalCost = tổng thu nhập + BH doanh nghiệp. */
+function dongBangLuongTuKy(period: any, e: any, emp: any, standardDays: number) {
+    return {
+        employeeName: e.employeeName || emp?.name || 'NV', employeeCode: e.employeeCode || emp?.code || null,
+        department: emp?.department || null,
+        grossSalary: pround(emp?.baseSalary), workdays: Math.round(standardDays), actualDays: Math.round(Number(e.workDays) || 0),
+        bonus: pround((Number(e.allowances) || 0) + (Number(e.overtimePay) || 0)), actualGross: pround(e.grossSalary),
+        bhxh_emp: pround(e.bhxhEmployee), bhyt_emp: pround(e.bhytEmployee), bhtn_emp: pround(e.bhtnEmployee),
+        bhxh_er: pround(e.bhxhEmployer), bhyt_er: pround(e.bhytEmployer), bhtn_er: pround(e.bhtnEmployer),
+        pit: pround(e.pitAmount), netSalary: pround(e.netSalary),
+        totalCost: pround(e.grossSalary) + pround(e.totalInsuranceEmployer),
+        dependents: Number(e.dependents) || 0, status: 'pending', notes: `${GHI_CHU_CHEP_TU_KY}${period.id}`,
+    }
+}
+
+// POST /api/payroll/periods/:id/confirm — draft|calculated → confirmed (+ bút toán trích lương + chép PayrollRecord)
 router.post('/periods/:id/confirm', authMiddleware, DUYET, async (req: AuthRequest, res: Response) => {
     try {
         await ensurePayrollTables(req)
@@ -655,11 +757,55 @@ router.post('/periods/:id/confirm', authMiddleware, DUYET, async (req: AuthReque
         const period = await prisma.payrollPeriod.findUnique({ where: { id } }).catch(() => null)
         if (!period) return res.status(404).json({ success: false, error: 'Không tìm thấy kỳ lương' })
         if (!CHUA_CHOT.includes(period.status)) return res.status(400).json({ success: false, error: `Chỉ xác nhận được kỳ lương chưa xác nhận. Trạng thái: ${period.status}` })
-        const count = await prisma.payrollEntry.count({ where: { periodId: id } }).catch(() => 0)
-        if (count === 0) return res.status(400).json({ success: false, error: 'Kỳ lương chưa có bảng lương. Hãy tính lương trước.' })
+        const entries = await prisma.payrollEntry.findMany({ where: { periodId: id } })
+        if (entries.length === 0) return res.status(400).json({ success: false, error: 'Kỳ lương chưa có bảng lương. Hãy tính lương trước.' })
+        const branchId = getBranchId(req) || null
+        const ngay = ngayCuoiKyLuong(Number(period.year), Number(period.month))
+        const nhan = `T${period.month}/${period.year}`
+        {
+            const khoa = await khoaSoChan(prisma, branchId, ngay)
+            if (khoa) {
+                return res.status(423).json({
+                    success: false, code: 'PERIOD_LOCKED', lockDate: khoa.lockDate,
+                    error: `Kỳ kế toán đã khoá sổ đến ${khoa.lockDate}, không ghi được bút toán trích lương ${nhan} vào kỳ đó. Bỏ khoá sổ rồi xác nhận lại.`,
+                })
+            }
+        }
+        const caiDat = await docCaiDatKy(prisma, id)
+        const nhanVien = await prisma.employee.findMany({ where: { id: { in: entries.map((e: any) => e.employeeId) } } })
+        const nvTheoId = new Map<string, any>(nhanVien.map((e: any) => [e.id, e]))
+        const butToan = butToanTrichLuong(period, entries)
+        const userId = req.user?.userId || null
+        /* MỘT giao dịch: giành kỳ (updateMany có điều kiện trạng thái — hai lần bấm cùng lúc chỉ một lần qua) ⇒ bút
+         * toán trích lương ⇒ chép PayrollRecord. Hỏng ở đâu cũng không còn kỳ "đã xác nhận" mà sổ thiếu bút toán. */
+        const updated = await prisma.$transaction(async (t: any) => {
+            const gianh = await t.payrollPeriod.updateMany({ where: { id, status: { in: CHUA_CHOT } }, data: { status: 'confirmed', confirmedAt: new Date() } })
+            if (gianh.count !== 1) return null
+            for (const bt of butToan) {
+                await t.journalEntry.create({ data: { ...bt, date: ngay, branchId, createdBy: userId } })
+            }
+            for (const e of entries) {
+                const dong = dongBangLuongTuKy(period, e, nvTheoId.get(e.employeeId), caiDat.standardDays || 26)
+                await t.payrollRecord.upsert({
+                    where: { employeeId_year_month: { employeeId: e.employeeId, year: Number(period.year), month: Number(period.month) } },
+                    create: { employeeId: e.employeeId, year: Number(period.year), month: Number(period.month), ...dong },
+                    update: dong,
+                })
+            }
+            return t.payrollPeriod.findUnique({ where: { id } })
+        })
+        if (!updated) return res.status(409).json({ success: false, error: 'Kỳ lương vừa được xác nhận ở nơi khác — tải lại trang' })
         await recalcPeriodTotals(prisma, id)
-        const updated = await prisma.payrollPeriod.update({ where: { id }, data: { status: 'confirmed', confirmedAt: new Date() } })
-        res.json({ success: true, data: updated })
+        /* Đã ghi lương bằng PHIẾU CHI loại "Lương" (Nợ 6411) cho tháng này ⇒ xác nhận kỳ là chi phí lương vào sổ HAI lần. */
+        let canhBao: string | null = null
+        try {
+            const dau = new Date(`${kyLuongCua(Number(period.year), Number(period.month))}-01T00:00:00+07:00`)
+            const cuoi = new Date(`${ngay}T23:59:59.999+07:00`)
+            const chi = await prisma.expense.aggregate({ where: { category: 'salary', status: { not: 'cancelled' }, date: { gte: dau, lte: cuoi } }, _sum: { amount: true }, _count: { _all: true } })
+            const so = Number(chi?._count?._all) || 0
+            if (so > 0) canhBao = `Tháng ${nhan} đã có ${so} phiếu chi loại «Lương» (${pround(chi._sum?.amount).toLocaleString('vi-VN')}đ). Kỳ lương vừa ghi chi phí lương vào sổ — nếu các phiếu chi đó là trả CHÍNH khoản lương này thì chi phí đang tính hai lần: huỷ phiếu chi hoặc đổi loại.`
+        } catch { /* không đọc được phiếu chi ⇒ không cảnh báo (thà im còn hơn báo sai) */ }
+        res.json({ success: true, data: { ...updated, butToan: butToan.length, canhBao } })
     } catch (err: any) {
         console.error('POST /payroll/periods/:id/confirm error:', err)
         guiLoi(res, err)
@@ -722,7 +868,10 @@ router.post('/periods/:id/pay', authMiddleware, CHI, async (req: AuthRequest, re
                 })
                 created.push(entry)
             }
-            return t.payrollPeriod.update({ where: { id }, data: { status: 'paid', paidAt: new Date() } })
+            const luc = new Date()
+            // Dòng PayrollRecord chép lúc xác nhận đi theo kỳ: "đã trả" cùng lúc với bút toán chi
+            await t.payrollRecord.updateMany({ where: { notes: `${GHI_CHU_CHEP_TU_KY}${id}` }, data: { status: 'paid', paidAt: luc } })
+            return t.payrollPeriod.update({ where: { id }, data: { status: 'paid', paidAt: luc } })
         })
         res.json({ success: true, data: { period: updated, journalEntries: created, totalPaid: totalNet } })
     } catch (err: any) {

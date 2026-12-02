@@ -2726,23 +2726,30 @@ router.post('/auto-journal', authMiddleware, TAO_BUT_TOAN, async (req: AuthReque
             if (payrollRecords.length > 0) {
                 // Use actual PayrollRecord data
                 for (const pr of payrollRecords) {
+                    /* Dòng chép từ kỳ lương kế toán (ghi chú "ky-luong:<id>", routes/payroll GHI_CHU_CHEP_TU_KY): bút toán
+                     * trích lương đã ghi lúc XÁC NHẬN kỳ (PAYROLL-YYYY-MM-*) — ghi thêm ở đây là chi phí lương hai lần. */
+                    if (String(pr.notes || '').startsWith('ky-luong:')) continue
                     const ref = `PAY-${pr.employeeId}-${pr.year}-${pr.month}`
                     if (existingRefs.has(ref)) continue
                     if (`${pr.year}-${String(pr.month).padStart(2, '0')}` > thangNayVN) continue
 
                     const date = `${pr.year}-${String(pr.month).padStart(2, '0')}-25`
-                    try {
-                        // Nợ TK622 (CP nhân công), Có TK334 (Phải trả NLĐ) — Net salary
+                    /* Nợ 622 / Có 334 = LƯƠNG GỘP (02/12/2026). Bản cũ ghi totalCost = lương + BH doanh nghiệp, rồi dòng
+                     * BH- dưới lại ghi BH doanh nghiệp lần nữa ⇒ chi phí BH doanh nghiệp vào sổ HAI lần, 334 phình đúng
+                     * khoản đó (người lao động không bao giờ nhận phần BH của doanh nghiệp). */
+                    const luongGop = Math.round(Number(pr.actualGross) || Number(pr.grossSalary) || 0)
+                    // Dòng lương 0đ: không ghi bút toán 0đ — nó giữ luôn khoá PAY-… nên sửa bảng lương sau không vào sổ được
+                    if (luongGop > 0) try {
                         await prisma.journalEntry.create({
                             data: {
                                 date, description: `Lương T${pr.month}/${pr.year} - ${pr.employeeName}`,
                                 debitAccount: '622', debitAccountName: 'CP nhân công trực tiếp',
                                 creditAccount: '334', creditAccountName: 'Phải trả người lao động',
-                                amount: pr.totalCost, reference: ref, referenceType: 'payroll',
+                                amount: luongGop, reference: ref, referenceType: 'payroll',
                                 branchId, createdBy: userId,
                             }
                         })
-                        created.push({ type: 'payroll', ref, amount: pr.totalCost })
+                        created.push({ type: 'payroll', ref, amount: luongGop })
                     } catch (_) { }
 
                     // BHXH employer contribution — Nợ TK622, Có TK3383

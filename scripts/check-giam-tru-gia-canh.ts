@@ -125,17 +125,17 @@ async function main() {
     {
         // Lương cơ bản 20tr ⇒ BH người LĐ 10,5% = 2,1tr ⇒ thu nhập chịu thuế 17,9tr
         const nv = { id: 'nv1', code: 'NV1', name: 'An', baseSalary: 20_000_000, dependents: 0 }
-        const k25 = computeEntry(nv, { namKyTinhThue: 2025 })
+        const k25 = computeEntry(nv, { namKyTinhThue: 2025, kyLuong: '2025-06' })
         ok('3a. kỳ 2025: giảm trừ 11tr ⇒ tính thuế 6,9tr ⇒ TNCN 440.000 (5tr×5% + 1,9tr×10%)',
             k25.personalDeduction === 11_000_000 && k25.assessableIncome === 6_900_000 && k25.pitAmount === 440_000, k25)
-        const k26 = computeEntry(nv, { namKyTinhThue: 2026 })
+        const k26 = computeEntry(nv, { namKyTinhThue: 2026, kyLuong: '2026-06' })
         ok('3b. kỳ 2026: giảm trừ 15,5tr ⇒ tính thuế 2,4tr ⇒ TNCN 120.000',
             k26.personalDeduction === 15_500_000 && k26.assessableIncome === 2_400_000 && k26.pitAmount === 120_000, k26)
-        const kT12 = computeEntry(nv, { namKyTinhThue: namKyTinhThueLuong({ nam: 2025, ngayTra: '2026-01-09' }) })
+        const kT12 = computeEntry(nv, { namKyTinhThue: namKyTinhThueLuong({ nam: 2025, ngayTra: '2026-01-09' }), kyLuong: '2025-12' })
         ok('3c. lương T12/2025 trả T1/2026 ⇒ tính như kỳ 2026 (TNCN 120.000, không phải 440.000)',
             kT12.personalDeduction === 15_500_000 && kT12.pitAmount === 120_000, kT12)
         const nv1 = { ...nv, dependents: 1 }
-        const p25 = computeEntry(nv1, { namKyTinhThue: 2025 }), p26 = computeEntry(nv1, { namKyTinhThue: 2026 })
+        const p25 = computeEntry(nv1, { namKyTinhThue: 2025, kyLuong: '2025-06' }), p26 = computeEntry(nv1, { namKyTinhThue: 2026, kyLuong: '2026-06' })
         ok('3d. 1 người phụ thuộc: 2025 trừ 4,4tr ⇒ TNCN 125.000; 2026 trừ 6,2tr ⇒ dưới ngưỡng, TNCN 0',
             p25.dependentDeduction === 4_400_000 && p25.pitAmount === 125_000 && p26.dependentDeduction === 6_200_000 && p26.pitAmount === 0, { p25: p25.pitAmount, p26: p26.pitAmount })
         ok('3e. lương thực nhận tăng đúng bằng phần thuế giảm (2026 so 2025: +320.000)', k26.netSalary - k25.netSalary === 320_000, k26.netSalary - k25.netSalary)
@@ -151,7 +151,9 @@ async function main() {
         const [q26] = aggregatePitByEmployee(nam(2026), 2026)
         ok('4b. quyết toán 2026: 12 × 15,5tr = 186tr ⇒ tính thuế 54tr ⇒ thuế 2.700.000',
             q26.selfDeduction === 186_000_000 && q26.taxableIncome === 54_000_000 && q26.taxAmount === 2_700_000, q26)
-        ok('4c. biểu luỹ tiến năm không đổi (đổi biểu 5 bậc chờ chủ shop duyệt): 108tr ⇒ 7,8tr', calculatePitProgressive(108_000_000) === 7_800_000)
+        ok('4c. biểu luỹ tiến năm theo NĂM quyết toán: 2025 (7 bậc) 108tr ⇒ 7,8tr; 2026 (5 bậc, Luật 109/2025) 108tr ⇒ 5,4tr',
+            calculatePitProgressive(108_000_000, 2025) === 7_800_000 && calculatePitProgressive(108_000_000, 2026) === 5_400_000,
+            [calculatePitProgressive(108_000_000, 2025), calculatePitProgressive(108_000_000, 2026)])
         const tinh: any = await docQuyetToanTncn(giaQuyetToan(nam(2026)), 2026)
         ok('4d. docQuyetToanTncn 2026 (tự tính) trả kèm mức đang áp: 15,5tr / 6,2tr',
             tinh.source === 'calculated' && tinh.giamTru?.banThanMoiThang === 15_500_000 && tinh.giamTru?.moiNguoiPhuThuocMoiThang === 6_200_000 && tinh.summary?.totalTax === 2_700_000, tinh.giamTru)
@@ -192,8 +194,10 @@ async function main() {
         const cung = timSoCung(tep, LIB_BE)
         ok(`6a. không file nào trong src/ viết cứng 11/4,4/15,5/6,2 triệu (ngoài lib/giamTruGiaCanh) — quét ${tep.length} file`, tep.length > 100 && cung.length === 0, cung)
         const luong = doc('routes/payroll.ts'), thue = doc('routes/tax.ts'), soat = doc('lib/taxAudit.ts'), dien = doc('lib/auditDrill.ts'), qt = doc('lib/quyetToanTncn.ts')
-        ok('6b. payroll.ts: computeEntry lấy giamTruThang(opts.namKyTinhThue) + route tính lương dùng namKyTinhThueLuong(kỳ, ngayTraLuong)',
-            /giamTruThang\(opts\.namKyTinhThue/.test(luong) && /namKyTinhThueLuong\(\{ nam: Number\(period\.year\), ngayTra: b\.ngayTraLuong \}\)/.test(luong))
+        const boTinh = doc('lib/tinhLuong.ts')
+        ok('6b. payroll.ts: computeEntry chuyển namKyTinhThue cho lib/tinhLuong (giamTruThang(v.namKyTinhThue)) + route tính lương dùng namKyTinhThueLuong(kỳ, ngayTraLuong)',
+            /namKyTinhThue: opts\.namKyTinhThue/.test(luong) && /giamTruThang\(v\.namKyTinhThue/.test(boTinh)
+            && /namKyTinhThueLuong\(\{ nam: Number\(period\.year\), ngayTra: b\.ngayTraLuong/.test(luong))
         ok('6c. tax.ts: /payroll-accounting trừ giamTruThang(year, …) + /pit-settlement/calculate gọi tinhQuyetToanTuBangLuong',
             /giamTruThang\(year, r\.dependents\)/.test(thue) && /tinhQuyetToanTuBangLuong\(prisma, year\)/.test(thue))
         ok('6d. quyết toán: aggregatePitByEmployee nhận năm, docQuyetToanTncn + /calculate cùng một hàm tính',

@@ -5,39 +5,39 @@
 //  dùng CHUNG một bộ tính: AI không được nói số khác màn hình chủ shop đang xem.
 // ─────────────────────────────────────────────────────────────────────────────
 
-// Tính thuế TNCN cuối năm cho từng nhân viên từ PayrollRecord.
-// Biểu lũy tiến từng phần 5%→35% theo Luật thuế TNCN.
+// Tính thuế TNCN cuối năm cho từng nhân viên từ PayrollRecord (từ 02/12/2026 PayrollRecord được CHÉP từ kỳ lương
+// kế toán lúc xác nhận — routes/payroll). Biểu luỹ tiến từng phần theo năm quyết toán — lib/tinhLuong.
 // Mức giảm trừ gia cảnh đi theo NĂM QUYẾT TOÁN — lib/giamTruGiaCanh (14/11/2026). Bản cũ viết cứng
 // 11tr/4,4tr cho MỌI năm ⇒ quyết toán 2026 ra thuế cao hơn luật (mức 2026: 15,5tr/6,2tr).
 // Bảng lương gom theo năm của KỲ LƯƠNG (PayrollRecord.year) — xem ⚠ paidAt trong lib/giamTruGiaCanh.
 
 import { mucGiamTruGiaCanh, BANG_MUC_GIAM_TRU } from './giamTruGiaCanh'
+import { bieuThueNam, chiaTheoBac, thueTncnNam } from './tinhLuong'
 
 export const PIT_FORM_TYPE = '05_QTT_TNCN'
 
-// Biểu thuế lũy tiến từng phần — annual brackets (VND), Vietnamese PIT law
-export const PIT_BRACKETS_ANNUAL: { upTo: number; rate: number }[] = [
-    { upTo: 60_000_000, rate: 0.05 },
-    { upTo: 120_000_000, rate: 0.10 },
-    { upTo: 216_000_000, rate: 0.15 },
-    { upTo: 384_000_000, rate: 0.20 },
-    { upTo: 624_000_000, rate: 0.25 },
-    { upTo: 960_000_000, rate: 0.30 },
-    { upTo: Infinity, rate: 0.35 },
-]
+/** Thuế TNCN NĂM luỹ tiến theo biểu của năm quyết toán `nam` (02/12/2026 — lib/tinhLuong: kỳ ≤ 2025 biểu 7 bậc,
+ *  từ kỳ 2026 biểu 5 bậc Luật 109/2025/QH15). Bản cũ chép tay biểu 7 bậc cho MỌI năm ⇒ quyết toán 2026 lệch luật. */
+export function calculatePitProgressive(taxableIncome: number, nam: number): number {
+    return thueTncnNam(taxableIncome, nam)
+}
 
-export function calculatePitProgressive(taxableIncome: number): number {
-    if (taxableIncome <= 0) return 0
-    let tax = 0
-    let prevCap = 0
-    for (const b of PIT_BRACKETS_ANNUAL) {
-        const slice = Math.min(taxableIncome, b.upTo) - prevCap
-        if (slice <= 0) break
-        tax += slice * b.rate
-        prevCap = b.upTo
-        if (taxableIncome <= b.upTo) break
+/** Từng bậc của biểu năm: thu nhập tính thuế CỘNG của mọi người rơi vào bậc + thuế bậc đó (biểu đồ trang thuế).
+ *  `rate` theo phần trăm (5…35) — trang web ghép theo `rate`. */
+export function phanBacQuyetToan(employees: { taxableIncome: number }[], nam: number) {
+    const bac = bieuThueNam(nam).bac
+    const cong = bac.map(() => ({ taxableAmount: 0, taxAmount: 0 }))
+    for (const e of employees) {
+        chiaTheoBac(e.taxableIncome, bac).forEach((d, i) => { cong[i].taxableAmount += d.phanChiuThue; cong[i].taxAmount += d.thue })
     }
-    return Math.round(tax)
+    return bac.map((b, i) => ({
+        bac: i + 1,
+        rate: Math.round(b.thueSuat * 100),
+        from: i === 0 ? 0 : bac[i - 1].den,
+        to: b.den === Infinity ? null : b.den,
+        taxableAmount: Math.round(cong[i].taxableAmount),
+        taxAmount: Math.round(cong[i].taxAmount),
+    }))
 }
 
 export interface PitEmployeeBreakdown {
@@ -93,7 +93,7 @@ export function aggregatePitByEmployee(records: any[], namKyTinhThue: number): P
         const dependentDeduction = dependentMonths * muc.nguoiPhuThuocThang
         const deductions = totalInsurance + selfDeduction + dependentDeduction
         const taxableIncome = Math.max(0, totalIncome - deductions)
-        const taxAmount = calculatePitProgressive(taxableIncome)
+        const taxAmount = calculatePitProgressive(taxableIncome, namKyTinhThue)
         result.push({
             employeeId,
             employeeCode: sample.employeeCode || null,
@@ -157,7 +157,10 @@ export async function tinhQuyetToanTuBangLuong(prisma: any, year: number) {
         orderBy: [{ employeeName: 'asc' }, { month: 'asc' }],
     })
     const employees = aggregatePitByEmployee(records, year)
-    return { year, summary: pitSummary(employees), employees, giamTru: giamTruQuyetToan(year) }
+    return {
+        year, summary: pitSummary(employees), employees, giamTru: giamTruQuyetToan(year),
+        bracketBreakdown: phanBacQuyetToan(employees, year), bieuThue: { soBac: bieuThueNam(year).bac.length, canCu: bieuThueNam(year).canCu },
+    }
 }
 
 /** Bản quyết toán ĐÃ LƯU tính theo mức giảm trừ KHÁC mức luật của năm đó (vd lưu năm 2026 khi bộ tính
