@@ -4288,3 +4288,22 @@ model ChatbotShop {
   webhookRa     String?
   webhookRaKhoa String?
 }
+
+/// LIÊN KẾT LỊCH THANH TOÁN cho nhà cung cấp (02/12/2026, lib/lichThanhToanNcc.ts + routes/lichThanhToan.ts) — chủ shop
+/// bật rồi gửi NCC; NCC mở kengi.vn/lich-thanh-toan/#<Store.id>.<biMat> xem phiếu nhập còn nợ (quá hạn + 30 ngày tới +
+/// chưa hẹn ngày). MỘT dòng mỗi NCC: đổi mã = ghi biMat mới lên chính dòng đó (mã cũ chết ngay, đếm lượt xem lại từ 0);
+/// thu hồi = đặt thuHoiLuc (bật lại luôn phát mã MỚI). biMat lưu NGUYÊN: liên kết chỉ cho XEM thứ chính cửa hàng này
+/// đang lưu, chủ shop cần sao chép lại để gửi lại. Không khoá ngoại (như DacDiemSanPham).
+model LienKetLichNcc {
+  id          String    @id @default(cuid())
+  supplierId  String    @unique
+  biMat       String    @unique
+  moLuc       DateTime  @default(now())
+  nguoiMo     String?
+  thuHoiLuc   DateTime?
+  nguoiThuHoi String?
+  soLanXem    Int       @default(0)
+  xemLanCuoi  DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+}

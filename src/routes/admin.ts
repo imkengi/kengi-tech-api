@@ -4517,6 +4517,26 @@ router.post('/migrate', async (_req: Request, res: Response) => {
                 `)
                 await (sp as any).$executeRawUnsafe(`CREATE UNIQUE INDEX IF NOT EXISTS "DacDiemSanPham_productId_key" ON "DacDiemSanPham"("productId")`)
 
+                /* LIÊN KẾT LỊCH THANH TOÁN cho NCC (02/12/2026, routes/lichThanhToan.ts) — một dòng mỗi NCC, mã bí mật duy nhất */
+                await (sp as any).$executeRawUnsafe(`
+                    CREATE TABLE IF NOT EXISTS "LienKetLichNcc" (
+                        "id" TEXT NOT NULL,
+                        "supplierId" TEXT NOT NULL,
+                        "biMat" TEXT NOT NULL,
+                        "moLuc" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        "nguoiMo" TEXT,
+                        "thuHoiLuc" TIMESTAMP(3),
+                        "nguoiThuHoi" TEXT,
+                        "soLanXem" INTEGER NOT NULL DEFAULT 0,
+                        "xemLanCuoi" TIMESTAMP(3),
+                        "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        CONSTRAINT "LienKetLichNcc_pkey" PRIMARY KEY ("id")
+                    )
+                `)
+                await (sp as any).$executeRawUnsafe(`CREATE UNIQUE INDEX IF NOT EXISTS "LienKetLichNcc_supplierId_key" ON "LienKetLichNcc"("supplierId")`)
+                await (sp as any).$executeRawUnsafe(`CREATE UNIQUE INDEX IF NOT EXISTS "LienKetLichNcc_biMat_key" ON "LienKetLichNcc"("biMat")`)
+
                 /**
                  * GỠ INDEX HÀM đã thử ngày 18/08/2026 — CHÚNG LÀM CHẬM HẲN.
                  * Ý định: giúp các join LOWER(TRIM(sku)). Thực tế planner chuyển

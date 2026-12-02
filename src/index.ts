@@ -434,6 +434,10 @@ app.use('/api/online-orders/chat', chatRoutes)
 // Trang KHÁCH tự lấy hoá đơn kengi.vn/hoadon (20/10/2026) — CÔNG KHAI, không JWT; giới hạn lượt theo IP trong route.
 import yeuCauHoaDonRoutes from './routes/yeuCauHoaDon'
 app.use('/api/yeu-cau-hoa-don', yeuCauHoaDonRoutes)
+// Lịch thanh toán cho NHÀ CUNG CẤP kengi.vn/lich-thanh-toan (02/12/2026) — /xem CÔNG KHAI (mã bí mật, giới hạn lượt
+// theo IP); /lien-ket/* của chủ shop có JWT + quyền suppliers.edit ngay trong route.
+import lichThanhToanRoutes from './routes/lichThanhToan'
+app.use('/api/lich-thanh-toan', lichThanhToanRoutes)
 // Tra sản phẩm / giá cho chatbot (AI Agent n8n) — JWT hoặc API key scope 'chatbot' (20/10/2026)
 import chatbotRoutes from './routes/chatbot'
 app.use('/api/chatbot', chatbotRoutes)
