@@ -6,7 +6,7 @@
  *   DƯƠNG kèm dòng điều chỉnh "Trả hàng/ Hoàn tiền" âm. Luật cũ (escrow > 0 || phí > 0, thực nhận = escrow_amount) xếp kiểu
  *   thứ nhất là "chưa có số" và ghi kiểu thứ hai bằng số trước điều chỉnh ⇒ sổ ghi LÃI cho đơn LỖ.
  *   A. soCuoiEscrow ra đúng số cuối cho từng kiểu; đơn thường y hệt luật cũ.
- *   B. công tắc DOC_LAI_PHI_SO_CUOI (mặc định TẮT — ghi đè số đơn thật chờ chủ shop duyệt): tắt ⇒ y luật cũ.
+ *   B. công tắc DOC_LAI_PHI_SO_CUOI (mặc định BẬT từ 02/12/2026 khi chủ shop duyệt; trước đó TẮT): '0' ⇒ y luật cũ.
  *   C. getEscrowDetail đọc đúng trường thô; nemLoi ⇒ lỗi token / hạn mức NÉM, "không thấy đơn" ⇒ null.
  *   D. lượt theo lịch ở chế độ số cuối: nhặt đơn hoàn tất chưa có phí / quá 45 ngày / đã có dấu mà phiếu trả đổi SAU dấu.
  *   E. quét lại trong bảng: chạy thử KHÔNG ghi gì (kể cả CREATE TABLE); con trỏ không nhảy qua đơn chưa hỏi.
@@ -65,12 +65,12 @@ async function main() {
 
     /* ── B. công tắc ───────────────────────────────────────────────────────────────────────────────────────────────── */
     console.log('B. công tắc DOC_LAI_PHI_SO_CUOI')
-    ok('B1 mặc định TẮT ⇒ soPhiTuEscrow y luật cũ (đơn hoàn escrow âm vẫn "chưa có số", đơn điều chỉnh vẫn số cũ)',
-        !dungSoCuoi() && soPhiTuEscrow(R1) === null && so(soPhiTuEscrow(R2)) === '9000/120000/thuong' && so(soPhiTuEscrow(THUONG)) === '44000/86000/thuong')
-    process.env.DOC_LAI_PHI_SO_CUOI = 'true'
-    const batChuSai = dungSoCuoi()
-    process.env.DOC_LAI_PHI_SO_CUOI = '1'
-    ok('B2 chỉ "1" mới bật; bật ⇒ số cuối', !batChuSai && dungSoCuoi() && so(soPhiTuEscrow(R1)) === '2700/-2700/hoan-tien' && so(soPhiTuEscrow(R2)) === '6000/-6000/hoan-tien')
+    ok('B1 mặc định BẬT (02/12/2026, chủ shop duyệt) ⇒ soPhiTuEscrow = số cuối (đơn hoàn escrow âm có số, đơn điều chỉnh gồm điều chỉnh)',
+        dungSoCuoi() && so(soPhiTuEscrow(R1)) === '2700/-2700/hoan-tien' && so(soPhiTuEscrow(R2)) === '6000/-6000/hoan-tien' && so(soPhiTuEscrow(THUONG)) === '44000/86000/thuong')
+    process.env.DOC_LAI_PHI_SO_CUOI = 'false'
+    const tatChuSai = !dungSoCuoi()
+    process.env.DOC_LAI_PHI_SO_CUOI = '0'
+    ok('B2 chỉ "0" mới tắt ("false" KHÔNG tắt); tắt ⇒ y luật cũ', !tatChuSai && !dungSoCuoi() && soPhiTuEscrow(R1) === null && so(soPhiTuEscrow(R2)) === '9000/120000/thuong' && so(soPhiTuEscrow(THUONG)) === '44000/86000/thuong')
     delete process.env.DOC_LAI_PHI_SO_CUOI
 
     /* ── C. getEscrowDetail ────────────────────────────────────────────────────────────────────────────────────────── */
@@ -374,7 +374,7 @@ async function main() {
         const route = i < 0 ? '' : ad.slice(i, ad.indexOf('\nrouter.', i + 10))
         ok('G5 route /admin/doc-lai-phi-shopee mặc định CHẠY THỬ, đọc escrow có nemLoi, giữ client suốt lượt',
             /const apply = b\.apply === true/.test(route) && /nemLoi: true/.test(route) && /nha = giuClient\(store\.schema\)/.test(route) && /finally \{\s*nha\?\.\(\)/.test(route))
-        ok('G6 công tắc đọc env DOC_LAI_PHI_SO_CUOI, chỉ "1" mới bật', /process\.env\.DOC_LAI_PHI_SO_CUOI === '1'/.test(lib))
+        ok('G6 công tắc đọc env DOC_LAI_PHI_SO_CUOI, mặc định bật, chỉ "0" mới tắt', /process\.env\.DOC_LAI_PHI_SO_CUOI !== '0'/.test(lib))
     }
 
     if (envCu === undefined) delete process.env.DOC_LAI_PHI_SO_CUOI; else process.env.DOC_LAI_PHI_SO_CUOI = envCu

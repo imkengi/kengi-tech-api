@@ -30,7 +30,8 @@
  *  Luật mới: thực nhận = escrow_amount_after_adjustment; escrow ÂM / điều chỉnh ≠ 0 là SỐ THẬT, không phải "chưa có số".
  *  Đơn đã hoàn tiền: phí = giá bán Shopee còn giữ − thực nhận (hoàn toàn bộ ⇒ đúng phần shop mất, vd 2.700) — lib/
  *  onlineOrderProfit coi thực nhận âm là ĐƠN HOÀN (lỗ = chính số đó, giá vốn 0 vì hàng đã về).
- *  MẶC ĐỊNH TẮT — ghi đè số trên đơn thật chờ chủ shop duyệt: DOC_LAI_PHI_SO_CUOI=1 mới bật cho các đường TỰ GHI (lượt theo
+ *  MẶC ĐỊNH BẬT từ 02/12/2026 (chủ shop duyệt «ok làm 1 2 3 đi» cho 3.086 đơn KENGISTORE) — DOC_LAI_PHI_SO_CUOI=0 mới TẮT.
+ *  Trước đó mặc định TẮT (ghi đè số trên đơn thật chờ duyệt): DOC_LAI_PHI_SO_CUOI=1 mới bật cho các đường TỰ GHI (lượt theo
  *  lịch, nút "Đồng bộ phí", admin sync-fees). POST /admin/doc-lai-phi-shopee luôn tính theo luật mới, mặc định CHẠY THỬ.
  * ═══════════════════════════════════════════════════════════════════════════════ */
 
@@ -54,8 +55,9 @@ export interface EscrowGon {
     hoanTien?: number
 }
 
-/** Luật số cuối có đang bật cho các đường TỰ GHI không (lượt theo lịch, nút Đồng bộ phí, admin sync-fees). */
-export const dungSoCuoi = (): boolean => process.env.DOC_LAI_PHI_SO_CUOI === '1'
+/** Luật số cuối có đang bật cho các đường TỰ GHI không (lượt theo lịch, nút Đồng bộ phí, admin sync-fees). Mặc định BẬT
+ *  (02/12/2026) — chỉ '0' mới tắt, để mọi đường tự ghi cùng một luật; tắt lại là các đường đó đè ngược số cuối. */
+export const dungSoCuoi = (): boolean => process.env.DOC_LAI_PHI_SO_CUOI !== '0'
 
 export type LoaiSo = 'thuong' | 'dieu-chinh' | 'hoan-tien'
 export interface SoPhiDon { phi: number; thucNhan: number; loai: LoaiSo; lyDo: string }
