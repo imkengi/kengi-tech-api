@@ -293,7 +293,8 @@ async function main() {
         ok('6b. theo sàn + theo ngày gần nhất', kq.hangDoiChoXuat?.theoSan?.[0]?.san === 'shopee' && kq.hangDoiChoXuat?.theoNgayGanNhat?.[0]?.ngay === '2026-10-21')
         ok('6c. lịch sử 30 ngày: 90 đã gửi, 10 lỗi, tỷ lệ lỗi 10%, lỗi gần nhất kèm số phiếu',
             kq.lichSuXuat?.daGuiCoQuanThue === 90 && kq.lichSuXuat?.loi === 10 && kq.lichSuXuat?.tyLeLoi === '10%' && kq.lichSuXuat?.loiGanNhat?.[0]?.phieu === 'ONLINE-SPE-9', kq.lichSuXuat)
-        ok('6d. hoá đơn cần điều chỉnh: 2 cái, 1 trả toàn bộ nên thay thế', kq.canDieuChinh?.soHoaDon === 2 && kq.canDieuChinh?.traToanBoNenThayThe === 1 && kq.canDieuChinh?.mau?.[0]?.hoaDon === 'C26TAA 00012', kq.canDieuChinh)
+        ok('6d. hoá đơn cần điều chỉnh: 2 cái, 1 trả toàn bộ (điều chỉnh giảm hết), mẫu ghi rõ «trả hàng đơn sàn»', kq.canDieuChinh?.soHoaDon === 2 && kq.canDieuChinh?.traToanBo === 1 && kq.canDieuChinh?.phieuBanDaHuyConHoaDon === 0
+            && kq.canDieuChinh?.mau?.[0]?.hoaDon === 'C26TAA 00012' && kq.canDieuChinh?.mau?.[0]?.vi === 'trả hàng đơn sàn' && /ĐIỀU CHỈNH GIẢM toàn bộ/.test(kq.canDieuChinh?.mau?.[0]?.nenLam || ''), kq.canDieuChinh)
         ok('6e. cấu hình: nhà cung cấp + đang tự xuất', kq.cauHinh?.nhaCungCap === 'vnpt' && kq.cauHinh?.tuXuatKhiGiaoHang === true)
         const kqChua: any = await tool('einvoice_status').run({}, ctx(p(loiThieuBang())))
         ok('6f. chưa có bảng hoá đơn ⇒ "chưa bật hoá đơn điện tử", không nổ', kqChua.daDungHoaDonDienTu === false)

@@ -408,7 +408,7 @@ async function main() {
             k?.congKho === 0 && s.ghi.chinhKho.length === 0 && s.db.bt.some(b => b.reference === 'REV-COGS-ONLINE-SPE-Q'), k)
     }
     ok('nút nhập / huỷ hàng trả + duyệt trả đơn sàn VẪN ghi thẻ kho theo mã phiếu trả (bộ cộng kho dựa vào đó)',
-        (docNguon('src/routes/returns.ts').match(/referenceId: returnOrder\.code/g) || []).length >= 2 && docNguon('src/routes/onlineOrders.ts').includes('referenceId: returnOrder.code'))
+        (docNguon('src/routes/returns.ts').match(/referenceId: (?:returnOrder|r)\.code\b/g) || []).length >= 2 && docNguon('src/routes/onlineOrders.ts').includes('referenceId: returnOrder.code'))
 
     console.log('\n[13] Lượt tự động — mất CSDL thì dừng; phiếu đã huỷ mà gãy giữa chừng thì lượt sau làm nốt')
     const loiCsdl = () => Object.assign(new Error("Can't reach database server at `/cloudsql/x`"), { code: 'P1001' })

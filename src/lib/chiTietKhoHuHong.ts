@@ -93,6 +93,7 @@ const iso = (d: any): string | null => (d ? new Date(d).toISOString() : null)
 const LY_DO_CHUYEN: Record<string, string> = {
     damage: 'Hư hỏng', warranty_received: 'Nhận bảo hành', warranty_returned: 'Trả bảo hành',
     restock: 'Nhập lại kho', other: 'Khác',
+    sales_trip_damaged: 'Hàng hư mang về từ chuyến xe',
 }
 const CACH_XU_LY: Record<string, string> = { 'ban-tiep': 'Bán tiếp', 'sua-xong': 'Sửa xong', huy: 'Huỷ' }
 

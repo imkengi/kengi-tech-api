@@ -20,8 +20,9 @@ import { Router, Response } from 'express'
 import { authMiddleware, AuthRequest } from '../middleware/auth'
 import { errMsg } from '../lib/errorResponse'
 import { createJournalEntriesForTransaction } from '../lib/autoJournal'
-import { postImportReceiptJournal, postExpenseJournal, postReturnJournal, postStockAdjustJournal } from '../lib/autoJournalPurchase'
-import { soatSoSach } from '../lib/reconcile'
+import { postImportReceiptJournal, postExpenseJournal, postReturnJournal, postReturnCashOut, postStockAdjustJournal } from '../lib/autoJournalPurchase'
+import { soatSoSach, LOAI_KHO_DA_CO_BUT_TOAN } from '../lib/reconcile'
+import { TRANG_THAI_TRA_VAO_SO, canButToanChiTien, cachChiTienCuaPhieuTra } from '../lib/traHangPhieu'
 import { requirePermission } from '../middleware/permissionMiddleware'
 import { ROLE_PERMISSIONS } from '../lib/rolePermissions'
 
@@ -162,14 +163,24 @@ router.post('/reconcile/fix', authMiddleware, GHI_BU, async (req: AuthRequest, r
             daTao.push(...r.created)
         }
 
-        // Phiếu trả hàng
+        // Phiếu trả hàng (gồm trả ở quầy 'completed'); phiếu vừa trừ nợ vừa chi tiền còn RETCHI- cho phần tiền chi
         const rets = await prisma.returnOrder.findMany({
-            where: { status: { in: ['refunded', 'exchanged'] }, createdAt: { gte: start, lte: end } },
+            where: { status: { in: TRANG_THAI_TRA_VAO_SO }, createdAt: { gte: start, lte: end } },
             include: { items: true },
         })
-        const retsLo = conNguyen(rets, (r: any) => daGhi(`RET-${r.code}`), Math.max(0, quota))
+        const thieuChi = (r: any) => canButToanChiTien(r) && !daGhi(`RETCHI-${r.code}`)
+        const ghiChi = async (ret: any) => {
+            const c = await postReturnCashOut(prisma, {
+                code: ret.code, amount: Number(ret.refundAmount) || 0, method: cachChiTienCuaPhieuTra(ret.refundMethod),
+                customerName: ret.customerName, originalInvoice: ret.originalInvoice, createdAt: ret.createdAt, branchId: ret.branchId,
+            }, { branchId: ret.branchId ?? null, userId, boQuaKhoaSo })
+            daTao.push(...c.created)
+        }
+        const retsLo = conNguyen(rets, (r: any) => daGhi(`RET-${r.code}`) && !thieuChi(r), Math.max(0, quota))
         quota -= retsLo.length
         for (const ret of retsLo) {
+            // Đã giảm doanh thu, chỉ thiếu phần tiền chi lại khách
+            if (daGhi(`RET-${ret.code}`)) { await ghiChi(ret); continue }
             let giaVon = 0
             for (const it of (ret as any).items ?? []) {
                 if (!it.productId || !it.restocked) continue
@@ -187,6 +198,7 @@ router.post('/reconcile/fix', authMiddleware, GHI_BU, async (req: AuthRequest, r
                 costValue: giaVon, vatAmount: vatTra, branchId: ret.branchId, createdAt: ret.createdAt,
             }, { branchId: ret.branchId ?? null, userId, boQuaKhoaSo })
             daTao.push(...r.created)
+            if (thieuChi(ret)) await ghiChi(ret)
         }
 
         // Điều chỉnh/kiểm kê kho — giá vốn lấy theo giá hiện tại của sản phẩm
@@ -196,6 +208,8 @@ router.post('/reconcile/fix', authMiddleware, GHI_BU, async (req: AuthRequest, r
             })
             for (const d of dcs) {
                 if (daGhi(`ADJ-${d.id}`)) continue
+                // Huỷ / sửa phiếu / chuyển sang xe: giá trị kho đã nằm trong bút toán khác (lib/reconcile LOAI_KHO_DA_CO_BUT_TOAN)
+                if (LOAI_KHO_DA_CO_BUT_TOAN.includes(String(d.referenceType || ''))) continue
                 const sp = d.productId
                     ? await prisma.product.findUnique({ where: { id: d.productId }, select: { costPrice: true } })
                     : null

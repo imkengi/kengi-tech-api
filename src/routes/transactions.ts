@@ -9,7 +9,10 @@ import { publishEvent } from '../lib/pubsub'
 import { createJournalEntriesForTransaction, postDebtCollectionJournal, reverseJournalEntriesForTransaction, tienGiamGiaPhieu } from '../lib/autoJournal'
 import { nextCode } from '../lib/codeGenerator'
 import { getOrCreateDefaultWarehouse, updateWarehouseStock, adjustSellableStock, laDichVu } from '../lib/warehouseHelper'
-import { chuyenDangMoCuaDon, maChuyenTuHeader, maDichVuTrongDon, traHangLenXe, truSoBanChuyen, type DongLenXe } from '../lib/donBanTrenXe'
+import { chuyenDangMoCuaDon, maChuyenTuHeader, maDichVuTrongDon, traHangLenXe, truSoBanChuyen, CHUYEN_DANG_BAN, nhanTrangThaiChuyen, tienMatCuaThanhToan, type DongLenXe } from '../lib/donBanTrenXe'
+import { nguonCuaPhieu, nguonThatCuaPhieu, nguonThatCuaCacPhieu, lyDoChanPhieu, lyDoChanTheoNguon, viecDuocLam, dieuKienNguon, NHAN_NGUON, gioVN, docDauHuy, mocNgayVN } from '../lib/nguonPhieu'
+import { traHangTheoPhieu, noConLaiCuaPhieu, phanTruNoCuaPhieuTra, cachHoanPhieuTra, donViCuaDong, PHIEU_TRA_KHONG_TINH } from '../lib/traHangPhieu'
+import { postReturnJournal, postReturnCashOut } from '../lib/autoJournalPurchase'
 import { emitStockChanged, webhooksActive, emitEntityEvent } from '../lib/webhookDispatch'
 import { moTaLoi } from '../lib/gomLoi'
 import { docNgayThuPhieuRiengKV } from '../lib/phieuThuKiotViet'
@@ -96,6 +99,63 @@ function resolveConversionRate(
     return 1 / conv.conversionRate
 }
 
+/**
+ * ĐIỀU KIỆN LỌC CHUNG của danh sách Giao dịch và thẻ số liệu (02/12/2026) — trước đây thẻ KPI chỉ theo ngày, bảng theo
+ * mọi bộ lọc ⇒ lọc "Ghi nợ" / một nguồn mà thẻ vẫn ra số của cả cửa hàng (soát F13). Trả về mảng điều kiện để ghép bằng
+ * AND (search OR, nguồn OR, ngày OR không đè nhau).
+ *
+ * Ngày lọc theo NGÀY BÁN — COALESCE(transactionDate, createdAt): phiếu nhập từ KiotViet / MISA có createdAt = lúc chạy
+ * nhập, ngày bán thật nằm ở transactionDate; trang vẫn HIỆN ngày bán nên lọc theo createdAt thì "hôm nay" ra phiếu ghi
+ * ngày khác. Xem [[ngay-ban-vs-ngay-tao-dong]].
+ */
+function dieuKienLocGiaoDich(req: AuthRequest, q: any, tuyChon: { boNguon?: boolean; boNgay?: boolean; boTrangThai?: boolean } = {}): any[] {
+    const ds: any[] = [{ ...getBranchFilter(req as any) }]
+    const search = String(q.search || '').trim()
+    if (search) {
+        ds.push({
+            OR: [
+                { receiptNumber: { contains: search, mode: 'insensitive' } },
+                { customerName: { contains: search, mode: 'insensitive' } },
+                { customerPhone: { contains: search, mode: 'insensitive' } },
+                // Ô tìm hứa "sản phẩm" từ lâu mà máy chủ không tìm (soát UX 10)
+                { items: { some: { OR: [{ productName: { contains: search, mode: 'insensitive' } }, { sku: { contains: search, mode: 'insensitive' } }] } } },
+            ],
+        })
+    }
+    if (!tuyChon.boNgay) {
+        const tu = mocNgayVN(q.startDate ?? q.from)
+        const den = mocNgayVN(q.endDate ?? q.to, true)
+        if (tu || den) {
+            const khoang: any = {}
+            if (tu) khoang.gte = tu
+            if (den) khoang.lt = den
+            ds.push({ OR: [{ transactionDate: khoang }, { transactionDate: null, createdAt: khoang }] })
+        }
+    }
+    if (!tuyChon.boTrangThai && q.status && q.status !== 'all') {
+        const statusList = String(q.status).split(',').map(s => s.trim()).filter(Boolean)
+        /* "Hoàn thành" GỒM CẢ ĐƠN GHI NỢ ('partial') — hàng đã giao, bán đã xong, chỉ còn tiền chưa thu đủ (11/08/2026).
+         * CHỈ nới ở bộ lọc đọc này: 'partial' trong DB đang gánh máy thu nợ. Tab "Ghi nợ" vẫn lọc đúng tập con. */
+        if (statusList.includes('completed') && !statusList.includes('partial')) statusList.push('partial')
+        ds.push({ status: statusList.length > 1 ? { in: statusList } : statusList[0] })
+    }
+    if (!tuyChon.boNguon) {
+        const nguon = dieuKienNguon(q.nguon)
+        if (nguon) ds.push(nguon)
+    }
+    // Lọc phương thức thanh toán ở CSDL (bản cũ lọc SAU phân trang ⇒ trang 1 có 3 dòng, tổng số sai — soát F21)
+    if (q.paymentMethod && q.paymentMethod !== 'all') ds.push({ payments: { some: { type: String(q.paymentMethod) } } })
+    if (q.cashier) ds.push({ createdBy: String(q.cashier) })
+    if (q.salespersonId) ds.push({ salespersonId: String(q.salespersonId) })
+    if (q.customerId) ds.push({ customerId: String(q.customerId) })
+    // Cột "Lấy HĐ" (18/10/2026 — khách nhắn /hoadon trong nhóm Zalo, xem lib/zaloNhom.ts)
+    if (q.layHoaDon === '1') ds.push({ layHoaDon: true })
+    if (q.layHoaDon === '0') ds.push({ layHoaDon: false })
+    if (q.hddt === 'da') ds.push({ vatStatus: 'issued' })
+    if (q.hddt === 'chua') ds.push({ NOT: { vatStatus: 'issued' } })
+    return ds
+}
+
 /** Thông tin xuất HĐ của một phiếu: vatBuyerInfo trên phiếu (nếu có tên/MST) ưu tiên, rồi hồ sơ khách. */
 function thongTinHoaDonPhieu(t: any, khach: any): any {
     let vbi: any = null
@@ -117,109 +177,41 @@ router.get('/', authMiddleware, requirePermission('pos.view'), async (req: AuthR
         const branchId = getBranchId(req)
 
         const q: any = req.query
-        const {
-            search, paymentMethod, status, cashier, customerId, layHoaDon,
-            page = '1',
-        } = q
         /* Tên trong trang Tài liệu API (dashboard-api-docs) là from / to / limit — bản cũ chỉ đọc
          * startDate / endDate / pageSize nên ai làm theo tài liệu (n8n, 18/10/2026) bị BỎ QUA lọc
-         * ngày mà không báo gì. Nhận cả hai bộ tên. */
-        const startDate = q.startDate ?? q.from
-        const endDate = q.endDate ?? q.to
+         * ngày mà không báo gì. Nhận cả hai bộ tên (dieuKienLocGiaoDich đọc from/to). */
         const pageSize = q.pageSize ?? q.limit ?? '20'
+        const where: any = { AND: dieuKienLocGiaoDich(req, q) }
 
-        const where: any = { ...getBranchFilter(req as any) }
-        console.log(`[DEBUG-TX-GET] branchId=${branchId}, where=${JSON.stringify(where)}, headers.x-branch-id=${req.headers['x-branch-id']}, jwt.branchId=${req.user?.branchId}, isMainBranch=${req.user?.isMainBranch}`)
-
-        if (search) {
-            where.OR = [
-                { receiptNumber: { contains: search as string, mode: 'insensitive' } },
-                { customerName: { contains: search as string, mode: 'insensitive' } },
-                { customerPhone: { contains: search as string, mode: 'insensitive' } },
-            ]
-        }
-
-        /* Cắt ngày theo GIỜ VN, và bao TRỌN ngày kết thúc.
-         *
-         * `new Date('2026-08-15')` là nửa đêm UTC = 07:00 giờ VN. Bản trước
-         * dùng thẳng nó cho `lte`, nên lọc "đến 15/08" mất sạch giao dịch từ 7
-         * giờ sáng 15/08 trở đi — 17 tiếng cuối ngày biến khỏi danh sách và
-         * khỏi mọi con số tính từ danh sách đó. Đầu kỳ hụt 7 tiếng theo chiều
-         * ngược lại.
-         *
-         * Chuỗi có kèm giờ thì tôn trọng nguyên trạng, chỉ nắn dạng YYYY-MM-DD. */
-        if (startDate || endDate) {
-            const chiNgay = (v: any) => /^\d{4}-\d{2}-\d{2}$/.test(String(v || ''))
-            where.createdAt = {}
-            if (startDate) {
-                where.createdAt.gte = chiNgay(startDate)
-                    ? new Date(`${startDate}T00:00:00+07:00`)
-                    : new Date(startDate as string)
-            }
-            if (endDate) {
-                if (chiNgay(endDate)) {
-                    // Nửa mở: < đầu ngày HÔM SAU → bao trọn ngày kết thúc
-                    where.createdAt.lt = new Date(
-                        new Date(`${endDate}T00:00:00+07:00`).getTime() + 86400_000)
-                } else {
-                    where.createdAt.lte = new Date(endDate as string)
-                }
-            }
-        }
-
-        if (status && status !== 'all') {
-            const statusList = (status as string).split(',').map(s => s.trim()).filter(Boolean)
-            /**
-             * "Hoàn thành" GỒM CẢ ĐƠN GHI NỢ ('partial') — hàng đã giao, bán đã
-             * xong, chỉ còn tiền chưa thu đủ. Người dùng vào lịch sử giao dịch
-             * xem theo tab Hoàn thành mà đơn ghi nợ biến mất là tưởng chưa bán
-             * (yêu cầu 11/08/2026).
-             *
-             * CHỈ nới ở bộ lọc đọc này. KHÔNG đổi giá trị lưu trong DB: 'partial'
-             * đang gánh máy trả nợ — POST /:id/pay-debt chặn đơn không 'partial',
-             * tổng nợ tính từ đơn 'partial' — đổi chỗ lưu là gãy cả dây.
-             * Tab "Ghi nợ" vẫn lọc đúng tập con vì 'partial' nằm nguyên trong DB.
-             */
-            if (statusList.includes('completed') && !statusList.includes('partial')) {
-                statusList.push('partial')
-            }
-            where.status = statusList.length > 1 ? { in: statusList } : statusList[0]
-        }
-        if (cashier) where.createdBy = cashier
-        if (customerId) where.customerId = customerId as string
-        // Cột "Lấy HĐ" (18/10/2026 — khách nhắn /hoadon trong nhóm Zalo, xem lib/zaloNhom.ts)
-        if (layHoaDon === '1') where.layHoaDon = true
-        if (layHoaDon === '0') where.layHoaDon = false
-
-        const pageNum = Math.max(1, parseInt(page as string))
+        const pageNum = Math.max(1, parseInt(String(q.page || '1')) || 1)
         // Clamp 1000 để frontend export được nhiều dòng hơn
-        const size = Math.max(1, Math.min(1000, parseInt(pageSize as string)))
+        const size = Math.max(1, Math.min(1000, parseInt(pageSize as string) || 20))
         const skip = (pageNum - 1) * size
 
-        const [total, transactions] = await Promise.all([
-            prisma.transaction.count({ where }),
-            prisma.transaction.findMany({
-                where,
-                include: { 
-                    items: {
-                        include: { product: { select: { costPrice: true } } }
-                    }, 
-                    payments: true 
+        /* TUẦN TỰ, không Promise.all: pool prod = 1 kết nối ([[prisma-pool-promiseall-trap]]). */
+        const total = await prisma.transaction.count({ where })
+        const transactions = await prisma.transaction.findMany({
+            where,
+            include: {
+                items: {
+                    include: { product: { select: { costPrice: true, baseUnit: true, unitConversions: { select: { fromUnit: true, toUnit: true, conversionRate: true } } } } }
                 },
-                orderBy: { createdAt: 'desc' },
-                skip,
-                take: size,
-            }),
-        ])
+                payments: true
+            },
+            orderBy: { createdAt: 'desc' },
+            skip,
+            take: size,
+        })
+        const filteredTx = transactions
+        const filteredTotal = total
 
-        // Post-filter by payment method if needed
-        let filteredTx = transactions
-        let filteredTotal = total
-        if (paymentMethod && paymentMethod !== 'all') {
-            filteredTx = transactions.filter(t =>
-                t.payments.some(p => p.type === paymentMethod)
-            )
-            filteredTotal = filteredTx.length
+        /* Trả hàng của các phiếu trên trang (một truy vấn): phần đã trừ nợ bằng hàng ⇒ "còn nợ" đúng; tổng đã trả ⇒ nhãn
+         * "đã trả một phần". Đọc hỏng ⇒ cột còn nợ để trống (null), KHÔNG đoán bằng total − đã thu. */
+        let traHangMap: Map<string, any> | null = new Map()
+        const canTra = filteredTx.filter((t: any) => t.returnedAt || t.status === 'partial' || t.status === 'returned')
+        if (canTra.length) {
+            try { traHangMap = await traHangTheoPhieu(prisma, canTra.map((t: any) => ({ id: t.id, receiptNumber: t.receiptNumber }))) }
+            catch (e) { console.warn('[giao-dich] không đọc được phiếu trả của trang — cột còn nợ để trống:', moTaLoi(e)); traHangMap = null }
         }
 
         // Build branch name map for overview mode
@@ -289,8 +281,15 @@ router.get('/', authMiddleware, requirePermission('pos.view'), async (req: AuthR
             for (const i of t.items) {
                 const cp = (i as any).product?.costPrice
                 if (cp == null) thieuGiaVon = true
-                cogs += (cp || 0) * i.quantity
+                // costPrice theo ĐƠN VỊ GỐC ⇒ nhân baseQuantity (1 Thùng 24 lon = 24), bản ghi cũ 0 ⇒ quantity (soát F21)
+                const slGoc = Number((i as any).baseQuantity) > 0 ? Number((i as any).baseQuantity) : i.quantity
+                cogs += (cp || 0) * slGoc
             }
+            const nguon = nguonCuaPhieu(t as any)
+            const tra = traHangMap ? traHangMap.get(t.id) : undefined
+            const conNo = t.status === 'partial'
+                ? (traHangMap ? noConLaiCuaPhieu(t as any, tra?.truNo || 0) : null)
+                : 0
             return {
             id: t.id,
             receiptNumber: t.receiptNumber,
@@ -298,20 +297,39 @@ router.get('/', authMiddleware, requirePermission('pos.view'), async (req: AuthR
             customerName: t.customerName,
             customerPhone: t.customerPhone || (t.customerId ? custMap.get(t.customerId)?.phone : null) || null,
             customerAddress: (t.customerId ? custMap.get(t.customerId)?.address : null) || null,
-            items: t.items.map(i => ({
-                productId: i.productId,
-                productName: i.productName,
-                sku: i.sku,
-                quantity: i.quantity,
-                unitPrice: i.unitPrice,
-                discount: i.discount,
-                lineTotal: i.lineTotal,
-                costPrice: (i as any).product?.costPrice ?? null,
-                product: (i as any).product || undefined,
-            })),
+            items: t.items.map(i => {
+                const { donVi, heSo } = donViCuaDong(i as any, (i as any).product)
+                return {
+                    id: i.id,
+                    productId: i.productId,
+                    productName: i.productName,
+                    sku: i.sku,
+                    quantity: i.quantity,
+                    baseQuantity: (i as any).baseQuantity ?? 0,
+                    // Đơn vị bán suy từ hệ số quy đổi — "Cập nhật"/"Sao chép" phiếu phải giữ đơn vị (soát F3)
+                    donVi, heSo,
+                    unitPrice: i.unitPrice,
+                    discount: i.discount,
+                    discountType: (i as any).discountType ?? 'fixed',
+                    lineTotal: i.lineTotal,
+                    costPrice: (i as any).product?.costPrice ?? null,
+                    product: (i as any).product ? { costPrice: (i as any).product.costPrice } : undefined,
+                }
+            }),
             cogs,
             profit: t.total - cogs,
             thieuGiaVon,
+            // Nguồn phiếu + việc làm được (02/12/2026): giao diện chỉ hiện nút bấm được — lib/nguonPhieu.ts
+            nguon,
+            nhanNguon: NHAN_NGUON[nguon],
+            viecDuocLam: viecDuocLam(t as any),
+            // Nợ còn lại THẬT (đã trừ phần trả hàng trừ nợ); null = không đọc được phiếu trả
+            conNo,
+            daTraHang: tra ? { tien: tra.daTra, truNo: tra.truNo, soPhieu: tra.soPhieuTra, ma: tra.maPhieuTra } : null,
+            dauHuy: t.status === 'voided' ? docDauHuy(t.notes) : null,
+            salespersonId: (t as any).salespersonId || null,
+            salespersonName: (t as any).salespersonName || null,
+            discountType: (t as any).discountType || 'fixed',
             subtotal: t.subtotal,
             discount: t.discount,
             tax: t.tax,
@@ -370,145 +388,214 @@ router.get('/', authMiddleware, requirePermission('pos.view'), async (req: AuthR
     }
 })
 
-// GET /api/transactions/stats
+// GET /api/transactions/stats — thẻ số liệu trang Giao dịch, THEO ĐÚNG BỘ LỌC của danh sách
+/* LÀM LẠI 02/12/2026 (soát F13):
+ *  - Cùng điều kiện lọc với GET / (dieuKienLocGiaoDich): tìm kiếm, nguồn, thanh toán, thu ngân, NV bán, khách, Lấy HĐ,
+ *    HĐĐT. Trạng thái KHÔNG áp vào thẻ (thẻ là doanh thu / nợ / huỷ / trả của bộ lọc; tab trạng thái lấy số từ
+ *    theoTrangThai). Chip nguồn lấy số KHÔNG áp nguồn (chọn một nguồn không làm các chip khác về 0).
+ *  - Khoảng ngày theo NGÀY VN + NGÀY BÁN. Bản cũ `new Date('YYYY-MM-DD')` = 07:00 giờ VN và `setHours(23,59)` theo giờ máy
+ *    chủ UTC ⇒ hụt 7 tiếng đầu kỳ, lấn 7 tiếng sang ngày sau.
+ *  - Không tải cả nghìn phiếu kèm dòng hàng + thanh toán vào bộ nhớ để cộng: số tổng dùng groupBy / aggregate (đúng
+ *    tuyệt đối mọi khoảng ngày). Chỉ biểu đồ + chip nguồn đọc từng phiếu (chỉ vài cột), có trần và NÓI RA khi chạm trần.
+ *  - Bộ nhớ đệm 30 giây theo trọn bộ lọc (bản cũ 300 giây, khoá chỉ theo ngày). */
 router.get('/stats', authMiddleware, requirePermission('pos.view'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const schema = req.user?.storeSchema || 'default'
-        const { startDate, endDate } = req.query
-        // Lọc theo chi nhánh như các route khác (main branch thấy tất cả)
+        const q: any = { ...req.query }
         const branchFilter = getBranchFilter(req as any)
-        // Key phải khớp pattern invalidate `${schema}:*:transactions:*` và tách theo chi nhánh
-        const statsCacheKey = `${schema}:${branchFilter.branchId || 'all'}:transactions:stats:${startDate || ''}:${endDate || ''}`
-        const cachedStats = await cacheGet(statsCacheKey)
-        if (cachedStats) return res.json(cachedStats)
 
         const now = new Date()
-        /* CẮT NGÀY THEO GIỜ VIỆT NAM, không theo giờ máy chủ.
-         * Cloud Run chạy UTC nên `now.getFullYear()/getHours()` cho mốc sang ngày rơi vào
-         * 07:00 giờ VN ⇒ mọi phiếu bán 0h–7h sáng bị đếm sang HÔM TRƯỚC. Ghép lại từ bản
-         * đang chạy trên prod (21/08). */
         const VN_MS = 7 * 3600_000
         const vnNow = new Date(now.getTime() + VN_MS)
         const vnHourNow = vnNow.getUTCHours()
-        const vnHourOf = (d: Date) => new Date(d.getTime() + VN_MS).getUTCHours()
         const todayStart = new Date(Date.UTC(vnNow.getUTCFullYear(), vnNow.getUTCMonth(), vnNow.getUTCDate()) - VN_MS)
         const yesterdayStart = new Date(todayStart.getTime() - 86400_000)
+        const tomorrowStart = new Date(todayStart.getTime() + 86400_000)
+        const ngayVN = (d: Date) => new Date(d.getTime() + VN_MS).toISOString().slice(0, 10)
+        const ngayBan = (t: { transactionDate?: Date | null; createdAt: Date }) => t.transactionDate || t.createdAt
 
-        // Use provided date range or default to 30 days
-        const rangeStart = startDate ? new Date(startDate as string) : new Date(now.getTime() - 30 * 86400_000)
-        const rangeEnd = endDate ? (() => { const d = new Date(endDate as string); d.setHours(23, 59, 59, 999); return d })() : now
+        // Không chọn ngày ⇒ 30 ngày gần nhất (như cũ), cắt theo ngày VN
+        if (!(q.startDate ?? q.from) && !(q.endDate ?? q.to)) {
+            q.startDate = ngayVN(new Date(todayStart.getTime() - 29 * 86400_000))
+            q.endDate = ngayVN(todayStart)
+        }
+        const rangeStart = mocNgayVN(q.startDate ?? q.from)
+        const rangeEnd = mocNgayVN(q.endDate ?? q.to, true)
 
-        // Get all transactions in the specified range
-        const recent = await prisma.transaction.findMany({
-            where: { ...branchFilter, createdAt: { gte: rangeStart, lte: rangeEnd } },
-            include: { 
-                items: {
-                    include: { product: { select: { costPrice: true } } }
-                }, 
-                payments: true 
+        // Khoá phải khớp pattern invalidate `${schema}:*:transactions:*`, tách theo chi nhánh + TRỌN bộ lọc
+        const khoaLoc = Object.keys(q).filter(k => q[k] !== undefined && q[k] !== '').sort().map(k => `${k}=${String(q[k])}`).join('&')
+        const statsCacheKey = `${schema}:${branchFilter.branchId || 'all'}:transactions:stats2:${khoaLoc}`
+        const cachedStats = await cacheGet(statsCacheKey)
+        if (cachedStats) return res.json(cachedStats)
+
+        const dkKhongTrangThai = dieuKienLocGiaoDich(req, q, { boTrangThai: true })
+        const dkKhongNguon = dieuKienLocGiaoDich(req, q, { boNguon: true })
+        const DOANH_THU = { status: { in: ['completed', 'partial'] } }
+
+        // 1) Theo trạng thái — đếm + cộng ĐÚNG TUYỆT ĐỐI (TUẦN TỰ: pool prod 1 kết nối)
+        const theoTT: any[] = await (prisma.transaction as any).groupBy({
+            by: ['status'],
+            where: { AND: dkKhongTrangThai },
+            _count: { _all: true },
+            _sum: { total: true, amountReceived: true },
+        })
+        const tt = (s: string) => theoTT.find((r: any) => r.status === s)
+        const dem = (s: string) => Number(tt(s)?._count?._all) || 0
+        const cong = (s: string, f: 'total' | 'amountReceived' = 'total') => Number(tt(s)?._sum?.[f]) || 0
+        const theoTrangThai: Record<string, { soPhieu: number; tien: number }> = {}
+        for (const r of theoTT) theoTrangThai[String(r.status)] = { soPhieu: Number(r._count?._all) || 0, tien: Number(r._sum?.total) || 0 }
+
+        const totalOrders = theoTT.reduce((s: number, r: any) => s + (Number(r._count?._all) || 0), 0)
+        const totalRevenue = cong('completed') + cong('partial')
+        const completedCount = dem('completed') + dem('partial')
+
+        // 2) Trả hàng + nợ còn lại: phiếu đã có trả hàng trong bộ lọc ⇒ đọc phiếu trả (phần trừ nợ, tổng đã trả)
+        let noTruBangHang = 0, tienDaTra = 0, soPhieuCoTra = 0
+        let noChuaTruTra = false
+        const coTra: any[] = await prisma.transaction.findMany({
+            where: { AND: [...dkKhongTrangThai, { NOT: { returnedAt: null } }, { NOT: { status: 'voided' } }] },
+            select: { id: true, receiptNumber: true, status: true, total: true, amountReceived: true },
+            take: 20001,
+        })
+        const traHangCatBot = coTra.length > 20000
+        if (traHangCatBot) coTra.length = 20000
+        try {
+            for (let i = 0; i < coTra.length; i += 1000) {
+                const lo = coTra.slice(i, i + 1000)
+                const m = await traHangTheoPhieu(prisma, lo.map((t: any) => ({ id: t.id, receiptNumber: t.receiptNumber })))
+                for (const t of lo) {
+                    const x = m.get(t.id)
+                    if (!x) continue
+                    tienDaTra += x.daTra
+                    soPhieuCoTra += 1
+                    if (t.status === 'partial') noTruBangHang += Math.min(x.truNo, Math.max(0, (Number(t.total) || 0) - (Number(t.amountReceived) || 0)))
+                }
+            }
+        } catch (e) {
+            // Không đoán: nợ hiện theo total − đã thu và NÓI là chưa trừ phần trả hàng
+            noChuaTruTra = true
+            console.warn('[giao-dich/stats] không đọc được phiếu trả — nợ chưa trừ phần trả hàng:', moTaLoi(e))
+        }
+        const totalDebt = Math.max(0, cong('partial') - cong('partial', 'amountReceived') - noTruBangHang)
+
+        // 3) Hôm nay / hôm qua — độc lập với khoảng ngày đang lọc (lọc "Hôm nay" vẫn thấy hôm qua), cùng các lọc khác
+        const hqTx: any[] = await prisma.transaction.findMany({
+            where: {
+                AND: [
+                    ...dieuKienLocGiaoDich(req, q, { boNgay: true, boTrangThai: true }),
+                    DOANH_THU,
+                    { OR: [{ transactionDate: { gte: yesterdayStart, lt: tomorrowStart } }, { transactionDate: null, createdAt: { gte: yesterdayStart, lt: tomorrowStart } }] },
+                ],
             },
-            orderBy: { createdAt: 'desc' },
+            select: { total: true, createdAt: true, transactionDate: true },
         })
-
-        const completed = recent.filter(t => t.status === 'completed')
-        const partial = recent.filter(t => t.status === 'partial')
-        const voided = recent.filter(t => t.status === 'voided')
-        const returned = recent.filter(t => t.status === 'returned')
-        // Doanh thu = đơn hoàn thành + đơn GHI NỢ (hàng đã giao, chỉ chưa thu đủ tiền)
-        const revenueTx = recent.filter(t => t.status === 'completed' || t.status === 'partial')
-
-        // KPI aggregations
-        const totalOrders = recent.length
-        const totalRevenue = revenueTx.reduce((s, t) => s + t.total, 0)
-        // Đơn ghi nợ TÍNH là hoàn thành (hàng đã giao, bán đã xong) — khớp với
-        // bộ lọc "Hoàn thành" ở danh sách, kẻo thẻ KPI và bảng vênh số nhau
-        const completedCount = completed.length + partial.length
-        const voidedCount = voided.length
-        const returnedCount = returned.length
-
-        // Today vs yesterday — ĐỘC LẬP với bộ lọc ngày của trang: trang đang lọc
-        // "Hôm nay" thì `recent` không có đơn hôm qua → ô Hôm qua luôn 0đ dù có
-        // 22 đơn thật (19/08/2026). Tra riêng hai ngày này, cùng điều kiện doanh thu.
-        const hqTx = await prisma.transaction.findMany({
-            where: { ...branchFilter, status: { in: ['completed', 'partial'] }, createdAt: { gte: yesterdayStart, lt: new Date(todayStart.getTime() + 86400_000) } },
-            select: { total: true, createdAt: true },
-        })
-        const todayTx = hqTx.filter(t => t.createdAt >= todayStart)
-        const yesterdayTx = hqTx.filter(t => t.createdAt >= yesterdayStart && t.createdAt < todayStart)
-        const revenueToday = todayTx.reduce((s, t) => s + t.total, 0)
-        const revenueYesterday = yesterdayTx.reduce((s, t) => s + t.total, 0)
-
-        // Revenue by hour (today)
+        const todayTx = hqTx.filter(t => ngayBan(t) >= todayStart)
+        const yesterdayTx = hqTx.filter(t => ngayBan(t) < todayStart)
+        const revenueToday = todayTx.reduce((s, t) => s + (Number(t.total) || 0), 0)
+        const revenueYesterday = yesterdayTx.reduce((s, t) => s + (Number(t.total) || 0), 0)
         const byHour: { hour: number; revenue: number; count: number }[] = []
         for (let h = 0; h <= vnHourNow; h++) {
-            const hourTx = todayTx.filter(t => vnHourOf(t.createdAt) === h)
-            byHour.push({
-                hour: h,
-                revenue: hourTx.reduce((s, t) => s + t.total, 0),
-                count: hourTx.length,
-            })
+            const hourTx = todayTx.filter(t => new Date(ngayBan(t).getTime() + VN_MS).getUTCHours() === h)
+            byHour.push({ hour: h, revenue: hourTx.reduce((s, t) => s + (Number(t.total) || 0), 0), count: hourTx.length })
         }
 
-        // Revenue by day (last 30 days)
-        const byDay: { date: string; revenue: number; count: number }[] = []
-        for (let d = 29; d >= 0; d--) {
-            // Cùng lý do: chốt đầu ngày theo giờ VN chứ không theo giờ máy chủ
-            const dayStart = new Date(todayStart.getTime() - d * 86400_000)
-            const dayEnd = new Date(dayStart.getTime() + 86400_000)
-            const dayTx = revenueTx.filter(t => t.createdAt >= dayStart && t.createdAt < dayEnd)
-            byDay.push({
-                date: new Date(dayStart.getTime() + VN_MS).toISOString().slice(0, 10),
-                revenue: dayTx.reduce((s, t) => s + t.total, 0),
-                count: dayTx.length,
-            })
+        // 4) Biểu đồ theo ngày (≤ 62 ngày) / theo tháng + chip nguồn — đọc từng phiếu, vài cột, có trần
+        const TRAN_BIEU_DO = 60000
+        const dongBieuDo: any[] = await prisma.transaction.findMany({
+            where: { AND: dkKhongNguon },
+            select: { receiptNumber: true, channel: true, createdByName: true, status: true, total: true, createdAt: true, transactionDate: true },
+            orderBy: { createdAt: 'desc' },
+            take: TRAN_BIEU_DO + 1,
+        })
+        const catBotBieuDo = dongBieuDo.length > TRAN_BIEU_DO
+        if (catBotBieuDo) dongBieuDo.length = TRAN_BIEU_DO
+        const locNguon = new Set(String(q.nguon || '').split(',').map((s: string) => s.trim()).filter(Boolean))
+        const theoNguonMap = new Map<string, { soPhieu: number; doanhThu: number }>()
+        const tuNgay = rangeStart || new Date(todayStart.getTime() - 29 * 86400_000)
+        const denNgay = rangeEnd || tomorrowStart
+        const soNgay = Math.max(1, Math.round((denNgay.getTime() - tuNgay.getTime()) / 86400_000))
+        const chiaTheo: 'ngay' | 'thang' = soNgay <= 62 ? 'ngay' : 'thang'
+        const xo = new Map<string, { revenue: number; count: number }>()
+        if (chiaTheo === 'ngay') {
+            for (let d = 0; d < soNgay; d++) xo.set(ngayVN(new Date(tuNgay.getTime() + d * 86400_000)), { revenue: 0, count: 0 })
         }
+        for (const t of dongBieuDo) {
+            const n = nguonCuaPhieu(t)
+            const x = theoNguonMap.get(n) || { soPhieu: 0, doanhThu: 0 }
+            x.soPhieu += 1
+            if (t.status === 'completed' || t.status === 'partial') x.doanhThu += Number(t.total) || 0
+            theoNguonMap.set(n, x)
+            // Biểu đồ: chỉ phiếu doanh thu, ĐÚNG nguồn đang lọc
+            if (!(t.status === 'completed' || t.status === 'partial')) continue
+            if (locNguon.size && !locNguon.has(n)) continue
+            const ngay = ngayVN(ngayBan(t))
+            const khoa = chiaTheo === 'ngay' ? ngay : ngay.slice(0, 7)
+            const o = xo.get(khoa) || { revenue: 0, count: 0 }
+            o.revenue += Number(t.total) || 0
+            o.count += 1
+            xo.set(khoa, o)
+        }
+        const byDay = [...xo.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([date, v]) => ({ date, revenue: v.revenue, count: v.count }))
+        const theoNguon = [...theoNguonMap.entries()]
+            .map(([nguon, v]) => ({ nguon, nhan: NHAN_NGUON[nguon as keyof typeof NHAN_NGUON] || nguon, soPhieu: v.soPhieu, doanhThu: v.doanhThu }))
+            .sort((a, b) => b.soPhieu - a.soPhieu)
 
-        // Payment method breakdown — tiền + SỐ ĐƠN theo phương thức (19/08/2026:
-        // "chỗ này nên hiện số đơn"). Một đơn chia 2 cách trả thì đếm vào cả hai.
-        // Gồm cả đơn 'partial' (ghi nợ một phần) — phần đã thu cũng là thanh toán.
+        // 5) Phương thức thanh toán — tiền + số dòng thanh toán, phiếu doanh thu của bộ lọc
         const paymentBreakdown: Record<string, number> = {}
         const paymentOrders: Record<string, number> = {}
-        for (const t of revenueTx) {
-            const seen = new Set<string>()
-            for (const p of t.payments) {
-                paymentBreakdown[p.type] = (paymentBreakdown[p.type] || 0) + p.amount
-                if (!seen.has(p.type)) { seen.add(p.type); paymentOrders[p.type] = (paymentOrders[p.type] || 0) + 1 }
+        try {
+            const pt: any[] = await (prisma.payment as any).groupBy({
+                by: ['type'],
+                where: { transaction: { AND: [...dkKhongTrangThai, DOANH_THU] } },
+                _sum: { amount: true },
+                _count: { _all: true },
+            })
+            for (const r of pt) {
+                paymentBreakdown[String(r.type)] = Number(r._sum?.amount) || 0
+                paymentOrders[String(r.type)] = Number(r._count?._all) || 0
             }
-        }
+        } catch (e) { console.warn('[giao-dich/stats] không cộng được theo phương thức thanh toán:', moTaLoi(e)) }
 
-        // Top products
-        const productMap = new Map<string, { name: string; qty: number; revenue: number }>()
-        for (const t of completed) {
-            for (const item of t.items) {
-                const existing = productMap.get(item.productId) || { name: item.productName, qty: 0, revenue: 0 }
-                existing.qty += item.quantity
-                existing.revenue += item.lineTotal
-                productMap.set(item.productId, existing)
+        // 6) Mặt hàng bán chạy (theo tiền) — phiếu doanh thu của bộ lọc (bản cũ bỏ sót đơn ghi nợ)
+        let topProducts: Array<{ id: string; name: string; quantity: number; revenue: number }> = []
+        try {
+            const sp: any[] = await (prisma.transactionItem as any).groupBy({
+                by: ['productId'],
+                where: { transaction: { AND: [...dkKhongTrangThai, DOANH_THU] } },
+                _sum: { quantity: true, lineTotal: true },
+                orderBy: { _sum: { lineTotal: 'desc' } },
+                take: 10,
+            })
+            const ten = sp.length ? await prisma.product.findMany({ where: { id: { in: sp.map((r: any) => r.productId) } }, select: { id: true, name: true } }) : []
+            const tenMap = new Map(ten.map((p: any) => [p.id, p.name]))
+            topProducts = sp.map((r: any) => ({
+                id: r.productId, name: tenMap.get(r.productId) || '(mặt hàng đã xoá)',
+                quantity: Number(r._sum?.quantity) || 0, revenue: Number(r._sum?.lineTotal) || 0,
+            }))
+        } catch (e) { console.warn('[giao-dich/stats] không xếp được mặt hàng bán chạy:', moTaLoi(e)) }
+
+        // 7) Thu ngân + nhân viên bán có phiếu trong KHOẢNG NGÀY (cho ô lọc) — tên theo hồ sơ hiện tại
+        const dkNgay = dieuKienLocGiaoDich(req, { startDate: q.startDate ?? q.from, endDate: q.endDate ?? q.to })
+        const tn: any[] = await (prisma.transaction as any).groupBy({ by: ['createdBy', 'createdByName'], where: { AND: dkNgay }, _count: { _all: true } })
+        const nv: any[] = await (prisma.transaction as any).groupBy({ by: ['salespersonId', 'salespersonName'], where: { AND: [...dkNgay, { NOT: { salespersonId: null } }] }, _count: { _all: true } })
+        const idNguoi = [...new Set([...tn.map((r: any) => r.createdBy), ...nv.map((r: any) => r.salespersonId)].filter(Boolean))] as string[]
+        const nguoi = idNguoi.length ? await prisma.user.findMany({ where: { id: { in: idNguoi } }, select: { id: true, name: true } }) : []
+        const tenNguoi = new Map(nguoi.map((u: any) => [u.id, u.name]))
+        const gom = (rows: any[], khoaId: string, khoaTen: string) => {
+            const m = new Map<string, { id: string; name: string; soPhieu: number }>()
+            for (const r of rows) {
+                const id = r[khoaId]
+                if (!id) continue
+                const x = m.get(id) || { id, name: tenNguoi.get(id) || r[khoaTen] || id, soPhieu: 0 }
+                x.soPhieu += Number(r._count?._all) || 0
+                if (!tenNguoi.get(id) && r[khoaTen]) x.name = r[khoaTen]
+                m.set(id, x)
             }
+            return [...m.values()].sort((a, b) => b.soPhieu - a.soPhieu)
         }
-        const topProducts = Array.from(productMap.entries())
-            .map(([id, v]) => ({ id, name: v.name, quantity: v.qty, revenue: v.revenue }))
-            .sort((a, b) => b.revenue - a.revenue)
-            .slice(0, 10)
-
-        // Unique cashiers — resolve names from the User table for legacy
-        // transactions whose createdByName was never persisted (avoids showing the raw id).
-        const cashierIds = [...new Set(recent.map(t => t.createdBy).filter(Boolean))] as string[]
-        const cashierUsers = cashierIds.length
-            ? await prisma.user.findMany({ where: { id: { in: cashierIds } }, select: { id: true, name: true } })
-            : []
-        const cashierNameMap = Object.fromEntries(cashierUsers.map(u => [u.id, u.name]))
-        const cashierSet = new Map<string, string>()
-        for (const t of recent) {
-            if (t.createdBy) cashierSet.set(t.createdBy, t.createdByName || cashierNameMap[t.createdBy] || t.createdBy)
-        }
-        const cashiers = Array.from(cashierSet.entries()).map(([id, name]) => ({ id, name }))
-
-        // Total debt: nợ còn lại thực = total - amountReceived của đơn 'partial'
-        // (payment 'credit' gốc không giảm khi khách trả nợ — /pay-debt chỉ cộng
-        // amountReceived — nên cộng payment credit sẽ đếm dư sau khi thu nợ).
-        const totalDebt = partial.reduce((s, t) => s + Math.max(0, t.total - (t.amountReceived ?? 0)), 0)
+        const cashiers = gom(tn, 'createdBy', 'createdByName')
+        const nhanVien = gom(nv, 'salespersonId', 'salespersonName')
 
         const statsResponse = {
             success: true,
@@ -516,23 +603,33 @@ router.get('/stats', authMiddleware, requirePermission('pos.view'), async (req: 
                 totalOrders,
                 totalRevenue,
                 completedCount,
-                voidedCount,
-                returnedCount,
+                voidedCount: dem('voided'),
+                returnedCount: dem('returned'),
                 revenueToday,
                 revenueYesterday,
                 ordersToday: todayTx.length,
                 ordersYesterday: yesterdayTx.length,
                 totalDebt,
-                debtCount: partial.length,
+                debtCount: dem('partial'),
                 byHour,
                 byDay,
                 paymentBreakdown,
                 paymentOrders,
                 topProducts,
-                cashiers,
+                cashiers: cashiers.map(c => ({ id: c.id, name: c.name })),
+                // ── 02/12/2026 ──
+                khoang: { tu: q.startDate ?? q.from ?? null, den: q.endDate ?? q.to ?? null },
+                chiaTheo,
+                theoTrangThai,
+                theoNguon,
+                traHang: { soPhieu: soPhieuCoTra, tien: tienDaTra },
+                ...(noChuaTruTra ? { noChuaTruTra: true } : {}),
+                ...(traHangCatBot ? { traHangCatBot: true } : {}),
+                nhanVien,
+                ...(catBotBieuDo ? { catBotBieuDo: true, tranBieuDo: TRAN_BIEU_DO } : {}),
             },
         }
-        await cacheSet(statsCacheKey, statsResponse, 300)
+        await cacheSet(statsCacheKey, statsResponse, 30)
         res.json(statsResponse)
     } catch (err) {
         console.error('Get transaction stats error:', err)
@@ -663,11 +760,11 @@ router.get('/:id', authMiddleware, requirePermission('pos.view'), async (req: Au
         const branchId = getBranchId(req)
         const transaction = await prisma.transaction.findUnique({
             where: { id: String(req.params.id) },
-            include: { 
+            include: {
                 items: {
-                    include: { product: { select: { costPrice: true } } }
-                }, 
-                payments: true 
+                    include: { product: { select: { costPrice: true, baseUnit: true, unitConversions: { select: { fromUnit: true, toUnit: true, conversionRate: true } } } } }
+                },
+                payments: true
             },
         })
 
@@ -687,14 +784,50 @@ router.get('/:id', authMiddleware, requirePermission('pos.view'), async (req: Au
             ? await prisma.customer.findUnique({ where: { id: transaction.customerId }, select: { phone: true, address: true } })
             : null
 
+        /* CHI TIẾT ĐỦ ĐỂ GIAO DIỆN KHỎI ĐOÁN (02/12/2026): nguồn + việc làm được + câu vì sao không làm được (phiếu đồng
+         * bộ), đơn vị bán từng dòng, các phiếu trả của phiếu này, nợ còn lại thật, dấu huỷ (ai / lúc nào / lý do). */
+        const nguon = await nguonThatCuaPhieu(prisma, transaction as any)
+        const viec = viecDuocLam(transaction as any, nguon)
+        const lyDoKhongLam: Record<string, string> = {}
+        for (const v of ['huy', 'thu_no', 'tra_hang', 'cap_nhat', 'chuyen_xe'] as const) {
+            const ly = lyDoChanTheoNguon(nguon, transaction.receiptNumber, v)
+            if (ly) lyDoKhongLam[v] = ly
+        }
+        let phieuTra: any[] | null = []
+        try {
+            phieuTra = await prisma.returnOrder.findMany({
+                where: { OR: [{ originalInvoice: transaction.receiptNumber }, { transactionId: transaction.id }] },
+                select: {
+                    id: true, code: true, status: true, totalRefund: true, refundAmount: true, refundMethod: true, reason: true,
+                    staffName: true, createdAt: true, items: { select: { productId: true, productName: true, quantity: true, unitPrice: true } },
+                },
+                orderBy: { createdAt: 'asc' },
+            })
+        } catch (e) { console.warn('[giao-dich/:id] không đọc được phiếu trả:', moTaLoi(e)); phieuTra = null }
+        const conHieuLuc = (phieuTra || []).filter((r: any) => !PHIEU_TRA_KHONG_TINH.includes(String(r.status)))
+        const truNo = conHieuLuc.reduce((s: number, r: any) => s + phanTruNoCuaPhieuTra(r), 0)
+
         res.json({
             success: true,
             data: {
                 ...transaction,
+                items: transaction.items.map((i: any) => {
+                    const { donVi, heSo } = donViCuaDong(i, i.product)
+                    return { ...i, donVi, heSo, product: i.product ? { costPrice: i.product.costPrice } : undefined }
+                }),
                 customerPhone: transaction.customerPhone || kh?.phone || null,
                 customerAddress: kh?.address || null,
                 createdAt: transaction.createdAt.toISOString(),
+                transactionDate: (transaction.transactionDate || transaction.createdAt).toISOString(),
                 returnedAt: transaction.returnedAt?.toISOString(),
+                nguon,
+                nhanNguon: NHAN_NGUON[nguon],
+                viecDuocLam: viec,
+                lyDoKhongLam,
+                phieuTra: phieuTra ? phieuTra.map((r: any) => ({ ...r, truNo: phanTruNoCuaPhieuTra(r), createdAt: r.createdAt?.toISOString?.() ?? r.createdAt })) : null,
+                daTraHang: phieuTra ? conHieuLuc.reduce((s: number, r: any) => s + (Number(r.totalRefund) || 0), 0) : null,
+                conNo: transaction.status === 'partial' ? (phieuTra ? noConLaiCuaPhieu(transaction as any, truNo) : null) : 0,
+                dauHuy: transaction.status === 'voided' ? docDauHuy(transaction.notes) : null,
             },
         })
     } catch (err) {
@@ -708,7 +841,6 @@ router.post('/', authMiddleware, requirePermission('pos.create_order'), validate
     try {
         const prisma = req.storePrisma!
         const branchId = getBranchId(req)
-        console.log(`[DEBUG-TX-POST] branchId=${branchId}, headers.x-branch-id=${req.headers['x-branch-id']}, jwt.branchId=${req.user?.branchId}, isMainBranch=${req.user?.isMainBranch}`)
         const { items, payments, appliedPromotionIds, ...txData } = req.body
 
         if (!items || !Array.isArray(items) || items.length === 0) {
@@ -725,6 +857,33 @@ router.post('/', authMiddleware, requirePermission('pos.create_order'), validate
         const vanWarehouseId = Array.isArray(warehouseHeader) ? warehouseHeader[0] : warehouseHeader
         const salesTripId = Array.isArray(salesTripHeader) ? salesTripHeader[0] : salesTripHeader
         const isVanSale = !!vanWarehouseId
+
+        /* BÁN TRÊN XE PHẢI VÀO MỘT CHUYẾN ĐANG CHẠY, ĐÚNG KHO XE CỦA CHUYẾN (02/12/2026).
+         * Trước đây máy chủ tin header: POS/app giữ chuyến đã chọn kể cả khi chuyến đã đóng ⇒ đơn vẫn trừ kho xe (đã dồn
+         * về kho chính lúc đóng ⇒ 409 "chỉ còn 0 trên xe") hoặc cộng số bán vào chuyến đã chốt sổ; thiếu mã chuyến thì
+         * trừ kho xe mà không chuyến nào biết. Chốt lần nữa TRONG giao dịch (updateMany theo trạng thái) để chuyến đóng
+         * đúng lúc đang bán không lọt. */
+        let chuyenBan: { id: string; code: string; status: string; warehouseId: string } | null = null
+        if (isVanSale) {
+            chuyenBan = salesTripId
+                ? await (prisma as any).salesTrip.findUnique({
+                    where: { id: String(salesTripId) },
+                    select: { id: true, code: true, status: true, warehouseId: true },
+                }).catch(() => null)
+                : null
+            if (!chuyenBan) {
+                res.status(409).json({ success: false, error: 'POS đang ở chế độ bán trên xe nhưng không tìm thấy chuyến — chọn lại chuyến hoặc tắt chế độ bán trên xe.' })
+                return
+            }
+            if (String(chuyenBan.warehouseId) !== String(vanWarehouseId)) {
+                res.status(409).json({ success: false, error: `Kho xe gửi lên không phải kho của chuyến ${chuyenBan.code} — chọn lại chuyến trên POS.` })
+                return
+            }
+            if (!CHUYEN_DANG_BAN.includes(chuyenBan.status)) {
+                res.status(409).json({ success: false, error: `Chuyến ${chuyenBan.code} ${nhanTrangThaiChuyen(chuyenBan.status)} — không bán thêm được. Chọn chuyến đang chạy hoặc tắt chế độ bán trên xe.` })
+                return
+            }
+        }
 
         // Get user info
         const user = await prisma.user.findUnique({ where: { id: req.user!.userId } })
@@ -792,6 +951,12 @@ router.post('/', authMiddleware, requirePermission('pos.create_order'), validate
         if (revisionSource) {
             if (!canAccessBranch(req, revisionSource.branchId)) {
                 res.status(404).json({ success: false, error: 'Source transaction not found' })
+                return
+            }
+            // Phiếu đồng bộ (KiotViet / sổ MISA / đơn sàn) — xem lib/nguonPhieu.ts
+            const chanSua = await lyDoChanPhieu(prisma, revisionSource, 'cap_nhat')
+            if (chanSua) {
+                res.status(409).json({ success: false, error: chanSua, code: 'PHIEU_DONG_BO' })
                 return
             }
             if (revisionSource.status === 'voided') {
@@ -909,7 +1074,11 @@ router.post('/', authMiddleware, requirePermission('pos.create_order'), validate
             salespersonId: nvBan?.id || null,
             salespersonName: nvBan?.name || null,
             notes: txData.notes || null,
-            transactionDate: txData.transactionDate ? new Date(txData.transactionDate) : null,
+            /* Cập nhật phiếu GIỮ NGÀY BÁN của phiếu gốc (02/12/2026): sửa một số lượng của phiếu tháng trước không được
+             * biến nó thành doanh thu tháng này ở các báo cáo cắt theo ngày bán. createdAt vẫn là lúc cập nhật. */
+            transactionDate: revisionSource
+                ? (revisionSource.transactionDate || revisionSource.createdAt || null)
+                : (txData.transactionDate ? new Date(txData.transactionDate) : null),
             branchId: branchId || null,
             appliedPromotionIds: promoIds.length > 0 ? JSON.stringify(promoIds) : null,
             channel: isVanSale ? 'van' : (txData.channel || 'direct'),
@@ -1001,7 +1170,7 @@ router.post('/', authMiddleware, requirePermission('pos.create_order'), validate
                      */
                     if (revisionSource) {
                         const gianhQuyenHuy = await tx.transaction.updateMany({
-                            where: { id: revisionSource.id, status: { not: 'voided' } },
+                            where: { id: revisionSource.id, status: { notIn: ['voided', 'returned'] }, returnedAt: null },
                             data: {
                                 status: 'voided',
                                 notes: (revisionSource.notes ? revisionSource.notes + '\n' : '') + `[Cập nhật] → ${receiptNumber}`,
@@ -1013,8 +1182,10 @@ router.post('/', authMiddleware, requirePermission('pos.create_order'), validate
                             throw new XungDotSuaPhieu(`Phiếu ${revisionSource.receiptNumber} vừa bị huỷ hoặc được cập nhật ở thao tác khác — tải lại danh sách phiếu.`)
                         }
                         if (gianhQuyenHuy.count === 1) {
-                            // Nợ còn treo của phiếu gốc: xoá như nút Huỷ (phiếu mới ghi nợ lại phần của nó ở dưới)
-                            await xoaNoPhieuHuyDoSua(tx, revisionSource)
+                            // Nợ còn treo của phiếu gốc: xoá như nút Huỷ (phiếu mới ghi nợ lại phần của nó ở dưới). Số đã thu
+                            // đọc LẠI sau khi giành — một lần thu nợ xen vào sau lúc đọc revisionSource thì nợ treo đã nhỏ hơn.
+                            const gocSauGianh = await tx.transaction.findUnique({ where: { id: revisionSource.id }, select: { amountReceived: true } })
+                            await xoaNoPhieuHuyDoSua(tx, { ...revisionSource, amountReceived: gocSauGianh?.amountReceived ?? revisionSource.amountReceived })
                             const khoGoc = await getOrCreateDefaultWarehouse(tx as any, revisionSource.branchId || null)
                             const dongLenXeGoc: DongLenXe[] = []
                             for (const dong of (revisionSource.items || []) as any[]) {
@@ -1212,23 +1383,22 @@ router.post('/', authMiddleware, requirePermission('pos.create_order'), validate
                                 })
                             }
 
-                            await (tx as any).salesTrip.update({
-                                where: { id: String(salesTripId) },
+                            // Chốt lần hai TRONG giao dịch: chuyến vừa đóng / đối soát lúc đang bán ⇒ huỷ cả đơn, 409.
+                            const congChuyen = await (tx as any).salesTrip.updateMany({
+                                where: { id: String(salesTripId), status: { in: CHUYEN_DANG_BAN } },
                                 data: {
                                     totalSold: { increment: totalBaseQty },
                                     totalRevenue: { increment: created.total },
                                 },
                             })
+                            if (congChuyen.count !== 1) {
+                                throw new StockConflictError(`Chuyến ${chuyenBan?.code || ''} vừa chuyển sang đối soát / đóng — không bán thêm được. Chọn lại chuyến trên POS.`)
+                            }
 
-                            /* Ghi vết từng đơn vào nhật ký chuyến. Đường chuyển
-                             * đơn có sẵn từ lâu đã ghi, còn đường bán thẳng trên
-                             * POS thì không — hệ quả là bảng tổng kết chuyến
-                             * không liệt kê được đơn nào và không tính được tiền
-                             * mặt nhân viên phải nộp. Ghi ở đây để đối soát cuối
-                             * chuyến truy ngược được về đúng hoá đơn.
-                             *
-                             * catch rỗng có chủ đích: mất một dòng nhật ký không
-                             * đáng để huỷ cả giao dịch bán đã trừ kho xong. */
+                            /* Ghi vết từng đơn vào nhật ký chuyến — đây là MỐI NỐI DUY NHẤT đơn ↔ chuyến (Transaction không có
+                             * tripId): tổng kết chuyến, tiền mặt phải nộp, huỷ / trả trên xe đều tra theo dòng này. Trước
+                             * 02/12/2026 lời gọi có `.catch(() => {})` NGAY TRONG giao dịch: Postgres đã huỷ giao dịch khi câu
+                             * lỗi nên catch không cứu được gì, chỉ giấu nguyên nhân. Lỗi ⇒ huỷ cả đơn. */
                             await (tx as any).salesTripLog.create({
                                 data: {
                                     tripId: String(salesTripId),
@@ -1240,9 +1410,12 @@ router.post('/', authMiddleware, requirePermission('pos.create_order'), validate
                                         transactionId: created.id,
                                         receiptNumber: created.receiptNumber,
                                         total: created.total,
+                                        // Tiền mặt tài xế thu LÚC BÁN (02/12/2026) — tổng kết chuyến đọc số này, không tính lại từ
+                                        // thanh toán về sau (khách trả nợ ở quầy tuần sau không được làm chuyến "thiếu" thêm)
+                                        tienMat: tienMatCuaThanhToan((created as any).payments, created.total, created as any),
                                     }),
                                 },
-                            }).catch(() => { })
+                            })
                         }
                     }
 
@@ -1475,10 +1648,31 @@ router.put('/:id/void', authMiddleware, requirePermission('pos.create_order'), a
             return
         }
 
-        if (existing.status === 'voided' || existing.status === 'returned') {
-            res.status(400).json({ success: false, error: 'Transaction already voided/returned' })
+        // Phiếu đồng bộ (KiotViet / sổ MISA / đơn sàn) — xem lib/nguonPhieu.ts
+        const chanHuy = await lyDoChanPhieu(prisma, existing, 'huy')
+        if (chanHuy) {
+            res.status(409).json({ success: false, error: chanHuy, code: 'PHIEU_DONG_BO' })
             return
         }
+
+        if (existing.status === 'voided' || existing.status === 'returned') {
+            res.status(400).json({ success: false, error: existing.status === 'voided' ? `Phiếu ${existing.receiptNumber} đã huỷ rồi.` : `Phiếu ${existing.receiptNumber} đã trả hàng toàn bộ — không huỷ được nữa.` })
+            return
+        }
+
+        /* PHIẾU ĐÃ XUẤT HĐĐT (02/12/2026): huỷ phiếu không huỷ được hoá đơn điện tử — hoá đơn vẫn có hiệu lực với cơ quan
+         * thuế, thuế đầu ra vẫn kê khai. Bắt người bấm xác nhận đã biết; phiếu huỷ hiện ở Hoá đơn điện tử › Cần điều chỉnh
+         * (einvoice.ts hoaDonCanDieuChinh) để kế toán lập HĐ thay thế / huỷ. */
+        const daXuatHddt = (existing as any).vatStatus === 'issued'
+        if (daXuatHddt && req.body?.xacNhanHddt !== true) {
+            res.status(409).json({
+                success: false,
+                code: 'CAN_XAC_NHAN_HDDT',
+                error: `Phiếu ${existing.receiptNumber} đã xuất hoá đơn điện tử${(existing as any).vatInvoiceNumber ? ` số ${(existing as any).vatInvoiceNumber}` : ''}. Huỷ phiếu KHÔNG huỷ hoá đơn — sau khi huỷ, kế toán phải lập hoá đơn thay thế / huỷ (phiếu sẽ hiện ở Hoá đơn điện tử › Cần điều chỉnh).`,
+            })
+            return
+        }
+        const lyDoHuy = String(req.body?.lyDo || '').trim().slice(0, 300)
 
         /* Phiếu ĐÃ CÓ TRẢ HÀNG (một phần — trạng thái vẫn 'completed'/'partial') thì KHÔNG huỷ (09/11/2026). Huỷ hoàn
          * kho TOÀN BỘ baseQuantity và trừ TRỌN doanh số khách, cộng với phần đã hoàn lúc trả ⇒ kho thừa đúng số đã
@@ -1509,12 +1703,23 @@ router.put('/:id/void', authMiddleware, requirePermission('pos.create_order'), a
         const chuyenXe = await chuyenDangMoCuaDon(prisma, existing as any, maChuyenTuHeader(req.headers))
         const maDichVu = chuyenXe ? await maDichVuTrongDon(prisma, existing.items.map(i => i.productId)) : new Set<string>()
 
+        // Dấu huỷ trên ghi chú: ai, lúc nào (giờ VN), vì sao — trang Giao dịch đọc lại dòng này (docDauHuy).
+        const dauHuy = `[Huỷ ${gioVN(new Date())} — ${user?.name || 'Admin'}${lyDoHuy ? `: ${lyDoHuy}` : ''}${daXuatHddt ? ' — ĐÃ xuất HĐĐT, cần lập HĐ thay thế/huỷ' : ''}]`
+
         // ATOMIC (#8): đổi status + hoàn kho + WarehouseStock + ledger + công nợ cùng
         // sống chết trong 1 transaction — crash giữa chừng không để lệch tồn vs công nợ.
         const transaction = await prisma.$transaction(async (tx: any) => {
-            const t = await tx.transaction.update({
+            /* GIÀNH QUYỀN HUỶ (02/12/2026): soát trạng thái ở trên nằm NGOÀI giao dịch ⇒ bấm hai lần / web + app cùng huỷ
+             * thì cả hai cùng qua, hoàn kho hai lần, trừ nợ hai lần (bút toán VOID- thì chống trùng ⇒ kho/nợ lệch sổ).
+             * Đổi trạng thái có điều kiện: chỉ MỘT lượt đổi được, lượt kia 409. */
+            // returnedAt: null — một lần trả hàng chen vào giữa lúc soát và lúc huỷ thì huỷ phải dừng (huỷ hoàn kho TOÀN BỘ).
+            const gianh = await tx.transaction.updateMany({
+                where: { id: String(req.params.id), status: { notIn: ['voided', 'returned'] }, returnedAt: null },
+                data: { status: 'voided', notes: ((existing.notes ? existing.notes + '\n' : '') + dauHuy).slice(0, 2000) },
+            })
+            if (gianh.count !== 1) throw new XungDotSuaPhieu(`Phiếu ${existing.receiptNumber} vừa được huỷ / trả ở thao tác khác — tải lại danh sách.`)
+            const t = await tx.transaction.findUnique({
                 where: { id: String(req.params.id) },
-                data: { status: 'voided' },
                 include: { items: { include: { product: { select: { costPrice: true } } } } },
             })
 
@@ -1572,7 +1777,8 @@ router.put('/:id/void', authMiddleware, requirePermission('pos.create_order'), a
             // Revert customer stats + outstanding debt of this sale
             if (existing.customerId) {
                 const customerUpdate: any = { totalPurchases: { decrement: existing.total }, totalOrders: { decrement: 1 } }
-                const outstanding = existing.status === 'partial' ? Math.max(0, existing.total - (existing.amountReceived ?? 0)) : 0
+                // Số đã thu đọc LẠI trong giao dịch (t): một lần thu nợ xen vào sau lúc đọc `existing` thì nợ còn lại đã nhỏ hơn.
+                const outstanding = existing.status === 'partial' ? Math.max(0, existing.total - (t?.amountReceived ?? existing.amountReceived ?? 0)) : 0
                 let voidDebtReduction = 0, voidCustomer: any = null
                 if (outstanding > 0) {
                     voidCustomer = await tx.customer.findUnique({
@@ -1635,6 +1841,10 @@ router.put('/:id/void', authMiddleware, requirePermission('pos.create_order'), a
             },
         })
     } catch (err) {
+        if (err instanceof StockConflictError) {
+            res.status(409).json({ success: false, error: err.message })
+            return
+        }
         console.error('Void transaction error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })
     }
@@ -1662,27 +1872,45 @@ router.put('/:id/pay-debt', authMiddleware, requirePermission('pos.create_order'
             return
         }
 
+        /* Phiếu đồng bộ (KiotViet / sổ MISA / đơn sàn): thu nợ ở nơi gốc — lượt đồng bộ sau kéo số đã thu về đúng nguồn,
+         * tiền thu ở Kengi biến khỏi phiếu mà bút toán / dòng thanh toán vẫn còn. lib/nguonPhieu.ts */
+        const chanThu = await lyDoChanPhieu(prisma, existing, 'thu_no')
+        if (chanThu) {
+            res.status(409).json({ success: false, error: chanThu, code: 'PHIEU_DONG_BO' })
+            return
+        }
+
         if (existing.status !== 'partial') {
-            res.status(400).json({ success: false, error: 'Giao dịch không ở trạng thái ghi nợ' })
+            res.status(400).json({ success: false, error: `Phiếu ${existing.receiptNumber} không còn ghi nợ.` })
             return
         }
 
-        // Remaining debt of this sale = total minus everything received so far.
-        // (More reliable than the original credit payment amount, which stays
-        // unchanged across partial repayments.)
-        const remainingDebt = Math.max(0, existing.total - (existing.amountReceived ?? 0))
+        /* Hình thức thu (02/12/2026): trước đây nhận mọi chuỗi ⇒ 'bank' / 'Tiền mặt' / 'debt'… lọt vào Payment, sổ quỹ và
+         * bút toán không nhận ra. Bỏ trống = tiền mặt như cũ. */
+        const HINH_THUC_THU = ['cash', 'transfer', 'card', 'ewallet']
+        const hinhThuc = paymentType === undefined || paymentType === null || paymentType === '' ? 'cash' : String(paymentType)
+        if (!HINH_THUC_THU.includes(hinhThuc)) {
+            res.status(400).json({ success: false, error: 'Hình thức thu không hợp lệ — chọn tiền mặt, chuyển khoản, thẻ hoặc ví điện tử.' })
+            return
+        }
+
+        /* NỢ CÒN LẠI của phiếu = tổng − đã thu − phần đã TRỪ NỢ bằng hàng trả (02/12/2026). Trả bớt hàng trên phiếu bán chịu
+         * trừ vào nợ khách nhưng không đổi total / amountReceived ⇒ bản cũ (total − amountReceived) đòi khách trả lại đúng
+         * phần đã trừ bằng hàng. Đọc phiếu trả hỏng ⇒ dừng, không đoán. lib/traHangPhieu.ts */
+        const traHang = (await traHangTheoPhieu(prisma, [existing])).get(existing.id)
+        const remainingDebt = noConLaiCuaPhieu(existing, traHang?.truNo || 0)
         if (remainingDebt <= 0) {
-            res.status(400).json({ success: false, error: 'Giao dịch không còn nợ' })
+            res.status(400).json({ success: false, error: `Phiếu ${existing.receiptNumber} không còn nợ${traHang?.truNo ? ' — phần còn lại đã trừ bằng hàng trả' : ''}.` })
             return
         }
 
-        const payAmount = amount !== undefined && amount !== null ? Number(amount) : remainingDebt
+        const payAmount = amount !== undefined && amount !== null && amount !== '' ? Math.round(Number(amount)) : remainingDebt
         if (!Number.isFinite(payAmount) || payAmount <= 0) {
-            res.status(400).json({ success: false, error: 'Số tiền thanh toán không hợp lệ' })
+            res.status(400).json({ success: false, error: 'Số tiền thu không hợp lệ' })
             return
         }
         if (payAmount > remainingDebt) {
-            res.status(400).json({ success: false, error: `Số tiền vượt quá nợ còn lại (${remainingDebt})` })
+            res.status(400).json({ success: false, error: `Số tiền thu (${payAmount.toLocaleString('vi-VN')}đ) vượt quá nợ còn lại của phiếu (${remainingDebt.toLocaleString('vi-VN')}đ)` })
             return
         }
 
@@ -1690,26 +1918,26 @@ router.put('/:id/pay-debt', authMiddleware, requirePermission('pos.create_order'
 
         // Payment record + transaction status + customer debt must move together.
         const transaction = await prisma.$transaction(async (tx) => {
+            /* GIÀNH QUYỀN THU (02/12/2026): bản cũ đọc amountReceived NGOÀI giao dịch rồi ghi đè ⇒ bấm hai lần / hai máy cùng
+             * thu thì cả hai qua: hai dòng thanh toán, hai bút toán thu, nợ khách trừ hai lần, mà amountReceived chỉ cộng
+             * một lần. Đổi có điều kiện theo đúng số đã thu lúc đọc — chỉ MỘT lượt đổi được, lượt kia 409. */
+            const gianh = await tx.transaction.updateMany({
+                // returnedAt: một lần trả hàng xen vào thì phần trừ nợ đã đổi ⇒ số "còn nợ" tính ở trên không còn đúng.
+                where: { id: existing.id, status: 'partial', amountReceived: existing.amountReceived, returnedAt: existing.returnedAt ?? null },
+                data: {
+                    // Giữ 'partial' tới khi hết nợ để báo cáo / lần thu sau còn thấy phần còn lại.
+                    status: fullyPaid ? 'completed' : 'partial',
+                    amountReceived: (existing.amountReceived ?? 0) + payAmount,
+                },
+            })
+            if (gianh.count !== 1) throw new XungDotSuaPhieu(`Phiếu ${existing.receiptNumber} vừa được thu nợ / huỷ ở thao tác khác — tải lại để xem số nợ mới.`)
+
             const payment = await tx.payment.create({
                 data: {
                     transactionId: existing.id,
-                    type: paymentType || 'cash',
+                    type: hinhThuc,
                     amount: payAmount,
                     reference: reference || `Thanh toán nợ ${existing.receiptNumber}`,
-                },
-            })
-
-            const updated = await tx.transaction.update({
-                where: { id: existing.id },
-                data: {
-                    // Keep 'partial' until the debt is fully settled so reports and
-                    // follow-up payments still see the remaining balance.
-                    status: fullyPaid ? 'completed' : 'partial',
-                    amountReceived: existing.amountReceived + payAmount,
-                },
-                include: {
-                    items: { include: { product: { select: { costPrice: true } } } },
-                    payments: true
                 },
             })
 
@@ -1736,21 +1964,31 @@ router.put('/:id/pay-debt', authMiddleware, requirePermission('pos.create_order'
                             balance: Math.max(0, currentDebt - debtReduction),
                         },
                     })
-                    // Bút toán giảm phải thu: Nợ 111/112 / Có 131
-                    await postDebtCollectionJournal(tx, {
-                        amount: debtReduction,
-                        refKey: `COLLECT-${existing.receiptNumber}-${payment.id}`, // khóa duy nhất theo lần thu (#19)
-                        date: new Date().toISOString().slice(0, 10),
-                        paymentType: paymentType,
-                        customerName: customer?.name || existing.customerName,
-                        receiptNumber: existing.receiptNumber,
-                        branchId: (existing as any).branchId ?? null,
-                        userId: req.user?.userId ?? null,
-                    })
                 }
             }
 
-            return updated
+            /* Bút toán giảm phải thu: Nợ 111/112 / Có 131 — theo ĐÚNG số tiền đã thu của phiếu (02/12/2026). Bản cũ ghi
+             * min(số thu, Customer.debt) và chỉ khi có khách: phiếu bán chịu đã ghi Nợ 131 trọn phần chưa thu (autoJournal
+             * mục 6), nên khi Customer.debt lệch thấp (đồng bộ ghi đè) hoặc phiếu không gắn khách thì tiền vào quỹ mà sổ
+             * không thấy, 131 treo mãi. Customer.debt vẫn chỉ trừ tới 0 như trên. */
+            await postDebtCollectionJournal(tx, {
+                amount: payAmount,
+                refKey: `COLLECT-${existing.receiptNumber}-${payment.id}`, // khóa duy nhất theo lần thu (#19)
+                date: new Date().toISOString().slice(0, 10),
+                paymentType: hinhThuc,
+                customerName: existing.customerName,
+                receiptNumber: existing.receiptNumber,
+                branchId: (existing as any).branchId ?? null,
+                userId: req.user?.userId ?? null,
+            })
+
+            return tx.transaction.findUnique({
+                where: { id: existing.id },
+                include: {
+                    items: { include: { product: { select: { costPrice: true } } } },
+                    payments: true
+                },
+            })
         })
 
         // Audit log
@@ -1763,7 +2001,7 @@ router.put('/:id/pay-debt', authMiddleware, requirePermission('pos.create_order'
                     action: 'pay_debt',
                     entity: 'Transaction',
                     entityId: existing.id,
-                    details: JSON.stringify({ amount: payAmount, paymentType, receiptNumber: existing.receiptNumber }),
+                    details: JSON.stringify({ amount: payAmount, paymentType: hinhThuc, receiptNumber: existing.receiptNumber }),
                 },
             })
         } catch { }
@@ -1780,46 +2018,86 @@ router.put('/:id/pay-debt', authMiddleware, requirePermission('pos.create_order'
             success: true,
             data: {
                 ...transaction,
-                createdAt: transaction.createdAt.toISOString(),
+                createdAt: transaction?.createdAt ? new Date(transaction.createdAt).toISOString() : null,
+                daThu: payAmount,
+                conNo: Math.max(0, remainingDebt - payAmount),
             },
         })
     } catch (err) {
+        if (err instanceof StockConflictError) {
+            res.status(409).json({ success: false, error: err.message })
+            return
+        }
         console.error('Pay debt error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })
     }
 })
 
-// PUT /api/transactions/:id/return — Return a transaction
+// PUT /api/transactions/:id/return — Trả hàng theo phiếu bán (POS, trang Giao dịch, app)
+/* LÀM LẠI 02/12/2026 — một lần trả = MỘT giao dịch CSDL:
+ *   giành phiếu (hai lần trả / trả + thu nợ cùng lúc ⇒ lượt sau 409) → phiếu trả RT- (transactionId, refundMethod,
+ *   refundAmount, branchId) → cộng kho (adjustSellableStock; trả ngay trên xe thì kho xe) + thẻ kho → doanh số / nợ
+ *   khách + DebtEntry → chuyến xe trừ số bán. Hỏng bất kỳ bước nào ⇒ không ghi gì, bấm lại an toàn.
+ * Bản cũ ghi từng bước rời: đổi trạng thái trước, lập phiếu RT- lỗi thì nuốt rồi trả mã bịa, Product.stock cộng thô,
+ * WarehouseStock / DebtEntry .catch ⇒ lệch kho / lệch nợ trong im lặng; và KHÔNG ghi sổ kế toán — doanh thu, VAT, giá
+ * vốn, tiền chi trả khách của mọi lần trả ở quầy đều nằm ngoài sổ (soát 13/10 + 02/12/2026).
+ * Tiền hoàn = giá THỰC TRẢ (đã trừ giảm giá dòng + phần giảm giá đơn) + phần VAT nếu phiếu có thuế. Phiếu còn nợ ⇒
+ * trừ vào nợ của phiếu TRƯỚC, phần dư mới chi tiền (body.hoanTien 'tien_mat' | 'chuyen_khoan', mặc định tiền mặt).
+ * body.xemTruoc = true ⇒ chỉ tính, KHÔNG ghi — POS / trang Giao dịch hiện đúng con số máy chủ sẽ ghi.
+ * Bút toán ghi SAU khi lưu (như huỷ phiếu): RET-/RETVAT-/RETCOGS- + RETCHI- (phần chi tiền khi vừa trừ nợ vừa chi).
+ * Hỏng thì ghi ERROR; Đối chiếu sổ sách ghi bù được (quét cả phiếu trả 'completed'). Bộ soát: check:tra-hang-pos. */
 router.put('/:id/return', authMiddleware, requirePermission('pos.create_order'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const branchId = getBranchId(req)
-        const { reason, returnItems } = req.body
+        const { returnItems } = req.body || {}
+        const reason = String(req.body?.reason || '').trim().slice(0, 500) || 'Trả hàng'
+        const xemTruoc = req.body?.xemTruoc === true
+        const hoanBang: 'cash' | 'bank_transfer' = req.body?.hoanTien === 'chuyen_khoan' ? 'bank_transfer' : 'cash'
 
         const existing = await prisma.transaction.findUnique({
             where: { id: String(req.params.id) },
             include: {
-                items: { include: { product: { select: { costPrice: true } } } }
+                items: {
+                    include: {
+                        product: {
+                            select: {
+                                costPrice: true, baseUnit: true,
+                                unitConversions: { select: { fromUnit: true, toUnit: true, conversionRate: true } },
+                            },
+                        },
+                    },
+                },
             },
         })
 
-        if (!existing) {
-            res.status(404).json({ success: false, error: 'Transaction not found' })
+        // Không có / chéo chi nhánh (mirror GET /:id)
+        if (!existing || !canAccessBranch(req, existing.branchId)) {
+            res.status(404).json({ success: false, error: 'Không tìm thấy phiếu bán' })
             return
         }
 
-        // Chặn thao tác chéo chi nhánh (mirror GET /:id)
-        if (!canAccessBranch(req, existing.branchId)) {
-            res.status(404).json({ success: false, error: 'Transaction not found' })
+        // Phiếu đồng bộ (KiotViet / sổ MISA / đơn sàn): trả ở nơi gốc — lib/nguonPhieu.ts
+        const chanTra = await lyDoChanPhieu(prisma, existing, 'tra_hang')
+        if (chanTra) {
+            res.status(409).json({ success: false, error: chanTra, code: 'PHIEU_DONG_BO' })
             return
         }
 
         if (existing.status === 'returned' || existing.status === 'voided') {
-            res.status(400).json({ success: false, error: 'Transaction already returned/voided' })
+            res.status(400).json({
+                success: false,
+                error: existing.status === 'voided'
+                    ? `Phiếu ${existing.receiptNumber} đã huỷ — không trả hàng được.`
+                    : `Phiếu ${existing.receiptNumber} đã trả hết hàng.`,
+            })
             return
         }
-
-        const user = await prisma.user.findUnique({ where: { id: req.user!.userId } })
+        // 'pending' (đơn chưa chốt) chưa trừ kho đúng nghĩa bán xong — trả hàng sẽ cộng kho khống.
+        if (existing.status !== 'completed' && existing.status !== 'partial') {
+            res.status(400).json({ success: false, error: `Phiếu ${existing.receiptNumber} chưa bán xong — chỉ trả hàng được phiếu đã thanh toán hoặc đang ghi nợ.` })
+            return
+        }
 
         /* SỐ ĐÃ TRẢ Ở CÁC LẦN TRƯỚC (09/11/2026). Bản cũ chỉ so số xin trả với số ĐÃ BÁN của từng lần gọi ⇒ trả một
          * phần nhiều lần (phiếu vẫn 'completed' nên lọt qua) cộng dồn vượt số bán: bán 2 trả 2 lần × 2 ⇒ cộng 4 vào
@@ -1828,9 +2106,12 @@ router.put('/:id/return', authMiddleware, requirePermission('pos.create_order'),
         const phieuTraTruoc: any[] = await prisma.returnOrder.findMany({
             where: {
                 OR: [{ originalInvoice: existing.receiptNumber }, { transactionId: existing.id }],
-                status: { notIn: ['rejected', 'cancelled'] },
+                status: { notIn: PHIEU_TRA_KHONG_TINH },
             },
-            select: { code: true, items: { select: { productId: true, quantity: true } } },
+            select: {
+                code: true, totalRefund: true, refundAmount: true, refundMethod: true,
+                items: { select: { productId: true, quantity: true } },
+            },
         })
         const daTraTheoMa = new Map<string, number>()
         for (const r of phieuTraTruoc || []) {
@@ -1854,31 +2135,28 @@ router.put('/:id/return', authMiddleware, requirePermission('pos.create_order'),
         }
         const conDong = (it: { id: string; quantity: number }) => Math.max(0, it.quantity - (daTraDong.get(it.id) || 0))
 
-        // Số xin trả theo mã hàng (không gửi danh sách ⇒ trả hết phần còn lại của cả phiếu)
+        // Số xin trả theo mã hàng (không gửi danh sách ⇒ trả hết phần còn lại của cả phiếu; xem trước thì chưa chọn gì)
         const xinTheoMa = new Map<string, number>()
-        if (returnItems && Array.isArray(returnItems) && returnItems.length > 0) {
-            /* ⚠ KHÔNG ĐƯỢC TIN SỐ LƯỢNG TRẢ TỪ CLIENT.
-             *
-             * Bản trước nhận thẳng `ri.quantity`, không kẹp theo số đã bán trên
-             * dòng hàng — mà cả tiền hoàn lẫn tồn kho hoàn lại đều nhân theo tỷ
-             * lệ qty/item.quantity. Gửi quantity:100 cho món bán 1 cái giá
-             * 200.000đ là sinh phiếu trả 20.000.000đ, cộng khống 99 cái vào kho,
-             * và trừ 20 triệu khỏi Customer.totalPurchases (âm). Chỉ cần quyền
-             * pos.create_order, không có ràng buộc nào chặn.
-             *
-             * TỪ CHỐI chứ không kẹp âm thầm: kẹp thì người bấm tưởng đã trả 100
-             * trong khi hệ chỉ ghi 1, và chênh lệch đó không ai phát hiện ra. */
+        if (Array.isArray(returnItems) && returnItems.length > 0) {
+            /* ⚠ KHÔNG ĐƯỢC TIN SỐ LƯỢNG TRẢ TỪ CLIENT: kẹp theo số đã bán / còn trả được, vượt thì TỪ CHỐI chứ không kẹp
+             * âm thầm (kẹp thì người bấm tưởng đã trả 100 trong khi hệ chỉ ghi 1). Gửi quantity:100 cho món bán 1 cái
+             * từng sinh phiếu trả 20 triệu + cộng khống 99 cái vào kho. */
             for (const ri of returnItems) {
-                const cacDong = existing.items.filter(i => i.productId === ri.productId)
+                const cacDong = existing.items.filter(i => i.productId === ri?.productId)
                 if (!cacDong.length) continue
                 const xin = Number(ri.quantity)
                 if (Number.isFinite(xin) && xin < 0) {
                     res.status(400).json({ success: false, error: 'Số lượng trả không được âm' })
                     return
                 }
+                if (Number.isFinite(xin) && xin > 0 && !Number.isInteger(xin)) {
+                    res.status(400).json({ success: false, error: `Số lượng trả của "${cacDong[0].productName}" phải là số nguyên theo đơn vị đã bán` })
+                    return
+                }
                 const conLai = cacDong.reduce((s, d) => s + conDong(d), 0)
-                // Bỏ trống / 0 → hiểu là trả hết phần còn lại của mã này, giữ nếp cũ "trả trọn dòng"
-                xinTheoMa.set(ri.productId, (xinTheoMa.get(ri.productId) || 0) + ((Number.isFinite(xin) && xin > 0) ? xin : conLai))
+                // Bỏ trống / 0 → trả hết phần còn lại của mã này (nếp cũ "trả trọn dòng"); xem trước thì 0 = chưa chọn
+                const soXin = (Number.isFinite(xin) && xin > 0) ? xin : (xemTruoc ? 0 : conLai)
+                if (soXin > 0) xinTheoMa.set(ri.productId, (xinTheoMa.get(ri.productId) || 0) + soXin)
             }
             for (const [ma, xin] of xinTheoMa) {
                 const cacDong = existing.items.filter(i => i.productId === ma)
@@ -1895,7 +2173,7 @@ router.put('/:id/return', authMiddleware, requirePermission('pos.create_order'),
                     return
                 }
             }
-        } else {
+        } else if (!xemTruoc) {
             for (const it of existing.items) xinTheoMa.set(it.productId, (xinTheoMa.get(it.productId) || 0) + conDong(it))
         }
 
@@ -1911,7 +2189,7 @@ router.put('/:id/return', authMiddleware, requirePermission('pos.create_order'),
             }
         }
         const itemsToReturn = existing.items.filter(i => (traDong.get(i.id) || 0) > 0)
-        if (itemsToReturn.length === 0) {
+        if (itemsToReturn.length === 0 && !xemTruoc) {
             // Không còn gì để trả (đã trả hết ở các lần trước / mã không có trên phiếu) — KHÔNG lập phiếu RT- rỗng 0đ.
             res.status(400).json({
                 success: false,
@@ -1922,59 +2200,119 @@ router.put('/:id/return', authMiddleware, requirePermission('pos.create_order'),
             return
         }
 
-        // Tiền hoàn theo giá THỰC TRẢ: đơn giá hiệu lực = lineTotal/quantity (đã gồm
-        // chiết khấu dòng), trừ thêm phần giảm giá cấp đơn phân bổ theo tỷ trọng
-        // lineTotal — không dùng unitPrice thô (hoàn dư cho đơn có giảm giá).
+        /* TIỀN HOÀN theo giá THỰC TRẢ: đơn giá hiệu lực = lineTotal/quantity (đã gồm chiết khấu dòng), trừ phần giảm giá
+         * cấp đơn phân bổ theo tỷ trọng lineTotal — không dùng unitPrice thô (hoàn dư cho đơn có giảm giá). Phiếu có
+         * thuế GTGT (total = tiền hàng − giảm giá + thuế) ⇒ cộng phần thuế tương ứng: bản cũ hoàn thiếu đúng phần VAT
+         * khách đã trả (soát 02/12/2026 A21), trả toàn bộ thì phiếu trả nhỏ hơn số khách đã trả. */
         const orderDiscountAmount = tienGiamGiaPhieu(existing as any)
-        const returnTotal = itemsToReturn.reduce((sum, item) => {
-            const qty = traDong.get(item.id) || 0
-            if (!item.quantity) return sum
-            const discountShare = existing.subtotal > 0
-                ? orderDiscountAmount * (item.lineTotal / existing.subtotal)
-                : 0
-            return sum + Math.round((item.lineTotal - discountShare) * qty / item.quantity)
-        }, 0)
+        const giaTriDong = (item: { lineTotal: number; quantity: number }, qty: number) => {
+            if (!item.quantity || !(qty > 0)) return 0
+            const discountShare = existing.subtotal > 0 ? orderDiscountAmount * (item.lineTotal / existing.subtotal) : 0
+            return Math.round((item.lineTotal - discountShare) * qty / item.quantity)
+        }
+        const tienHang = itemsToReturn.reduce((sum, item) => sum + giaTriDong(item, traDong.get(item.id) || 0), 0)
+        const thue = Math.max(0, Number(existing.tax) || 0)
+        const coSoThue = (Number(existing.subtotal) || 0) - orderDiscountAmount
+        const vatTra = thue > 0 && coSoThue > 0 ? Math.round(thue * tienHang / coSoThue) : 0
+        const returnTotal = tienHang + vatTra
 
-        // Trả MỘT PHẦN không được đánh dấu cả đơn 'returned' (dashboard sẽ mất
-        // toàn bộ doanh thu đơn). Chỉ 'returned' khi MỌI dòng đều trả đủ số lượng —
-        // CỘNG CẢ các lần trả trước (trả nốt phần cuối thì phiếu mới thành 'returned').
+        /* TRỪ NỢ TRƯỚC, CHI TIỀN SAU. Nợ còn lại của phiếu = tổng − đã thu − phần các lần trả trước đã trừ nợ. Customer.debt
+         * (số tổng hợp, có thể lệch) chỉ trừ tới 0 — con số của PHIẾU mới quyết phần trừ nợ / phần chi tiền. */
+        const truNoTruoc = (phieuTraTruoc || []).reduce((s: number, r: any) => s + phanTruNoCuaPhieuTra(r), 0)
+        const conNoTruoc = noConLaiCuaPhieu(existing, truNoTruoc)
+        const truNo = Math.min(conNoTruoc, returnTotal)
+        const tienChi = returnTotal - truNo
+        const refundMethod = cachHoanPhieuTra(truNo, tienChi, hoanBang)
+
+        // Trả MỘT PHẦN không đánh dấu cả đơn 'returned' (dashboard sẽ mất toàn bộ doanh thu đơn). Chỉ 'returned' khi
+        // MỌI dòng đều trả đủ — CỘNG CẢ các lần trả trước. Phiếu nợ mà hàng trả đã trừ hết nợ ⇒ 'completed' (hết nợ).
         const isFullReturn = existing.items.every(i => (daTraDong.get(i.id) || 0) + (traDong.get(i.id) || 0) >= i.quantity)
+        const trangThaiMoi = isFullReturn ? 'returned'
+            : (existing.status === 'partial' && conNoTruoc - truNo <= 0 ? 'completed' : existing.status)
 
-        const transaction = await prisma.transaction.update({
-            where: { id: String(req.params.id) },
-            data: {
-                status: isFullReturn ? 'returned' : existing.status,
-                returnedAt: new Date(),
-                returnReason: reason || 'Trả hàng',
-            },
-            include: {
-                items: { include: { product: { select: { costPrice: true } } } },
-                payments: true
-            },
-        })
+        /* TRẢ HÀNG NGAY TRÊN XE (14/11/2026): POS đang bán trên xe (gửi x-sales-trip-id), đơn thuộc ĐÚNG chuyến đó, chuyến
+         * còn mở ⇒ khách trả hàng cho tài xế: hàng hoá lên lại XE (không về kho cửa hàng), chuyến trừ số bán + doanh thu
+         * theo tiền hoàn. Trả ở cửa hàng (không mã chuyến) ⇒ như cũ. Dịch vụ luôn hoàn đường quầy. lib/donBanTrenXe.ts */
+        const chuyenXe = await chuyenDangMoCuaDon(prisma, existing as any, maChuyenTuHeader(req.headers))
+        const maDichVu = chuyenXe ? await maDichVuTrongDon(prisma, itemsToReturn.map(i => i.productId)) : new Set<string>()
 
-        // Generate unique return document code (RT-0001, RT-0002, ...)
+        const tomTat = {
+            tienHang, vatTra, tongHoan: returnTotal,
+            conNoTruoc, truNo, tienChi, refundMethod, hoanTien: hoanBang === 'bank_transfer' ? 'chuyen_khoan' : 'tien_mat',
+            traToanBo: isFullReturn, trangThaiMoi,
+            daTraTruoc: (phieuTraTruoc || []).map((r: any) => r.code),
+            trenXe: chuyenXe ? chuyenXe.code : null,
+        }
+
+        if (xemTruoc) {
+            res.json({
+                success: true,
+                data: {
+                    xemTruoc: true,
+                    receiptNumber: existing.receiptNumber,
+                    dong: existing.items.map((it: any) => {
+                        const { donVi, heSo } = donViCuaDong(it, it.product)
+                        const sl = traDong.get(it.id) || 0
+                        return {
+                            id: it.id, productId: it.productId, productName: it.productName, sku: it.sku,
+                            donVi, heSo, soLuongBan: it.quantity, daTra: daTraDong.get(it.id) || 0, conTra: conDong(it),
+                            donGiaThuc: it.quantity ? Math.round(giaTriDong(it, it.quantity) / it.quantity) : 0,
+                            soLuongTra: sl, tienTra: giaTriDong(it, sl),
+                        }
+                    }),
+                    ...tomTat,
+                },
+            })
+            return
+        }
+
+        const user = await prisma.user.findUnique({ where: { id: req.user!.userId } })
+        // Mã phiếu trả lấy NGOÀI giao dịch (sequence không quay lui theo giao dịch) — hỏng giữa chừng chỉ nhảy một số.
         const returnCode = await nextCode(prisma, 'returnOrderCodeSeq', 'RT', 4, '-', 'ReturnOrder', 'code')
+        // Kho chính của chi nhánh phiếu phải có sẵn TRƯỚC giao dịch: tạo kho trong giao dịch mà đụng mã thì lỗi INSERT
+        // làm hỏng cả giao dịch Postgres (adjustSellableStock bên trong chỉ còn đọc ra).
+        await getOrCreateDefaultWarehouse(prisma as any, existing.branchId || null)
 
-        // Build return items as JSON for ReturnOrder.items (stored as String)
-        const returnItemsJson = itemsToReturn.map((item: any) => ({
-            productName: item.productName,
-            sku: item.sku,
-            quantity: traDong.get(item.id) || 0,
-            unitPrice: item.unitPrice,
-            productId: item.productId,
-        }))
+        const returnItemsJson = itemsToReturn.map((item: any) => {
+            const qty = traDong.get(item.id) || 0
+            const { donVi } = donViCuaDong(item, item.product)
+            return {
+                productName: item.productName,
+                sku: item.sku,
+                quantity: qty,
+                // Đơn giá THỰC TRẢ (đã trừ giảm giá dòng + phần giảm giá đơn, chưa gồm VAT) — bản cũ lưu đơn giá gộp nên
+                // trang Trả hàng nhân ra số lớn hơn tiền hoàn thật.
+                unitPrice: qty > 0 ? Math.round(giaTriDong(item, qty) / qty) : 0,
+                productId: item.productId,
+                donVi,
+            }
+        })
+        const fmt = (n: number) => Math.round(n || 0).toLocaleString('vi-VN')
+        const now = new Date()
+        let giaVon = 0
+        const dongLenXe: DongLenXe[] = []
 
-        // Create ReturnOrder record (try/catch — table may not be migrated yet)
-        let returnOrder: any = null
-        try {
-            returnOrder = await prisma.returnOrder.create({
+        const ketQua = await prisma.$transaction(async (tx: any) => {
+            /* GIÀNH PHIẾU: đổi có điều kiện theo đúng trạng thái / mốc trả / số đã thu lúc đọc. Hai lần trả cùng lúc (bấm
+             * hai lần, web + app) hoặc trả + thu nợ + huỷ đan nhau ⇒ chỉ MỘT lượt qua, lượt kia 409 rồi tính lại. */
+            const gianh = await tx.transaction.updateMany({
+                where: {
+                    id: existing.id, status: existing.status,
+                    returnedAt: existing.returnedAt ?? null,
+                    amountReceived: existing.amountReceived,
+                },
+                data: { status: trangThaiMoi, returnedAt: now, returnReason: reason },
+            })
+            if (gianh.count !== 1) throw new XungDotSuaPhieu(`Phiếu ${existing.receiptNumber} vừa được trả hàng / thu nợ / huỷ ở thao tác khác — tải lại rồi làm lại.`)
+
+            const ro = await tx.returnOrder.create({
                 data: {
                     code: returnCode,
                     originalInvoice: existing.receiptNumber,
+                    transactionId: existing.id,
                     customerName: (existing as any).customerName || 'Khách lẻ',
                     customerPhone: (existing as any).customerPhone || null,
-                    reason: reason || 'Trả hàng',
+                    reason,
                     items: {
                         create: returnItemsJson.map((i: any) => ({
                             productId: i.productId,
@@ -1982,40 +2320,45 @@ router.put('/:id/return', authMiddleware, requirePermission('pos.create_order'),
                             sku: i.sku,
                             quantity: i.quantity,
                             unitPrice: i.unitPrice,
-                        }))
+                            // Hàng đã về kho (hoặc lên lại xe) ngay lúc trả — trang Trả hàng không mời "Nhập kho lại" nữa.
+                            restocked: true,
+                        })),
                     },
                     totalRefund: returnTotal,
+                    refundAmount: tienChi,
+                    refundMethod,
                     status: 'completed',
-                    processedAt: new Date(),
-                    notes: `Trả hàng từ giao dịch ${existing.receiptNumber}`,
+                    processedAt: now,
+                    refundedAt: tienChi > 0 ? now : null,
+                    staffName: user?.name || null,
+                    branchId: existing.branchId ?? null,
+                    notes: [
+                        `Trả hàng từ giao dịch ${existing.receiptNumber}`,
+                        truNo > 0 ? `trừ nợ ${fmt(truNo)}đ` : '',
+                        tienChi > 0 ? `chi ${hoanBang === 'bank_transfer' ? 'chuyển khoản' : 'tiền mặt'} ${fmt(tienChi)}đ` : '',
+                        vatTra > 0 ? `gồm VAT ${fmt(vatTra)}đ` : '',
+                        chuyenXe ? `trên xe (chuyến ${chuyenXe.code})` : '',
+                    ].filter(Boolean).join(' — '),
                 },
             })
-        } catch (roErr: any) {
-            console.warn(`⚠️ ReturnOrder table not ready: ${moTaLoi(roErr)} — returning without ReturnOrder record`)
-        }
 
-        // Restore stock for returned items + create inventory records.
-        // Hoàn theo ĐƠN VỊ GỐC: trả một phần hoàn tỷ lệ baseQuantity × (qtyTrả/quantity);
-        // bản ghi cũ baseQuantity=0 → fallback qty. Hoàn cả kho mặc định chi nhánh.
-        const returnWarehouse = await getOrCreateDefaultWarehouse(prisma as any, existing.branchId || null)
-        /* TRẢ HÀNG NGAY TRÊN XE (14/11/2026): POS đang bán trên xe (gửi x-sales-trip-id), đơn thuộc ĐÚNG chuyến đó, chuyến
-         * còn mở ⇒ khách trả hàng cho tài xế: hàng hoá lên lại XE (không về kho cửa hàng), chuyến trừ số bán + doanh thu
-         * theo tiền hoàn. Trả ở cửa hàng (không mã chuyến) ⇒ như cũ. Dịch vụ luôn hoàn đường quầy. lib/donBanTrenXe.ts */
-        const chuyenXe = await chuyenDangMoCuaDon(prisma, existing as any, maChuyenTuHeader(req.headers))
-        const maDichVu = chuyenXe ? await maDichVuTrongDon(prisma, itemsToReturn.map(i => i.productId)) : new Set<string>()
-        const dongLenXe: DongLenXe[] = []
-        for (const item of itemsToReturn) {
-            const qty = traDong.get(item.id) || 0
-            const baseRestore = (item as any).baseQuantity > 0 && item.quantity > 0
-                ? Math.round((item as any).baseQuantity * (qty / item.quantity))
-                : qty
-            if (chuyenXe && !maDichVu.has(String(item.productId))) {
-                // Hàng lên lại XE: cộng kho xe, KHÔNG cộng Product.stock / kho chính (đóng chuyến mới đưa về kho), không
-                // phát stock.changed (tồn bán được không đổi). Thẻ kho vẫn ghi như mọi lần trả.
-                await updateWarehouseStock(prisma as any, chuyenXe.warehouseId, item.productId, baseRestore)
-                dongLenXe.push({ productId: item.productId, productName: item.productName, sku: item.sku, soLuong: baseRestore })
-                const sp = await prisma.product.findUnique({ where: { id: item.productId }, select: { costPrice: true } })
-                await prisma.inventoryTransaction.create({
+            // Cộng kho theo ĐƠN VỊ GỐC: trả một phần hoàn tỷ lệ baseQuantity × (SL trả / SL bán); bản ghi cũ baseQuantity=0
+            // → theo SL. Đường quầy qua adjustSellableStock (Product.stock + kho chính cùng lúc — bất biến kho).
+            for (const item of itemsToReturn as any[]) {
+                const qty = traDong.get(item.id) || 0
+                const baseRestore = item.baseQuantity > 0 && item.quantity > 0
+                    ? Math.round(item.baseQuantity * (qty / item.quantity))
+                    : qty
+                const giaVonDv = Number(item.product?.costPrice) || 0
+                giaVon += giaVonDv * baseRestore
+                if (chuyenXe && !maDichVu.has(String(item.productId))) {
+                    // Hàng lên lại XE: cộng kho xe, KHÔNG cộng Product.stock / kho chính (đóng chuyến mới đưa về kho).
+                    await updateWarehouseStock(tx, chuyenXe.warehouseId, item.productId, baseRestore)
+                    dongLenXe.push({ productId: item.productId, productName: item.productName, sku: item.sku, soLuong: baseRestore })
+                } else {
+                    await adjustSellableStock(tx, item.productId, existing.branchId ?? null, baseRestore, 'return')
+                }
+                await tx.inventoryTransaction.create({
                     data: {
                         type: 'return',
                         productId: item.productId,
@@ -2023,114 +2366,48 @@ router.put('/:id/return', authMiddleware, requirePermission('pos.create_order'),
                         productSku: item.sku,
                         quantity: baseRestore,
                         reason: `Trả hàng - ${returnCode} (${existing.receiptNumber})`,
-                        note: `Hàng lên lại xe (chuyến ${chuyenXe.code}) — ${reason || `trả hàng giao dịch ${existing.receiptNumber}`}`,
+                        note: chuyenXe && !maDichVu.has(String(item.productId))
+                            ? `Hàng lên lại xe (chuyến ${chuyenXe.code}) — ${reason}`
+                            : reason,
                         referenceId: returnCode,
                         referenceType: 'return',
                         unitPrice: item.unitPrice || 0,
-                        costPriceAfter: sp?.costPrice ?? 0,
+                        costPriceAfter: giaVonDv,
                         userId: req.user!.userId,
                         userName: user?.name || 'Admin',
                     },
                 })
-                continue
-            }
-            const updatedProduct = await prisma.product.update({
-                where: { id: item.productId },
-                data: { stock: { increment: baseRestore } },
-            })
-
-            // Webhook đầu ra: stock.changed do hoàn kho khi trả hàng
-            emitStockChanged(prisma as any, { productId: item.productId, sku: (updatedProduct as any).sku, name: (updatedProduct as any).name, branchId: existing.branchId ?? null, delta: baseRestore, stock: (updatedProduct as any).stock, reason: 'return' }, req.user?.storeSchema).catch(() => { })
-
-            if (returnWarehouse?.id) {
-                await updateWarehouseStock(prisma as any, returnWarehouse.id, item.productId, baseRestore)
-                    .catch((err: any) => console.error(`[Return] WarehouseStock restore failed for product ${item.productId}:`, err))
             }
 
-            await prisma.inventoryTransaction.create({
-                data: {
-                    type: 'return',
-                    productId: item.productId,
-                    productName: item.productName,
-                    productSku: item.sku,
-                    quantity: baseRestore,
-                    reason: `Trả hàng - ${returnCode} (${existing.receiptNumber})`,
-                    note: reason || `Trả hàng giao dịch ${existing.receiptNumber}`,
-                    referenceId: returnCode,
-                    referenceType: 'return',
-                    unitPrice: item.unitPrice || 0,
-                    costPriceAfter: updatedProduct.costPrice,
-                    userId: req.user!.userId,
-                    userName: user?.name || 'Admin',
-                },
-            })
-        }
-
-        // Phần tiền hoàn đã trừ vào NỢ của khách — chuyến xe cần để biết phần nào tài xế hoàn bằng tiền mặt
-        let giamNoKhiTra = 0
-
-        // Revert customer stats + debt if applicable
-        if (existing.customerId) {
-            const updateData: any = {
-                totalPurchases: { decrement: returnTotal },
+            // Doanh số khách + nợ: trừ nợ theo phần trừ nợ của PHIẾU, Customer.debt kẹp ở 0, mỗi lần trừ một dòng DebtEntry.
+            if (existing.customerId) {
+                const kh = await tx.customer.findUnique({ where: { id: existing.customerId }, select: { debt: true, name: true, phone: true } })
+                const capNhat: any = { totalPurchases: { decrement: returnTotal } }
+                // Chỉ trừ 1 đơn của khách khi trả TOÀN BỘ — trả một phần đơn vẫn tồn tại
+                if (isFullReturn) capNhat.totalOrders = { decrement: 1 }
+                const giamNo = Math.min(truNo, Math.max(0, kh?.debt ?? 0))
+                if (giamNo > 0) capNhat.debt = { decrement: giamNo }
+                await tx.customer.update({ where: { id: existing.customerId }, data: capNhat })
+                if (giamNo > 0) {
+                    await tx.debtEntry.create({
+                        data: {
+                            customerId: existing.customerId,
+                            customerName: kh?.name || (existing as any).customerName || 'Khách hàng',
+                            phone: kh?.phone || null,
+                            type: 'return',
+                            amount: giamNo,
+                            description: `Trả hàng theo HĐ ${existing.receiptNumber} (${returnCode})`,
+                            balance: Math.max(0, (kh?.debt ?? 0) - giamNo),
+                        },
+                    })
+                }
             }
-            // Chỉ trừ 1 đơn của khách khi trả TOÀN BỘ — trả một phần đơn vẫn tồn tại
-            if (isFullReturn) updateData.totalOrders = { decrement: 1 }
 
-            // If the sale still carried unpaid credit, reduce customer debt on
-            // return. Use the live remaining debt (total - amountReceived) — the
-            // original credit payment record never shrinks after repayments, so
-            // relying on it would deduct the debt twice.
-            const outstanding = existing.status === 'partial'
-                ? Math.max(0, existing.total - (existing.amountReceived ?? 0))
-                : 0
-            let returnDebtReduction = 0
-            let returnCustomer: any = null
-            if (outstanding > 0) {
-                returnCustomer = await prisma.customer.findUnique({
-                    where: { id: existing.customerId },
-                    select: { debt: true, name: true, phone: true },
-                })
-                returnDebtReduction = Math.min(outstanding, returnTotal, Math.max(0, returnCustomer?.debt ?? 0))
-                if (returnDebtReduction > 0) updateData.debt = { decrement: returnDebtReduction }
-            }
-            giamNoKhiTra = returnDebtReduction
-
-            await prisma.customer.update({
-                where: { id: existing.customerId },
-                data: updateData,
-            })
-
-            // Ghi sổ chi tiết phần giảm nợ do trả hàng (best-effort)
-            if (returnDebtReduction > 0) {
-                await prisma.debtEntry.create({
-                    data: {
-                        customerId: existing.customerId,
-                        customerName: returnCustomer?.name || (existing as any).customerName || 'Khách hàng',
-                        phone: returnCustomer?.phone || null,
-                        type: 'return',
-                        amount: returnDebtReduction,
-                        description: `Trả hàng theo HĐ ${existing.receiptNumber} (${returnCode})`,
-                        balance: Math.max(0, (returnCustomer?.debt ?? 0) - returnDebtReduction),
-                    },
-                }).catch((e: any) => console.error('DebtEntry create failed (non-fatal):', e.message))
-            }
-        }
-
-        cacheDel(`${req.user?.storeSchema || 'default'}:*:transactions:*`).catch(() => { })
-        // Số liệu tổng quan/báo cáo đọc từ cache dashboard (TTL 300s). Đơn đổi mà
-        // không xoá nó thì 5 phút sau màn hình mới nhúc nhích — bấm Làm mới cũng chịu,
-        // vì máy chủ vẫn trả bản cache (25/08/2026: "bấm mà không cập nhật data mới").
-        cacheDel(`${req.user?.storeSchema || 'default'}:*:dashboard:*`).catch(() => { })
-        cacheDel(`${req.user?.storeSchema || 'default'}:dashboard:*`).catch(() => { })
-        if (chuyenXe) {
-            /* Chuyến trừ số bán + doanh thu (tiền hoàn) và ghi nhật ký 'return' — bảng tổng kết chuyến trừ phần hoàn KHÔNG
-             * trừ vào nợ khỏi tiền mặt phải nộp. KHÔNG ném lỗi ra ngoài: phiếu RT-, tồn, công nợ đã ghi xong ở trên; 500 lúc
-             * này làm POS báo lỗi rồi thu ngân bấm lại (xem ghi chú returnOrder ở cuối hàm). Hỏng thì ghi ERROR để còn sửa tay. */
-            try {
-                await prisma.$transaction(async (tx: any) => truSoBanChuyen(tx, chuyenXe, dongLenXe, returnTotal, {
+            // Chuyến xe trừ số bán + doanh thu (tiền hoàn) — cùng giao dịch: hàng đã lên xe thì chuyến PHẢI biết.
+            if (chuyenXe) {
+                await truSoBanChuyen(tx, chuyenXe, dongLenXe, returnTotal, {
                     action: 'return',
-                    notes: `Trả hàng trên xe: ${existing.receiptNumber} → ${returnCode} (${dongLenXe.reduce((s, d) => s + d.soLuong, 0)} sp lên lại xe, hoàn ${Math.round(returnTotal || 0).toLocaleString('vi-VN')}đ)`,
+                    notes: `Trả hàng trên xe: ${existing.receiptNumber} → ${returnCode} (${dongLenXe.reduce((s, d) => s + d.soLuong, 0)} sp lên lại xe, hoàn ${fmt(returnTotal)}đ${truNo > 0 ? `, trừ nợ ${fmt(truNo)}đ` : ''})`,
                     userId: req.user!.userId,
                     userName: req.user?.email || null,
                     metadata: {
@@ -2138,17 +2415,47 @@ router.put('/:id/return', authMiddleware, requirePermission('pos.create_order'),
                         receiptNumber: existing.receiptNumber,
                         returnCode,
                         refund: returnTotal,
-                        debtReduction: giamNoKhiTra,
+                        debtReduction: truNo,
+                        // Phần tài xế chi TIỀN MẶT cho khách (chuyển khoản do cửa hàng chi, không trừ tiền mặt phải nộp)
+                        cashRefund: hoanBang === 'cash' ? tienChi : 0,
                     },
-                }))
-            } catch (e: any) {
-                console.error(`[tra-hang-tren-xe] Trừ số bán chuyến ${chuyenXe.code} HỎNG cho ${existing.receiptNumber} (${returnCode}) — hàng đã lên xe nhưng chuyến còn tính số bán/doanh thu cũ:`, moTaLoi(e))
+                })
             }
+
+            const t = await tx.transaction.findUnique({
+                where: { id: existing.id },
+                include: { items: { include: { product: { select: { costPrice: true } } } }, payments: true },
+            })
+            return { ro, t }
+        }, { timeout: 30000 })
+
+        /* BÚT TOÁN (sau khi lưu, như huỷ phiếu): 5212/3331 đối ứng 111|112 (chi hết bằng tiền) hoặc 131 (có trừ nợ),
+         * 156/632 giá vốn hàng về kho, RETCHI- Nợ 131 / Có 111|112 cho phần chi tiền khi vừa trừ nợ vừa chi. */
+        try {
+            const soOpts = { branchId: existing.branchId ?? null, userId: req.user!.userId }
+            await postReturnJournal(prisma, {
+                code: returnCode, customerName: (existing as any).customerName, originalInvoice: existing.receiptNumber,
+                totalRefund: returnTotal, refundMethod, costValue: Math.round(giaVon), vatAmount: vatTra,
+                branchId: existing.branchId ?? null, createdAt: now,
+            }, soOpts)
+            if (truNo > 0 && tienChi > 0) {
+                await postReturnCashOut(prisma, {
+                    code: returnCode, amount: tienChi, method: hoanBang, customerName: (existing as any).customerName,
+                    originalInvoice: existing.receiptNumber, createdAt: now, branchId: existing.branchId ?? null,
+                }, soOpts)
+            }
+        } catch (e: any) {
+            console.error(`[tra-hang] Ghi sổ HỎNG cho ${returnCode} (${existing.receiptNumber}) — phiếu trả, kho, nợ đã lưu; vào Đối chiếu sổ sách để ghi bù:`, moTaLoi(e))
         }
+
+        cacheDel(`${req.user?.storeSchema || 'default'}:*:transactions:*`).catch(() => { })
+        // Số liệu tổng quan/báo cáo đọc từ cache dashboard (TTL 300s). Đơn đổi mà không xoá nó thì 5 phút sau màn hình
+        // mới nhúc nhích — bấm Làm mới cũng chịu, vì máy chủ vẫn trả bản cache (25/08/2026).
+        cacheDel(`${req.user?.storeSchema || 'default'}:*:dashboard:*`).catch(() => { })
+        cacheDel(`${req.user?.storeSchema || 'default'}:dashboard:*`).catch(() => { })
 
         console.log(`↩️ Transaction ${existing.receiptNumber} returned as ${returnCode} — ${itemsToReturn.length} items`)
 
-        // Publish realtime event
         publishEvent(req.user?.storeSchema, 'transaction:returned', {
             id: existing.id,
             receiptNumber: existing.receiptNumber,
@@ -2156,6 +2463,7 @@ router.put('/:id/return', authMiddleware, requirePermission('pos.create_order'),
             totalRefund: returnTotal,
         }, branchId).catch(() => { })
 
+        const transaction: any = ketQua.t || { ...existing, status: trangThaiMoi, returnedAt: now, returnReason: reason }
         // Webhook đầu ra: thay đổi hóa đơn (trả hàng)
         emitEntityEvent(prisma, 'invoice.updated', { ...invoicePayload(transaction), changeType: 'return', returnCode, totalRefund: returnTotal }, req.user?.storeSchema).catch(() => { })
 
@@ -2163,23 +2471,27 @@ router.put('/:id/return', authMiddleware, requirePermission('pos.create_order'),
             success: true,
             data: {
                 ...transaction,
-                createdAt: transaction.createdAt.toISOString(),
-                returnedAt: transaction.returnedAt?.toISOString(),
-                /* `items` lấy từ returnItemsJson — đúng những dòng vừa ghi vào ReturnItem. TRƯỚC 09/11/2026 chỗ này là
-                 * JSON.parse(returnOrder.items): ReturnOrder.items là QUAN HỆ chứ không phải cột chuỗi, create không
-                 * include thì không có khoá đó ⇒ SyntaxError ⇒ 500 SAU KHI đã cộng tồn / lập phiếu RT- / trừ nợ khách.
-                 * POS báo lỗi, thu ngân bấm lại ⇒ trả một phần bị ghi hai lần. Bộ soát: check:tra-hang-pos. */
-                returnOrder: returnOrder ? {
-                    code: returnOrder.code,
-                    id: returnOrder.id,
-                    totalRefund: returnOrder.totalRefund,
+                createdAt: transaction.createdAt ? new Date(transaction.createdAt).toISOString() : null,
+                returnedAt: transaction.returnedAt ? new Date(transaction.returnedAt).toISOString() : null,
+                /* `items` = đúng những dòng vừa ghi vào ReturnItem. TRƯỚC 09/11/2026 chỗ này là JSON.parse(returnOrder.items)
+                 * — QUAN HỆ chứ không phải cột chuỗi ⇒ 500 SAU KHI đã ghi xong ⇒ thu ngân bấm lại, trả hai lần. */
+                returnOrder: {
+                    code: ketQua.ro?.code || returnCode,
+                    id: ketQua.ro?.id || null,
+                    totalRefund: returnTotal,
+                    refundAmount: tienChi,
                     items: returnItemsJson,
-                } : { code: returnCode, totalRefund: returnTotal, items: returnItemsJson },
+                    ...tomTat,
+                },
             },
         })
     } catch (err) {
+        if (err instanceof StockConflictError) {
+            res.status(409).json({ success: false, error: err.message })
+            return
+        }
         console.error('Return transaction error:', err)
-        res.status(500).json({ success: false, error: 'Internal server error' })
+        res.status(500).json({ success: false, error: 'Không lưu được phiếu trả — chưa có gì thay đổi, thử lại sau.' })
     }
 })
 
@@ -2308,14 +2620,23 @@ router.put('/:id/vat', authMiddleware, requirePermission('pos.create_order'), as
 })
 
 // POST /api/transactions/:id/revise — Void old transaction and link warranties to new one
+/* 02/12/2026 — đường này còn SỐNG: app Android lập phiếu mới KHÔNG kèm revisionOfId rồi mới gọi đây để huỷ phiếu gốc
+ * (POS web thì POST / đã huỷ sẵn, đây chỉ còn việc nối). Bản trước, ở đường cũ: đổi trạng thái bằng update KHÔNG điều
+ * kiện + hoàn kho NGOÀI giao dịch ⇒ bấm hai lần / mạng chập gửi lại = hoàn kho hai lần; trả hàng chen giữa lúc soát và
+ * lúc huỷ = hoàn kho cả phần đã trả; phiếu KiotViet / MISA / đơn sàn cũng huỷ được (lượt đồng bộ sau lật lại); "phiếu
+ * mới" là id bất kỳ (kể cả phiếu chi nhánh khác) vẫn được nối bảo hành sang.
+ * Giờ: phiếu mới phải có thật, trong tầm chi nhánh, đúng số phiếu, chưa là bản cập nhật của phiếu khác. Đường cũ chặn
+ * phiếu đồng bộ, GIÀNH quyền huỷ có điều kiện (còn hiệu lực + returnedAt null) rồi hoàn kho + trả doanh số khách + xoá
+ * nợ còn treo trong CÙNG một giao dịch CSDL — đơn xe cập nhật ngay trên đúng chuyến ⇒ hàng lên lại xe, như nút Huỷ. */
 router.post('/:id/revise', authMiddleware, requirePermission('pos.create_order'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const branchId = getBranchId(req)
         const sourceId = String(req.params.id)
-        const { newTransactionId, newReceiptNumber } = req.body
+        const newTransactionId = req.body?.newTransactionId ? String(req.body.newTransactionId) : ''
+        const soMoiGui = String(req.body?.newReceiptNumber || '').trim()
 
-        if (!newTransactionId || !newReceiptNumber) {
+        if (!newTransactionId || !soMoiGui) {
             res.status(400).json({ success: false, error: 'newTransactionId and newReceiptNumber are required' })
             return
         }
@@ -2323,7 +2644,7 @@ router.post('/:id/revise', authMiddleware, requirePermission('pos.create_order')
         // 1. Find the old transaction
         const existing = await prisma.transaction.findUnique({
             where: { id: sourceId },
-            include: { 
+            include: {
                 items: { include: { product: { select: { costPrice: true } } } }
             },
         })
@@ -2339,17 +2660,41 @@ router.post('/:id/revise', authMiddleware, requirePermission('pos.create_order')
             return
         }
 
+        // 1b. Phiếu MỚI phải có thật — số phiếu lấy từ CSDL, không tin thân yêu cầu
+        const phieuMoi: any = await prisma.transaction.findUnique({
+            where: { id: newTransactionId },
+            select: { id: true, receiptNumber: true, branchId: true, status: true, revisionOfId: true },
+        })
+        if (!phieuMoi || phieuMoi.id === sourceId || !canAccessBranch(req, phieuMoi.branchId)) {
+            res.status(400).json({ success: false, error: `Không tìm thấy phiếu mới để nối với phiếu ${existing.receiptNumber}.` })
+            return
+        }
+        if (phieuMoi.receiptNumber !== soMoiGui) {
+            res.status(400).json({ success: false, error: `Số phiếu mới không khớp (${soMoiGui} ≠ ${phieuMoi.receiptNumber}) — không nối.` })
+            return
+        }
+        if (phieuMoi.revisionOfId && phieuMoi.revisionOfId !== sourceId) {
+            res.status(409).json({ success: false, error: `Phiếu ${phieuMoi.receiptNumber} đã là bản cập nhật của một phiếu khác — không nối thêm.` })
+            return
+        }
+        const newReceiptNumber: string = phieuMoi.receiptNumber
+
         /* POST /transactions có revisionOfId đã huỷ phiếu gốc NGAY lúc bán (hoàn kho, trả doanh số khách — 13/08/2026; xoá
          * nợ, đảo bút toán — 10/11/2026) và ghi "[Cập nhật] → <số mới>" vào ghi chú ⇒ lời gọi này (POS web vẫn gọi sau khi
          * bán) chỉ còn việc NỐI: phiếu mới ← gốc, chuyển bảo hành + phiếu trả hàng. Trước đây gặp 'voided' là trả 400 ⇒
          * bảo hành ở lại phiếu đã huỷ. Phiếu huỷ vì lý do khác (nút Huỷ, lần cập nhật khác) thì vẫn 400 như cũ. */
         const daHuyKhiBan = existing.status === 'voided' && String(existing.notes || '').includes(`[Cập nhật] → ${newReceiptNumber}`)
         if (existing.status === 'voided' && !daHuyKhiBan) {
-            res.status(400).json({ success: false, error: 'Transaction already voided' })
+            res.status(400).json({ success: false, error: `Phiếu ${existing.receiptNumber} đã huỷ rồi — không cập nhật được.` })
             return
         }
         if (!daHuyKhiBan) {
-            // Đường cũ (POST không đọc được phiếu gốc nên chưa huỷ): cùng các chốt của nút Huỷ
+            // Đường cũ (phiếu mới lập KHÔNG kèm revisionOfId nên phiếu gốc chưa huỷ): cùng các chốt của nút Huỷ
+            const chanSua = await lyDoChanPhieu(prisma, existing as any, 'cap_nhat')
+            if (chanSua) {
+                res.status(409).json({ success: false, error: chanSua, code: 'PHIEU_DONG_BO' })
+                return
+            }
             if (existing.status === 'returned') {
                 res.status(400).json({ success: false, error: `Phiếu ${existing.receiptNumber} đã trả hàng toàn bộ — không cập nhật được nữa.` })
                 return
@@ -2365,74 +2710,102 @@ router.post('/:id/revise', authMiddleware, requirePermission('pos.create_order')
         }
 
         const user = await prisma.user.findUnique({ where: { id: req.user!.userId } })
+        const stockEmits: any[] = []
 
         if (!daHuyKhiBan) {
-            // 2. Void the old transaction
-            await prisma.transaction.update({
-                where: { id: sourceId },
-                data: { status: 'voided', notes: (existing.notes ? existing.notes + '\n' : '') + `[Cập nhật] → ${newReceiptNumber}` },
-            })
-
-            // 3. Restore stock from old transaction.
-            // Hoàn theo ĐƠN VỊ GỐC đã trừ lúc bán (baseQuantity; bản ghi cũ → quantity),
-            // kèm hoàn kho mặc định của chi nhánh (nơi bị trừ lock-step lúc bán).
+            // Kho mặc định tạo TRƯỚC, ngoài giao dịch (tạo trong giao dịch mà đụng khoá trùng là hỏng cả giao dịch Postgres)
             const reviseWarehouse = await getOrCreateDefaultWarehouse(prisma as any, existing.branchId || null)
-            for (const item of existing.items) {
-                const restoreQty = (item as any).baseQuantity > 0 ? (item as any).baseQuantity : item.quantity
-                const updatedProduct = await prisma.product.update({
-                    where: { id: item.productId },
-                    data: { stock: { increment: restoreQty } },
-                })
+            // Cập nhật NGAY TRÊN XE (đúng chuyến POS đang bán, chuyến còn mở) ⇒ hàng hoá phiếu gốc lên lại xe như nút Huỷ
+            const chuyenXe = await chuyenDangMoCuaDon(prisma, existing as any, maChuyenTuHeader(req.headers))
+            const maDichVu = chuyenXe ? await maDichVuTrongDon(prisma, existing.items.map(i => i.productId)) : new Set<string>()
 
-                if (reviseWarehouse?.id) {
-                    await updateWarehouseStock(prisma as any, reviseWarehouse.id, item.productId, restoreQty)
-                        .catch((err: any) => console.error(`[Revision] WarehouseStock restore failed for product ${item.productId}:`, err))
+            await prisma.$transaction(async (tx: any) => {
+                // 2. GIÀNH quyền huỷ phiếu gốc — chỉ MỘT lượt đổi được (bấm hai lần / gửi lại / trả hàng chen giữa ⇒ 409)
+                const gianh = await tx.transaction.updateMany({
+                    where: { id: sourceId, status: { notIn: ['voided', 'returned'] }, returnedAt: null },
+                    data: { status: 'voided', notes: ((existing.notes ? existing.notes + '\n' : '') + `[Cập nhật] → ${newReceiptNumber}`).slice(0, 2000) },
+                })
+                if (gianh.count !== 1) {
+                    throw new XungDotSuaPhieu(`Phiếu ${existing.receiptNumber} vừa bị huỷ / trả hàng / cập nhật ở thao tác khác — tải lại danh sách phiếu.`)
                 }
-                // Webhook đầu ra: stock.changed do hoàn kho khi sửa đơn (trước khi áp lại)
-                emitStockChanged(prisma as any, { productId: item.productId, sku: (updatedProduct as any).sku, name: (updatedProduct as any).name, branchId: existing.branchId ?? null, delta: restoreQty, stock: (updatedProduct as any).stock, reason: 'revise' }, req.user?.storeSchema).catch(() => { })
+                // Số đã thu đọc LẠI sau khi giành: một lần thu nợ xen vào trước đó thì nợ còn treo đã nhỏ hơn
+                const sauGianh = await tx.transaction.findUnique({ where: { id: sourceId }, select: { amountReceived: true } })
 
-                await prisma.inventoryTransaction.create({
-                    data: {
-                        type: 'adjustment',
-                        productId: item.productId,
-                        productName: item.productName,
-                        productSku: item.sku,
-                        quantity: restoreQty,
-                        reason: `Cập nhật phiếu - ${existing.receiptNumber} → ${newReceiptNumber}`,
-                        note: `Hoàn kho do cập nhật giao dịch ${existing.receiptNumber}`,
-                        referenceId: existing.receiptNumber,
-                        referenceType: 'revision',
-                        unitPrice: item.unitPrice || 0,
-                        costPriceAfter: updatedProduct.costPrice,
+                // 3. Hoàn kho theo ĐƠN VỊ GỐC đã trừ lúc bán (baseQuantity; bản ghi cũ → quantity), Product.stock + kho
+                // mặc định của chi nhánh cùng lúc (bất biến kho)
+                const dongLenXe: DongLenXe[] = []
+                for (const item of existing.items) {
+                    const restoreQty = (item as any).baseQuantity > 0 ? (item as any).baseQuantity : item.quantity
+                    if (!item.productId || !(restoreQty > 0)) continue
+                    if (chuyenXe && !maDichVu.has(String(item.productId))) {
+                        dongLenXe.push({ productId: item.productId, productName: item.productName, sku: item.sku, soLuong: restoreQty })
+                        await tx.inventoryTransaction.create({
+                            data: {
+                                type: 'adjustment', productId: item.productId, productName: item.productName,
+                                productSku: item.sku, quantity: restoreQty,
+                                reason: `Cập nhật phiếu - ${existing.receiptNumber} → ${newReceiptNumber}`,
+                                note: `Hàng lên lại xe (chuyến ${chuyenXe.code}) do cập nhật giao dịch ${existing.receiptNumber}`,
+                                referenceId: existing.receiptNumber, referenceType: 'revision',
+                                unitPrice: item.unitPrice || 0,
+                                userId: req.user!.userId, userName: user?.name || 'Admin',
+                            },
+                        })
+                        continue
+                    }
+                    const updatedProduct = await tx.product.update({
+                        where: { id: item.productId },
+                        data: { stock: { increment: restoreQty } },
+                    })
+                    if (reviseWarehouse?.id) await updateWarehouseStock(tx, reviseWarehouse.id, item.productId, restoreQty)
+                    stockEmits.push({ productId: item.productId, sku: (updatedProduct as any).sku, name: (updatedProduct as any).name, delta: restoreQty, stock: (updatedProduct as any).stock })
+                    await tx.inventoryTransaction.create({
+                        data: {
+                            type: 'adjustment', productId: item.productId, productName: item.productName,
+                            productSku: item.sku, quantity: restoreQty,
+                            reason: `Cập nhật phiếu - ${existing.receiptNumber} → ${newReceiptNumber}`,
+                            note: `Hoàn kho do cập nhật giao dịch ${existing.receiptNumber}`,
+                            referenceId: existing.receiptNumber, referenceType: 'revision',
+                            unitPrice: item.unitPrice || 0, costPriceAfter: (updatedProduct as any).costPrice,
+                            userId: req.user!.userId, userName: user?.name || 'Admin',
+                        },
+                    })
+                }
+                if (chuyenXe) {
+                    await traHangLenXe(tx, chuyenXe, dongLenXe, existing.total, {
+                        action: 'void',
+                        notes: `Cập nhật phiếu trên xe: ${existing.receiptNumber} → ${newReceiptNumber} (phiếu gốc: ${dongLenXe.reduce((s, d) => s + d.soLuong, 0)} sp lên lại xe, ${Math.round(existing.total || 0).toLocaleString('vi-VN')}đ)`,
                         userId: req.user!.userId,
-                        userName: user?.name || 'Admin',
-                    },
-                })
-            }
+                        userName: req.user?.email || null,
+                        metadata: { transactionId: existing.id, receiptNumber: existing.receiptNumber, total: existing.total, capNhatThanh: newReceiptNumber },
+                    })
+                }
 
-            // 4. Revert customer stats from old transaction (+ nợ còn treo của phiếu gốc, như nút Huỷ)
-            if (existing.customerId) {
-                await prisma.customer.update({
-                    where: { id: existing.customerId },
-                    data: {
-                        totalPurchases: { decrement: existing.total },
-                        totalOrders: { decrement: 1 },
-                    },
-                }).catch(() => {})
-                await xoaNoPhieuHuyDoSua(prisma, existing)
-            }
+                // 4. Trả doanh số khách của phiếu gốc + xoá nợ còn treo (như nút Huỷ)
+                if (existing.customerId) {
+                    await tx.customer.updateMany({
+                        where: { id: existing.customerId },
+                        data: { totalPurchases: { decrement: existing.total }, totalOrders: { decrement: 1 } },
+                    })
+                    await xoaNoPhieuHuyDoSua(tx, { ...existing, amountReceived: sauGianh?.amountReceived ?? existing.amountReceived })
+                }
+            }, { timeout: 30000 })
             // (đảo bút toán phiếu gốc: ở cuối hàm, chạy cho cả hai đường — JournalEntry.reference @unique nên đường
             // POST đã đảo rồi thì lần này chỉ đụng khoá trùng, không đảo hai lần)
+        }
+
+        // Webhook stock.changed do hoàn kho (post-commit, không chặn)
+        for (const s of stockEmits) {
+            emitStockChanged(prisma as any, { ...s, branchId: existing.branchId ?? null, reason: 'revise' }, req.user?.storeSchema).catch(() => { })
         }
 
         // 5. Link the new transaction as revision of the old one
         try {
             await prisma.transaction.update({
-                where: { id: newTransactionId },
+                where: { id: phieuMoi.id },
                 data: { revisionOfId: sourceId },
             })
         } catch (revLinkErr) {
-            console.warn('[Revision] Could not set revisionOfId (field may not exist yet):', revLinkErr)
+            console.warn('[Revision] Could not set revisionOfId:', moTaLoi(revLinkErr))
         }
 
         // 6. Transfer warranties from old transaction to new one
@@ -2440,11 +2813,11 @@ router.post('/:id/revise', authMiddleware, requirePermission('pos.create_order')
         try {
             const result = await prisma.warranty.updateMany({
                 where: { transactionId: sourceId },
-                data: { transactionId: newTransactionId },
+                data: { transactionId: phieuMoi.id },
             })
             warrantyCount = result.count
         } catch (wErr) {
-            console.warn('[Revision] Warranty transfer failed (field may not exist):', wErr)
+            console.warn('[Revision] Warranty transfer failed:', moTaLoi(wErr))
         }
 
         // 6b. Transfer return orders from old transaction to new one
@@ -2453,7 +2826,7 @@ router.post('/:id/revise', authMiddleware, requirePermission('pos.create_order')
             const result = await prisma.returnOrder.updateMany({
                 where: { transactionId: sourceId },
                 data: {
-                    transactionId: newTransactionId,
+                    transactionId: phieuMoi.id,
                     originalInvoice: newReceiptNumber,
                 },
             })
@@ -2462,7 +2835,7 @@ router.post('/:id/revise', authMiddleware, requirePermission('pos.create_order')
                 console.log(`[Revision] ${returnOrderCount} return order(s) re-linked: ${existing.receiptNumber} → ${newReceiptNumber}`)
             }
         } catch (roErr) {
-            console.warn('[Revision] Return order transfer failed (non-critical):', roErr)
+            console.warn('[Revision] Return order transfer failed (non-critical):', moTaLoi(roErr))
         }
 
         // 7. Audit log
@@ -2477,9 +2850,10 @@ router.post('/:id/revise', authMiddleware, requirePermission('pos.create_order')
                     details: JSON.stringify({
                         oldReceipt: existing.receiptNumber,
                         newReceipt: newReceiptNumber,
-                        newTransactionId,
+                        newTransactionId: phieuMoi.id,
                         warrantiesTransferred: warrantyCount,
                         returnOrdersTransferred: returnOrderCount,
+                        duongCu: !daHuyKhiBan,
                     }),
                 },
             })
@@ -2491,7 +2865,7 @@ router.post('/:id/revise', authMiddleware, requirePermission('pos.create_order')
         // vì máy chủ vẫn trả bản cache (25/08/2026: "bấm mà không cập nhật data mới").
         cacheDel(`${req.user?.storeSchema || 'default'}:*:dashboard:*`).catch(() => { })
         cacheDel(`${req.user?.storeSchema || 'default'}:dashboard:*`).catch(() => { })
-        console.log(`📝 Transaction ${existing.receiptNumber} revised → ${newReceiptNumber} (${warrantyCount} warranties transferred)`)
+        console.log(`📝 Transaction ${existing.receiptNumber} revised → ${newReceiptNumber} (${warrantyCount} warranties transferred${daHuyKhiBan ? '' : ', đường cũ: huỷ + hoàn kho tại đây'})`)
 
         // Đảo bút toán hóa đơn CŨ (#4): revise = hủy đơn cũ + tạo đơn mới. Đơn mới đã
         // post bút toán riêng; đơn cũ phải đảo để GL không cộng dồn 2 lần.
@@ -2505,13 +2879,13 @@ router.post('/:id/revise', authMiddleware, requirePermission('pos.create_order')
         publishEvent(req.user?.storeSchema, 'transaction:revised', {
             oldId: sourceId,
             oldReceipt: existing.receiptNumber,
-            newId: newTransactionId,
+            newId: phieuMoi.id,
             newReceipt: newReceiptNumber,
         }, branchId).catch(() => { })
 
         // Webhook đầu ra: thay đổi hóa đơn (sửa → sinh phiếu mới)
         emitEntityEvent(prisma, 'invoice.updated', {
-            id: newTransactionId, receiptNumber: newReceiptNumber,
+            id: phieuMoi.id, receiptNumber: newReceiptNumber,
             previousReceiptNumber: existing.receiptNumber, status: 'revised',
             changeType: 'revise', branchId: existing.branchId ?? null,
         }, req.user?.storeSchema).catch(() => { })
@@ -2521,19 +2895,23 @@ router.post('/:id/revise', authMiddleware, requirePermission('pos.create_order')
             data: {
                 oldReceiptNumber: existing.receiptNumber,
                 newReceiptNumber,
-                newTransactionId,
+                newTransactionId: phieuMoi.id,
                 warrantiesTransferred: warrantyCount,
             },
         })
     } catch (err) {
+        if (err instanceof StockConflictError) {
+            res.status(409).json({ success: false, error: err.message })
+            return
+        }
         console.error('Revise transaction error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })
     }
 })
 
-// Chuyến CHƯA ĐÓNG mới nhận thêm đơn. 'planned'/'loaded' là tên cũ, giao diện
-// gộp cả hai vào "loading" — bỏ sót là chuyến cũ không chọn được.
-const TRIP_NHAN_DON = ['loading', 'active', 'paused', 'planned', 'loaded']
+// Chuyến nhận đơn chuyển sang = chuyến ĐANG BÁN (đang chạy / tạm dừng) — CÙNG luật với POS bán trên xe (02/12/2026).
+// Trước đây nhận cả chuyến đang chất hàng ⇒ chuyến chưa chạy đã có đơn bán; huỷ chuyến đó là bỏ rơi tiền các đơn ấy.
+const TRIP_NHAN_DON = CHUYEN_DANG_BAN
 
 // ─── GET /api/transactions/:id/van-trips ────────────────────────────────────
 // Các chuyến đang mở để chọn khi chuyển đơn sang bán lưu động.
@@ -2579,6 +2957,11 @@ router.get('/:id/van-trips', authMiddleware, requirePermission('transactions.con
  * KHÔNG đụng dòng 'sale' cũ: đơn vẫn là một lần bán, chỉ đổi nơi xuất hàng.
  *
  * Một chiều duy nhất (thường → lưu động). Chưa làm chiều ngược lại.
+ *
+ * 02/12/2026: chỉ đơn BÁN TẠI QUẦY còn hiệu lực, CHƯA có trả hàng (trả rồi thì phần đã trả đã về kho cửa hàng — chuyển
+ * cả đơn là trừ kho xe cả phần ấy); phiếu KiotViet / MISA / đơn sàn KHÔNG chuyển (đồng bộ sau lật lại). Bấm hai lần ⇒
+ * trước đây cả hai lượt cùng qua ô soát channel ⇒ trừ kho xe + trả tồn bán được HAI LẦN. Giờ giành đơn bằng đổi
+ * channel có điều kiện + giành chuyến (còn mở) ngay đầu giao dịch — lượt sau 409, không đụng kho.
  */
 router.post('/:id/convert-to-van', authMiddleware, requirePermission('transactions.convert_van'), async (req: AuthRequest, res: Response) => {
     try {
@@ -2592,7 +2975,7 @@ router.post('/:id/convert-to-van', authMiddleware, requirePermission('transactio
 
         const transaction = await prisma.transaction.findUnique({
             where: { id: txId },
-            include: { items: true },
+            include: { items: true, payments: { select: { type: true, amount: true } } },
         })
         if (!transaction) { res.status(404).json({ success: false, error: 'Không tìm thấy đơn hàng' }); return }
         if (!canAccessBranch(req, transaction.branchId)) {
@@ -2601,9 +2984,25 @@ router.post('/:id/convert-to-van', authMiddleware, requirePermission('transactio
         if ((transaction as any).channel === 'van') {
             res.status(400).json({ success: false, error: 'Đơn này đã là đơn bán hàng lưu động' }); return
         }
+        // Phiếu đồng bộ (KiotViet / sổ MISA / đơn sàn) — xem lib/nguonPhieu.ts
+        const chanChuyen = await lyDoChanPhieu(prisma, transaction as any, 'chuyen_xe')
+        if (chanChuyen) {
+            res.status(409).json({ success: false, error: chanChuyen, code: 'PHIEU_DONG_BO' }); return
+        }
         // Đơn đã huỷ/đã trả thì kho đã hoàn — chuyển nữa là cộng trừ lung tung
-        if (['cancelled', 'voided', 'returned'].includes(String(transaction.status))) {
+        if (!['completed', 'partial'].includes(String(transaction.status))) {
             res.status(400).json({ success: false, error: `Đơn đang ở trạng thái "${transaction.status}", không chuyển được` }); return
+        }
+        const traTruocChuyen = await prisma.returnOrder.findFirst({
+            where: { OR: [{ originalInvoice: transaction.receiptNumber }, { transactionId: transaction.id }], status: { notIn: ['rejected', 'cancelled'] } },
+            select: { code: true },
+        })
+        if (transaction.returnedAt || traTruocChuyen) {
+            res.status(400).json({
+                success: false,
+                error: `Đơn ${transaction.receiptNumber} đã có trả hàng${traTruocChuyen?.code ? ` (${traTruocChuyen.code})` : ''} — phần đã trả đã về kho cửa hàng, không chuyển sang chuyến được nữa.`,
+            })
+            return
         }
         if (!transaction.items.length) {
             res.status(400).json({ success: false, error: 'Đơn không có dòng hàng nào' }); return
@@ -2614,8 +3013,12 @@ router.post('/:id/convert-to-van', authMiddleware, requirePermission('transactio
         if (!TRIP_NHAN_DON.includes(String(trip.status))) {
             res.status(400).json({
                 success: false,
-                error: `Chuyến ${trip.code} đang ở trạng thái "${trip.status}" — chỉ gắn đơn được vào chuyến chưa đóng`,
+                error: `Chuyến ${trip.code} ${nhanTrangThaiChuyen(trip.status)} — chỉ chuyển đơn được vào chuyến đang chạy hoặc tạm dừng${['loading', 'planned', 'loaded'].includes(String(trip.status)) ? ' (bấm «Bắt đầu chuyến» trước)' : ''}.`,
             })
+            return
+        }
+        if (!trip.warehouseId) {
+            res.status(400).json({ success: false, error: `Chuyến ${trip.code} chưa gắn kho xe — không trừ được hàng trên xe.` })
             return
         }
 
@@ -2638,6 +3041,26 @@ router.post('/:id/convert-to-van', authMiddleware, requirePermission('transactio
         const tongSoLuong = hangHoa.reduce((s: number, it: any) => s + soLuong(it), 0)
 
         const ketQua = await prisma.$transaction(async (tx: any) => {
+            // GIÀNH đơn: chỉ MỘT lượt đổi được channel (bấm hai lần / hai máy ⇒ lượt sau 409, không đụng kho)
+            const gianhDon = await tx.transaction.updateMany({
+                where: { id: txId, channel: { not: 'van' }, status: { in: ['completed', 'partial'] }, returnedAt: null },
+                data: { channel: 'van' },
+            })
+            if (gianhDon.count !== 1) {
+                throw new XungDotSuaPhieu(`Đơn ${transaction.receiptNumber} vừa được chuyển / huỷ / trả hàng ở thao tác khác — tải lại danh sách.`)
+            }
+            // GIÀNH chuyến: chuyến phải còn mở lúc ghi (không chỉ lúc soát) — cộng số bán / doanh thu luôn ở đây
+            const gianhChuyen = await tx.salesTrip.updateMany({
+                where: { id: tripId, status: { in: TRIP_NHAN_DON } },
+                data: {
+                    totalSold: { increment: tongSoLuong },
+                    totalRevenue: { increment: transaction.total || 0 },
+                },
+            })
+            if (gianhChuyen.count !== 1) {
+                throw new XungDotSuaPhieu(`Chuyến ${trip.code} vừa được đóng / huỷ ở thao tác khác — chọn chuyến khác.`)
+            }
+
             for (const item of hangHoa) {
                 const qty = soLuong(item)
                 if (qty <= 0) continue
@@ -2693,14 +3116,6 @@ router.post('/:id/convert-to-van', authMiddleware, requirePermission('transactio
                 })
             }
 
-            await tx.salesTrip.update({
-                where: { id: tripId },
-                data: {
-                    totalSold: { increment: tongSoLuong },
-                    totalRevenue: { increment: transaction.total || 0 },
-                },
-            })
-
             await tx.salesTripLog.create({
                 data: {
                     tripId, action: 'sale',
@@ -2711,15 +3126,17 @@ router.post('/:id/convert-to-van', authMiddleware, requirePermission('transactio
                         transactionId: txId,
                         receiptNumber: transaction.receiptNumber,
                         total: transaction.total,
+                        // Đơn bán trên xe mà quên bật chế độ lưu động: tài xế VẪN cầm tiền mặt của đơn (02/12/2026)
+                        tienMat: tienMatCuaThanhToan((transaction as any).payments, transaction.total, transaction as any),
+                        chuyenSang: true,
                         items: hangHoa.map((i: any) => ({ sku: i.sku, qty: soLuong(i) })),
                         ...(dongDichVu.length ? { dichVu: dongDichVu.map((i: any) => ({ sku: i.sku, qty: soLuong(i) })) } : {}),
                     }),
                 },
             })
 
-            return tx.transaction.update({
+            return tx.transaction.findUnique({
                 where: { id: txId },
-                data: { channel: 'van' },
                 include: { items: true },
             })
         })
@@ -2748,6 +3165,10 @@ router.post('/:id/convert-to-van', authMiddleware, requirePermission('transactio
             message: `Đã chuyển ${transaction.receiptNumber} sang chuyến ${trip.code}`,
         })
     } catch (err: any) {
+        if (err instanceof StockConflictError) {
+            res.status(409).json({ success: false, error: err.message })
+            return
+        }
         console.error('Convert to van sale error:', err)
         // Lỗi nghiệp vụ (thiếu hàng trên xe) phải đọc được, không nuốt thành 500 câm
         const msg = String(err?.message || '')

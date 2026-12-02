@@ -4583,6 +4583,23 @@ router.post('/migrate', async (_req: Request, res: Response) => {
                     storeResults.push(`${store.name}: Quotation — ${e.message}`)
                 }
 
+                /* BÁN HÀNG LƯU ĐỘNG (02/12/2026, routes/salesTrips.ts): tiền mặt phải nộp CHỤP lúc đóng chuyến + tiền thực nộp
+                 * (trước đây ghép chữ vào notes). Bọc riêng như Quotation. */
+                try {
+                    await (sp as any).$executeRawUnsafe(`ALTER TABLE "SalesTrip" ADD COLUMN IF NOT EXISTS "expectedCash" DOUBLE PRECISION`)
+                    await (sp as any).$executeRawUnsafe(`ALTER TABLE "SalesTrip" ADD COLUMN IF NOT EXISTS "actualCash" DOUBLE PRECISION`)
+                    await (sp as any).$executeRawUnsafe(`ALTER TABLE "SalesTrip" ADD COLUMN IF NOT EXISTS "cashCountedAt" TIMESTAMP(3)`)
+                    await (sp as any).$executeRawUnsafe(`ALTER TABLE "SalesTrip" ADD COLUMN IF NOT EXISTS "cashCountedBy" TEXT`)
+                } catch (e: any) {
+                    storeResults.push(`${store.name}: SalesTrip — ${e.message}`)
+                }
+                /* GIAO DỊCH lọc theo NGÀY BÁN = COALESCE(transactionDate, createdAt) (02/12/2026, routes/transactions.ts) */
+                try {
+                    await (sp as any).$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "Transaction_transactionDate_idx" ON "Transaction"("transactionDate")`)
+                } catch (e: any) {
+                    storeResults.push(`${store.name}: Transaction index — ${e.message}`)
+                }
+
                 /**
                  * GỠ INDEX HÀM đã thử ngày 18/08/2026 — CHÚNG LÀM CHẬM HẲN.
                  * Ý định: giúp các join LOWER(TRIM(sku)). Thực tế planner chuyển

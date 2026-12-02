@@ -27,13 +27,18 @@ const cacBuoc = (router: any, method: string, duong: string): Function[] =>
 type Ghi = { ten: string; a: any }
 
 /** `goc` = phiếu gốc (findUnique trả về); `huyDuoc` = updateMany giành quyền huỷ có được không (false = máy khác vừa huỷ). */
-function taoPrismaGia(goc: any, o: { huyDuoc?: boolean; traTruoc?: any; khach?: any; butToanGoc?: any[] } = {}) {
+function taoPrismaGia(goc: any, o: { huyDuoc?: boolean; traTruoc?: any; khach?: any; butToanGoc?: any[]; phieuMoi?: any; daThuSauGianh?: number } = {}) {
     const ghi: Ghi[] = []
     const SP = { id: 'p1', name: 'Hàng A', sku: 'A1', productType: 'goods', stock: 10, baseUnit: 'Cái', costPrice: 50000, unitConversions: [] }
     const ham: Record<string, Record<string, (a?: any) => any>> = {
         user: { findUnique: () => ({ id: 'u1', name: 'Thu Ngân', permissions: '[]' }), findFirst: () => null },
         transaction: {
-            findUnique: () => goc,
+            findUnique: (a: any) => {
+                // /revise tra phiếu MỚI theo id; đọc lại số đã thu sau khi giành (một lần thu nợ xen vào) ⇒ daThuSauGianh
+                if (a?.where?.id === 't-moi' && 'phieuMoi' in o) return o.phieuMoi
+                if (a?.select?.amountReceived && Object.keys(a.select).length === 1 && o.daThuSauGianh !== undefined) return { amountReceived: o.daThuSauGianh }
+                return goc
+            },
             count: () => 0,
             create: (a: any) => ({ id: 't-moi', ...a.data, items: (a.data.items?.create || []).map((i: any) => ({ ...i, product: { costPrice: 50000 } })), payments: a.data.payments?.create || [], createdAt: new Date() }),
             updateMany: () => ({ count: o.huyDuoc === false ? 0 : 1 }),
@@ -86,6 +91,7 @@ function taoPrismaGia(goc: any, o: { huyDuoc?: boolean; traTruoc?: any; khach?: 
 
 async function goi(method: 'post', duong: string, body: any, goc: any, o: Parameters<typeof taoPrismaGia>[1] = {}, user: any = {}) {
     const buoc = cacBuoc(transactionsRouter, method, duong)
+    if (duong === '/:id/revise' && !('phieuMoi' in o)) o = { ...o, phieuMoi: phieuMoiGia() }
     const { prisma, ghi } = taoPrismaGia(goc, o)
     const req: any = {
         params: { id: goc?.id }, headers: {}, method: 'POST', originalUrl: '/api/transactions', body,
@@ -105,6 +111,7 @@ const phieuGoc = (them: any = {}) => ({
     items: [{ id: 'i1', productId: 'p1', productName: 'Hàng A', sku: 'A1', quantity: 2, baseQuantity: 2, unitPrice: 100000, lineTotal: 200000, discount: 0 }],
     ...them,
 })
+const phieuMoiGia = (them: any = {}) => ({ id: 't-moi', receiptNumber: 'HD-0001.1', branchId: null, status: 'completed', revisionOfId: null, ...them })
 const banSua = (them: any = {}) => ({
     revisionOfId: 'g1',
     items: [{ productId: 'p1', productName: 'Hàng A', sku: 'A1', quantity: 1, unitPrice: 100000, lineTotal: 100000, discount: 0 }],
@@ -168,10 +175,30 @@ async function main() {
 
     // 5. đường cũ: /revise trên phiếu CHƯA huỷ (POST không đọc được phiếu gốc) ⇒ huỷ + hoàn kho + xoá nợ + đảo bút toán
     const q = await goi('post', '/:id/revise', { newTransactionId: 't-moi', newReceiptNumber: 'HD-0001.1' }, no, { khach: { id: 'c1', name: 'Chị Lan', debt: 400000 }, butToanGoc: BUT_TOAN_GOC })
-    dung('/revise đường cũ ⇒ 200, huỷ phiếu gốc + hoàn kho', q.ma === 200 && q.co('transaction.update', (x) => x?.data?.status === 'voided') && q.co('product.update'), { ma: q.ma, ten: q.ten })
+    dung('/revise đường cũ ⇒ 200, huỷ phiếu gốc + hoàn kho', q.ma === 200 && q.co('transaction.updateMany', (x) => x?.data?.status === 'voided') && q.co('product.update'), { ma: q.ma, ten: q.ten })
+    dung('/revise đường cũ ⇒ GIÀNH quyền huỷ có điều kiện (còn hiệu lực + returnedAt null)', q.co('transaction.updateMany', (x) => x?.where?.id === 'g1' && x?.where?.returnedAt === null && JSON.stringify(x?.where?.status) === JSON.stringify({ notIn: ['voided', 'returned'] })), q.ghi.filter((g2) => g2.ten === 'transaction.updateMany').map((g2) => g2.a?.where))
+    const qt = q.ten.indexOf('$transaction')
+    dung('/revise đường cũ ⇒ giành + hoàn kho + thẻ kho + xoá nợ đều NẰM TRONG một giao dịch', qt >= 0 && qt < q.ten.indexOf('transaction.updateMany') && qt < q.ten.indexOf('product.update') && qt < q.ten.indexOf('inventoryTransaction.create') && qt < q.ten.indexOf('debtEntry.create'), q.ten)
     dung('/revise đường cũ ⇒ xoá nợ treo 150.000 + đảo bút toán phiếu gốc', q.co('debtEntry.create', (x) => x?.data?.amount === 150000) && q.ghi.filter((g2) => g2.ten === 'journalEntry.create').map((g2) => g2.a?.data?.reference).includes('VOID-SALE-HD-0001'), q.ten)
     const r = await goi('post', '/:id/revise', { newTransactionId: 't-moi', newReceiptNumber: 'HD-0001.1' }, phieuGoc({ returnedAt: new Date() }))
-    dung('/revise đường cũ trên phiếu đã trả hàng ⇒ 400, không huỷ', r.ma === 400 && !r.co('transaction.update'), { ma: r.ma, than: r.than })
+    dung('/revise đường cũ trên phiếu đã trả hàng ⇒ 400, không huỷ', r.ma === 400 && !r.co('transaction.update') && !r.co('transaction.updateMany'), { ma: r.ma, than: r.than })
+
+    // 6. 02/12/2026 — chốt đường cũ (app Android còn dùng) + kiểm phiếu mới
+    const s1 = await goi('post', '/:id/revise', { newTransactionId: 't-moi', newReceiptNumber: 'HD-0001.1' }, phieuGoc(), { huyDuoc: false })
+    dung('đường cũ: bấm hai lần / máy khác huỷ trước (giành 0) ⇒ 409, KHÔNG hoàn kho, KHÔNG nối bảo hành', s1.ma === 409 && !s1.co('product.update') && !s1.co('inventoryTransaction.create') && !s1.co('warranty.updateMany'), { ma: s1.ma, than: s1.than, ten: s1.ten })
+    const s2 = await goi('post', '/:id/revise', { newTransactionId: 't-moi', newReceiptNumber: 'HD-0001.1' }, phieuGoc({ createdByName: 'KiotViet Sync' }))
+    dung('đường cũ: phiếu đồng bộ KiotViet ⇒ 409 PHIEU_DONG_BO, không mở giao dịch', s2.ma === 409 && s2.than?.code === 'PHIEU_DONG_BO' && !s2.co('$transaction'), { ma: s2.ma, than: s2.than })
+    const s3 = await goi('post', '/:id/revise', { newTransactionId: 't-moi', newReceiptNumber: 'HD-0001.1' }, phieuGoc(), { phieuMoi: null })
+    dung('phiếu mới không có thật ⇒ 400, không huỷ, không nối bảo hành', s3.ma === 400 && !s3.co('$transaction') && !s3.co('warranty.updateMany'), { ma: s3.ma, than: s3.than })
+    const s4 = await goi('post', '/:id/revise', { newTransactionId: 't-moi', newReceiptNumber: 'HD-0001.1' }, phieuGoc({ branchId: 'b1' }), { phieuMoi: phieuMoiGia({ branchId: 'b2' }) }, { role: 'cashier', branchId: 'b1', isMainBranch: false })
+    dung('phiếu mới thuộc chi nhánh khác ⇒ 400, không ghi', s4.ma === 400 && !s4.co('$transaction') && !s4.co('warranty.updateMany'), { ma: s4.ma, than: s4.than })
+    const s5 = await goi('post', '/:id/revise', { newTransactionId: 't-moi', newReceiptNumber: 'HD-0001.1' }, phieuGoc(), { phieuMoi: phieuMoiGia({ revisionOfId: 'g-khac' }) })
+    dung('phiếu mới đã là bản cập nhật của phiếu KHÁC ⇒ 409, không ghi', s5.ma === 409 && !s5.co('$transaction') && !s5.co('warranty.updateMany'), { ma: s5.ma, than: s5.than })
+    const s6 = await goi('post', '/:id/revise', { newTransactionId: 't-moi', newReceiptNumber: 'HD-0001.1' }, no, { khach: { id: 'c1', name: 'Chị Lan', debt: 400000 }, daThuSauGianh: 150000 })
+    dung('đường cũ: thu nợ xen vào trước lúc giành (đã thu 150.000) ⇒ chỉ xoá nợ treo 50.000', s6.co('debtEntry.create', (x) => x?.data?.amount === 50000) && !s6.co('debtEntry.create', (x) => x?.data?.amount === 150000), s6.ghi.filter((g2) => g2.ten === 'debtEntry.create').map((g2) => g2.a?.data?.amount))
+    const s7 = await goi('post', '/', banSua({ customerId: 'c1', customerName: 'Chị Lan' }), no, { khach: { id: 'c1', name: 'Chị Lan', phone: '090', debt: 400000 }, daThuSauGianh: 150000 })
+    dung('POST / có revisionOfId: thu nợ xen vào trước lúc giành ⇒ chỉ xoá nợ treo 50.000', s7.co('debtEntry.create', (x) => x?.data?.description === 'Hủy đơn HD-0001 - xóa nợ' && x?.data?.amount === 50000), s7.ghi.filter((g2) => g2.ten === 'debtEntry.create').map((g2) => g2.a?.data))
+    dung('POST / có revisionOfId: giành quyền huỷ chặn cả phiếu vừa bị TRẢ HÀNG chen giữa (returnedAt null, notIn voided/returned)', a.co('transaction.updateMany', (x) => x?.where?.id === 'g1' && x?.where?.returnedAt === null && JSON.stringify(x?.where?.status) === JSON.stringify({ notIn: ['voided', 'returned'] })), a.ghi.filter((g2) => g2.ten === 'transaction.updateMany').map((g2) => g2.a?.where))
 
     console.log(`\n${tong - loi}/${tong} ca đạt${loi ? ` — ${loi} HỎNG` : ''}`)
     process.exit(loi ? 1 : 0)

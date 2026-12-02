@@ -70,6 +70,8 @@ type Db = {
     choBanAm: boolean
     soPhieu: number
     soMa: number
+    /** Thao tác KHÁC chen vào giữa lúc route soát và lúc mở giao dịch (bấm hai lần, máy khác) — chạy một lần. */
+    chenGiua?: (() => void) | null
 }
 
 /** Chuyến đang chạy: đã chất 5 chai Lavie lên xe (Product.stock + kho chính đã trừ còn 50). Bánh Cosy không có trên xe. */
@@ -168,11 +170,16 @@ function taoPrismaGia(db: Db) {
                 apDung(d, a.data)
                 return structuredClone(d)
             },
-            // Cập nhật phiếu giành quyền huỷ phiếu gốc: { id, status: { not: 'voided' } }
+            // Giành quyền trên phiếu: { id, status: { not | in | notIn }, channel: { not }, returnedAt: null }
             updateMany: (a) => {
-                const d = db.don.get(a.where.id)
+                const w = a.where || {}
+                const d = db.don.get(w.id)
                 if (!d) return { count: 0 }
-                if (a.where.status?.not !== undefined && d.status === a.where.status.not) return { count: 0 }
+                if (w.status?.not !== undefined && d.status === w.status.not) return { count: 0 }
+                if (w.status?.in && !w.status.in.includes(d.status)) return { count: 0 }
+                if (w.status?.notIn && w.status.notIn.includes(d.status)) return { count: 0 }
+                if (w.channel?.not !== undefined && d.channel === w.channel.not) return { count: 0 }
+                if ('returnedAt' in w && w.returnedAt === null && d.returnedAt) return { count: 0 }
                 apDung(d, a.data)
                 return { count: 1 }
             },
@@ -355,6 +362,7 @@ function taoPrismaGia(db: Db) {
             if (ten in tho) return tho[ten]
             if (ten === '$transaction') return async (fn: any) => {
                 goi.push('$transaction')
+                if (db.chenGiua) { const f = db.chenGiua; db.chenGiua = null; f() }
                 const anh = chup()
                 try {
                     return await fn(prisma)
@@ -514,8 +522,11 @@ async function main() {
     {
         const db = taoDb()
         const r = await banTrenXe(db, [dong(p1, 1, 6000), dong(s1, 1, 15000)], false)
-        dung('[A7 phải cho] chỉ có x-warehouse-id (không x-sales-trip-id) + dịch vụ ⇒ 201, không ghi chuyến',
-            r.ma === 201 && !r.goi.some((g) => g.startsWith('salesTrip.') || g.startsWith('salesTripItem.')) && tonKho(db, KHO_XE, 'p1') === 4 && tonSp(db, 's1') === -1,
+        /* 02/12/2026: bán trên xe PHẢI vào một chuyến đang chạy (POST /transactions soát chuyến + kho xe + trạng thái). Có
+         * kho xe mà không mã chuyến thì trước đây trừ kho xe mà không chuyến nào biết ⇒ đối soát chuyến thiếu hàng oan.
+         * Web + Android luôn gửi CẶP header; app máy tính không bán trên xe ⇒ không client nào gửi lẻ. */
+        dung('[A7 phải chặn] chỉ có x-warehouse-id (không x-sales-trip-id) ⇒ 409, không trừ kho xe, không phiếu',
+            r.ma === 409 && /không tìm thấy chuyến/.test(r.loiCua || '') && tonKho(db, KHO_XE, 'p1') === 5 && tonSp(db, 's1') === 0 && db.don.size === 0,
             { ma: r.ma, loi: r.loiCua, ...anh(db) })
     }
     {
@@ -564,26 +575,88 @@ async function main() {
             { ma: r.ma, loi: r.loiCua, chuyen: ch(db), ...anh(db) })
     }
 
-    // ═══ C. GHI BÁN THEO CHUYẾN — POST /api/sales-trips/:id/sales ═══════════════════════════════════════════════
+    // ── 02/12/2026: chuyển sang xe — giành đơn + chuyến, chặn phiếu đồng bộ / đã trả hàng ──
     {
         const db = taoDb()
-        const r = await ghiBanChuyen(db, [{ productId: 'p1', quantity: 6 }])
-        dung('[C1 phải chặn] ghi bán hàng hoá vượt số trên xe ⇒ 400 "Trên xe không đủ … (cần 6, còn 5)"',
-            r.ma === 400 && /Trên xe không đủ "Nước suối Lavie" \(cần 6, còn 5\)/.test(r.loiCua) && tonKho(db, KHO_XE, 'p1') === 5, { ma: r.ma, loi: r.loiCua })
+        const b = await banQuay(db, [dong(p1, 2, 6000)])
+        const id = String(b.than?.data?.id)
+        db.chenGiua = () => { db.don.get(id).channel = 'van' }   // máy khác vừa chuyển xong (lượt này đã qua ô soát)
+        const r = await chuyenSangXe(db, id)
+        dung('[B4 phải chặn] bấm hai lần / hai máy cùng chuyển (lượt kia vừa xong) ⇒ 409, KHÔNG trừ kho xe lần hai',
+            r.ma === 409 && tonKho(db, KHO_XE, 'p1') === 5 && tonSp(db, 'p1') === 48 && ch(db).totalSold === 0 && !db.theKho.some((t) => t.referenceType === 'convert_van'),
+            { ma: r.ma, loi: r.loiCua, ...anh(db), chuyen: ch(db) })
     }
     {
         const db = taoDb()
-        const r = await ghiBanChuyen(db, [{ productId: 's1', quantity: 2 }])
-        dung('[C2 phải cho] ghi bán DỊCH VỤ ⇒ 200 (trước đây 400 "Trên xe không đủ")', r.ma === 200, { ma: r.ma, loi: r.loiCua })
-        dung('[C2] không đụng kho xe, không dòng chuyến; totalSold +0; doanh thu lùi về giá bán 2 × 15.000',
-            !dungKhoXe(r.goi, 's1') && !dongCh(db, 's1') && ch(db).totalSold === 0 && ch(db).totalRevenue === 30000, { chuyen: ch(db), goi: r.goi })
+        const b = await banQuay(db, [dong(p1, 2, 6000)])
+        const id = String(b.than?.data?.id)
+        const r1 = await chuyenSangXe(db, id)
+        const r2 = await chuyenSangXe(db, id)
+        dung('[B5] chuyển lần hai (tuần tự) ⇒ 400 "đã là đơn bán hàng lưu động"; kho xe 3, tồn 50, chuyến bán 2 — chỉ một lần',
+            r1.ma === 200 && r2.ma === 400 && tonKho(db, KHO_XE, 'p1') === 3 && tonSp(db, 'p1') === 50 && ch(db).totalSold === 2,
+            { r1: r1.ma, r2: r2.ma, loi: r2.loiCua, ...anh(db), chuyen: ch(db) })
     }
     {
         const db = taoDb()
-        const r = await ghiBanChuyen(db, [{ productId: 'p1', quantity: 2 }, { productId: 's1', quantity: 1, unitPrice: 20000 }])
-        dung('[C3 phải cho] ghi bán hàng + dịch vụ ⇒ 200; kho xe 3; hàng bán 2; totalSold 2; doanh thu 2×6.000 + 20.000',
-            r.ma === 200 && tonKho(db, KHO_XE, 'p1') === 3 && dongCh(db, 'p1').soldQty === 2 && !dongCh(db, 's1') && ch(db).totalSold === 2 && ch(db).totalRevenue === 32000,
-            { ma: r.ma, loi: r.loiCua, chuyen: ch(db), ...anh(db) })
+        const b = await banQuay(db, [dong(p1, 2, 6000)])
+        const id = String(b.than?.data?.id)
+        db.don.get(id).createdByName = 'KiotViet Sync'
+        const r = await chuyenSangXe(db, id)
+        dung('[B6 phải chặn] phiếu đồng bộ KiotViet ⇒ 409 PHIEU_DONG_BO, không mở giao dịch',
+            r.ma === 409 && r.than?.code === 'PHIEU_DONG_BO' && !r.goi.includes('$transaction') && tonKho(db, KHO_XE, 'p1') === 5, { ma: r.ma, loi: r.loiCua })
+    }
+    {
+        const db = taoDb()
+        const b = await banQuay(db, [dong(p1, 2, 6000)])
+        const id = String(b.than?.data?.id)
+        db.don.get(id).returnedAt = new Date()
+        const r = await chuyenSangXe(db, id)
+        dung('[B7 phải chặn] đơn đã có trả hàng ⇒ 400 "đã có trả hàng", không đụng kho', r.ma === 400 && /đã có trả hàng/.test(r.loiCua) && tonKho(db, KHO_XE, 'p1') === 5 && tonSp(db, 'p1') === 48, { ma: r.ma, loi: r.loiCua })
+    }
+    {
+        const db = taoDb()
+        const b = await banQuay(db, [dong(p1, 2, 6000)])
+        const id = String(b.than?.data?.id)
+        db.chenGiua = () => { ch(db).status = 'completed' }   // chuyến vừa đóng ở máy khác
+        const r = await chuyenSangXe(db, id)
+        dung('[B8 phải chặn] chuyến vừa đóng giữa lúc soát và lúc ghi ⇒ 409, đơn vẫn "direct", không đụng kho',
+            r.ma === 409 && db.don.get(id)?.channel === 'direct' && tonKho(db, KHO_XE, 'p1') === 5 && tonSp(db, 'p1') === 48 && ch(db).totalSold === 0,
+            { ma: r.ma, loi: r.loiCua, channel: db.don.get(id)?.channel, chuyen: ch(db) })
+    }
+    {
+        // Chuyến ĐANG CHẤT HÀNG có đơn thì «Huỷ chuyến» bị chặn mà đơn cũng không đối soát được ⇒ không nhận đơn chuyển sang
+        const db = taoDb()
+        ch(db).status = 'loading'
+        const b = await banQuay(db, [dong(p1, 2, 6000)])
+        const id = String(b.than?.data?.id)
+        const r = await chuyenSangXe(db, id)
+        dung('[B9 phải chặn] chuyển đơn vào chuyến ĐANG CHẤT HÀNG ⇒ 400 «bấm Bắt đầu chuyến trước», đơn vẫn "direct", không đụng kho',
+            r.ma === 400 && /Bắt đầu chuyến/.test(r.loiCua) && db.don.get(id)?.channel === 'direct' && tonKho(db, KHO_XE, 'p1') === 5
+            && ch(db).totalSold === 0 && !r.goi.includes('$transaction'),
+            { ma: r.ma, loi: r.loiCua, channel: db.don.get(id)?.channel, chuyen: ch(db) })
+    }
+    {
+        const db = taoDb()
+        const b = await banQuay(db, [dong(p1, 2, 6000)])
+        const id = String(b.than?.data?.id)
+        const r = await chuyenSangXe(db, id)
+        const m = JSON.parse(nhatKyChuyen(db, 'sale')[0]?.metadata || '{}')
+        dung('[B10] nhật ký chuyển sang xe ghi tiền mặt của đơn (tienMat 12.000 — đơn trả đủ tiền mặt) + chuyenSang',
+            r.ma === 200 && m.transactionId === id && m.tienMat === 12000 && m.chuyenSang === true, { ma: r.ma, loi: r.loiCua, m })
+    }
+
+    // ═══ C. «GHI NHANH SỐ BÁN» — POST /api/sales-trips/:id/sales — ĐÃ BỎ 02/12/2026 (không hoá đơn, không vào sổ) ═══
+    for (const [nhan, items] of [
+        ['hàng hoá', [{ productId: 'p1', quantity: 2 }]],
+        ['dịch vụ', [{ productId: 's1', quantity: 2 }]],
+        ['hàng + dịch vụ', [{ productId: 'p1', quantity: 2 }, { productId: 's1', quantity: 1, unitPrice: 20000 }]],
+    ] as Array<[string, any[]]>) {
+        const db = taoDb()
+        const r = await ghiBanChuyen(db, items)
+        dung(`[C phải chặn] ghi nhanh số bán (${nhan}) ⇒ 410 DA_BO, chỉ đường POS; không đụng kho xe / dòng chuyến / doanh thu`,
+            r.ma === 410 && /POS/.test(r.loiCua) && tonKho(db, KHO_XE, 'p1') === 5 && !dongCh(db, 's1')
+            && ch(db).totalSold === 0 && ch(db).totalRevenue === 0 && r.goi.length === 0,
+            { ma: r.ma, loi: r.loiCua, chuyen: ch(db), goi: r.goi })
     }
 
     // ═══ D. KHÔNG CHẤT DỊCH VỤ LÊN XE — tạo chuyến + /load ═══════════════════════════════════════════════════════
@@ -609,13 +682,13 @@ async function main() {
             { ma: r.ma, loi: r.loiCua })
     }
 
-    // ═══ E. DỠ HÀNG GIỮA CHUYẾN — "còn lại" = chất − bán (salesTrips.ts PUT /:id/unload) ═══════════════════════
+    // ═══ E. DỠ HÀNG GIỮA CHUYẾN — "còn lại" = TỒN KHO XE thật (salesTrips.ts PUT /:id/unload) ═══════════════════════
     {
         const db = taoDb()
         const b = await banTrenXe(db, [dong(p1, 3, 6000), dong(s1, 1, 15000)])
         const e1 = await doHang(db, [{ productId: 'p1', quantity: 3 }])
         dung('[E1 phải chặn] sau đơn xe (3 hàng + dịch vụ) dỡ 3 ⇒ 400 "còn 2" — "còn lại" không bị dịch vụ làm lệch',
-            b.ma === 201 && e1.ma === 400 && /còn 2, yêu cầu 3/.test(e1.loiCua), { ban: b.ma, ma: e1.ma, loi: e1.loiCua })
+            b.ma === 201 && e1.ma === 400 && /chỉ còn 2 .*không dỡ được 3/.test(e1.loiCua), { ban: b.ma, ma: e1.ma, loi: e1.loiCua })
         const e2 = await doHang(db, [{ productId: 's1', quantity: 1 }])
         dung('[E2 phải chặn] dỡ DỊCH VỤ ⇒ 400 "không có trong chuyến" (dịch vụ không bao giờ nằm trên xe)',
             e2.ma === 400 && /không có trong chuyến/.test(e2.loiCua), { ma: e2.ma, loi: e2.loiCua })

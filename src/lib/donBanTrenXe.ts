@@ -24,6 +24,44 @@ type AnyPrisma = any
 /** Chuyến đã đóng / huỷ: xe đã dỡ hết hàng về kho chính ⇒ không còn gì "trên xe" để trả lên. */
 const CHUYEN_DA_KET_THUC = ['closed', 'cancelled']
 
+/** Trạng thái chuyến còn BÁN được (02/12/2026): đang chạy hoặc tạm dừng. Đang chất hàng / đang đối soát / đã đóng / đã
+ *  huỷ ⇒ POS không được bán vào chuyến đó (POST /transactions, chuyển đơn sang xe). */
+export const CHUYEN_DANG_BAN = ['active', 'paused']
+
+const NHAN_TRANG_THAI_CHUYEN: Record<string, string> = {
+    loading: 'đang chất hàng', planned: 'đang chất hàng', loaded: 'đang chất hàng',
+    active: 'đang chạy', paused: 'đang tạm dừng', reconciling: 'đang đối soát',
+    closed: 'đã đóng', cancelled: 'đã huỷ',
+}
+/** "đã đóng", "đang đối soát"… — dùng trong câu báo lỗi. */
+export const nhanTrangThaiChuyen = (s: string | null | undefined) => NHAN_TRANG_THAI_CHUYEN[String(s || '')] || `ở trạng thái «${s}»`
+
+/* Loại thanh toán tính là TIỀN MẶT tài xế cầm về (02/12/2026). ĐO trên mã từng ứng dụng (02/12/2026):
+ *  - POS web «Ghi nợ» gửi MỘT dòng { type: 'credit', amount: phần khách trả TRƯỚC } — màn thanh toán không có ô chọn hình
+ *    thức cho phần này; bút toán bán hàng (autoJournal, COLLECT-) cũng ghi nó vào 111 Tiền mặt. Bỏ sót nó là 300k khách đưa
+ *    trước không bị đòi nộp (soát xe #8).
+ *  - App Android «Ghi nợ» gửi { type: 'debt', amount: cả đơn } ⇒ không phải tiền mặt.
+ *  - Chuyển khoản / thẻ / ví: tiền không qua tay tài xế ⇒ không tính.
+ * 'credit' từng được dùng cho cả PHẦN NỢ (bộ soát cũ gửi cash + credit = tổng) ⇒ đơn GHI NỢ (status 'partial') kẹp thêm trong
+ * amountReceived — số máy chủ dùng để tính nợ (nợ = tổng − đã thu), nên phần nợ không bao giờ thành tiền mặt. */
+const LOAI_TIEN_MAT = new Set(['cash', 'tien-mat', 'tienmat', '', 'credit'])
+
+/** Tiền mặt của MỘT đơn từ danh sách thanh toán, kẹp trong [0, tổng đơn] (khách đưa dư thì POS đã thối lại); đơn ghi nợ kẹp
+ *  thêm trong số đã thu. */
+export function tienMatCuaThanhToan(
+    payments: Array<{ type?: string | null; amount?: number | null }> | null | undefined,
+    total: number | null | undefined,
+    don?: { status?: string | null; amountReceived?: number | null } | null,
+): number {
+    let s = 0
+    for (const p of payments || []) {
+        if (LOAI_TIEN_MAT.has(String(p?.type ?? '').trim().toLowerCase())) s += Number(p?.amount) || 0
+    }
+    let tran = Math.round(Number(total) || 0)
+    if (String(don?.status || '') === 'partial') tran = Math.min(tran, Math.round(Math.max(0, Number(don?.amountReceived) || 0)))
+    return Math.max(0, Math.min(Math.round(s), tran))
+}
+
 export interface ChuyenXe {
     id: string
     code: string

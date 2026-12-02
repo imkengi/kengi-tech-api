@@ -459,7 +459,10 @@ export const CreateReturnSchema = z.object({
     notes: z.string().max(1000).optional().nullable(),
 })
 
-export const UpdateReturnSchema = CreateReturnSchema.partial()
+// 02/12/2026: thêm `status` — thiếu nó thì validate() gọt mất trường, Duyệt / Từ chối báo thành công mà không đổi gì
+export const UpdateReturnSchema = CreateReturnSchema.partial().extend({
+    status: z.enum(['pending', 'approved', 'processing', 'rejected', 'refunded', 'exchanged', 'completed', 'cancelled']).optional(),
+})
 
 
 // ─── Warehouses ───────────────────────────────────────────────────────────────
@@ -528,16 +531,6 @@ export const UnloadSalesTripSchema = z.object({
     notes: z.string().max(1000).optional().nullable(),
 })
 
-export const SalesTripSaleSchema = z.object({
-    items: z.array(z.object({
-        productId: z.string().min(1),
-        quantity: z.number().int().min(1, 'Số lượng phải lớn hơn 0'),
-        unitPrice: z.number().min(0).optional().nullable(),
-        notes: z.string().max(500).optional().nullable(),
-    })).min(1, 'Cần ít nhất 1 sản phẩm'),
-    notes: z.string().max(1000).optional().nullable(),
-})
-
 export const ReconcileSalesTripSchema = z.object({
     items: z.array(z.object({
         productId: z.string().min(1),
@@ -548,7 +541,7 @@ export const ReconcileSalesTripSchema = z.object({
         damagedQuantity: z.number().int().min(0).optional().nullable(),
         notes: z.string().max(500).optional().nullable(),
     })).optional().default([]),
-    // Cash count from the salesperson; persisted as a note for now (no DB column yet).
+    // Tiền mặt tài xế nộp — cột SalesTrip.actualCash (+ cashCountedAt/By, 02/12/2026). Không gửi ⇒ giữ số đã đếm trước.
     actualCash: z.number().min(0).optional().nullable(),
     notes: z.string().max(1000).optional().nullable(),
 })

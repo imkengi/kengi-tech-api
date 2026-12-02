@@ -878,8 +878,13 @@ function getDocumentType(referenceType: string | null, type: string, quantity: n
     if (referenceType === 'sale' || referenceType === 'online_order') {
         return { label: 'Xuất bán hàng', shortLabel: 'XBH', direction: 'out' }
     }
-    if (referenceType === 'sale_return' || referenceType === 'customer_return') {
+    // 'return' + SL dương: trả hàng ở Giao dịch / POS, hàng hoàn sàn về kho (02/12/2026 — trước hiện "Nhập kho")
+    if (referenceType === 'sale_return' || referenceType === 'customer_return' || (referenceType === 'return' && quantity >= 0)) {
         return { label: 'Trả hàng bán', shortLabel: 'THB', direction: 'in' }
+    }
+    // Hàng hư mang về khi đóng chuyến xe → kho hư hỏng (02/12/2026, salesTrips close)
+    if (referenceType === 'sales_trip_damaged') {
+        return { label: 'Chuyển kho hư hỏng', shortLabel: 'CKH', direction: 'out' }
     }
     if (type === 'adjustment') {
         return quantity >= 0

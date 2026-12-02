@@ -1,16 +1,18 @@
 /**
- * Bộ soát TRẢ HÀNG Ở QUẦY — PUT /api/transactions/:id/return (09/11/2026).
+ * Bộ soát TRẢ HÀNG Ở QUẦY + THU NỢ THEO PHIẾU — PUT /api/transactions/:id/return, /:id/pay-debt, /:id/void.
  *   npx tsx scripts/check-tra-hang-pos.ts
  *
- * Sự cố (có từ 03/03/2026, commit 7f516c9): handler ghi XONG mọi thứ (đổi trạng thái phiếu, lập phiếu RT-, cộng
- * lại tồn kho, trừ doanh số + nợ khách) rồi mới dựng câu trả lời bằng `JSON.parse(returnOrder.items)`. Nhưng
- * `ReturnOrder.items` là QUAN HỆ (ReturnItem[]), không phải cột chuỗi — `prisma.returnOrder.create` không `include`
- * thì trả về KHÔNG có khoá `items` ⇒ `JSON.parse(undefined)` ném SyntaxError ⇒ khối catch trả 500.
- * Hậu quả: trả hàng thành công mà máy POS báo "Lỗi khi xử lý trả hàng" ⇒ thu ngân bấm lại ⇒ trả MỘT PHẦN thì
- * phiếu vẫn 'completed' nên lần hai lọt qua ⇒ cộng tồn kho hai lần, trừ doanh số khách hai lần.
+ * Sự cố 09/11/2026 (có từ 03/03/2026, commit 7f516c9): handler ghi XONG mọi thứ rồi mới dựng câu trả lời bằng
+ * `JSON.parse(returnOrder.items)` — `ReturnOrder.items` là QUAN HỆ, `create` không `include` thì không có khoá đó ⇒ 500
+ * SAU KHI đã ghi ⇒ thu ngân bấm lại ⇒ trả một phần bị ghi hai lần.
+ *
+ * Làm lại 02/12/2026 (nhóm ca "02/12"): trả hàng thành MỘT giao dịch CSDL có giành phiếu, ghi sổ kế toán
+ * (RET-/RETVAT-/RETCOGS-/RETCHI-), trừ nợ của PHIẾU trước rồi mới chi tiền, cộng phần VAT, xem trước không ghi,
+ * chặn phiếu đồng bộ (KiotViet / sàn); thu nợ trừ phần đã trừ nợ bằng hàng trả, giành phiếu, ghi sổ theo đúng số thu.
  *
  * Không DB: lấy đúng các bước của tuyến trong router, bỏ authMiddleware (gắn sẵn req.user), chạy requirePermission
- * + handler thật với storePrisma giả. Giả lập đúng hành vi Prisma: `create` KHÔNG include ⇒ bỏ mọi quan hệ lồng.
+ * + handler thật với storePrisma giả. Giả lập đúng hành vi Prisma: `create` KHÔNG include ⇒ bỏ mọi quan hệ lồng;
+ * `$transaction(fn)` chạy fn trên chính prisma giả; `transaction.updateMany` đổi phiếu giả (có điều kiện thì soát).
  */
 import transactionsRouter from '../src/routes/transactions'
 
@@ -28,18 +30,42 @@ const cacBuoc = (router: any, method: string, duong: string): Function[] =>
 const voHuongQuanHe = (data: any) => Object.fromEntries(Object.entries(data || {}).filter(([, v]) =>
     !(v && typeof v === 'object' && !(v instanceof Date) && ('create' in (v as any) || 'connect' in (v as any) || 'createMany' in (v as any)))))
 
+/** Áp `data` kiểu Prisma (số / {increment} / {decrement}) lên bản ghi giả. */
+const apDuLieu = (dich: any, data: any) => {
+    for (const [k, v] of Object.entries(data || {})) {
+        if (v && typeof v === 'object' && !(v instanceof Date)) {
+            if ('increment' in (v as any)) dich[k] = (Number(dich[k]) || 0) + Number((v as any).increment)
+            else if ('decrement' in (v as any)) dich[k] = (Number(dich[k]) || 0) - Number((v as any).decrement)
+        } else dich[k] = v
+    }
+}
+
+interface TuyChonGia {
+    /** Có thao tác khác giành phiếu trước ⇒ transaction.updateMany trả count 0 */
+    tranhGianh?: boolean
+}
+
 /** `traTruoc` = các phiếu RT- đã lập trước cho hoá đơn (findMany / findFirst của returnOrder trả về). */
-function taoPrismaGia(phieu: any, khach: any, traTruoc: any[] = []) {
+function taoPrismaGia(phieu: any, khach: any, traTruoc: any[] = [], tc: TuyChonGia = {}) {
     const goi: string[] = []
+    const so: any[] = []        // bút toán đã ghi (journalEntry.create)
+    const noKhach: any[] = []   // DebtEntry đã ghi
+    const phieuTra: any[] = []  // ReturnOrder đã tạo (data đầy đủ, kể cả items.create)
+    const thanhToan: any[] = [] // Payment đã tạo
     const ghi = (s: string) => goi.push(s)
     const mau: Record<string, Record<string, (a?: any) => any>> = {
         transaction: {
             findUnique: () => phieu,
-            update: (a: any) => ({ ...phieu, ...a.data, returnedAt: new Date(), items: phieu.items, payments: phieu.payments }),
+            update: (a: any) => { apDuLieu(phieu, a.data); return { ...phieu, items: phieu.items, payments: phieu.payments } },
+            updateMany: (a: any) => {
+                if (tc.tranhGianh) return { count: 0 }
+                apDuLieu(phieu, a.data)
+                return { count: 1 }
+            },
         },
         user: { findUnique: () => ({ id: 'u1', name: 'Thu Ngân' }) },
         returnOrder: {
-            create: (a: any) => ({ id: 'ro1', createdAt: new Date(), updatedAt: new Date(), ...voHuongQuanHe(a.data) }),
+            create: (a: any) => { phieuTra.push(a.data); return { id: 'ro1', createdAt: new Date(), updatedAt: new Date(), ...voHuongQuanHe(a.data) } },
             findMany: () => traTruoc,
             findFirst: () => traTruoc[0] || null,
         },
@@ -52,15 +78,16 @@ function taoPrismaGia(phieu: any, khach: any, traTruoc: any[] = []) {
         warehouseStock: { upsert: () => ({}), findUnique: () => null, update: () => ({}) },
         inventoryTransaction: { create: () => ({}) },
         customer: { findUnique: () => khach, update: () => khach },
-        debtEntry: { create: () => ({}) },
+        debtEntry: { create: (a: any) => { noKhach.push(a.data); return {} } },
+        payment: { create: (a: any) => { thanhToan.push(a.data); return { id: 'pay1', ...a.data } } },
+        journalEntry: { create: (a: any) => { so.push(a.data); return { id: `je${so.length}` } }, findMany: () => [] },
         webhookEndpoint: { findMany: () => [] },
     }
     const prisma: any = new Proxy({}, {
         get: (_m, model: string) => {
             if (model === '$executeRawUnsafe') return async () => 0
             if (model === '$queryRawUnsafe') return async (sql: string) => /is_called/.test(sql) ? [{ is_called: true }] : [{ n: 7 }]
-            // Huỷ phiếu ghi trong $transaction — bộ soát chỉ cần biết đã QUA chốt chặn ⇒ dừng có chủ ý ở đây
-            if (model === '$transaction') return async () => { ghi('$transaction'); throw new Error('prisma giả dừng ở $transaction (cố ý — ca "huỷ phiếu chưa trả gì")') }
+            if (model === '$transaction') return async (fn: any) => { ghi('$transaction'); return typeof fn === 'function' ? fn(prisma) : Promise.all(fn) }
             if (model === 'then') return undefined
             return new Proxy({}, {
                 get: (_f, fn: string) => async (a?: any) => {
@@ -71,29 +98,36 @@ function taoPrismaGia(phieu: any, khach: any, traTruoc: any[] = []) {
             })
         },
     })
-    return { prisma, goi }
+    return { prisma, goi, so, noKhach, phieuTra, thanhToan }
 }
 
-async function traHang(body: any, phieu: any, khach: any = null, traTruoc: any[] = [], duong = '/:id/return') {
+async function goiTuyen(body: any, phieu: any, khach: any = null, traTruoc: any[] = [], duong = '/:id/return', tc: TuyChonGia = {}) {
     const buoc = cacBuoc(transactionsRouter, 'put', duong)
-    const { prisma, goi } = taoPrismaGia(phieu, khach, traTruoc)
+    const gia = taoPrismaGia(phieu, khach, traTruoc, tc)
     const req: any = {
         params: { id: phieu.id }, body, headers: {}, method: 'PUT', originalUrl: `/api/transactions/${phieu.id}${duong.slice(4)}`,
-        storePrisma: prisma, user: { userId: 'u1', email: 'a@b.c', role: 'admin', storeSchema: 'store_thu' },
+        storePrisma: gia.prisma, user: { userId: 'u1', email: 'a@b.c', role: 'admin', storeSchema: 'store_thu' },
     }
     const res: any = { ma: 200, than: null as any, status(c: number) { this.ma = c; return this }, json(b: any) { this.than = b; return this } }
     // bỏ authMiddleware (bước 0) — req.user đã gắn sẵn như sau khi xác thực
     for (const b of buoc.slice(1)) { let tiep = false; await b(req, res, () => { tiep = true }); if (!tiep) break }
-    return { ma: res.ma, than: res.than, goi }
+    return { ma: res.ma, than: res.than, ...gia }
 }
+const traHang = (body: any, phieu: any, khach: any = null, traTruoc: any[] = [], duong = '/:id/return', tc: TuyChonGia = {}) =>
+    goiTuyen(body, phieu, khach, traTruoc, duong, tc)
+
+/** Đã ghi gì vào CSDL chưa (đổi phiếu / lập phiếu trả / đổi kho / thu tiền) */
+const daGhi = (goi: string[]) => goi.some(x => ['transaction.update', 'transaction.updateMany', 'returnOrder.create', 'product.update', 'payment.create', 'debtEntry.create', 'journalEntry.create'].includes(x))
+const ref = (so: any[], tienTo: string) => so.find(b => String(b.reference || '').startsWith(tienTo))
 
 const phieuMau = () => ({
     id: 't1', receiptNumber: 'HD-000123', status: 'completed', branchId: null, customerId: null, customerName: 'Khách lẻ',
     subtotal: 300000, total: 300000, discount: 0, discountType: 'fixed', tax: 0, amountReceived: 300000, createdAt: new Date(),
+    returnedAt: null as any, createdByName: 'Thu Ngân', channel: 'direct',
     items: [
         { id: 'i1', productId: 'p1', productName: 'Hàng A', sku: 'A1', quantity: 2, baseQuantity: 2, unitPrice: 100000, lineTotal: 200000, discount: 0, product: { costPrice: 50000 } },
         { id: 'i2', productId: 'p2', productName: 'Hàng B', sku: 'B1', quantity: 1, baseQuantity: 1, unitPrice: 100000, lineTotal: 100000, discount: 0, product: { costPrice: 60000 } },
-    ],
+    ] as any[],
     payments: [{ type: 'cash', amount: 300000 }],
 })
 
@@ -115,7 +149,7 @@ async function main() {
 
     // 3. chặn: SL vượt số đã bán ⇒ 400, KHÔNG ghi gì
     const c = await traHang({ reason: 'x', returnItems: [{ productId: 'p1', quantity: 3 }] }, phieuMau())
-    dung('SL trả vượt số bán ⇒ 400, không ghi', c.ma === 400 && !c.goi.includes('transaction.update'), { ma: c.ma, goi: c.goi })
+    dung('SL trả vượt số bán ⇒ 400, không ghi', c.ma === 400 && !daGhi(c.goi), { ma: c.ma, goi: c.goi })
 
     // 4. phiếu đã huỷ ⇒ 400
     const d = await traHang({ reason: 'x' }, { ...phieuMau(), status: 'voided' })
@@ -127,15 +161,15 @@ async function main() {
     dung('phiếu ghi nợ trả một phần ⇒ 200 + ghi sổ nợ (DebtEntry)', e.ma === 200 && e.goi.includes('debtEntry.create'), { ma: e.ma, goi: e.goi })
 
     // ── CỘNG DỒN các lần trả (09/11/2026): bán 2 Hàng A, lần trước đã trả 1 ──
-    const rt = (code: string, items: [string, number][]) => ({ code, items: items.map(([productId, quantity]) => ({ productId, quantity })) })
+    const rt = (code: string, items: [string, number][], them: any = {}) => ({ code, items: items.map(([productId, quantity]) => ({ productId, quantity })), ...them })
     const f = await traHang({ reason: 'x', returnItems: [{ productId: 'p1', quantity: 2 }] }, phieuMau(), null, [rt('RT-0005', [['p1', 1]])])
-    dung('đã trả 1/2, xin trả 2 ⇒ 400 nêu số còn trả được, KHÔNG ghi', f.ma === 400 && /còn trả được \(1\)/.test(f.than?.error) && !f.goi.includes('transaction.update') && !f.goi.includes('product.update'), { ma: f.ma, than: f.than, goi: f.goi })
+    dung('đã trả 1/2, xin trả 2 ⇒ 400 nêu số còn trả được, KHÔNG ghi', f.ma === 400 && /còn trả được \(1\)/.test(f.than?.error) && !daGhi(f.goi), { ma: f.ma, than: f.than, goi: f.goi })
     const g = await traHang({ reason: 'x', returnItems: [{ productId: 'p1', quantity: 1 }] }, phieuMau(), null, [rt('RT-0005', [['p1', 1], ['p2', 1]])])
     dung('trả NỐT phần cuối (cộng các lần trước đủ) ⇒ 200, phiếu thành returned, hoàn 100.000', g.ma === 200 && g.than?.data?.status === 'returned' && g.than?.data?.returnOrder?.totalRefund === 100000, { ma: g.ma, data: g.than?.data && { status: g.than.data.status, ro: g.than.data.returnOrder } })
     const h = await traHang({ reason: 'x', returnItems: [] }, phieuMau(), null, [rt('RT-0005', [['p1', 1]])])
     dung('không gửi danh sách khi đã trả một phần ⇒ chỉ trả PHẦN CÒN LẠI (1 A + 1 B = 200.000)', h.ma === 200 && h.than?.data?.returnOrder?.totalRefund === 200000 && h.than?.data?.returnOrder?.items?.map((i: any) => `${i.productId}:${i.quantity}`).join(',') === 'p1:1,p2:1' && h.than?.data?.status === 'returned', { ma: h.ma, ro: h.than?.data?.returnOrder })
     const k = await traHang({ reason: 'x', returnItems: [] }, phieuMau(), null, [rt('RT-0005', [['p1', 2]]), rt('RT-0006', [['p2', 1]])])
-    dung('đã trả hết ở các lần trước ⇒ 400 nêu các phiếu RT-, KHÔNG lập phiếu rỗng', k.ma === 400 && /RT-0005, RT-0006/.test(k.than?.error) && !k.goi.includes('returnOrder.create') && !k.goi.includes('transaction.update'), { ma: k.ma, than: k.than, goi: k.goi })
+    dung('đã trả hết ở các lần trước ⇒ 400 nêu các phiếu RT-, KHÔNG lập phiếu rỗng', k.ma === 400 && /RT-0005, RT-0006/.test(k.than?.error) && !daGhi(k.goi), { ma: k.ma, than: k.than, goi: k.goi })
     const l = await traHang({ reason: 'x', returnItems: [{ productId: 'pX', quantity: 1 }] }, phieuMau())
     dung('mã không có trên phiếu ⇒ 400, không lập phiếu RT- 0đ', l.ma === 400 && !l.goi.includes('returnOrder.create'), { ma: l.ma, than: l.than })
 
@@ -151,19 +185,117 @@ async function main() {
     const n = await traHang({ reason: 'x', returnItems: [{ productId: 'p1', quantity: 3 }] }, haiDong())
     dung('2 dòng cùng mã, xin trả 3 ⇒ chia 2 + 1, hoàn 280.000', n.ma === 200 && n.than?.data?.returnOrder?.totalRefund === 280000 && n.than?.data?.returnOrder?.items?.map((i: any) => i.quantity).join(',') === '2,1', { ma: n.ma, ro: n.than?.data?.returnOrder })
     const o = await traHang({ reason: 'x', returnItems: [{ productId: 'p1', quantity: 4 }] }, haiDong())
-    dung('2 dòng cùng mã bán tổng 3, xin trả 4 ⇒ 400, không ghi', o.ma === 400 && !o.goi.includes('transaction.update'), { ma: o.ma, than: o.than })
+    dung('2 dòng cùng mã bán tổng 3, xin trả 4 ⇒ 400, không ghi', o.ma === 400 && !daGhi(o.goi), { ma: o.ma, than: o.than })
     const q = await traHang({ reason: 'x', returnItems: [{ productId: 'p1', quantity: 1 }] }, haiDong(), null, [rt('RT-0005', [['p1', 2]])])
     dung('2 dòng cùng mã, lần trước trả 2 (hết dòng đầu) ⇒ lần này lấy dòng 80.000', q.ma === 200 && q.than?.data?.returnOrder?.totalRefund === 80000, { ma: q.ma, ro: q.than?.data?.returnOrder })
+
+    // ════════ 02/12/2026: một giao dịch + sổ kế toán + trừ nợ trước + VAT + xem trước + phiếu đồng bộ ════════
+
+    // Xem trước: tính đúng, KHÔNG ghi gì
+    const x1 = await traHang({ xemTruoc: true, returnItems: [{ productId: 'p1', quantity: 1 }] }, phieuMau())
+    dung('02/12 xem trước ⇒ 200, tongHoan 100.000, dòng A còn trả 2 / chọn 1, KHÔNG ghi gì', x1.ma === 200 && x1.than?.data?.xemTruoc === true && x1.than.data.tongHoan === 100000
+        && x1.than.data.dong?.[0]?.conTra === 2 && x1.than.data.dong?.[0]?.soLuongTra === 1 && x1.than.data.dong?.[0]?.donGiaThuc === 100000
+        && !daGhi(x1.goi) && !x1.goi.includes('$transaction'), { ma: x1.ma, than: x1.than, goi: x1.goi })
+    const x2 = await traHang({ xemTruoc: true }, phieuMau(), null, [rt('RT-0005', [['p1', 1]])])
+    dung('02/12 xem trước chưa chọn gì ⇒ 200, tongHoan 0, dòng A đã trả 1 còn 1 (không lỗi "không còn gì để trả")', x2.ma === 200 && x2.than?.data?.tongHoan === 0
+        && x2.than.data.dong?.[0]?.daTra === 1 && x2.than.data.dong?.[0]?.conTra === 1 && !daGhi(x2.goi), { ma: x2.ma, than: x2.than })
+
+    // Ghi sổ: phiếu đã thu đủ tiền mặt ⇒ chi tiền mặt: RET- Có 111, RETCOGS- 50.000, KHÔNG RETCHI
+    dung('02/12 trả phiếu đã thu đủ ⇒ một $transaction, phiếu trả cash, refundAmount 100.000',
+        a.goi.includes('$transaction') && a.phieuTra[0]?.refundMethod === 'cash' && a.phieuTra[0]?.refundAmount === 100000 && a.phieuTra[0]?.transactionId === 't1', a.phieuTra[0])
+    dung('02/12 bút toán RET- Nợ 5212 / Có 111 100.000 + RETCOGS- 50.000, không RETCHI',
+        ref(a.so, 'RET-RT-0007')?.creditAccount === '111' && ref(a.so, 'RET-RT-0007')?.amount === 100000 && ref(a.so, 'RETCOGS-RT-0007')?.amount === 50000 && !ref(a.so, 'RETCHI-'), a.so)
+    dung('02/12 dòng phiếu trả lưu restocked + đơn giá thực', a.phieuTra[0]?.items?.create?.[0]?.restocked === true && a.phieuTra[0]?.items?.create?.[0]?.unitPrice === 100000, a.phieuTra[0]?.items)
+
+    // Phiếu nợ, trả ít hơn nợ ⇒ trừ hết vào nợ ('debt'), Có 131, không chi tiền
+    dung('02/12 phiếu nợ 200.000 trả 100.000 ⇒ refundMethod debt, refundAmount 0, RET- Có 131, không RETCHI',
+        e.phieuTra[0]?.refundMethod === 'debt' && e.phieuTra[0]?.refundAmount === 0 && ref(e.so, 'RET-')?.creditAccount === '131' && !ref(e.so, 'RETCHI-')
+        && e.noKhach[0]?.amount === 100000 && e.than?.data?.status === 'partial', { pt: e.phieuTra[0], so: e.so, no: e.noKhach })
+
+    // Phiếu nợ 50.000, trả 100.000 ⇒ trừ nợ 50.000 + chi tiền mặt 50.000 ('mixed'), RETCHI Có 111; hết nợ ⇒ completed
+    // Mỗi ca một phiếu MỚI: prisma giả đổi phiếu tại chỗ (updateMany) như CSDL thật
+    const noIt = () => ({ ...phieuMau(), status: 'partial', customerId: 'c1', customerName: 'Chị Lan', amountReceived: 250000 })
+    const mx = await traHang({ reason: 'x', returnItems: [{ productId: 'p2', quantity: 1 }] }, noIt(), { id: 'c1', name: 'Chị Lan', phone: '090', debt: 50000 })
+    dung('02/12 nợ 50.000 trả 100.000 ⇒ mixed: trừ nợ 50.000 + chi 50.000, RETCHI Nợ 131 / Có 111 50.000, phiếu thành completed',
+        mx.ma === 200 && mx.phieuTra[0]?.refundMethod === 'mixed' && mx.phieuTra[0]?.refundAmount === 50000
+        && ref(mx.so, 'RETCHI-RT-0007')?.amount === 50000 && ref(mx.so, 'RETCHI-RT-0007')?.creditAccount === '111' && ref(mx.so, 'RETCHI-RT-0007')?.debitAccount === '131'
+        && ref(mx.so, 'RET-RT-0007')?.creditAccount === '131' && mx.noKhach[0]?.amount === 50000 && mx.than?.data?.status === 'completed',
+        { ma: mx.ma, pt: mx.phieuTra[0], so: mx.so, st: mx.than?.data?.status })
+    const mxb = await traHang({ reason: 'x', hoanTien: 'chuyen_khoan', returnItems: [{ productId: 'p2', quantity: 1 }] }, noIt(), { id: 'c1', name: 'Chị Lan', phone: '090', debt: 50000 })
+    dung('02/12 như trên nhưng hoàn chuyển khoản ⇒ mixed_bank, RETCHI Có 112',
+        mxb.phieuTra[0]?.refundMethod === 'mixed_bank' && ref(mxb.so, 'RETCHI-')?.creditAccount === '112', { pt: mxb.phieuTra[0], so: mxb.so })
+
+    // Lần trả trước đã trừ nợ 100.000 ⇒ nợ còn 100.000; trả nốt 200.000 ⇒ trừ nợ 100.000 + chi 100.000, returned
+    const noCu = { ...phieuMau(), status: 'partial', customerId: 'c1', customerName: 'Chị Lan', amountReceived: 100000 }
+    const tc2 = await traHang({ reason: 'x', returnItems: [] }, noCu, { id: 'c1', name: 'Chị Lan', phone: '090', debt: 100000 },
+        [rt('RT-0005', [['p2', 1]], { refundMethod: 'debt', totalRefund: 100000, refundAmount: 0 })])
+    dung('02/12 lần trước đã trừ nợ 100.000 ⇒ lần này chỉ trừ nợ phần còn 100.000, chi 100.000, phiếu returned',
+        tc2.ma === 200 && tc2.than?.data?.returnOrder?.truNo === 100000 && tc2.than?.data?.returnOrder?.tienChi === 100000 && tc2.than?.data?.status === 'returned',
+        { ma: tc2.ma, ro: tc2.than?.data?.returnOrder })
+
+    // VAT: tiền hàng 300.000 + thuế 30.000 = 330.000; trả 1 Hàng A ⇒ hoàn 100.000 + VAT 10.000
+    const coThue = { ...phieuMau(), tax: 30000, total: 330000, amountReceived: 330000 }
+    const vt = await traHang({ reason: 'x', returnItems: [{ productId: 'p1', quantity: 1 }] }, coThue)
+    dung('02/12 phiếu có VAT 10% ⇒ hoàn 110.000 (gồm VAT 10.000), RET- 100.000 + RETVAT- 10.000',
+        vt.ma === 200 && vt.than?.data?.returnOrder?.totalRefund === 110000 && ref(vt.so, 'RET-RT-0007')?.amount === 100000 && ref(vt.so, 'RETVAT-RT-0007')?.amount === 10000,
+        { ma: vt.ma, ro: vt.than?.data?.returnOrder, so: vt.so })
+
+    // Hai lần trả cùng lúc: lượt sau giành phiếu hụt ⇒ 409, KHÔNG lập phiếu trả / KHÔNG cộng kho
+    const tg = await traHang({ reason: 'x', returnItems: [{ productId: 'p1', quantity: 1 }] }, phieuMau(), null, [], '/:id/return', { tranhGianh: true })
+    dung('02/12 thao tác khác giành phiếu trước ⇒ 409, không lập phiếu trả, không cộng kho, không ghi sổ',
+        tg.ma === 409 && !tg.goi.includes('returnOrder.create') && !tg.goi.includes('product.update') && !tg.so.length, { ma: tg.ma, than: tg.than, goi: tg.goi })
+
+    // Phiếu đồng bộ: KiotViet / sàn ⇒ 409 PHIEU_DONG_BO, không ghi
+    const kv = await traHang({ reason: 'x', returnItems: [] }, { ...phieuMau(), createdByName: 'KiotViet Sync' })
+    dung('02/12 phiếu KiotViet ⇒ 409 PHIEU_DONG_BO, không ghi', kv.ma === 409 && kv.than?.code === 'PHIEU_DONG_BO' && !daGhi(kv.goi), { ma: kv.ma, than: kv.than })
+    const san = await traHang({ reason: 'x', returnItems: [] }, { ...phieuMau(), receiptNumber: 'ONLINE-SPE-2512XYZ', channel: 'online' })
+    dung('02/12 phiếu đơn Shopee ⇒ 409 PHIEU_DONG_BO, không ghi', san.ma === 409 && san.than?.code === 'PHIEU_DONG_BO' && !daGhi(san.goi), { ma: san.ma, than: san.than })
+    const cho = await traHang({ reason: 'x', returnItems: [] }, { ...phieuMau(), status: 'pending' })
+    dung('02/12 phiếu pending ⇒ 400, không ghi', cho.ma === 400 && !daGhi(cho.goi), { ma: cho.ma, than: cho.than })
+    const le = await traHang({ reason: 'x', returnItems: [{ productId: 'p1', quantity: 1.5 }] }, phieuMau())
+    dung('02/12 SL lẻ 1.5 ⇒ 400, không ghi', le.ma === 400 && !daGhi(le.goi), { ma: le.ma, than: le.than })
+
+    // ════════ THU NỢ THEO PHIẾU (02/12/2026) ════════
+    const buocThu = cacBuoc(transactionsRouter, 'put', '/:id/pay-debt')
+    dung('tìm được PUT /:id/pay-debt', buocThu.length === 3, buocThu.length)
+    const noTra = () => ({ ...phieuMau(), status: 'partial', customerId: 'c1', customerName: 'Chị Lan', amountReceived: 100000 })
+    const traTruNo = [{ code: 'RT-0005', transactionId: 't1', originalInvoice: 'HD-000123', refundMethod: 'debt', totalRefund: 100000, refundAmount: 0, items: [] }]
+    const t1 = await goiTuyen({ amount: 150000 }, noTra(), { id: 'c1', name: 'Chị Lan', phone: '090', debt: 100000 }, traTruNo, '/:id/pay-debt')
+    dung('thu nợ: nợ 200.000 đã trừ 100.000 bằng hàng ⇒ còn 100.000; thu 150.000 ⇒ 400, không ghi', t1.ma === 400 && /vượt quá nợ còn lại/.test(t1.than?.error) && !daGhi(t1.goi), { ma: t1.ma, than: t1.than })
+    const t2 = await goiTuyen({}, noTra(), { id: 'c1', name: 'Chị Lan', phone: '090', debt: 100000 }, traTruNo, '/:id/pay-debt')
+    dung('thu nợ không ghi số ⇒ thu đúng phần còn 100.000, phiếu completed, bút toán COLLECT- 100.000',
+        t2.ma === 200 && t2.thanhToan[0]?.amount === 100000 && t2.than?.data?.status === 'completed' && ref(t2.so, 'COLLECT-HD-000123')?.amount === 100000 && t2.than?.data?.conNo === 0,
+        { ma: t2.ma, tt: t2.thanhToan, so: t2.so, st: t2.than?.data?.status })
+    const t3 = await goiTuyen({ amount: 50000, paymentType: 'transfer' }, noTra(), { id: 'c1', name: 'Chị Lan', phone: '090', debt: 20000 }, [], '/:id/pay-debt')
+    dung('thu nợ khi Customer.debt lệch thấp (20.000) ⇒ nợ khách trừ 20.000 nhưng bút toán ghi ĐỦ 50.000 Nợ 112',
+        t3.ma === 200 && t3.noKhach[0]?.amount === 20000 && ref(t3.so, 'COLLECT-')?.amount === 50000 && ref(t3.so, 'COLLECT-')?.debitAccount === '112' && t3.than?.data?.status === 'partial',
+        { ma: t3.ma, no: t3.noKhach, so: t3.so })
+    const t4 = await goiTuyen({ amount: 50000, paymentType: 'bank' }, noTra(), null, [], '/:id/pay-debt')
+    dung('thu nợ hình thức lạ ("bank") ⇒ 400, không ghi', t4.ma === 400 && !daGhi(t4.goi), { ma: t4.ma, than: t4.than })
+    const t5 = await goiTuyen({ amount: 50000 }, noTra(), null, [], '/:id/pay-debt', { tranhGianh: true })
+    dung('thu nợ khi thao tác khác vừa thu / trả ⇒ 409, không tạo dòng thanh toán, không ghi sổ', t5.ma === 409 && !t5.goi.includes('payment.create') && !t5.so.length, { ma: t5.ma, than: t5.than, goi: t5.goi })
+    const t6 = await goiTuyen({ amount: 50000 }, { ...noTra(), createdByName: 'KiotViet Sync' }, null, [], '/:id/pay-debt')
+    dung('thu nợ phiếu KiotViet ⇒ 409 PHIEU_DONG_BO, không ghi', t6.ma === 409 && t6.than?.code === 'PHIEU_DONG_BO' && !daGhi(t6.goi), { ma: t6.ma, than: t6.than })
+    const t7 = await goiTuyen({ amount: 50000 }, phieuMau(), null, [], '/:id/pay-debt')
+    dung('thu nợ phiếu đã thu đủ ⇒ 400', t7.ma === 400 && !daGhi(t7.goi), { ma: t7.ma, than: t7.than })
 
     // ── HUỶ PHIẾU đã có trả hàng ⇒ chặn (huỷ sẽ hoàn kho + trừ doanh số lần nữa phần đã trả) ──
     const buocHuy = cacBuoc(transactionsRouter, 'put', '/:id/void')
     dung('tìm được PUT /:id/void', buocHuy.length === 3, buocHuy.length)
     const v1 = await traHang({}, { ...phieuMau(), returnedAt: new Date() }, null, [], '/:id/void')
-    dung('huỷ phiếu có returnedAt ⇒ 400, KHÔNG ghi', v1.ma === 400 && /đã có trả hàng/.test(v1.than?.error) && !v1.goi.includes('transaction.update'), { ma: v1.ma, than: v1.than, goi: v1.goi })
+    dung('huỷ phiếu có returnedAt ⇒ 400, KHÔNG ghi', v1.ma === 400 && /đã có trả hàng/.test(v1.than?.error) && !daGhi(v1.goi), { ma: v1.ma, than: v1.than, goi: v1.goi })
     const v2 = await traHang({}, phieuMau(), null, [rt('RT-0003', [['p1', 1]])], '/:id/void')
-    dung('huỷ phiếu có phiếu RT- còn hiệu lực ⇒ 400 nêu mã RT-0003', v2.ma === 400 && /RT-0003/.test(v2.than?.error) && !v2.goi.includes('transaction.update'), { ma: v2.ma, than: v2.than })
+    dung('huỷ phiếu có phiếu RT- còn hiệu lực ⇒ 400 nêu mã RT-0003', v2.ma === 400 && /RT-0003/.test(v2.than?.error) && !daGhi(v2.goi), { ma: v2.ma, than: v2.than })
     const v3 = await traHang({}, phieuMau(), null, [], '/:id/void')
-    dung('huỷ phiếu CHƯA trả gì ⇒ qua chốt chặn (đi tiếp tới bước ghi)', v3.goi.includes('returnOrder.findFirst') && !(v3.ma === 400 && /đã có trả hàng/.test(v3.than?.error || '')) && v3.goi.includes('$transaction'), { ma: v3.ma, than: v3.than, goi: v3.goi.slice(0, 6) })
+    dung('huỷ phiếu CHƯA trả gì ⇒ qua chốt chặn, huỷ được (200, voided)', v3.goi.includes('returnOrder.findFirst') && v3.goi.includes('$transaction') && v3.ma === 200 && v3.than?.data?.status === 'voided', { ma: v3.ma, than: v3.than, goi: v3.goi.slice(0, 8) })
+    const v4 = await traHang({}, phieuMau(), null, [], '/:id/void', { tranhGianh: true })
+    dung('02/12 huỷ khi thao tác khác vừa huỷ / trả ⇒ 409, không cộng kho', v4.ma === 409 && !v4.goi.includes('product.update'), { ma: v4.ma, than: v4.than, goi: v4.goi })
+    const v5 = await traHang({}, { ...phieuMau(), createdByName: 'KiotViet Sync' }, null, [], '/:id/void')
+    dung('02/12 huỷ phiếu KiotViet ⇒ 409 PHIEU_DONG_BO, không ghi', v5.ma === 409 && v5.than?.code === 'PHIEU_DONG_BO' && !daGhi(v5.goi), { ma: v5.ma, than: v5.than })
+    const v6 = await traHang({}, { ...phieuMau(), vatStatus: 'issued', vatInvoiceNumber: '0000123' }, null, [], '/:id/void')
+    dung('02/12 huỷ phiếu đã xuất HĐĐT chưa xác nhận ⇒ 409 CAN_XAC_NHAN_HDDT, không ghi', v6.ma === 409 && v6.than?.code === 'CAN_XAC_NHAN_HDDT' && !daGhi(v6.goi), { ma: v6.ma, than: v6.than })
+    const v7 = await traHang({ xacNhanHddt: true, lyDo: 'Khách đổi ý' }, { ...phieuMau(), vatStatus: 'issued' }, null, [], '/:id/void')
+    dung('02/12 huỷ có xác nhận HĐĐT + lý do ⇒ 200, ghi chú có dấu huỷ + lý do + nhắc HĐĐT', v7.ma === 200 && /\[Huỷ \d{2}:\d{2} \d{2}\/\d{2}\/\d{4} — Thu Ngân: Khách đổi ý — ĐÃ xuất HĐĐT/.test(v7.than?.data?.notes || ''), { ma: v7.ma, notes: v7.than?.data?.notes })
 
     console.log(`\n${tong - loi}/${tong} ca đạt${loi ? ` — ${loi} HỎNG` : ''}`)
     process.exit(loi ? 1 : 0)

@@ -1,0 +1,238 @@
+/* ═══════════════════════════════════════════════════════════════════════════════
+ *  TRẢ HÀNG GẮN VỚI PHIẾU BÁN — 02/12/2026
+ *
+ *  Phiếu bán CHỊU trả bớt hàng: phần tiền hàng trả được TRỪ VÀO NỢ của phiếu (Customer.debt giảm, DebtEntry 'return'),
+ *  nhưng Transaction.total / amountReceived không đổi. Mọi nơi tính "phiếu còn nợ" bằng total − amountReceived nên
+ *  trước bản này hộp Thu nợ đòi khách trả LẠI đúng phần đã trừ bằng hàng (bán chịu 1tr, trả 600k hàng ⇒ còn nợ 400k
+ *  mà Thu nợ ghi thu 1tr).
+ *
+ *  Phiếu trả lập từ 02/12/2026 (PUT /transactions/:id/return) ghi rõ:
+ *    totalRefund  = giá trị hàng trả (gồm phần VAT nếu phiếu gốc có thuế)
+ *    refundAmount = tiền THẬT đưa lại khách (tiền mặt / chuyển khoản)
+ *    refundMethod = 'debt'       trừ hết vào nợ của phiếu
+ *                   'mixed'      trừ nợ + chi phần dư bằng TIỀN MẶT
+ *                   'mixed_bank' trừ nợ + chi phần dư bằng CHUYỂN KHOẢN
+ *                   'cash' | 'bank_transfer'  chi hết bằng tiền (phiếu không còn nợ)
+ *  ⇒ phần trừ nợ = totalRefund − refundAmount khi refundMethod là 'debt'/'mixed'/'mixed_bank'.
+ *  Phiếu trả cũ không có các giá trị này ⇒ coi như không trừ nợ (trên các cửa hàng thật chưa có phiếu nào như vậy — đo
+ *  prod 02/12/2026: phiếu RT- chỉ có ở cửa hàng demo).
+ * ═══════════════════════════════════════════════════════════════════════════════ */
+
+export const PHIEU_TRA_KHONG_TINH = ['rejected', 'cancelled']
+export const CACH_HOAN_TRU_NO = ['debt', 'mixed', 'mixed_bank']
+
+/** Cách hoàn của phiếu trả theo phần trừ nợ / phần chi tiền (hoanBang = cách chi phần tiền). */
+export function cachHoanPhieuTra(truNo: number, tienChi: number, hoanBang: 'cash' | 'bank_transfer'): string {
+    if (truNo > 0 && tienChi > 0) return hoanBang === 'bank_transfer' ? 'mixed_bank' : 'mixed'
+    if (truNo > 0) return 'debt'
+    return hoanBang
+}
+
+/** Phần chi tiền của phiếu trả đi tài khoản nào (để ghi RETCHI-): 'mixed_bank' ⇒ chuyển khoản, còn lại tiền mặt. */
+export const cachChiTienCuaPhieuTra = (refundMethod: string | null | undefined): 'cash' | 'bank_transfer' =>
+    refundMethod === 'mixed_bank' || refundMethod === 'bank_transfer' ? 'bank_transfer' : 'cash'
+
+/** Phiếu trả PHẢI có bút toán (đối chiếu sổ / ghi bù / backfill thuế dùng chung): nhập tay + KiotViet 'refunded', đổi hàng
+ *  'exchanged', trả ở quầy 'completed' (transactions /:id/return — trước 03/12/2026 cả ba nơi bỏ sót, nên phiếu trả ở quầy
+ *  ghi sổ hỏng thì không nơi nào báo, dù log hứa "vào Đối chiếu sổ sách để ghi bù"). Sàn 'approved' / 'pending' chưa ghi. */
+export const TRANG_THAI_TRA_VAO_SO = ['refunded', 'exchanged', 'completed']
+
+/** Phiếu trả "vừa trừ nợ vừa chi tiền" ⇒ ngoài RET- (Có 131) còn phải có RETCHI- cho phần tiền chi lại khách
+ *  (autoJournalPurchase.postReturnCashOut: Nợ 131 / Có 111|112, số tiền = refundAmount). */
+export function canButToanChiTien(r: { refundMethod?: string | null; refundAmount?: number | null }): boolean {
+    return (r?.refundMethod === 'mixed' || r?.refundMethod === 'mixed_bank') && Number(r?.refundAmount) > 0
+}
+
+export interface TraHangCuaPhieu {
+    /** Tổng giá trị hàng đã trả (mọi phiếu trả còn hiệu lực) */
+    daTra: number
+    /** Phần đã trừ vào nợ của phiếu */
+    truNo: number
+    soPhieuTra: number
+    maPhieuTra: string[]
+}
+
+const rong = (): TraHangCuaPhieu => ({ daTra: 0, truNo: 0, soPhieuTra: 0, maPhieuTra: [] })
+
+export function phanTruNoCuaPhieuTra(r: { refundMethod?: string | null; totalRefund?: number | null; refundAmount?: number | null }): number {
+    if (!CACH_HOAN_TRU_NO.includes(String(r?.refundMethod || ''))) return 0
+    return Math.max(0, Math.round((Number(r.totalRefund) || 0) - (Number(r.refundAmount) || 0)))
+}
+
+/**
+ * Trả hàng theo từng phiếu bán (khoá = id phiếu bán). Phiếu trả nối bằng transactionId hoặc originalInvoice = số phiếu.
+ * Đọc hỏng ⇒ NÉM LỖI: nơi gọi quyết (danh sách thì bỏ cột, thu nợ thì dừng) — không được lặng lẽ coi như chưa trả.
+ */
+export async function traHangTheoPhieu(prisma: any, phieu: Array<{ id: string; receiptNumber: string }>): Promise<Map<string, TraHangCuaPhieu>> {
+    const kq = new Map<string, TraHangCuaPhieu>()
+    if (!phieu?.length) return kq
+    const theoSo = new Map(phieu.map(p => [p.receiptNumber, p.id]))
+    const ids = new Set(phieu.map(p => p.id))
+    const rows: any[] = await prisma.returnOrder.findMany({
+        where: {
+            OR: [{ transactionId: { in: [...ids] } }, { originalInvoice: { in: [...theoSo.keys()] } }],
+            status: { notIn: PHIEU_TRA_KHONG_TINH },
+        },
+        select: { code: true, transactionId: true, originalInvoice: true, totalRefund: true, refundAmount: true, refundMethod: true },
+    })
+    for (const r of rows) {
+        const id = (r.transactionId && ids.has(r.transactionId)) ? r.transactionId : theoSo.get(r.originalInvoice)
+        if (!id) continue
+        const x = kq.get(id) || rong()
+        x.daTra += Math.round(Number(r.totalRefund) || 0)
+        x.truNo += phanTruNoCuaPhieuTra(r)
+        x.soPhieuTra += 1
+        x.maPhieuTra.push(r.code)
+        kq.set(id, x)
+    }
+    return kq
+}
+
+/**
+ * Đơn vị bán của một dòng phiếu. TransactionItem KHÔNG lưu đơn vị (chỉ quantity theo đơn vị bán + baseQuantity theo
+ * đơn vị gốc) ⇒ suy ngược từ hệ số baseQuantity/quantity và bảng quy đổi của sản phẩm — đúng chiều với
+ * resolveConversionRate lúc bán (toUnit ⇒ hệ số = conversionRate, fromUnit ⇒ 1/conversionRate).
+ * Không khớp quy đổi nào (quy đổi đã sửa sau khi bán) ⇒ donVi null, nơi hiển thị ghi "×heSo".
+ */
+export function donViCuaDong(
+    d: { quantity?: number | null; baseQuantity?: number | null },
+    sp: { baseUnit?: string | null; unitConversions?: Array<{ fromUnit: string; toUnit: string; conversionRate: number }> | null } | null | undefined,
+): { donVi: string | null; heSo: number } {
+    const goc = sp?.baseUnit || null
+    const q = Number(d?.quantity) || 0
+    const b = Number(d?.baseQuantity) || 0
+    if (!(q > 0) || !(b > 0)) return { donVi: goc, heSo: 1 }
+    const heSo = b / q
+    if (Math.abs(heSo - 1) < 1e-9) return { donVi: goc, heSo: 1 }
+    for (const c of sp?.unitConversions || []) {
+        const r = Number(c?.conversionRate) || 0
+        if (!(r > 0)) continue
+        if (Math.abs(r - heSo) <= 1e-6 * Math.max(1, heSo)) return { donVi: c.toUnit, heSo }
+        if (Math.abs(1 / r - heSo) <= 1e-6) return { donVi: c.fromUnit, heSo }
+    }
+    return { donVi: null, heSo }
+}
+
+/** Nợ còn lại của MỘT phiếu bán: chỉ phiếu 'partial'; trừ phần đã trừ nợ bằng hàng trả. */
+export function noConLaiCuaPhieu(t: { status?: string | null; total?: number | null; amountReceived?: number | null }, truNo = 0): number {
+    if (t?.status !== 'partial') return 0
+    return Math.max(0, Math.round((Number(t.total) || 0) - (Number(t.amountReceived) || 0) - (Number(truNo) || 0)))
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════════
+ *  NGUỒN CỦA MỘT PHIẾU TRẢ (ReturnOrder) — 02/12/2026
+ *
+ *  Trang Trả hàng trộn phiếu từ bốn nơi, mỗi nơi một chủ:
+ *   - 'quay'     : Trả hàng ở Giao dịch / POS (PUT /transactions/:id/return) — trạng thái 'completed'; tiền hoàn,
+ *                  trừ nợ, kho, sổ đã ghi xong lúc trả.
+ *   - 'kiotviet' : đồng bộ KiotViet (services/kiotvietSync.ts, lý do 'Nhập từ KiotViet' + KiotVietMap 'return') —
+ *                  KiotViet giữ tồn + công nợ; nhập kho ở Kengi là cộng hai lần.
+ *   - 'san'      : vụ trả trên sàn (returnSync.ts / nhập tay ở Bán hàng online: channelId, refundMethod
+ *                  'platform_refund', mã RTN-…) — trạng thái do sàn quyết, hàng hoàn về xử lý ở Bán hàng online
+ *                  (trạm quay, kho hư hỏng, khiếu nại).
+ *   - 'nhap_tay' : POST /returns — trả không có hoá đơn Kengi (phiếu giấy, trả nhanh). Chỉ loại này còn bấm
+ *                  Duyệt / Hoàn tiền / Nhập kho / Huỷ hàng / Xoá ở trang Trả hàng.
+ *  Đo prod 02/12: một cửa hàng có ~290 phiếu KiotViet (mã TH…, CHHDSPE_…, CHHDTTS_…), một cửa hàng ~900 phiếu sàn
+ *  RTN-SH-/RTN-TT-, cửa hàng dữ liệu mẫu có RT-/RET-HCM-; chưa cửa hàng nào có phiếu 'completed'.
+ * ═══════════════════════════════════════════════════════════════════════════════ */
+export type NguonPhieuTra = 'quay' | 'nhap_tay' | 'kiotviet' | 'san'
+export const LY_DO_TRA_KIOTVIET = 'Nhập từ KiotViet'
+export const MOI_NGUON_TRA: NguonPhieuTra[] = ['quay', 'nhap_tay', 'kiotviet', 'san']
+export const NHAN_NGUON_TRA: Record<NguonPhieuTra, string> = {
+    quay: 'Trả ở Giao dịch',
+    nhap_tay: 'Nhập tay',
+    kiotviet: 'KiotViet',
+    san: 'Sàn TMĐT',
+}
+
+export interface PhieuTraDeNhan {
+    id?: string
+    code?: string | null
+    channelId?: string | null
+    refundMethod?: string | null
+    reason?: string | null
+    status?: string | null
+}
+
+/** Nguồn của phiếu trả — hàm thuần, chỉ nhìn các trường trên dòng. */
+export function nguonPhieuTra(r: PhieuTraDeNhan): NguonPhieuTra {
+    const code = String(r?.code || '')
+    if (r?.channelId || r?.refundMethod === 'platform_refund' || code.startsWith('RTN-')) return 'san'
+    if (r?.reason === LY_DO_TRA_KIOTVIET) return 'kiotviet'
+    if (r?.status === 'completed') return 'quay'
+    return 'nhap_tay'
+}
+
+/** Như nguonPhieuTra cho cả trang + MỘT truy vấn bảng nối KiotViet (phiếu đồng bộ bản cũ mang lý do khác). */
+export async function nguonThatCuaCacPhieuTra(prisma: any, ds: Array<PhieuTraDeNhan & { id: string }>): Promise<Map<string, NguonPhieuTra>> {
+    const kq = new Map<string, NguonPhieuTra>()
+    for (const r of ds) kq.set(r.id, nguonPhieuTra(r))
+    const canSoat = ds.filter(r => kq.get(r.id) === 'nhap_tay').map(r => String(r.id))
+    if (!canSoat.length) return kq
+    try {
+        const noi: any[] = await prisma.kiotVietMap.findMany({ where: { entity: 'return', localId: { in: canSoat } }, select: { localId: true } })
+        for (const m of noi || []) if (m?.localId) kq.set(String(m.localId), 'kiotviet')
+    } catch { /* bảng nối chưa có ở cửa hàng chưa từng nối KiotViet */ }
+    return kq
+}
+
+/** Điều kiện Prisma lọc phiếu trả theo một / nhiều nguồn ('quay,san'). Không nhận ra nguồn nào ⇒ null. */
+export function dieuKienNguonTra(chuoi: unknown): any | null {
+    const ds = String(chuoi || '').split(',').map(s => s.trim()).filter(Boolean)
+        .filter((s): s is NguonPhieuTra => (MOI_NGUON_TRA as string[]).includes(s))
+    if (!ds.length) return null
+    const laSan = { OR: [{ channelId: { not: null } }, { refundMethod: 'platform_refund' }, { code: { startsWith: 'RTN-' } }] }
+    // refundMethod có NULL: `not` của Prisma bỏ luôn dòng NULL ⇒ OR với null
+    const khongSan = {
+        AND: [
+            { channelId: null },
+            { OR: [{ refundMethod: null }, { refundMethod: { not: 'platform_refund' } }] },
+            { NOT: { code: { startsWith: 'RTN-' } } },
+        ],
+    }
+    const mot = (n: NguonPhieuTra): any => {
+        switch (n) {
+            case 'san': return laSan
+            case 'kiotviet': return { AND: [khongSan, { reason: LY_DO_TRA_KIOTVIET }] }
+            case 'quay': return { AND: [khongSan, { NOT: { reason: LY_DO_TRA_KIOTVIET } }, { status: 'completed' }] }
+            case 'nhap_tay': return { AND: [khongSan, { NOT: { reason: LY_DO_TRA_KIOTVIET } }, { NOT: { status: 'completed' } }] }
+        }
+    }
+    return ds.length === 1 ? mot(ds[0]) : { OR: ds.map(mot) }
+}
+
+export type ViecPhieuTra = 'duyet' | 'tu_choi' | 'hoan_tien' | 'nhap_kho' | 'huy_hang' | 'xoa'
+export const TRANG_THAI_CHO_XU_LY = ['pending', 'approved', 'processing']
+
+/** Việc bấm được trên phiếu trả — để giao diện chỉ hiện nút làm được (máy chủ vẫn chặn lại lần nữa). */
+export function viecPhieuTra(
+    r: PhieuTraDeNhan & { items?: Array<{ productId?: string | null; restocked?: boolean | null; disposed?: boolean | null }> },
+    nguon?: NguonPhieuTra,
+): Record<ViecPhieuTra, boolean> {
+    const n = nguon ?? nguonPhieuTra(r)
+    const st = String(r?.status || '')
+    const tay = n === 'nhap_tay'
+    const dong = r?.items || []
+    const conHang = dong.some(i => !!i?.productId && !i?.restocked && !i?.disposed)
+    const chuaDung = dong.every(i => !i?.restocked && !i?.disposed)
+    return {
+        duyet: tay && st === 'pending',
+        // đã nhập kho / huỷ hàng ⇒ hàng đã ở lại cửa hàng, từ chối là kho lệch
+        tu_choi: tay && TRANG_THAI_CHO_XU_LY.includes(st) && chuaDung,
+        hoan_tien: tay && TRANG_THAI_CHO_XU_LY.includes(st),
+        nhap_kho: tay && st !== 'rejected' && conHang,
+        huy_hang: tay && st !== 'rejected' && conHang,
+        xoa: tay && (st === 'pending' || st === 'rejected') && chuaDung,
+    }
+}
+
+/** Vì sao phiếu trả này KHÔNG sửa được ở trang Trả hàng (null = phiếu nhập tay, sửa được). */
+export function lyDoKhoaPhieuTra(n: NguonPhieuTra, code?: string | null): string | null {
+    const so = code ? `Phiếu ${code}` : 'Phiếu này'
+    switch (n) {
+        case 'quay': return `${so} lập từ Trả hàng ở Giao dịch / POS — tiền hoàn, trừ nợ, kho và sổ đã ghi xong lúc trả. Sai thì trả / bán lại ở POS, không sửa ở đây.`
+        case 'kiotviet': return `${so} đồng bộ từ KiotViet — xử lý trên KiotViet, Kengi tự cập nhật theo (KiotViet giữ tồn kho và công nợ).`
+        case 'san': return `${so} là vụ trả hàng trên sàn — trạng thái do sàn quyết; hàng hoàn về xử lý ở Bán hàng online › Trả hàng (trạm quay nhận hàng, kho hư hỏng, khiếu nại).`
+        default: return null
+    }
+}

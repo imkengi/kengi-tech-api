@@ -8,7 +8,8 @@ import { requirePermission, coQuyen } from '../middleware/permissionMiddleware'
 import { chayTheoDot } from '../lib/poolGuard'
 import { docTheoLo, xepTheoNgayChungTu, tinhSoS2c, CHON_PHIEU_S2C, CHON_PHIEU_S2D, CHON_PHIEU_TON, CHON_HANG_DONG_NHAP } from '../lib/soHoKinhDoanh'
 import { createJournalEntriesForTransaction, AUTO_JOURNAL_REF_TYPES, PLATFORM_AR, tienGiamGiaPhieu } from '../lib/autoJournal'
-import { postImportReceiptJournal, postExpenseJournal, postReturnJournal } from '../lib/autoJournalPurchase'
+import { postImportReceiptJournal, postExpenseJournal, postReturnJournal, postReturnCashOut } from '../lib/autoJournalPurchase'
+import { TRANG_THAI_TRA_VAO_SO, canButToanChiTien, cachChiTienCuaPhieuTra } from '../lib/traHangPhieu'
 import { COA_SEED, accountName } from '../lib/chartOfAccounts'
 import { enforcePeriodLock, assertNotLocked } from '../lib/periodLock'
 import { tinhB01, tinhB02, tinhB03 } from '../lib/baoCaoTaiChinh'
@@ -2685,11 +2686,20 @@ router.post('/auto-journal', authMiddleware, TAO_BUT_TOAN, async (req: AuthReque
         // giữ nguyên dù tiền đã trả lại khách.
         try {
             const rets = await prisma.returnOrder.findMany({
-                where: { status: { in: ['refunded', 'exchanged'] }, createdAt: { gte: start, lte: end } },
+                // gồm trả ở quầy 'completed' (lib/traHangPhieu TRANG_THAI_TRA_VAO_SO)
+                where: { status: { in: TRANG_THAI_TRA_VAO_SO }, createdAt: { gte: start, lte: end } },
                 include: { items: true },
                 orderBy: { createdAt: 'asc' },
             })
             for (const ret of rets) {
+                // Phiếu vừa trừ nợ vừa chi tiền: phần tiền chi lại khách là bút toán riêng RETCHI-
+                if (canButToanChiTien(ret) && !existingRefs.has(`RETCHI-${ret.code}`)) {
+                    const c = await postReturnCashOut(prisma, {
+                        code: ret.code, amount: Number(ret.refundAmount) || 0, method: cachChiTienCuaPhieuTra(ret.refundMethod),
+                        customerName: ret.customerName, originalInvoice: ret.originalInvoice, createdAt: ret.createdAt, branchId: ret.branchId,
+                    }, { branchId: ret.branchId || branchId, userId, boQuaKhoaSo })
+                    for (const entry of c.created) { created.push(entry); existingRefs.add(entry.ref) }
+                }
                 if (existingRefs.has(`RET-${ret.code}`)) continue
                 // Giá vốn hàng nhập lại: chỉ tính dòng đã đánh dấu restocked
                 let giaVon = 0

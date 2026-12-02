@@ -164,6 +164,55 @@ async function main() {
         kiemTra('Bắt được phiếu trả hàng chưa vào sổ', co(kq, 'tra-chua-ghi'))
     }
 
+    // ── 2b. Trả ở quầy ('completed') + phần tiền chi lại khách (RETCHI-) ──
+    {
+        // Trả ở quầy lưu trạng thái 'completed' — trước đây bộ soát chỉ đọc 'refunded'/'exchanged' nên bỏ lọt
+        const k = khoSach()
+        k.returns.push({ code: 'RT002', totalRefund: 150_000, status: 'completed', refundMethod: 'cash', refundAmount: 150_000, createdAt: NGAY('2026-08-07') })
+        const kq = await soatSoSach(fakePrisma(k), KHOANG)
+        const v = lay(kq, 'tra-chua-ghi')
+        kiemTra('Trả ở quầy (completed) chưa vào sổ — bắt được', !!v && v.soLuong === 1 && v.viDu.includes('RT002') && v.tien === 150_000, JSON.stringify(v))
+    }
+    {
+        const k = khoSach()
+        k.returns.push({ code: 'RT002', totalRefund: 150_000, status: 'completed', refundMethod: 'cash', refundAmount: 150_000, createdAt: NGAY('2026-08-07') })
+        k.journal.push({ reference: 'RET-RT002', date: '2026-08-07', debitAccount: '5212', creditAccount: '111', amount: 150_000 })
+        const kq = await soatSoSach(fakePrisma(k), KHOANG)
+        kiemTra('Trả ở quầy đã có RET- — không báo', !co(kq, 'tra-chua-ghi'), JSON.stringify(lay(kq, 'tra-chua-ghi')))
+    }
+    {
+        // Phiếu chờ duyệt chưa trả tiền/chưa nhập kho — chưa phải nghiệp vụ để ghi sổ
+        const k = khoSach()
+        k.returns.push({ code: 'RT003', totalRefund: 90_000, status: 'approved', refundMethod: 'cash', refundAmount: 90_000, createdAt: NGAY('2026-08-07') })
+        const kq = await soatSoSach(fakePrisma(k), KHOANG)
+        kiemTra('Phiếu trả mới duyệt (approved) — không đòi bút toán', !co(kq, 'tra-chua-ghi'), JSON.stringify(lay(kq, 'tra-chua-ghi')))
+    }
+    {
+        // Vừa trừ nợ vừa chi tiền: RET- ghi Có 131, phần chi tiền phải có RETCHI- (Nợ 131 / Có 111)
+        const k = khoSach()
+        k.returns.push({ code: 'RT004', totalRefund: 300_000, status: 'completed', refundMethod: 'mixed', refundAmount: 120_000, createdAt: NGAY('2026-08-08') })
+        k.journal.push({ reference: 'RET-RT004', date: '2026-08-08', debitAccount: '5212', creditAccount: '131', amount: 300_000 })
+        const kq = await soatSoSach(fakePrisma(k), KHOANG)
+        const v = lay(kq, 'tra-chua-ghi')
+        kiemTra('Trả "trừ nợ + chi tiền" thiếu RETCHI- — bắt được, tiền = phần chi', !!v && v.soLuong === 1 && v.viDu.includes('RT004') && v.tien === 120_000 && /chi lại khách/.test(v.chiTiet), JSON.stringify(v))
+    }
+    {
+        const k = khoSach()
+        k.returns.push({ code: 'RT004', totalRefund: 300_000, status: 'completed', refundMethod: 'mixed_bank', refundAmount: 120_000, createdAt: NGAY('2026-08-08') })
+        k.journal.push({ reference: 'RET-RT004', date: '2026-08-08', debitAccount: '5212', creditAccount: '131', amount: 300_000 })
+        k.journal.push({ reference: 'RETCHI-RT004', date: '2026-08-08', debitAccount: '131', creditAccount: '112', amount: 120_000 })
+        const kq = await soatSoSach(fakePrisma(k), KHOANG)
+        kiemTra('Trả "trừ nợ + chi tiền" đủ RET- và RETCHI- — không báo', !co(kq, 'tra-chua-ghi'), JSON.stringify(lay(kq, 'tra-chua-ghi')))
+    }
+    {
+        // Trừ nợ toàn bộ (không chi đồng nào) thì không có RETCHI- để đòi
+        const k = khoSach()
+        k.returns.push({ code: 'RT005', totalRefund: 80_000, status: 'completed', refundMethod: 'mixed', refundAmount: 0, createdAt: NGAY('2026-08-08') })
+        k.journal.push({ reference: 'RET-RT005', date: '2026-08-08', debitAccount: '5212', creditAccount: '131', amount: 80_000 })
+        const kq = await soatSoSach(fakePrisma(k), KHOANG)
+        kiemTra('Trừ nợ hết, chi 0đ — không đòi RETCHI-', !co(kq, 'tra-chua-ghi'), JSON.stringify(lay(kq, 'tra-chua-ghi')))
+    }
+
     // ── 3. Phiếu chi đã HỦY thì không được coi là thiếu ────────────────────
     {
         const k = khoSach()
@@ -198,6 +247,29 @@ async function main() {
         const kq = await soatSoSach(fakePrisma(k), KHOANG)
         kiemTra('Điều chỉnh kho đã ghi sổ — không báo thiếu', !co(kq, 'kho-chua-ghi'),
             kq.vanDe.map((v: any) => v.code).join(','))
+    }
+    {
+        /* Huỷ phiếu / sửa phiếu hoàn kho kèm đảo giá vốn bằng VOID-; chuyển phiếu sang xe chỉ dời hàng giữa hai kho.
+         * Đòi ADJ- cho chúng là xúi ghi HAI lần giá trị kho. */
+        const k = khoSach()
+        k.adjustments = [
+            { id: 'adjV', type: 'adjustment', referenceType: 'void', productName: 'Sữa tươi', quantity: 2, createdAt: NGAY('2026-08-09') },
+            { id: 'adjR', type: 'adjustment', referenceType: 'revision', productName: 'Sữa tươi', quantity: 1, createdAt: NGAY('2026-08-09') },
+            { id: 'adjX', type: 'adjustment', referenceType: 'convert_van', productName: 'Sữa tươi', quantity: -3, createdAt: NGAY('2026-08-09') },
+        ]
+        const kq = await soatSoSach(fakePrisma(k), KHOANG)
+        kiemTra('Dòng kho của huỷ/sửa phiếu/chuyển xe — không đòi ADJ-', !co(kq, 'kho-chua-ghi'), JSON.stringify(lay(kq, 'kho-chua-ghi')))
+    }
+    {
+        // …nhưng thiếu hàng khi chốt chuyến xe vẫn là điều chỉnh kho thật, phải có bút toán
+        const k = khoSach()
+        k.adjustments = [
+            { id: 'adjV', type: 'adjustment', referenceType: 'void', productName: 'Sữa tươi', quantity: 2, createdAt: NGAY('2026-08-09') },
+            { id: 'adjT', type: 'adjustment', referenceType: 'sales_trip_shortage', productName: 'Sữa tươi', quantity: -1, createdAt: NGAY('2026-08-09') },
+        ]
+        const kq = await soatSoSach(fakePrisma(k), KHOANG)
+        const v = lay(kq, 'kho-chua-ghi')
+        kiemTra('Thiếu hàng chốt chuyến xe — vẫn đòi ADJ- (chỉ 1 dòng)', !!v && v.soLuong === 1, JSON.stringify(v))
     }
 
     // ── 5. Lệch số dư ──────────────────────────────────────────────────────

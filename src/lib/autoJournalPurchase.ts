@@ -421,7 +421,51 @@ export const refsOfImport = (code: string) => [`IMP-${code}`, `IMPVAT-${code}`, 
 /** Danh sách reference của một khoản chi phí */
 export const refsOfExpense = (id: string) => [`EXP-${id}`, `EXPVAT-${id}`]
 /** Danh sách reference của một phiếu trả hàng */
-export const refsOfReturn = (code: string) => [`RET-${code}`, `RETVAT-${code}`, `RETCOGS-${code}`]
+export const refsOfReturn = (code: string) => [`RET-${code}`, `RETVAT-${code}`, `RETCOGS-${code}`, `RETCHI-${code}`]
+
+/**
+ * TRẢ HÀNG VỪA TRỪ NỢ VỪA CHI TIỀN (02/12/2026 — POS trả hàng trên phiếu bán chịu): postReturnJournal ghi cả giá trị
+ * hàng trả vào Có 131 (giảm phải thu), phần tiền mặt thật sự đưa lại khách ghi riêng ở đây: Nợ 131 / Có 111|112.
+ * Khoá `RETCHI-<mã phiếu trả>`.
+ */
+export async function postReturnCashOut(client: any, r: {
+    code: string; amount: number; method?: string | null; customerName?: string | null
+    originalInvoice?: string | null; createdAt?: Date | null; branchId?: string | null
+}, opts: JournalOpts = {}): Promise<JournalResult> {
+    const result: JournalResult = { created: [] }
+    if (!r?.code || !(Number(r.amount) > 0)) return result
+    const date = fmtDate(r.createdAt || new Date())
+    const branchId = opts.branchId ?? r.branchId ?? null
+    await chanKhoaSo(client, opts, branchId, date, `phiếu trả hàng ${r.code}`)
+    const tien = tkTien(r.method)
+    if (await ghi(client, {
+        date, description: `Chi tiền trả lại khách ${r.code}${r.originalInvoice ? ` (HĐ ${r.originalInvoice})` : ''}${r.customerName ? ` - KH: ${r.customerName}` : ''}`,
+        debitAccount: '131', debitAccountName: 'Phải thu khách hàng',
+        creditAccount: tien.code, creditAccountName: tien.name,
+        amount: r.amount, reference: `RETCHI-${r.code}`, referenceType: 'return', branchId, userId: opts.userId ?? null,
+    })) result.created.push({ type: 'return-cash', ref: `RETCHI-${r.code}`, amount: Math.round(r.amount) })
+    return result
+}
+
+/**
+ * NHẬP LẠI KHO SAU (trang Trả hàng › Nhập kho, phiếu nhập tay — 02/12/2026): Nợ 156 / Có 632 cho TỪNG dòng phiếu trả,
+ * khoá `RETCOGS-<mã phiếu>-<id dòng>` (mỗi dòng chỉ nhập kho một lần — route giành cờ restocked trước).
+ */
+export async function postReturnRestockCogs(client: any, r: {
+    code: string; itemId: string; amount: number; productName?: string | null; date?: Date | null; branchId?: string | null
+}, opts: JournalOpts = {}): Promise<boolean> {
+    const amount = Math.round(Number(r?.amount) || 0)
+    if (!r?.code || !r.itemId || amount <= 0) return false
+    const date = fmtDate(r.date || new Date())
+    const branchId = opts.branchId ?? r.branchId ?? null
+    await chanKhoaSo(client, opts, branchId, date, `nhập lại kho hàng trả ${r.code}`)
+    return ghi(client, {
+        date, description: `Nhập lại kho hàng trả ${r.code}${r.productName ? ` — ${r.productName}` : ''}`,
+        debitAccount: '156', debitAccountName: 'Hàng hóa',
+        creditAccount: '632', creditAccountName: 'Giá vốn hàng bán',
+        amount, reference: `RETCOGS-${r.code}-${r.itemId}`, referenceType: 'return', branchId, userId: opts.userId ?? null,
+    })
+}
 
 /**
  * Ghi bút toán ĐẢO cho các reference đã cho (không xóa bản ghi cũ — sổ kế toán

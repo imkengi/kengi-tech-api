@@ -222,9 +222,12 @@ async function main() {
         const sqlPhieu = g.st.sql.find(s => /FROM "DebtEntry" d/.test(s)) || ''
         const returns = doc('routes', 'returns.ts')
         const tx = doc('routes', 'transactions.ts')
-        ok('6f. Phiếu thu nợ: chỉ DebtEntry \'payment\', bỏ dòng "Giảm nợ do trả hàng" — khớp chuỗi routes/returns.ts',
-            /d\."type" = 'payment'/.test(sqlPhieu) && /NOT LIKE \$5/.test(sqlPhieu) && typeof tra === 'string' && tra.endsWith('%')
-            && returns.includes(`type: 'payment',`) && returns.includes(`description: \`${tra.slice(0, -1)} - phiếu \${returnOrder.code}\``), tra)
+        /* Từ 02/12/2026 routes/returns.ts KHÔNG còn trừ nợ (phiếu trả nhập tay không có hoá đơn Kengi ⇒ không có nợ để trừ;
+         * trả theo phiếu đi PUT /transactions/:id/return, ghi DebtEntry 'return'). Dòng "Giảm nợ do trả hàng - phiếu …" loại
+         * 'payment' chỉ còn ở dữ liệu CŨ — vẫn phải loại ra, và returns.ts không được ghi lại DebtEntry 'payment' nào. */
+        ok('6f. Phiếu thu nợ: chỉ DebtEntry \'payment\', bỏ dòng "Giảm nợ do trả hàng" (dữ liệu cũ) — routes/returns.ts không ghi DebtEntry \'payment\'',
+            /d\."type" = 'payment'/.test(sqlPhieu) && /NOT LIKE \$5/.test(sqlPhieu) && tra === 'Giảm nợ do trả hàng%'
+            && !/type: 'payment'/.test(returns), tra)
         ok('6g. Thu nợ của CHÍNH hoá đơn hôm nay (đã thành Payment) không cộng lần hai — khớp chuỗi routes/transactions.ts /pay-debt',
             /NOT EXISTS[\s\S]*d\."description" = \$6::text \|\| t\."receiptNumber"/.test(sqlPhieu) && typeof thuNo === 'string'
             && tx.includes(`description: \`${thuNo}\${existing.receiptNumber}\``) && /tx\.payment\.create\(/.test(tx), thuNo)

@@ -9,6 +9,13 @@
  * ngược với hóa đơn / phiếu nhập / phiếu chi / phiếu trả mới lòi ra chỗ thiếu.
  */
 import { conLaiPhieu } from './congNoNcc'
+import { TRANG_THAI_TRA_VAO_SO, canButToanChiTien } from './traHangPhieu'
+
+/** Dòng thẻ kho 'adjustment' mà giá trị kho ĐÃ nằm trong bút toán khác ⇒ KHÔNG đòi ADJ-<id> (03/12/2026):
+ *  huỷ phiếu ('void') và sửa phiếu ('revision') hoàn kho kèm đảo COGS- bằng VOID- (autoJournal.reverseJournalEntriesForTransaction);
+ *  chuyển phiếu sang bán trên xe ('convert_van') chỉ dời hàng giữa kho chính và kho xe — tổng giá trị kho không đổi.
+ *  Ghi bù ADJ- cho chúng là ghi HAI lần giá trị kho. */
+export const LOAI_KHO_DA_CO_BUT_TOAN = ['void', 'revision', 'convert_van']
 
 export type Muc = 'cao' | 'vua' | 'thap'
 
@@ -170,20 +177,30 @@ export async function soatSoSach(
     }
 
     // ─── 4. Phiếu trả hàng chưa vào sổ ──────────────────────────────────────
+    // Gồm cả trả ở quầy ('completed'); phiếu "vừa trừ nợ vừa chi tiền" còn phải có RETCHI- cho phần tiền chi lại khách.
     const traChuaGhi: Array<{ code: string; totalRefund: number }> = []
+    const chiTraChuaGhi: Array<{ code: string; refundAmount: number }> = []
     {
         const rets = await prisma.returnOrder.findMany({
-            where: { status: { in: ['refunded', 'exchanged'] }, createdAt: { gte: start, lte: end } },
-            select: { code: true, totalRefund: true },
+            where: { status: { in: TRANG_THAI_TRA_VAO_SO }, createdAt: { gte: start, lte: end } },
+            select: { code: true, totalRefund: true, refundMethod: true, refundAmount: true },
         })
-        for (const r of rets) if (!daGhi(`RET-${r.code}`)) traChuaGhi.push(r)
+        for (const r of rets) {
+            if (!daGhi(`RET-${r.code}`)) traChuaGhi.push(r)
+            else if (canButToanChiTien(r) && !daGhi(`RETCHI-${r.code}`)) chiTraChuaGhi.push({ code: r.code, refundAmount: Number(r.refundAmount) || 0 })
+        }
         const tien = traChuaGhi.reduce((s, r) => s + (r.totalRefund || 0), 0)
-        if (traChuaGhi.length > 0) vanDe.push({
+        const tienChi = chiTraChuaGhi.reduce((s, r) => s + r.refundAmount, 0)
+        const soLuong = traChuaGhi.length + chiTraChuaGhi.length
+        if (soLuong > 0) vanDe.push({
             code: 'tra-chua-ghi', muc: soTrong ? (laHoKinhDoanh ? 'thap' : 'vua') : 'cao',
-            tieuDe: `${traChuaGhi.length} phiếu trả hàng chưa vào sổ`,
-            chiTiet: `Tổng ${vnd(tien)} ₫ đã trả lại khách nhưng doanh thu trên sổ vẫn giữ nguyên.`,
-            tien, soLuong: traChuaGhi.length,
-            viDu: traChuaGhi.slice(0, 5).map(r => r.code),
+            tieuDe: `${soLuong} phiếu trả hàng chưa vào sổ đủ`,
+            chiTiet: [
+                traChuaGhi.length ? `${traChuaGhi.length} phiếu, tổng ${vnd(tien)} ₫ đã trả lại khách nhưng doanh thu trên sổ vẫn giữ nguyên.` : '',
+                chiTraChuaGhi.length ? `${chiTraChuaGhi.length} phiếu vừa trừ nợ vừa chi tiền đã giảm doanh thu nhưng chưa ghi ${vnd(tienChi)} ₫ tiền chi lại khách (Nợ 131 / Có 111|112) — sổ quỹ đang cao hơn thực tế.` : '',
+            ].filter(Boolean).join(' '),
+            tien: tien + tienChi, soLuong,
+            viDu: [...traChuaGhi.map(r => r.code), ...chiTraChuaGhi.map(r => r.code)].slice(0, 5),
             ghiBuDuoc: true,
         })
     }
@@ -194,9 +211,12 @@ export async function soatSoSach(
         try {
             const dcs = await prisma.inventoryTransaction.findMany({
                 where: { type: 'adjustment', createdAt: { gte: start, lte: end } },
-                select: { id: true, productName: true, quantity: true },
+                select: { id: true, productName: true, quantity: true, referenceType: true },
             })
-            for (const d of dcs) if (!daGhi(`ADJ-${d.id}`)) khoChuaGhi.push(d)
+            for (const d of dcs) {
+                if (LOAI_KHO_DA_CO_BUT_TOAN.includes(String(d.referenceType || ''))) continue
+                if (!daGhi(`ADJ-${d.id}`)) khoChuaGhi.push(d)
+            }
             if (khoChuaGhi.length > 0) vanDe.push({
                 code: 'kho-chua-ghi', muc: 'vua',
                 tieuDe: `${khoChuaGhi.length} lần điều chỉnh kho chưa vào sổ`,

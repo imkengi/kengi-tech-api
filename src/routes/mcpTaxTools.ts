@@ -230,7 +230,7 @@ export const TAX_TOOLS: Tool[] = [
     },
     {
         name: 'einvoice_status',
-        description: 'HOÁ ĐƠN ĐIỆN TỬ BÁN RA — đúng trang Hoá đơn ĐT: số phiếu ĐANG CHỜ xuất hoá đơn (đơn đã giao chưa có HĐ, theo sàn / theo ngày), số hoá đơn đã gửi cơ quan thuế và số LỖI trong N ngày (kèm các lỗi gần nhất), số hoá đơn CẦN ĐIỀU CHỈNH / THAY THẾ vì khách trả hàng, và cấu hình tự xuất. Gọi khi hỏi "hoá đơn có lỗi không", "còn bao nhiêu đơn chưa xuất hoá đơn", "hoá đơn nào phải điều chỉnh". CHỈ ĐỌC — không xuất hay huỷ hoá đơn nào.',
+        description: 'HOÁ ĐƠN ĐIỆN TỬ BÁN RA — đúng trang Hoá đơn ĐT: số phiếu ĐANG CHỜ xuất hoá đơn (đơn đã giao chưa có HĐ, theo sàn / theo ngày), số hoá đơn đã gửi cơ quan thuế và số LỖI trong N ngày (kèm các lỗi gần nhất), số hoá đơn CẦN ĐIỀU CHỈNH / THAY THẾ vì khách trả hàng (sàn hoặc ở quầy) hay phiếu bán đã huỷ, và cấu hình tự xuất. Gọi khi hỏi "hoá đơn có lỗi không", "còn bao nhiêu đơn chưa xuất hoá đơn", "hoá đơn nào phải điều chỉnh". CHỈ ĐỌC — không xuất hay huỷ hoá đơn nào.',
         inputSchema: {
             type: 'object',
             properties: {
@@ -293,10 +293,17 @@ export const TAX_TOOLS: Tool[] = [
                         ...canhBaoCat(dc.total, 300, 'hoá đơn'),
                         soHoaDon: dc.total,
                         tongTienKhachDuocHoan: tien(dc.totalRefund),
-                        traToanBoNenThayThe: dc.fullReturns,
+                        // Trả toàn bộ ⇒ điều chỉnh giảm TOÀN BỘ (hệ thống không đề xuất thay thế: thay thế phát hành lại y nguyên dòng hàng)
+                        traToanBo: dc.fullReturns,
+                        // Phiếu bán đã huỷ (hoặc huỷ vì sửa phiếu) mà hoá đơn vẫn hiệu lực ⇒ cả hoá đơn phải thay thế / huỷ.
+                        phieuBanDaHuyConHoaDon: dc.voidedReceipts,
+                        tienHoaDonCuaPhieuDaHuy: tien(dc.voidedAmount),
                         mau: dc.items.slice(0, 5).map((r: any) => ({
                             hoaDon: [r.invoiceSymbol, r.invoiceNumber].filter(Boolean).join(' ') || null,
                             phieu: r.receiptNumber,
+                            vi: r.loai === 'huy_phieu' ? 'phiếu bán đã huỷ' : r.loai === 'sua_phieu' ? `phiếu đã sửa thành ${r.suaThanh}`
+                                : r.nguonTra === 'quay' ? 'trả hàng ở quầy' : r.nguonTra === 'kiotviet' ? 'trả hàng (KiotViet)'
+                                : r.nguonTra === 'nhap_tay' ? 'phiếu trả nhập tay' : 'trả hàng đơn sàn',
                             phieuTra: r.returnCode,
                             tienHoan: tien(r.refundAmount),
                             nenLam: r.suggestionLabel,

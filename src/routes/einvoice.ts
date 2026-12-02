@@ -37,6 +37,9 @@ import type { EInvoiceProviderConfig, EInvoiceData } from '../services/einvoice'
 import { moTaLoi } from '../lib/gomLoi'
 import { hoaDonCuaKhach, mstHopLe } from '../lib/hoaDonKhach'
 import { traMst } from '../lib/traMst'
+import { docDauHuy } from '../lib/nguonPhieu'
+import { nguonPhieuTra } from '../lib/traHangPhieu'
+import { DAU_DAO_HOAN_TIEN } from '../lib/donHoanTienSan'
 import {
     CO_CHO_DUYET, TRAN_PHIEU_MOI_DEM, mocQuetDem, boPhieuCoTraHang, locPhieuXuatDem,
     khoaMaCuaDong, thieuTonThue, moPhongXuatDem, gomMaChan, demKetQua,
@@ -2155,55 +2158,187 @@ router.put('/buyer/by-order/:orderNumber', einvoiceAuth, async (req: AuthRequest
     }
 })
 
-/** HOÁ ĐƠN ĐÃ PHÁT HÀNH mà đơn phát sinh trả hàng / hoàn tiền ⇒ phải lập HĐ điều chỉnh (trả một phần)
- *  hoặc thay thế / huỷ (trả toàn bộ). Trang Hoá đơn ĐT › Cần điều chỉnh + AI dùng chung. */
+/** Phiếu trả TÍNH là đã trả thật: sàn 'approved'/'refunded' (+ 'processing' cũ), trả ở quầy 'completed'
+ *  (transactions /:id/return), nhập tay + KiotViet 'refunded'. 'pending' (chờ sàn duyệt) / 'rejected' / 'cancelled' thì chưa. */
+const TRANG_THAI_PHIEU_TRA_DA_TRA = `'approved','refunded','processing','completed'`
+
+/** "HH:mm dd/MM/yyyy" giờ VN (dấu huỷ trên ghi chú phiếu — lib/nguonPhieu docDauHuy) → Date. Hỏng ⇒ null. */
+function lucTuDauHuy(s: string | null | undefined): Date | null {
+    const m = /^(\d{2}):(\d{2}) (\d{2})\/(\d{2})\/(\d{4})$/.exec(String(s || '').trim())
+    if (!m) return null
+    const d = new Date(Date.UTC(+m[5], +m[4] - 1, +m[3], +m[1] - 7, +m[2]))
+    return isNaN(d.getTime()) ? null : d
+}
+
+/** Số phiếu MỚI khi phiếu bị huỷ vì "Cập nhật phiếu" (ghi chú `[Cập nhật] → <số mới>`, transactions.ts). Không có ⇒ null. */
+function soPhieuSuaThanh(notes: string | null | undefined): string | null {
+    const ds = [...String(notes || '').matchAll(/\[Cập nhật\] → (\S+)/g)]
+    return ds.length ? ds[ds.length - 1][1] : null
+}
+
+/** VÌ SAO phiếu bán bị huỷ — đọc dấu các đường huỷ để lại trên ghi chú phiếu:
+ *  PUT /transactions/:id/void `[Huỷ HH:mm dd/MM/yyyy — Tên: lý do]` · sửa phiếu `[Cập nhật] → <số mới>` ·
+ *  services/daoPhieuDonHoanTien `[Đảo do sàn hoàn tiền] yyyy-MM-dd: …` · S-Retail (miiShopee) · onlineOrderReversal /
+ *  KiotViet huỷ thì KHÔNG để dấu ⇒ chỉ phân được đơn sàn (số ONLINE-) với phần còn lại. */
+function nguyenNhanPhieuHuy(notes: string | null | undefined, soPhieu: string) {
+    const ghiChu = String(notes || '')
+    const dau = docDauHuy(ghiChu)
+    if (dau) {
+        return { cach: 'huy_tay', luc: lucTuDauHuy(dau.luc), nguoi: dau.nguoi || null, lyDo: dau.lyDo || null, suaThanh: null as string | null,
+            nhan: `Phiếu bán đã huỷ${dau.lyDo ? ` (${dau.lyDo})` : ''}` }
+    }
+    const sua = soPhieuSuaThanh(ghiChu)
+    if (sua) return { cach: 'sua_phieu', luc: null as Date | null, nguoi: null, lyDo: null, suaThanh: sua, nhan: `Phiếu đã sửa thành ${sua}` }
+    const viTri = ghiChu.lastIndexOf(DAU_DAO_HOAN_TIEN)
+    if (viTri >= 0) {
+        const ngay = /^\s*(\d{4}-\d{2}-\d{2})/.exec(ghiChu.slice(viTri + DAU_DAO_HOAN_TIEN.length))
+        const luc = ngay ? new Date(`${ngay[1]}T00:00:00+07:00`) : null
+        return { cach: 'san_hoan_tien', luc: luc && !isNaN(luc.getTime()) ? luc : null, nguoi: null, lyDo: null, suaThanh: null,
+            nhan: 'Sàn đã hoàn tiền toàn bộ — phiếu bán đã đảo' }
+    }
+    if (ghiChu.includes('S-Retail')) return { cach: 'san_huy', luc: null, nguoi: null, lyDo: null, suaThanh: null, nhan: 'S-Retail báo đơn đã huỷ' }
+    if (String(soPhieu || '').startsWith('ONLINE-')) {
+        return { cach: 'san_huy', luc: null, nguoi: null, lyDo: null, suaThanh: null, nhan: 'Đơn sàn huỷ / hoàn sau khi đã xuất HĐ — phiếu bán đã huỷ' }
+    }
+    return { cach: 'khac', luc: null, nguoi: null, lyDo: null, suaThanh: null, nhan: 'Phiếu bán đã huỷ' }
+}
+
+/** HOÁ ĐƠN ĐÃ PHÁT HÀNH mà phiếu bán phát sinh trả hàng / hoàn tiền / bị huỷ ⇒ phải lập HĐ điều chỉnh (trả một phần)
+ *  hoặc thay thế / huỷ (trả toàn bộ, phiếu đã huỷ). Trang Hoá đơn ĐT › Cần điều chỉnh + AI dùng chung.
+ *
+ *  BA NGUỒN (03/12/2026 — trước chỉ có trả hàng ĐƠN SÀN, nối qua OnlineOrder ⇒ trả ở quầy và phiếu huỷ là điểm mù,
+ *  trong khi PUT /transactions/:id/void hứa phiếu huỷ đã xuất HĐ sẽ hiện ở đây):
+ *   - trả hàng đơn sàn: nối qua OnlineOrder như cũ, + dạng 'ONLINE-'||originalInvoice khi đơn gốc đã bị cron dọn;
+ *   - trả ở quầy / nhập tay / KiotViet: nối thẳng phiếu bán (transactionId, hoặc originalInvoice = số phiếu);
+ *   - phiếu bán ĐÃ HUỶ (kể cả huỷ vì "Cập nhật phiếu") mà hoá đơn vẫn hiệu lực ⇒ cả hoá đơn phải thay thế / huỷ.
+ *  Mỗi cách nối là MỘT phép bằng, gộp UNION ALL — một điều kiện OR dài buộc Postgres duyệt chéo hai bảng.
+ *  Một cặp (hoá đơn, phiếu trả) khớp nhiều cách nối ⇒ gộp lại một dòng.
+ *
+ *  ĐỀ XUẤT luôn là ĐIỀU CHỈNH GIẢM (03/12/2026): "Thay thế" của hệ thống phát hành lại Y NGUYÊN dòng hàng cũ (làm ra để
+ *  sửa thông tin người mua — POST /:id/replace chép dòng gốc khi không gửi items) ⇒ không làm giảm doanh thu đã kê khai.
+ *  Trả toàn bộ / phiếu đã huỷ ⇒ điều chỉnh giảm TOÀN BỘ (traToanBo); phiếu huỷ không có phiếu trả ⇒ dựng dòng từ chính
+ *  HĐ gốc (GET /:id/adjust-preview?toanBo=1). Quy định không cho huỷ HĐ đã phát hành (xem POST /:id/adjust). */
 export async function hoaDonCanDieuChinh(prisma: any) {
-    const rows = await prisma.$queryRawUnsafe(`
-        SELECT e.id, e."invoiceNumber", e."invoiceSymbol", e."invoiceDate", e.status,
+    const TRAN = 300
+    const COT_HD = `e.id, e."invoiceNumber", e."invoiceSymbol", e."invoiceDate", e.status,
                e."totalAmount", e."buyerName", e."transactionId", e."replacedByInvoiceId",
                e.notes, e."createdAt" AS "issuedAt",
                t."receiptNumber", t.total AS "txTotal", t.status AS "txStatus",
-               o.status AS "orderStatus", o.platform,
-               ro.code AS "returnCode", ro.status AS "returnStatus",
-               ro."refundAmount", ro."createdAt" AS "returnDate",
-               (SELECT COUNT(*)::int FROM "ReturnItem" ri WHERE ri."returnOrderId" = ro.id) AS "returnItemCount"
-        FROM "EInvoice" e
+               o.status AS "orderStatus", o.platform`
+    const TU = `FROM "EInvoice" e
         JOIN "Transaction" t ON t.id = e."transactionId"
-        LEFT JOIN "OnlineOrder" o ON ('ONLINE-' || o."orderNumber") = t."receiptNumber"
-        -- Nối chịu cả 2 dạng originalInvoice: 'TIK-5852…' (tìm được đơn lúc
-        -- sync) LẪN '5852…' thô (không tìm được → lưu orderSn trần). Nếu chỉ
-        -- nối dạng có prefix thì 11 phiếu trả mồ côi thành ĐIỂM MÙ.
-        JOIN "ReturnOrder" ro ON (
-                ro."originalInvoice" = o."orderNumber"
-             OR o."orderNumber" LIKE '%-' || ro."originalInvoice"
-        )
-        WHERE e.status IN ('SENT','issued','SIGNED')
+        LEFT JOIN "OnlineOrder" o ON ('ONLINE-' || o."orderNumber") = t."receiptNumber"`
+    const CON_HIEU_LUC = `e.status IN ('SENT','issued','SIGNED')
           AND e."replacedByInvoiceId" IS NULL
-          AND e."adjustedByInvoiceId" IS NULL
-          AND LOWER(ro.status) IN ('approved','refunded','processing')
+          AND e."adjustedByInvoiceId" IS NULL`
+    // Giá trị hàng trả = totalRefund (trả ở quầy ghi refundAmount = tiền mặt THỰC chi — trừ vào nợ thì 0đ, mà hoá
+    // đơn vẫn phải giảm đủ giá trị hàng); sàn / nhập tay ghi hai cột bằng nhau.
+    const tra = (noi: string) => `(
+        SELECT ${COT_HD}, 'tra'::text AS "nguonDong", NULL::text AS "txNotes",
+               ro.id AS "returnId", ro.code AS "returnCode", ro.status AS "returnStatus",
+               COALESCE(NULLIF(ro."totalRefund", 0), ro."refundAmount") AS "refundAmount",
+               ro."createdAt" AS "returnDate",
+               ro."channelId" AS "returnChannelId", ro."refundMethod" AS "returnRefundMethod", ro.reason AS "returnReason",
+               (SELECT COUNT(*)::int FROM "ReturnItem" ri WHERE ri."returnOrderId" = ro.id) AS "returnItemCount"
+        ${TU}
+        JOIN "ReturnOrder" ro ON ${noi}
+        WHERE ${CON_HIEU_LUC}
+          AND LOWER(ro.status) IN (${TRANG_THAI_PHIEU_TRA_DA_TRA})
         ORDER BY ro."createdAt" DESC
-        LIMIT 300`)
-    const list = (rows as any[]).map(r => {
-        const refund = Number(r.refundAmount) || 0
+        LIMIT ${TRAN})`
+    const huy = `(
+        SELECT ${COT_HD}, 'huy'::text AS "nguonDong", t.notes AS "txNotes",
+               NULL::text AS "returnId", NULL::text AS "returnCode", NULL::text AS "returnStatus",
+               t.total AS "refundAmount", NULL::timestamp(3) AS "returnDate",
+               NULL::text AS "returnChannelId", NULL::text AS "returnRefundMethod", NULL::text AS "returnReason",
+               0 AS "returnItemCount"
+        ${TU}
+        WHERE ${CON_HIEU_LUC}
+          AND t.status = 'voided'
+        ORDER BY t."createdAt" DESC
+        LIMIT ${TRAN})`
+    const rows: any[] = await prisma.$queryRawUnsafe([
+        // Đơn sàn — chịu cả 2 dạng originalInvoice: 'TIK-5852…' (tìm được đơn lúc sync) LẪN '5852…' thô (không tìm
+        // được → lưu orderSn trần). Nếu chỉ nối dạng có prefix thì 11 phiếu trả mồ côi thành ĐIỂM MÙ.
+        tra(`(ro."originalInvoice" = o."orderNumber" OR o."orderNumber" LIKE '%-' || ro."originalInvoice")`),
+        tra(`('ONLINE-' || ro."originalInvoice") = t."receiptNumber"`),   // đơn gốc đã bị cron dọn (o NULL)
+        tra(`ro."transactionId" = t.id`),                                // trả ở quầy / KiotViet
+        tra(`ro."originalInvoice" = t."receiptNumber"`),                 // nhập tay theo số phiếu
+        huy,
+    ].join('\n        UNION ALL\n'))
+
+    // Phiếu đã huỷ ⇒ CẢ hoá đơn phải thay thế / huỷ: một dòng là đủ, bỏ các dòng trả hàng của cùng hoá đơn.
+    const hdPhieuHuy = new Set(rows.filter(r => r.nguonDong === 'huy').map(r => String(r.id)))
+    const gop = new Map<string, any>()
+    for (const r of rows) {
+        const laHuy = r.nguonDong === 'huy'
+        if (!laHuy && hdPhieuHuy.has(String(r.id))) continue
+        const k = `${r.id}|${laHuy ? 'huy' : (r.returnId ?? r.returnCode)}`
+        const cu = gop.get(k)
+        if (!cu || (!cu.platform && r.platform)) gop.set(k, r)
+    }
+
+    const list = [...gop.values()].map(r => {
+        const { nguonDong, txNotes, returnChannelId, returnRefundMethod, returnReason, ...giu } = r
         const total = Number(r.totalAmount) || Number(r.txTotal) || 0
-        // Hoàn ≥ 98% tổng tiền coi như trả TOÀN BỘ → thay thế/huỷ; còn lại là
-        // trả một phần → hoá đơn điều chỉnh giảm.
+        if (nguonDong === 'huy') {
+            const vi = nguyenNhanPhieuHuy(txNotes, r.receiptNumber)
+            return {
+                ...giu,
+                loai: vi.cach === 'sua_phieu' ? 'sua_phieu' : 'huy_phieu',
+                nguonTra: null,
+                cachHuy: vi.cach,
+                huyNhan: vi.nhan,
+                huyBoi: vi.nguoi,
+                huyLyDo: vi.lyDo,
+                suaThanh: vi.suaThanh,
+                refundAmount: total,
+                totalAmount: total,
+                returnDate: vi.luc,
+                traToanBo: true,
+                // Không có phiếu trả để dựng dòng ⇒ điều chỉnh theo CHÍNH các dòng của HĐ gốc
+                dieuChinhToanBo: true,
+                suggestion: 'adjust',
+                suggestionLabel: vi.suaThanh
+                    ? `${vi.nhan} → điều chỉnh giảm TOÀN BỘ hoá đơn này, rồi xuất hoá đơn cho phiếu ${vi.suaThanh}`
+                    : `${vi.nhan} → lập HĐ ĐIỀU CHỈNH GIẢM toàn bộ`,
+            }
+        }
+        const refund = Number(r.refundAmount) || 0
+        // Hoàn ≥ 98% tổng tiền coi như trả TOÀN BỘ; còn lại là trả một phần. Cả hai đều ĐIỀU CHỈNH GIẢM theo
+        // dòng hàng của phiếu trả (trả toàn bộ ⇒ giảm hết) — xem ghi chú đầu hàm vì sao không đề xuất thay thế.
         const fullReturn = total > 0 && refund >= total * 0.98
+        const laSan = !!r.platform || String(r.receiptNumber || '').startsWith('ONLINE-')
         return {
-            ...r,
+            ...giu,
+            loai: 'tra_hang',
+            nguonTra: laSan ? 'san' : nguonPhieuTra({
+                code: r.returnCode, channelId: returnChannelId, refundMethod: returnRefundMethod,
+                reason: returnReason, status: r.returnStatus,
+            }),
             refundAmount: refund,
             totalAmount: total,
-            suggestion: fullReturn ? 'replace' : 'adjust',
+            traToanBo: fullReturn,
+            dieuChinhToanBo: false,
+            suggestion: 'adjust',
             suggestionLabel: fullReturn
-                ? 'Trả toàn bộ → nên THAY THẾ/huỷ hoá đơn'
-                : `Trả một phần (${refund.toLocaleString('vi-VN')}đ/${total.toLocaleString('vi-VN')}đ) → nên lập HĐ ĐIỀU CHỈNH giảm`,
+                ? 'Trả toàn bộ → lập HĐ ĐIỀU CHỈNH GIẢM toàn bộ'
+                : `Trả một phần (${refund.toLocaleString('vi-VN')}đ/${total.toLocaleString('vi-VN')}đ) → lập HĐ ĐIỀU CHỈNH giảm`,
         }
     })
+    // Mới nhất lên đầu; phiếu sửa không có dấu giờ huỷ thì xếp theo ngày phát hành hoá đơn.
+    const moc = (r: any) => new Date(r.returnDate || r.issuedAt || 0).getTime() || 0
+    list.sort((a, b) => moc(b) - moc(a))
+    const cat = list.slice(0, TRAN)
+    const traHang = cat.filter(r => r.loai === 'tra_hang')
+    const phieuHuy = cat.filter(r => r.loai !== 'tra_hang')
     return {
-        items: list,
-        total: list.length,
-        totalRefund: list.reduce((s, r) => s + r.refundAmount, 0),
-        fullReturns: list.filter(r => r.suggestion === 'replace').length,
+        items: cat,
+        total: cat.length,
+        totalRefund: traHang.reduce((s, r) => s + r.refundAmount, 0),
+        fullReturns: traHang.filter(r => r.traToanBo).length,
+        voidedReceipts: phieuHuy.length,
+        voidedAmount: phieuHuy.reduce((s, r) => s + r.totalAmount, 0),
     }
 }
 
@@ -2228,6 +2363,13 @@ router.get('/needs-adjust', einvoiceAuth, async (req: AuthRequest, res: Response
                 success: true,
                 data: {
                     ketQua: kq.total,
+                    theoLoai: kq.items.reduce((m: Record<string, number>, r: any) => {
+                        const k = r.loai === 'tra_hang' ? `tra_${r.nguonTra || 'khac'}` : r.loai
+                        m[k] = (m[k] || 0) + 1
+                        return m
+                    }, {}),
+                    hdPhieuBanDaHuy: await one(`SELECT COUNT(*)::int AS n FROM "EInvoice" e JOIN "Transaction" t ON t.id = e."transactionId" WHERE e.status IN ('SENT','issued','SIGNED') AND t.status = 'voided'`),
+                    phieuTraNoiThangPhieuBan: await one(`SELECT COUNT(*)::int AS n FROM "ReturnOrder" ro WHERE EXISTS (SELECT 1 FROM "Transaction" t WHERE t.id = ro."transactionId" OR t."receiptNumber" = ro."originalInvoice")`),
                     hdDaPhatHanh: await one(`SELECT COUNT(*)::int AS n FROM "EInvoice" WHERE status IN ('SENT','issued','SIGNED')`),
                     hdCoGiaoDich: await one(`SELECT COUNT(*)::int AS n FROM "EInvoice" e JOIN "Transaction" t ON t.id = e."transactionId" WHERE e.status IN ('SENT','issued','SIGNED')`),
                     hdNoiDuocDonSan: await one(`SELECT COUNT(*)::int AS n FROM "EInvoice" e JOIN "Transaction" t ON t.id = e."transactionId" JOIN "OnlineOrder" o ON ('ONLINE-' || o."orderNumber") = t."receiptNumber" WHERE e.status IN ('SENT','issued','SIGNED')`),
@@ -3286,6 +3428,45 @@ async function dungDongDieuChinh(prisma: any, original: any, returnCode: string)
     }
 }
 
+/** Dòng điều chỉnh giảm TOÀN BỘ hoá đơn gốc (phiếu bán đã huỷ / đã sửa — không có phiếu trả): chép đúng từng dòng của
+ *  HĐ gốc — cùng tên, ĐVT, số lượng, đơn giá, thuế suất — để HĐ gốc + bản điều chỉnh (ghi âm) cộng lại 0đ.
+ *  Mốc so là TỔNG HĐ gốc (tienHoanThucTe) — màn xem trước báo lệch nếu làm tròn từng dòng không về đúng tổng. */
+export function dungDongDieuChinhToanBo(original: any) {
+    const lam = (n: number) => Math.round(n)
+    const dong: any[] = (original.items || []).slice().sort((a: any, b: any) => (Number(a.itemNumber) || 0) - (Number(b.itemNumber) || 0))
+    if (!dong.length) return { loi: 'Hoá đơn gốc không có dòng hàng nào để điều chỉnh' }
+    const items = dong.map((g: any) => {
+        const sl = Number(g.quantity) || 0
+        const donGia = Number(g.unitPrice) || 0
+        const thanhTien = g.amount != null ? lam(Number(g.amount) || 0) : lam(sl * donGia)
+        const rate = Number(g.vatRate) || 0
+        return {
+            itemName: g.itemName,
+            unitName: g.unitName || 'Cái',
+            quantity: sl,
+            unitPrice: donGia,
+            amount: thanhTien,
+            vatRate: rate,
+            vatAmount: g.vatAmount != null ? lam(Number(g.vatAmount) || 0) : lam(thanhTien * rate / 100),
+            _khopHoaDonGoc: true,
+            _sku: null,
+        }
+    })
+    const tongTruocThue = items.reduce((s: number, i: any) => s + i.amount, 0)
+    const tongThue = items.reduce((s: number, i: any) => s + (i.vatAmount || 0), 0)
+    const tongGoc = lam(Number(original.totalAmount) || 0)
+    return {
+        items,
+        returnCode: null,
+        toanBo: true,
+        tongTruocThue,
+        tongThue,
+        tongCong: tongTruocThue + tongThue,
+        tienHoanThucTe: tongGoc,
+        lech: (tongTruocThue + tongThue) - tongGoc,
+    }
+}
+
 // GET /api/einvoice/vnpt-raw?fkey=… — CHỈ ĐỌC: trả NGUYÊN VĂN phản hồi
 // portal/get-pos-by-fkey của VNPT. Dùng để soi tên trường thật (số hoá đơn,
 // trạng thái ký, trạng thái CQT) khi bản ghi bên mình thiếu thông tin.
@@ -3298,9 +3479,11 @@ router.get('/:id/adjust-preview', einvoiceAuth, async (req: AuthRequest, res: Re
         const original = await getInvoiceWithItems(prisma, String(req.params.id))
         if (!original) return res.status(404).json({ success: false, error: 'Không tìm thấy hóa đơn' })
         const returnCode = String(req.query.returnCode || '').trim()
-        if (!returnCode) return res.status(400).json({ success: false, error: 'Thiếu returnCode' })
-        const kq: any = await dungDongDieuChinh(prisma, original, returnCode)
-        if (kq.loi) return res.status(404).json({ success: false, error: kq.loi })
+        // ?toanBo=1 — điều chỉnh giảm TOÀN BỘ hoá đơn (phiếu bán đã huỷ, không có phiếu trả để dựng dòng)
+        const toanBo = ['1', 'true'].includes(String(req.query.toanBo || ''))
+        if (!returnCode && !toanBo) return res.status(400).json({ success: false, error: 'Thiếu returnCode (hoặc toanBo=1 để điều chỉnh giảm toàn bộ hoá đơn)' })
+        const kq: any = toanBo ? dungDongDieuChinhToanBo(original) : await dungDongDieuChinh(prisma, original, returnCode)
+        if (kq.loi) return res.status(toanBo ? 400 : 404).json({ success: false, error: kq.loi })
         return res.json({
             success: true,
             data: {
@@ -3353,6 +3536,12 @@ router.post('/:id/adjust', einvoiceAuth, requireRole('admin', 'manager'), async 
             // cái được phát hành, không có bản dựng thứ hai lệch nhau).
             const kq: any = await dungDongDieuChinh(prisma, original, bStr(b.returnCode))
             if (kq.loi) return res.status(404).json({ success: false, error: kq.loi })
+            rawItems = kq.items
+        }
+        // Phiếu bán đã huỷ (Cần điều chỉnh › điều chỉnh giảm TOÀN BỘ) — cùng hàm với /adjust-preview?toanBo=1
+        if (!rawItems && b.toanBo === true) {
+            const kq: any = dungDongDieuChinhToanBo(original)
+            if (kq.loi) return res.status(400).json({ success: false, error: kq.loi })
             rawItems = kq.items
         }
         // Bỏ field phụ dành cho màn xem trước trước khi tính toán/gửi VNPT

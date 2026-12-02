@@ -388,6 +388,7 @@ model Transaction {
   @@index([customerId])
   @@index([createdBy])
   @@index([salespersonId])
+  @@index([transactionDate])
 }
 
 model TransactionItem {
@@ -2615,6 +2616,11 @@ model SalesTrip {
   totalSold     Int       @default(0)
   totalReturned Int       @default(0)
   totalRevenue  Float     @default(0)
+  // Tiền mặt (02/12/2026): expectedCash = phải nộp, CHỤP lúc đóng chuyến; actualCash = thực nộp, lần đếm cuối ở bước đối soát
+  expectedCash  Float?
+  actualCash    Float?
+  cashCountedAt DateTime?
+  cashCountedBy String?
   createdAt     DateTime  @default(now())
   updatedAt     DateTime  @updatedAt
 
