@@ -30,6 +30,10 @@
  *
  * NHÓM NỐI NHIỀU MÃ KHÁCH (29/10/2026, lib/zaloNhomKhach.ts): số của nhóm = cộng các mã — {congNo} = Σ nợ, mua / đã trả hôm
  * nay, doanh số, thói quen mua đều gộp qua cặp `CapGop` (khoá = groupId); {tenKhach} {maKhach} vẫn của mã chính.
+ *
+ * CÔNG NỢ PHẢI TRẢ NCC THEO NHÓM (02/12/2026, lib/zaloCongNoNcc.ts): {congNoNcc} {bangCongNoNcc} {soNccConNo} {ngayChotNcc} —
+ * số CỦA CỬA HÀNG, chốt một lần mỗi lượt, giống nhau cho mọi nhóm nhận; phạm vi ở cột "congNoNcc". Chỉ gửi nhóm chọn tay
+ * (≤ TOI_DA_NHOM_NHAN), cùng cổng "số nợ còn mới" với {congNo}.
  */
 
 import crypto from 'crypto'
@@ -43,6 +47,10 @@ import {
     type GioiThieuSp, type DaGioiThieu, type SanPhamGioiThieu, type CachChon,
 } from './zaloGioiThieuSp'
 import { docKhachThem, capGopTheoNhom, khachCuaNhom } from './zaloNhomKhach'
+import {
+    dungBienCongNoNcc, docCauHinhCongNoNcc, docBangCongNoNcc, bienCongNoNcc, TOI_DA_NHOM_NHAN,
+    type CauHinhCongNoNcc, type BangCongNoNcc,
+} from './zaloCongNoNcc'
 
 const BANG = '"ZaloLichGui"'
 const LECH_VN_MS = 7 * 3600_000          // Việt Nam UTC+7, không đổi giờ
@@ -239,6 +247,8 @@ export interface KetQuaSoan {
     doanhSo: (CauHinhDoanhSo & { nhomHang: string }) | null
     /** Giới thiệu sản phẩm (lib/zaloGioiThieuSp.ts): các món của lượt này + thứ tự sắp tới; ds rỗng = không món nào đủ điều kiện */
     gioiThieu: { ds: SanPhamGioiThieu[]; soUngVien: number; sapToi: SanPhamGioiThieu[]; soAnh: number; soMon: number; cachChon: CachChon; guiGia: boolean } | null
+    /** Công nợ phải trả NCC chốt cho lượt này (lib/zaloCongNoNcc.ts) — chỉ khi tin dùng biến NCC */
+    congNoNcc?: BangCongNoNcc | null
 }
 
 /** Mô tả các nhóm bị bỏ (xem trước / kết quả lượt chạy) */
@@ -256,7 +266,10 @@ export function moTaBo(s: Pick<KetQuaSoan, 'boChuaNoi' | 'boKhongNo' | 'boKhongM
 /** Ai nhận + biến của từng nhóm, chốt tại `luc`. Dùng chung cho xem trước và lúc chạy thật. */
 export async function soanNguoiNhan(
     sp: any,
-    lich: { noiDung: string; doiTuong: DoiTuong; doanhSo: DoanhSoDinhKy | null; gioiThieu?: GioiThieuSp | null; gioiThieuDaGui?: DaGioiThieu | null },
+    lich: {
+        noiDung: string; doiTuong: DoiTuong; doanhSo: DoanhSoDinhKy | null; gioiThieu?: GioiThieuSp | null; gioiThieuDaGui?: DaGioiThieu | null
+        congNoNcc?: CauHinhCongNoNcc | null
+    },
     luc: Date,
 ): Promise<KetQuaSoan> {
     // Giới thiệu sản phẩm (lib/zaloGioiThieuSp.ts): 1–3 món cho mọi nhóm nhận của lượt này. Không món nào đủ điều kiện ⇒ không ai nhận.
@@ -271,6 +284,14 @@ export async function soanNguoiNhan(
         }
         if (!ds.length) return { dong: [], boChuaNoi: 0, boKhongNo: 0, boKhongMua: 0, boKhongGiaoDich: 0, boKhongMuaHomNay: 0, boKhongDenLuot: 0, thieuNoDau: 0, doanhSo: null, gioiThieu }
         bienSp = bienGioiThieu(ds, lich.gioiThieu)
+    }
+    // Công nợ phải trả NCC (lib/zaloCongNoNcc.ts): số của CỬA HÀNG, chốt MỘT lần cho mọi nhóm nhận. Đọc hỏng ⇒ ném lỗi
+    // (lượt bị bỏ + báo chuông) — không gửi số thiếu. Không cần nối khách: nhóm nội bộ / nhóm NCC chỉ quét thấy vẫn nhận được.
+    let congNoNcc: BangCongNoNcc | null = null
+    if (dungBienCongNoNcc(lich.noiDung)) {
+        if (!lich.congNoNcc) throw new Error('Tin có biến công nợ NCC nhưng lịch chưa chọn phạm vi NCC — mở lịch, chọn phạm vi rồi lưu lại')
+        congNoNcc = await docBangCongNoNcc(sp, lich.congNoNcc)
+        bienSp = { ...bienSp, ...bienCongNoNcc(congNoNcc, lich.congNoNcc, gioVN(luc)) }
     }
     const canCongNo = dungBienCongNo(lich.noiDung)
     const canDoanhSo = dungBienDoanhSo(lich.noiDung) && !!lich.doanhSo
@@ -345,7 +366,7 @@ export async function soanNguoiNhan(
             soMaThem: Math.max(0, thanhVien.length - 1),
         })
     }
-    return { dong, boChuaNoi, boKhongNo, boKhongMua, boKhongGiaoDich, boKhongMuaHomNay, boKhongDenLuot, thieuNoDau, doanhSo: cfgDs && ds ? { ...cfgDs, nhomHang: ds.nhomHang } : null, gioiThieu }
+    return { dong, boChuaNoi, boKhongNo, boKhongMua, boKhongGiaoDich, boKhongMuaHomNay, boKhongDenLuot, thieuNoDau, doanhSo: cfgDs && ds ? { ...cfgDs, nhomHang: ds.nhomHang } : null, gioiThieu, congNoNcc }
 }
 
 /** Tin mẫu đã điền cho một dòng (xem trước) */
@@ -359,6 +380,8 @@ export interface LichGui {
     tuyChon: TuyChonTin; doiTuong: DoiTuong; doanhSo: DoanhSoDinhKy | null; tanSuat: TanSuat
     /** Giới thiệu sản phẩm (28/10/2026) + trạng thái xoay vòng {productId: ISO}; lịch cũ không có ⇒ null */
     gioiThieu?: GioiThieuSp | null; gioiThieuDaGui?: DaGioiThieu | null
+    /** Phạm vi công nợ phải trả NCC (02/12/2026, lib/zaloCongNoNcc.ts); lịch không dùng biến NCC ⇒ null */
+    congNoNcc?: CauHinhCongNoNcc | null
     bat: boolean; lanToi: string | null; lanCuoi: string | null; lanCuoiDotId: string | null; lanCuoiKetQua: string | null
     nguoiTao: string | null; createdAt: string; updatedAt: string
 }
@@ -394,7 +417,8 @@ async function damBaoBang(sp: any): Promise<void> {
             "createdAt" TIMESTAMP(3) NOT NULL DEFAULT now(),
             "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT now(),
             "gioiThieu" TEXT,
-            "gioiThieuDaGui" TEXT
+            "gioiThieuDaGui" TEXT,
+            "congNoNcc" TEXT
         )`)
     } catch (e: any) {
         if (!/already exists|duplicate key value/i.test(String(e?.message || ''))) throw e
@@ -403,9 +427,10 @@ async function damBaoBang(sp: any): Promise<void> {
     daTaoBang.add(schema)
 }
 
-/** Cột thêm SAU khi bảng đã có ở cửa hàng (28/10/2026: giới thiệu sản phẩm) — idempotent, một lần mỗi tiến trình mỗi cửa hàng */
+/** Cột thêm SAU khi bảng đã có ở cửa hàng (28/10/2026: giới thiệu sản phẩm; 02/12/2026: công nợ NCC) — idempotent, một lần
+ *  mỗi tiến trình mỗi cửa hàng */
 async function damBaoCot(sp: any): Promise<void> {
-    for (const cot of ['gioiThieu', 'gioiThieuDaGui']) {
+    for (const cot of ['gioiThieu', 'gioiThieuDaGui', 'congNoNcc']) {
         try { await sp.$executeRawUnsafe(`ALTER TABLE ${BANG} ADD COLUMN IF NOT EXISTS "${cot}" TEXT`) }
         catch (e: any) { if (!/already exists|duplicate column/i.test(String(e?.message || ''))) throw e }
     }
@@ -433,6 +458,7 @@ function docDong(r: any): LichGui {
         doiTuong: json(r.doiTuong, { loai: 'tat_ca', groupIds: [], chiKhachCoNo: false, noToiThieu: 0 }),
         doanhSo: json(r.doanhSo, null), tanSuat: json(r.tanSuat, { loai: 'thang', gio: '08:00', ngay: 1 }),
         gioiThieu: json(r.gioiThieu, null), gioiThieuDaGui: json(r.gioiThieuDaGui, null),
+        congNoNcc: ((): CauHinhCongNoNcc | null => { const c = docCauHinhCongNoNcc(json(r.congNoNcc, null)); return typeof c === 'string' ? null : c })(),
         bat: !!r.bat, lanToi: isoHoacNull(r.lanToi), lanCuoi: isoHoacNull(r.lanCuoi),
         lanCuoiDotId: r.lanCuoiDotId || null, lanCuoiKetQua: r.lanCuoiKetQua || null,
         nguoiTao: r.nguoiTao || null, createdAt: isoHoacNull(r.createdAt)!, updatedAt: isoHoacNull(r.updatedAt)!,
@@ -455,6 +481,8 @@ export interface DuLieuLich {
     ten: string; noiDung: string; anh: string[]; tuyChon: TuyChonTin; doiTuong: DoiTuong; doanhSo: DoanhSoDinhKy | null; tanSuat: TanSuat
     /** Giới thiệu sản phẩm mỗi lượt (lib/zaloGioiThieuSp.ts); null = lịch thường */
     gioiThieu: GioiThieuSp | null
+    /** Phạm vi công nợ phải trả NCC (lib/zaloCongNoNcc.ts); chỉ lưu khi tin dùng biến NCC, không thì null */
+    congNoNcc: CauHinhCongNoNcc | null
     /** Lần chạy ĐẦU không sớm hơn mốc này (tab Gửi tin: "hẹn 08:00 mai, lặp hằng ngày" ⇒ không chạy 08:00 hôm nay) */
     batDauTu: Date | null
 }
@@ -477,6 +505,17 @@ export function docDuLieuLich(b: any): DuLieuLich | string {
     const gioiThieu = docGioiThieu(b?.gioiThieu)
     if (typeof gioiThieu === 'string') return gioiThieu
     if (dungBienGioiThieu(noiDung) && !gioiThieu) return 'Tin có {tenSanPham} — chọn sản phẩm hoặc nhóm hàng để giới thiệu'
+    // Công nợ phải trả NCC (02/12/2026): số nội bộ của cửa hàng ⇒ chỉ nhóm chọn tay, ít nhóm. "Tất cả nhóm đã nối khách" = gửi
+    // nợ NCC cho KHÁCH HÀNG — không bao giờ cho qua, kể cả khi người dùng cố ý chọn.
+    const congNoNccRaw = docCauHinhCongNoNcc(b?.congNoNcc)
+    if (typeof congNoNccRaw === 'string') return congNoNccRaw
+    const coBienNcc = dungBienCongNoNcc(noiDung)
+    if (coBienNcc) {
+        if (!congNoNccRaw) return 'Tin có biến công nợ NCC ({congNoNcc} / {bangCongNoNcc}) — chọn phạm vi: tất cả nhà cung cấp hoặc nhóm NCC'
+        if (doiTuong.loai !== 'chon') return 'Tin công nợ phải trả NCC là số nội bộ — chỉ gửi các nhóm Zalo chọn tay, không gửi "tất cả nhóm đã nối khách"'
+        if (doiTuong.groupIds.length > TOI_DA_NHOM_NHAN) return `Tin công nợ phải trả NCC chỉ gửi tối đa ${TOI_DA_NHOM_NHAN} nhóm Zalo (đang chọn ${doiTuong.groupIds.length})`
+    }
+    const congNoNcc = coBienNcc ? congNoNccRaw : null
     const tanSuat = docTanSuat(b?.tanSuat)
     if (typeof tanSuat === 'string') return tanSuat
     let batDauTu: Date | null = null
@@ -486,7 +525,7 @@ export function docDuLieuLich(b: any): DuLieuLich | string {
         if (t > Date.now() + 31 * 86_400_000) return 'Chỉ hẹn bắt đầu trước tối đa 31 ngày'
         batDauTu = t > Date.now() ? new Date(t) : null
     }
-    return { ten, noiDung, anh, tuyChon, doiTuong, doanhSo, gioiThieu, tanSuat, batDauTu }
+    return { ten, noiDung, anh, tuyChon, doiTuong, doanhSo, gioiThieu, congNoNcc, tanSuat, batDauTu }
 }
 
 /** Lần chạy đầu: lần kế tiếp theo tần suất, nhưng KHÔNG sớm hơn batDauTu (đúng mốc thì chạy luôn mốc đó) */
@@ -499,11 +538,11 @@ export async function taoLich(sp: any, d: DuLieuLich, nguoi: string | null, bayG
     await damBaoBang(sp)
     const id = crypto.randomUUID()
     await sp.$executeRawUnsafe(
-        `INSERT INTO ${BANG} ("id", "ten", "noiDung", "anh", "tuyChon", "doiTuong", "doanhSo", "tanSuat", "bat", "lanToi", "nguoiTao", "gioiThieu")
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, true, $9::timestamp(3), $10, $11)`,
+        `INSERT INTO ${BANG} ("id", "ten", "noiDung", "anh", "tuyChon", "doiTuong", "doanhSo", "tanSuat", "bat", "lanToi", "nguoiTao", "gioiThieu", "congNoNcc")
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, true, $9::timestamp(3), $10, $11, $12)`,
         id, d.ten, d.noiDung, JSON.stringify(d.anh), JSON.stringify({ ...d.tuyChon, henGio: null }), JSON.stringify(d.doiTuong),
         d.doanhSo ? JSON.stringify(d.doanhSo) : null, JSON.stringify(d.tanSuat), gioUtc(lanDau(d.tanSuat, d.batDauTu, bayGio)), nguoi,
-        d.gioiThieu ? JSON.stringify(d.gioiThieu) : null)
+        d.gioiThieu ? JSON.stringify(d.gioiThieu) : null, d.congNoNcc ? JSON.stringify(d.congNoNcc) : null)
     return (await layLich(sp, id))!
 }
 
@@ -512,10 +551,10 @@ export async function suaLich(sp: any, id: string, d: DuLieuLich, bayGio = new D
     if (!(await coBang(sp))) return null
     const n = await sp.$executeRawUnsafe(
         `UPDATE ${BANG} SET "ten" = $2, "noiDung" = $3, "anh" = $4, "tuyChon" = $5, "doiTuong" = $6, "doanhSo" = $7, "tanSuat" = $8,
-            "lanToi" = $9::timestamp(3), "gioiThieu" = $10, "updatedAt" = now() WHERE "id" = $1`,
+            "lanToi" = $9::timestamp(3), "gioiThieu" = $10, "congNoNcc" = $11, "updatedAt" = now() WHERE "id" = $1`,
         id, d.ten, d.noiDung, JSON.stringify(d.anh), JSON.stringify({ ...d.tuyChon, henGio: null }), JSON.stringify(d.doiTuong),
         d.doanhSo ? JSON.stringify(d.doanhSo) : null, JSON.stringify(d.tanSuat), gioUtc(lanDau(d.tanSuat, d.batDauTu, bayGio)),
-        d.gioiThieu ? JSON.stringify(d.gioiThieu) : null)
+        d.gioiThieu ? JSON.stringify(d.gioiThieu) : null, d.congNoNcc ? JSON.stringify(d.congNoNcc) : null)
     return Number(n) ? layLich(sp, id) : null
 }
 
@@ -572,11 +611,17 @@ export async function chayLich(sp: any, lich: LichGui, opt: { thuCong?: boolean;
         const con = await sp.zaloDotGuiNhom.count({ where: { dotId: lich.lanCuoiDotId, trangThai: { in: ['cho', 'dang'] } } })
         if (con > 0) return boQua(`Lượt trước còn ${con} nhóm chưa gửi xong — bỏ lượt ${gioVN(luc)}`)
     }
+    // Lưới thứ hai cho tin công nợ NCC (lưới đầu ở docDuLieuLich): dòng lịch bị sửa tay trong DB vẫn không gửi được nợ NCC
+    // cho "tất cả nhóm đã nối khách" hay cho quá nhiều nhóm
+    const coBienNcc = dungBienCongNoNcc(lich.noiDung)
+    if (coBienNcc && (lich.doiTuong.loai !== 'chon' || lich.doiTuong.groupIds.length > TOI_DA_NHOM_NHAN)) {
+        return boQua(`Tin công nợ phải trả NCC chỉ gửi tối đa ${TOI_DA_NHOM_NHAN} nhóm Zalo chọn tay — sửa người nhận của lịch`)
+    }
     const ch = await sp.zaloCauHinh.findUnique({ where: { id: 'default' } })
     const { kenh, tamDung } = await chonKenhGui(sp, ch)
     if (!kenh) return boQua(tamDung || CAU_CHUA_CO_KENH)
-    // Số nợ / nợ đầu ngày (ảnh chụp số dư) đều cần số dư còn mới
-    if ((dungBienCongNo(lich.noiDung) || canNoDauNgay(lich.noiDung)) && !opt.boQuaKiemTraNo) {
+    // Số nợ / nợ đầu ngày (ảnh chụp số dư) / nợ phải trả NCC đều cần số dư còn mới (đối chiếu KiotViet gồm cả NCC)
+    if ((dungBienCongNo(lich.noiDung) || canNoDauNgay(lich.noiDung) || coBienNcc) && !opt.boQuaKiemTraNo) {
         const t = await kiemSoNoTuoi(sp, luc)
         if (!t.ok) {
             if (opt.thuCong) return { dotId: null, soNhom: 0, ketQua: t.lyDo!, boQua: true, canXacNhan: true }

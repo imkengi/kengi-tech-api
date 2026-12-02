@@ -42,7 +42,7 @@ import crypto from 'crypto'
 import multer from 'multer'
 import * as XLSX from 'xlsx'
 import { authMiddleware, AuthRequest } from '../middleware/auth'
-import { requirePermission } from '../middleware/permissionMiddleware'
+import { requirePermission, coQuyen } from '../middleware/permissionMiddleware'
 import { registryPrisma, getStorePrisma } from '../lib/prisma'
 import { errMsg } from '../lib/errorResponse'
 import {
@@ -60,6 +60,7 @@ import {
     moTaTanSuat, kiemSoNoTuoi, dungBienCongNo, bienCongNo, moTaBo,
 } from '../lib/zaloLichGui'
 import { anhGioiThieu } from '../lib/zaloGioiThieuSp'
+import { dungBienCongNoNcc, KHOA_BIEN_NCC } from '../lib/zaloCongNoNcc'
 import { dungBienHomNay, canNoDauNgay, soNgayCuaKhach, bienHomNay } from '../lib/zaloGiaoDichNgay'
 import { nhanDangAnh, luuAnhSanPham } from '../lib/anhSanPham'
 import { dungBienDoanhSo, docCauHinhDoanhSo, tinhDoanhSo, bienDoanhSo, CauHinhDoanhSo } from '../lib/zaloDoanhSo'
@@ -827,6 +828,8 @@ router.post('/dot-gui', authMiddleware, requirePermission('customers.create'), c
         const noiDung = String(b.noiDung || '').trim()
         const anh = docAnh(b.anh)
         if (!noiDung && !anh.length) { res.status(400).json({ success: false, error: 'Tin trống — nhập nội dung hoặc thêm ảnh' }); return }
+        // Biến công nợ NCC chỉ có ở «Gửi định kỳ» (chốt số + chặn nhóm khách + quyền NCC). Gửi lẻ ở đây sẽ ra nguyên chữ "{congNoNcc}"
+        if (dungBienCongNoNcc(noiDung)) { res.status(400).json({ success: false, error: 'Biến công nợ NCC chỉ dùng trong «Gửi định kỳ» — tạo lịch ở đó rồi bấm «Chạy ngay» nếu muốn gửi luôn' }); return }
         const tuyChon = docTuyChon(b.tuyChon)
         if (typeof tuyChon === 'string') { res.status(400).json({ success: false, error: tuyChon }); return }
         const ids = [...new Set<string>((Array.isArray(b.groupIds) ? b.groupIds : []).map(chuoiGid).filter((g: string) => /^\d{6,25}$/.test(g)))]
@@ -972,14 +975,17 @@ router.get('/dot-gui', authMiddleware, async (req: AuthRequest, res: Response) =
 router.get('/dot-gui/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
     try {
         const rows: any[] = await (req.storePrisma as any).zaloDotGuiNhom.findMany({ where: { dotId: String(req.params.id) }, orderBy: [{ trangThai: 'asc' }, { tenNhom: 'asc' }] })
-        res.json({
-            success: true,
-            data: rows.map(r => {
-                let bien: any = null
-                try { bien = r.bien ? JSON.parse(r.bien) : null } catch { bien = null }
-                return { ...r, bien }
-            }),
+        const ds = rows.map(r => {
+            let bien: any = null
+            try { bien = r.bien ? JSON.parse(r.bien) : null } catch { bien = null }
+            return { ...r, bien }
         })
+        // Đợt công nợ phải trả NCC (02/12/2026): người không có quyền xem Nhà cung cấp không đọc được số NCC qua lịch sử gửi.
+        // Chỉ hỏi quyền khi đợt THẬT SỰ có biến NCC — mở lịch sử đợt thường không tốn thêm lượt đọc.
+        if (ds.some(x => x.bien && KHOA_BIEN_NCC.some(k => k in x.bien)) && !(await coQuyen(req, 'suppliers.view'))) {
+            for (const x of ds) if (x.bien) for (const k of KHOA_BIEN_NCC) delete x.bien[k]
+        }
+        res.json({ success: true, data: ds })
     } catch (e: any) {
         res.status(500).json({ success: false, error: errMsg(e) })
     }
@@ -1026,6 +1032,11 @@ router.post('/dot-gui/:id/gui-lai-loi', authMiddleware, requirePermission('custo
 
 const veLich = (l: any) => ({ ...l, moTa: moTaTanSuat(l.tanSuat) })
 
+/* Tin công nợ phải trả NCC (02/12/2026, lib/zaloCongNoNcc.ts) là số nội bộ của cửa hàng: tạo / sửa / xem trước / chạy tay
+ * lịch có biến NCC cần quyền xem Nhà cung cấp — chỉ 'customers.create' thì nhân viên bán hàng (role staff) cũng soạn được tin. */
+const CAU_THIEU_QUYEN_NCC = 'Tin có công nợ phải trả nhà cung cấp — tài khoản cần quyền xem Nhà cung cấp'
+const thieuQuyenNcc = async (req: AuthRequest, noiDung: string) => dungBienCongNoNcc(noiDung) && !(await coQuyen(req, 'suppliers.view'))
+
 // ─── GET /api/zalo/lich-gui ─────────────────────────────────────────────────
 router.get('/lich-gui', authMiddleware, async (req: AuthRequest, res: Response) => {
     try {
@@ -1042,14 +1053,19 @@ router.post('/lich-gui/xem', authMiddleware, requirePermission('customers.create
         const sp = req.storePrisma as any
         const d = docDuLieuLich(req.body)
         if (typeof d === 'string') { res.status(400).json({ success: false, error: d }); return }
+        if (await thieuQuyenNcc(req, d.noiDung)) { res.status(403).json({ success: false, error: CAU_THIEU_QUYEN_NCC }); return }
         const luc = new Date()
         // Lịch đang sửa gửi kèm id: đọc trạng thái xoay vòng giới thiệu sản phẩm để chỉ đúng món của lượt tới (xem trước không ghi gì)
         const cu = d.gioiThieu && req.body?.id ? await layLich(sp, String(req.body.id)) : null
         const soan = await soanNguoiNhan(sp, { ...d, gioiThieuDaGui: cu?.gioiThieuDaGui || null }, luc)
         const ch = await sp.zaloCauHinh.findUnique({ where: { id: 'default' } })
         const { kenh, tamDung } = await chonKenhGui(sp, ch)
-        const noTuoi = dungBienCongNo(d.noiDung) || canNoDauNgay(d.noiDung) ? await kiemSoNoTuoi(sp, luc) : { ok: true, lyDo: null }
+        const noTuoi = dungBienCongNo(d.noiDung) || canNoDauNgay(d.noiDung) || dungBienCongNoNcc(d.noiDung) ? await kiemSoNoTuoi(sp, luc) : { ok: true, lyDo: null }
         const gt = soan.gioiThieu
+        const ncc = soan.congNoNcc
+        /* Nhóm Zalo đang nối với một KHÁCH HÀNG mà lại nhận nợ phải trả NCC: gần như chắc là chọn nhầm ⇒ nêu tên để giao diện
+         * cảnh báo đỏ trước khi lưu (không chặn: có cửa hàng nối nhóm chung với NCC vào mã khách của chính NCC đó). */
+        const nhomNoiKhach = ncc ? soan.dong.filter(x => x.customerId).map(x => ({ groupId: x.groupId, tenNhom: x.tenNhom, tenKhach: x.tenKhach, maKhach: x.maKhach })) : []
         res.json({
             success: true,
             data: {
@@ -1065,6 +1081,12 @@ router.post('/lich-gui/xem', authMiddleware, requirePermission('customers.create
                     ds: gt.ds.map(p => ({ id: p.id, name: p.name, sku: p.sku, gia: p.gia, donVi: p.donVi, moTa: p.moTa, anh: anhGioiThieu([p], gt.soAnh) })),
                     sapToi: gt.sapToi.map(x => ({ id: x.id, name: x.name })),
                 } : null,
+                congNoNcc: ncc ? {
+                    tong: ncc.tong, soNccConNo: ncc.soNccConNo, thieuNhom: ncc.thieuNhom,
+                    nhom: ncc.nhom.map(g => ({ id: g.id, name: g.name, no: g.no, soNcc: g.soNcc, soNccConNo: g.soNccConNo })),
+                    soNccLe: ncc.le.length, noNccLe: ncc.le.reduce((s, x) => s + x.no, 0),
+                } : null,
+                nhomNoiKhach,
             },
         })
     } catch (e: any) {
@@ -1078,6 +1100,7 @@ router.post('/lich-gui', authMiddleware, requirePermission('customers.create'), 
     try {
         const d = docDuLieuLich(req.body)
         if (typeof d === 'string') { res.status(400).json({ success: false, error: d }); return }
+        if (await thieuQuyenNcc(req, d.noiDung)) { res.status(403).json({ success: false, error: CAU_THIEU_QUYEN_NCC }); return }
         const l = await taoLich(req.storePrisma as any, d, req.user?.email || req.user?.userId || null)
         res.json({ success: true, data: veLich(l) })
     } catch (e: any) {
@@ -1091,6 +1114,7 @@ router.put('/lich-gui/:id', authMiddleware, requirePermission('customers.create'
     try {
         const d = docDuLieuLich(req.body)
         if (typeof d === 'string') { res.status(400).json({ success: false, error: d }); return }
+        if (await thieuQuyenNcc(req, d.noiDung)) { res.status(403).json({ success: false, error: CAU_THIEU_QUYEN_NCC }); return }
         const l = await suaLich(req.storePrisma as any, String(req.params.id), d)
         if (!l) { res.status(404).json({ success: false, error: 'Không tìm thấy lịch gửi' }); return }
         res.json({ success: true, data: veLich(l) })
@@ -1129,6 +1153,7 @@ router.post('/lich-gui/:id/chay-ngay', authMiddleware, requirePermission('custom
         const sp = req.storePrisma as any
         const l = await layLich(sp, String(req.params.id))
         if (!l) { res.status(404).json({ success: false, error: 'Không tìm thấy lịch gửi' }); return }
+        if (await thieuQuyenNcc(req, l.noiDung)) { res.status(403).json({ success: false, error: CAU_THIEU_QUYEN_NCC }); return }
         const kq = await chayLich(sp, l, { thuCong: true, boQuaKiemTraNo: req.body?.boQuaKiemTraNo === true })
         if (kq.canXacNhan) { res.status(409).json({ success: false, error: kq.ketQua, canXacNhan: true }); return }
         if (kq.boQua) { res.status(400).json({ success: false, error: kq.ketQua }); return }
