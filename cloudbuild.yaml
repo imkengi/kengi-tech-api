@@ -139,9 +139,14 @@ steps:
       #
       # Muốn nâng lại thì PHẢI lên tier Cloud SQL trước (db-g1-small trở lên),
       # đừng nâng số này một mình.
+      #
+      # DAO_PHIEU_HOAN_TIEN=khi-hang-ve (02/12/2026, chủ shop chọn «cộng kho khi hàng hoàn về»): returnSync tự huỷ
+      # phiếu ONLINE- của đơn sàn ĐÃ hoàn tiền toàn bộ (đọc tiền escrow — services/daoPhieuDonHoanTien.ts); kho chỉ
+      # cộng khi trạm quay nhận hàng NGUYÊN VẸN. Bật biến này ĐỒNG THỜI thôi đảo ở TO_RETURN (BE 3c3f77f).
+      # Bỏ biến = công tắc tắt: chỉ in "[HoanTien] … SẼ …" vào log.
       - '--set-env-vars'
       - >-
-        NODE_ENV=production,CORS_ORIGIN=*,APP_BASE_URL=https://kengi.vn,REDIS_URL=${_REDIS_URL},SHOPEE_FORWARD_PROXY=https://kengi.vn/ai-livestream/shopee-forward.php,ADMIN_PANEL_USER=${_ADMIN_PANEL_USER},PRISMA_POOL_TIMEOUT=30,PRISMA_POOL_SIZE=1,FB_APP_ID=${_FB_APP_ID},FB_APP_SECRET=${_FB_APP_SECRET},GOOGLE_OAUTH_CLIENT_ID=${_GOOGLE_OAUTH_CLIENT_ID},TAROT_GOOGLE_CLIENT_ID=${_TAROT_GOOGLE_CLIENT_ID},PUBLIC_API_URL=https://api.kengi.vn,PUBLIC_WEB_URL=https://kengi.vn,BUILD_GIT_SHA=${_GIT_SHA},BUILD_GIT_TRANG_THAI=${_GIT_TRANG_THAI},BUILD_ID=$BUILD_ID
+        NODE_ENV=production,CORS_ORIGIN=*,APP_BASE_URL=https://kengi.vn,REDIS_URL=${_REDIS_URL},SHOPEE_FORWARD_PROXY=https://kengi.vn/ai-livestream/shopee-forward.php,ADMIN_PANEL_USER=${_ADMIN_PANEL_USER},PRISMA_POOL_TIMEOUT=30,PRISMA_POOL_SIZE=1,FB_APP_ID=${_FB_APP_ID},FB_APP_SECRET=${_FB_APP_SECRET},GOOGLE_OAUTH_CLIENT_ID=${_GOOGLE_OAUTH_CLIENT_ID},TAROT_GOOGLE_CLIENT_ID=${_TAROT_GOOGLE_CLIENT_ID},PUBLIC_API_URL=https://api.kengi.vn,PUBLIC_WEB_URL=https://kengi.vn,BUILD_GIT_SHA=${_GIT_SHA},BUILD_GIT_TRANG_THAI=${_GIT_TRANG_THAI},BUILD_ID=$BUILD_ID,DAO_PHIEU_HOAN_TIEN=khi-hang-ve
       # ⚠ --set-secrets GHI ĐÈ TOÀN BỘ danh sách secret của service, không cộng
       # thêm. Phải liệt kê ĐỦ MỌI khoá, thiếu cái nào là revision mới mất cái đó.
       # (Đã dính 06/08/2026: chỉ khai GOOGLE_OAUTH_CLIENT_SECRET → mất luôn
