@@ -4548,6 +4548,15 @@ router.post('/migrate', async (_req: Request, res: Response) => {
                         ADD COLUMN IF NOT EXISTS "saiLanCuoi" TIMESTAMP(3)
                 `)
                 await (sp as any).$executeRawUnsafe(`CREATE UNIQUE INDEX IF NOT EXISTS "LienKetLichNcc_maNcc_key" ON "LienKetLichNcc"("maNcc")`)
+                /* Lịch chung cả NHÓM NCC (dòng mang groupId, KHÔNG supplierId) + chỉ phiếu nhập N ngày gần nhất (02/12/2026).
+                 * DROP NOT NULL chạy lại nhiều lần vẫn vô hại. */
+                await (sp as any).$executeRawUnsafe(`ALTER TABLE "LienKetLichNcc" ALTER COLUMN "supplierId" DROP NOT NULL`)
+                await (sp as any).$executeRawUnsafe(`
+                    ALTER TABLE "LienKetLichNcc"
+                        ADD COLUMN IF NOT EXISTS "groupId" TEXT,
+                        ADD COLUMN IF NOT EXISTS "soNgayQuaKhu" INTEGER
+                `)
+                await (sp as any).$executeRawUnsafe(`CREATE UNIQUE INDEX IF NOT EXISTS "LienKetLichNcc_groupId_key" ON "LienKetLichNcc"("groupId")`)
 
                 /**
                  * GỠ INDEX HÀM đã thử ngày 18/08/2026 — CHÚNG LÀM CHẬM HẲN.

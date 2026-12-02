@@ -10,6 +10,9 @@
  *    không lộ id nội bộ, mã bí mật, ghi chú; đếm lượt xem (xem thử của chủ shop không đếm); đọc hỏng ⇒ 500, không "0 đồng".
  *  - Phần chủ shop: bật hai lần không đẻ hai liên kết, đổi mã giết mã cũ, thu hồi rồi bật lại ra mã MỚI, quyền
  *    suppliers.edit, bảng chưa migrate ⇒ 503 rõ ràng, phiên lệch cửa hàng ⇒ không phát mã.
+ *  - MỘT mã cho cả NHÓM NCC + cửa sổ "phiếu nhập N ngày qua" (02/12 chiều): cắt theo ngày VN, hạn suy theo điều khoản
+ *    từng NCC, NCC ngoài nhóm không lọt vào, trang NCC không thấy số phiếu cũ hơn cửa sổ, đổi cửa sổ giữ mã, hộp thoại bản
+ *    cũ (không gửi số ngày) vẫn ra mọi phiếu như trước.
  *
  * Không DB: module lib/prisma được thay bằng CSDL giả TRƯỚC khi nạp router; chạy handler THẬT.
  */
@@ -17,6 +20,7 @@ import Module from 'module'
 import {
     dungLichThanhToan, tachMaChiaSe, ghepMaChiaSe, taoBiMat, soNgayGiua, SO_NGAY_LICH, TRAN_PHIEU_LICH,
     taoMaNcc, taoMaBiMat, chuanMaNcc, chuanMaBiMat, hienMaNcc, theCuaHang, phutKhoaLanThu, BANG_CHU_MA,
+    dungLichNhom, tuNgayQuaKhu, chuanSoNgayQuaKhu, cotLienKetChuaCo,
 } from '../src/lib/lichThanhToanNcc'
 import { ngayVN } from '../src/lib/vnTime'
 
@@ -173,11 +177,12 @@ const importReceiptsRouter: any = require('../src/routes/importReceipts').defaul
 const { authMiddleware } = require('../src/middleware/auth')
 
 let docPhieuHong = false
-function taoCuaHang(schema: string, phieu: Dong[], ncc: Dong[], lienKet: any = null) {
+function taoCuaHang(schema: string, phieu: Dong[], ncc: Dong[], lienKet: any = null, nhomNcc: Dong[] = []) {
     const p: any = {
         supplier: bang('ncc', ncc),
+        supplierGroup: bang('nhom', nhomNcc),
         importReceipt: bang('phieu', phieu, { hongDoc: () => docPhieuHong }),
-        lienKetLichNcc: lienKet || bang('lk', [], { duyNhat: ['supplierId', 'biMat', 'maNcc'] }),
+        lienKetLichNcc: lienKet || bang('lk', [], { duyNhat: ['supplierId', 'groupId', 'biMat', 'maNcc'] }),
         storeSettings: bang('cai', [{ id: 'default', name: 'Cửa Hàng Thử Nghiệm', phone: '0900000000' }]),
         auditLog: bang('nhatky'),
         user: bang('user', [
@@ -265,6 +270,55 @@ async function main() {
     const eom = dungLichThanhToan([ph('PN-E1', { transactionDate: new Date('2026-11-20T18:30:00Z') })], { paymentTermType: 'eom', paymentTermMonthOffset: 0 }, HOM_NAY)
     dung('ngày chứng từ 01:30 sáng 21/11 giờ VN, điều khoản cuối tháng ⇒ hạn 30/11 (quá hạn)', eom.ngay[0]?.ngay === '2026-11-30' && eom.ngay[0]?.phieu[0]?.ngayNhap === '2026-11-21', eom.ngay)
     dung('soNgayGiua đếm ngày lịch', soNgayGiua('2026-12-31', '2027-01-01') === 1 && soNgayGiua('2026-12-02', '2026-11-20') === -12)
+
+    nhom('Cửa sổ "phiếu nhập N ngày qua" (hàm thuần)')
+    dung('ngày đầu cửa sổ: N = 30 ngày 02/12 ⇒ 03/11 (tính cả hôm nay); N = 1 ⇒ hôm nay; không N ⇒ không lọc',
+        tuNgayQuaKhu(HOM_NAY, 30) === '2026-11-03' && tuNgayQuaKhu(HOM_NAY, 1) === '2026-12-02' && tuNgayQuaKhu(HOM_NAY, null) === null,
+        [tuNgayQuaKhu(HOM_NAY, 30), tuNgayQuaKhu(HOM_NAY, 1)])
+    dung('số ngày: số / chuỗi số ⇒ số; null / "" / "tat-ca" ⇒ mọi phiếu',
+        chuanSoNgayQuaKhu(30) === 30 && chuanSoNgayQuaKhu('45') === 45 && chuanSoNgayQuaKhu(3650) === 3650
+        && chuanSoNgayQuaKhu(null) === null && chuanSoNgayQuaKhu('') === null && chuanSoNgayQuaKhu('tat-ca') === null)
+    dung('số ngày sai (0, âm, lẻ, chữ, quá 3650, mảng, thiếu) ⇒ undefined — route trả 400, không tự đoán',
+        [0, -5, 1.5, 'abc', 3651, '30 ngày', undefined, {}, [30], NaN, Infinity, '1e3'].every(x => chuanSoNgayQuaKhu(x) === undefined))
+    const CS = dungLichThanhToan([
+        ph('CS-1', { transactionDate: new Date('2026-11-02T16:59:00Z'), dueDate: new Date('2026-12-20T00:00:00Z') }),   // 23:59 ngày 02/11 giờ VN ⇒ NGOÀI
+        ph('CS-2', { transactionDate: new Date('2026-11-02T17:00:00Z'), dueDate: new Date('2026-12-20T00:00:00Z') }),   // 00:00 ngày 03/11 giờ VN ⇒ TRONG (biên)
+        ph('CS-3', { createdAt: new Date('2026-11-10T03:00:00Z'), dueDate: new Date('2026-11-25T00:00:00Z') }),          // không ngày chứng từ ⇒ theo ngày tạo
+        ph('CS-4', { transactionDate: new Date('2026-10-01T03:00:00Z'), createdAt: new Date('2026-11-30T03:00:00Z') }),  // chứng từ cũ, tạo gần ⇒ NGOÀI
+        ph('CS-5', { transactionDate: new Date('2026-10-01T03:00:00Z'), paidAmount: 1_000_000 }),                        // cũ mà hết nợ ⇒ bỏ qua
+    ], NET30, HOM_NAY, SO_NGAY_LICH, { soNgayQuaKhu: 30 })
+    const maCS = [...CS.ngay.flatMap(n => n.phieu), ...CS.chuaHen].map(x => x.ma).sort().join(',')
+    dung('cắt theo NGÀY VN: 00:00 ngày 03/11 vào, 23:59 ngày 02/11 ra; ngày chứng từ thắng ngày tạo', maCS === 'CS-2,CS-3', maCS)
+    dung('tóm tắt CHỈ tính phiếu trong cửa sổ', CS.tomTat.soPhieu === 2 && CS.tomTat.tongConLai === 2_000_000, CS.tomTat)
+    dung('phiếu cũ còn nợ ⇒ ngoaiKy (2 phiếu · 2 triệu); phiếu hết nợ không đếm vào', CS.ngoaiKy.so === 2 && CS.ngoaiKy.tien === 2_000_000 && CS.tomTat.boQuaDaHet === 1, [CS.ngoaiKy, CS.tomTat.boQuaDaHet])
+    dung('lịch khai tuNgay + soNgayQuaKhu cho trang nói ra', CS.tuNgay === '2026-11-03' && CS.soNgayQuaKhu === 30, [CS.tuNgay, CS.soNgayQuaKhu])
+    dung('không cửa sổ ⇒ tuNgay null, không phiếu nào ngoài kỳ (như bản đầu)', L.tuNgay === null && L.soNgayQuaKhu === null && L.ngoaiKy.so === 0, [L.tuNgay, L.ngoaiKy])
+
+    nhom('Lịch chung cả nhóm NCC (hàm thuần)')
+    const cacNccG: any[] = [
+        { id: 'A', ten: 'NCC An', ma: 'NA', paymentTermType: 'net', paymentTermDays: 15 },
+        { id: 'B', ten: 'NCC Bình', ma: 'NB' },                                              // chưa đặt điều khoản
+        { id: 'C', ten: 'NCC Chưa Nợ', ma: null, paymentTermType: 'net', paymentTermDays: 15 },
+    ]
+    const G = dungLichNhom(cacNccG, [
+        ph('G-A1', { supplierId: 'A', transactionDate: new Date('2026-11-25T03:00:00Z') }),   // không hạn ⇒ suy net 15 ⇒ 10/12
+        ph('G-B1', { supplierId: 'B', transactionDate: new Date('2026-11-25T03:00:00Z') }),   // NCC không điều khoản ⇒ chưa hẹn
+        ph('G-B2', { supplierId: 'B', dueDate: new Date('2026-11-30T00:00:00Z') }),           // tự ghi hạn ⇒ quá hạn
+        ph('G-X', { supplierId: 'NGOAI', dueDate: new Date('2026-12-05T00:00:00Z') }),        // NCC ngoài nhóm ⇒ bỏ
+    ], HOM_NAY)
+    const timG = (ma: string) => [...G.ngay.flatMap(n => n.phieu), ...G.chuaHen].find(x => x.ma === ma)
+    dung('hạn suy theo điều khoản CỦA TỪNG NCC (An net 15 ⇒ 10/12; Bình không điều khoản ⇒ chưa hẹn; hạn tự ghi vẫn dùng)',
+        timG('G-A1')?.han === '2026-12-10' && timG('G-A1')?.hanSuy === true && timG('G-B1')?.nhom === 'chua-hen' && timG('G-B2')?.nhom === 'qua-han', [timG('G-A1'), timG('G-B1'), timG('G-B2')])
+    dung('mỗi phiếu ghi tên NCC của nó', timG('G-A1')?.ncc === 'NCC An' && timG('G-B1')?.ncc === 'NCC Bình' && timG('G-B2')?.ncc === 'NCC Bình')
+    dung('phiếu của NCC ngoài nhóm KHÔNG lên lịch nhóm', !timG('G-X') && G.tomTat.soPhieu === 3, G.tomTat)
+    dung('thành viên: đủ 3 NCC (cả NCC không còn nợ), số phiếu + còn lại từng NCC',
+        G.thanhVien.map(x => `${x.ten}:${x.soPhieu}:${x.conLai}`).join('|') === 'NCC An:1:1000000|NCC Bình:2:2000000|NCC Chưa Nợ:0:0', G.thanhVien)
+    dung('có NCC chưa đặt điều khoản ⇒ coDieuKhoan false; điều khoản khác nhau ⇒ không ghi chung', G.coDieuKhoan === false && G.dieuKhoan === null && G.thanhVien[1].coDieuKhoan === false)
+    const G2 = dungLichNhom([cacNccG[0], cacNccG[2]], [], HOM_NAY)
+    dung('cùng điều khoản ⇒ ghi chung; nhóm không còn phiếu ⇒ lịch rỗng, không lỗi', G2.coDieuKhoan === true && G2.dieuKhoan === 'Sau 15 ngày' && G2.tomTat.soPhieu === 0, [G2.dieuKhoan, G2.tomTat])
+    dung('lịch MỘT NCC: dòng phiếu không mang trường ncc', [...L.ngay.flatMap(n => n.phieu), ...L.chuaHen].every(x => !('ncc' in x)))
+    const GW = dungLichNhom(cacNccG, [ph('GW-1', { supplierId: 'A', transactionDate: new Date('2026-10-20T03:00:00Z') }), ph('GW-2', { supplierId: 'B', transactionDate: new Date('2026-11-20T03:00:00Z') })], HOM_NAY, SO_NGAY_LICH, { soNgayQuaKhu: 30 })
+    dung('lịch nhóm cũng cắt theo cửa sổ (phiếu 20/10 ra ngoài)', GW.tomTat.soPhieu === 1 && GW.ngoaiKy.so === 1 && GW.thanhVien[0].soPhieu === 0 && GW.thanhVien[1].soPhieu === 1, [GW.tomTat, GW.thanhVien])
 
     nhom('Mã chia sẻ')
     const bm = taoBiMat()
@@ -549,6 +603,141 @@ async function main() {
     const PN = taoCuaHang('store_nhieu', nhieu, [{ id: 'nccN', code: 'N', name: 'N' }])
     const xn = await goi(router, 'get', '/lien-ket/:supplierId', PN, { params: { supplierId: 'nccN' }, schemaPhien: 'store_nhieu' })
     dung('chạm trần ⇒ khai biCat + con số trần (không cắt ngầm)', xn.than?.data?.xemTruoc?.biCat === true && xn.than?.data?.xemTruoc?.tranPhieu === TRAN_PHIEU_LICH && xn.than?.data?.xemTruoc?.tomTat?.soPhieu === TRAN_PHIEU_LICH, xn.than?.data?.xemTruoc?.tomTat)
+
+    // ═══ 3. MỘT MÃ CHO CẢ NHÓM NCC + SỐ NGÀY QUÁ KHỨ ═══════════════════════════════════════════════════════════
+    nhom('Hộp thoại bản cũ (không gửi số ngày) — không đổi hành vi')
+    dung('xem trước không gửi số ngày, NCC chưa có mã ⇒ mọi phiếu như trước', xt0.than?.data?.soNgayQuaKhu === null && lich0?.tuNgay === null, [xt0.than?.data?.soNgayQuaKhu, lich0?.tuNgay])
+    const xtMacDinh = await goi(router, 'get', '/lien-ket/:supplierId', P, { params: { supplierId: 'ncc1' }, query: { soNgayQuaKhu: 'mac-dinh' } })
+    dung('hộp thoại mới, NCC đang có mã (cấp từ bản cũ, không số ngày) ⇒ giữ "mọi phiếu" của mã đó', xtMacDinh.ma === 200 && xtMacDinh.than?.data?.soNgayQuaKhu === null && xtMacDinh.than?.data?.lienKet?.soNgayQuaKhu === null, xtMacDinh.than?.data?.soNgayQuaKhu)
+
+    nhom('Một mã cho cả nhóm NCC + số ngày quá khứ (route thật)')
+    REG.store.push({ id: 'cuahangNhom', code: 'NHOM', name: 'Cửa hàng nhóm', schema: 'store_nhom', status: 'active' })
+    const phieuNhom: Dong[] = [
+        { id: 'n1', code: 'PN100001', supplierId: 'nA', status: 'completed', paymentStatus: 'unpaid', totalCost: 4_000_000, paidAmount: 0, dueDate: ngayCach(5), createdAt: ngayCach(-10), transactionDate: ngayCach(-10) },
+        { id: 'n2', code: 'PN100002', supplierId: 'nA', status: 'completed', paymentStatus: 'unpaid', totalCost: 7_000_000, paidAmount: 0, dueDate: ngayCach(-20), createdAt: ngayCach(-50), transactionDate: ngayCach(-50) },   // nhập 50 ngày trước
+        { id: 'n3', code: 'PN100003', supplierId: 'nB', status: 'completed', paymentStatus: 'partial', totalCost: 3_000_000, paidAmount: 1_000_000, dueDate: null, createdAt: ngayCach(-3), transactionDate: ngayCach(-3) },
+        { id: 'n4', code: 'PN100004', supplierId: 'nNgoai', status: 'completed', paymentStatus: 'unpaid', totalCost: 9_000_000, paidAmount: 0, dueDate: ngayCach(2), createdAt: ngayCach(-1), transactionDate: ngayCach(-1) },   // NCC KHÔNG trong nhóm
+    ]
+    const nccNhom: Dong[] = [
+        { id: 'nA', code: 'NA1', name: 'Pháp Nhân An', groupId: 'g1', paymentTermType: 'net', paymentTermDays: 15 },
+        { id: 'nB', code: 'NB1', name: 'Pháp Nhân Bình', groupId: 'g1' },
+        { id: 'nNgoai', code: 'NN1', name: 'NCC Ngoài Nhóm', groupId: null },
+    ]
+    const PG = taoCuaHang('store_nhom', phieuNhom, nccNhom, null, [{ id: 'g1', name: 'Tập Đoàn Thử' }, { id: 'gRong', name: 'Nhóm Rỗng' }])
+    const goiG = (method: string, duong: string, o: Record<string, any> = {}) => goi(router, method, duong, PG, { schemaPhien: 'store_nhom', storeId: 'cuahangNhom', ...o })
+    const dongG = () => PG.lienKetLichNcc.rows.find((r: any) => r.groupId === 'g1')
+
+    const gx0 = await goiG('get', '/lien-ket-nhom/:groupId', { params: { groupId: 'g1' }, query: { soNgayQuaKhu: 'mac-dinh' } })
+    const lg0 = gx0.than?.data?.xemTruoc
+    dung('xem trước nhóm chưa có mã: chọn sẵn 30 ngày, lịch nhóm 2 NCC, tên nhóm', gx0.ma === 200 && gx0.than?.data?.lienKet === null && gx0.than?.data?.soNgayQuaKhu === 30
+        && lg0?.laNhom === true && lg0?.thanhVien?.length === 2 && lg0?.ncc?.ten === 'Tập Đoàn Thử' && lg0?.tuNgay === ngayVN(new Date(Date.now() - 29 * NGAY)), gx0.than)
+    dung('cửa sổ 30 ngày: phiếu nhập 50 ngày trước KHÔNG lên; chủ shop thấy ngoaiKy (1 phiếu · 7 triệu)',
+        lg0?.tomTat?.soPhieu === 2 && lg0?.tomTat?.tongConLai === 6_000_000 && lg0?.ngoaiKy?.so === 1 && lg0?.ngoaiKy?.tien === 7_000_000, [lg0?.tomTat, lg0?.ngoaiKy])
+    dung('phiếu / tên NCC ngoài nhóm KHÔNG có trong lịch nhóm', !JSON.stringify(gx0.than).includes('PN100004') && !JSON.stringify(gx0.than).includes('NCC Ngoài Nhóm'))
+    const gTatCa = await goiG('get', '/lien-ket-nhom/:groupId', { params: { groupId: 'g1' }, query: { soNgayQuaKhu: 'tat-ca' } })
+    dung('chọn "tất cả" ⇒ đủ 3 phiếu, không có phiếu ngoài kỳ', gTatCa.than?.data?.soNgayQuaKhu === null && gTatCa.than?.data?.xemTruoc?.tomTat?.soPhieu === 3 && gTatCa.than?.data?.xemTruoc?.ngoaiKy?.so === 0, gTatCa.than?.data?.xemTruoc?.tomTat)
+    const tongTungNcc = (await Promise.all(['nA', 'nB'].map(id => goiG('get', '/lien-ket/:supplierId', { params: { supplierId: id }, query: { soNgayQuaKhu: 'tat-ca' } }))))
+        .reduce((s, r) => s + (r.than?.data?.xemTruoc?.tomTat?.tongConLai || 0), 0)
+    dung('lịch nhóm "tất cả" = Σ lịch riêng từng NCC trong nhóm (không rơi, không đếm đôi)', gTatCa.than?.data?.xemTruoc?.tomTat?.tongConLai === tongTungNcc && tongTungNcc === 13_000_000, [gTatCa.than?.data?.xemTruoc?.tomTat?.tongConLai, tongTungNcc])
+    const gSai = await goiG('get', '/lien-ket-nhom/:groupId', { params: { groupId: 'g1' }, query: { soNgayQuaKhu: '0' } })
+    const gKhong = await goiG('get', '/lien-ket-nhom/:groupId', { params: { groupId: 'g-khong-co' }, query: { soNgayQuaKhu: 'mac-dinh' } })
+    const gIdSai = await goiG('get', '/lien-ket-nhom/:groupId', { params: { groupId: 'a b;--' } })
+    dung('số ngày sai ⇒ 400; nhóm không có ⇒ 404; mã nhóm lạ ⇒ 400', gSai.ma === 400 && gKhong.ma === 404 && gIdSai.ma === 400, [gSai.ma, gKhong.ma, gIdSai.ma])
+
+    const gb = await goiG('post', '/lien-ket-nhom/:groupId', { params: { groupId: 'g1' }, body: { soNgayQuaKhu: 30 } })
+    const lkg = gb.than?.data?.lienKet || {}
+    dung('cấp mã nhóm: Mã NCC + Mã bí mật, dòng mang groupId KHÔNG supplierId, nhớ 30 ngày',
+        gb.ma === 200 && gb.than?.data?.moi === true && MAU_MA_NCC.test(lkg.maNcc || '') && /^\d{6}$/.test(lkg.maBiMat || '') && lkg.soNgayQuaKhu === 30
+        && !dongG()?.supplierId && dongG()?.soNgayQuaKhu === 30, gb.than)
+    const gb2lan = await goiG('post', '/lien-ket-nhom/:groupId', { params: { groupId: 'g1' }, body: { soNgayQuaKhu: 90 } })
+    dung('bấm cấp lần hai ⇒ trả lại mã cũ, KHÔNG đổi số ngày, vẫn MỘT dòng nhóm', gb2lan.than?.data?.moi === false && gb2lan.than?.data?.lienKet?.maNcc === lkg.maNcc && dongG()?.soNgayQuaKhu === 30
+        && PG.lienKetLichNcc.rows.filter((r: any) => r.groupId === 'g1').length === 1)
+    const nkG = PG.auditLog.rows.filter((x: any) => x.action === 'lich_ncc_bat')
+    dung('nhật ký ghi đối tượng SupplierGroup + số ngày, không ghi mã', nkG.length === 1 && nkG[0].entity === 'SupplierGroup' && nkG[0].entityId === 'g1' && JSON.parse(nkG[0].details).soNgayQuaKhu === 30 && !nkG[0].details.includes(lkg.maNcc), nkG)
+    const gCapSai = await goiG('post', '/lien-ket-nhom/:groupId', { params: { groupId: 'gRong' }, body: { soNgayQuaKhu: 'mot thang' } })
+    const gCapKhong = await goiG('post', '/lien-ket-nhom/:groupId', { params: { groupId: 'g-khong-co' }, body: { soNgayQuaKhu: 30 } })
+    dung('cấp mã với số ngày sai ⇒ 400; nhóm không có ⇒ 404; không đẻ dòng', gCapSai.ma === 400 && gCapKhong.ma === 404 && PG.lienKetLichNcc.rows.length === 1, [gCapSai.ma, gCapKhong.ma])
+
+    const gxem = await xm(lkg.maNcc, lkg.maBiMat)
+    const dg = gxem.than?.data
+    const dongDg: any[] = [...(dg?.ngay || []).flatMap((n: any) => n.phieu), ...(dg?.chuaHen || [])]
+    dung('NCC gõ mã nhóm ⇒ thấy phiếu CẢ nhóm trong 30 ngày, mỗi phiếu ghi tên NCC', gxem.ma === 200 && dg?.laNhom === true && dg?.tomTat?.soPhieu === 2
+        && dongDg.map(p => `${p.ma}:${p.ncc}`).sort().join('|') === 'PN100001:Pháp Nhân An|PN100003:Pháp Nhân Bình', dongDg)
+    dung('trang NCC có cửa sổ (tuNgay, 30 ngày) nhưng KHÔNG có số phiếu cũ hơn (ngoaiKy)', !!dg?.tuNgay && dg?.soNgayQuaKhu === 30 && !('ngoaiKy' in (dg || {})), Object.keys(dg || {}))
+    dung('cùng tóm tắt với xem trước của chủ shop (cùng 30 ngày)', JSON.stringify(dg?.tomTat) === JSON.stringify(lg0?.tomTat), [dg?.tomTat, lg0?.tomTat])
+    const chuoiG = JSON.stringify(gxem.than)
+    dung('KHÔNG lộ phiếu / tên NCC ngoài nhóm, id nội bộ NCC / nhóm, mã bí mật', !chuoiG.includes('PN100004') && !chuoiG.includes('NCC Ngoài Nhóm') && !chuoiG.includes('"nA"') && !chuoiG.includes('"g1"') && !chuoiG.includes(`"${lkg.maBiMat}"`))
+    dung('đếm lượt xem trên dòng nhóm', dongG()?.soLanXem === 1, dongG()?.soLanXem)
+
+    const gsn = await goiG('post', '/lien-ket-nhom/:groupId/so-ngay', { params: { groupId: 'g1' }, body: { soNgayQuaKhu: null } })
+    const sauDoi = await xm(lkg.maNcc, lkg.maBiMat)
+    dung('đổi sang "tất cả" ⇒ GIỮ mã, NCC thấy đủ 3 phiếu ngay', gsn.ma === 200 && gsn.than?.data?.lienKet?.maNcc === lkg.maNcc && gsn.than?.data?.lienKet?.maBiMat === lkg.maBiMat
+        && gsn.than?.data?.lienKet?.soNgayQuaKhu === null && sauDoi.than?.data?.tomTat?.soPhieu === 3 && sauDoi.than?.data?.tuNgay === null, [gsn.than, sauDoi.than?.data?.tomTat])
+    const gsnSai = await Promise.all([{}, { soNgayQuaKhu: 0 }, { soNgayQuaKhu: -3 }, { soNgayQuaKhu: 2.5 }, { soNgayQuaKhu: 'abc' }, { soNgayQuaKhu: 4000 }]
+        .map(b => goiG('post', '/lien-ket-nhom/:groupId/so-ngay', { params: { groupId: 'g1' }, body: b })))
+    dung('đổi số ngày thiếu / sai ⇒ 400, giữ nguyên', gsnSai.every(r => r.ma === 400) && dongG()?.soNgayQuaKhu === null, gsnSai.map(r => r.ma))
+    await goiG('post', '/lien-ket-nhom/:groupId/so-ngay', { params: { groupId: 'g1' }, body: { soNgayQuaKhu: '7' } })
+    dung('đổi sang 7 ngày (gửi dạng chuỗi) ⇒ NCC chỉ còn thấy phiếu 3 ngày trước', dongG()?.soNgayQuaKhu === 7 && (await xm(lkg.maNcc, lkg.maBiMat)).than?.data?.tomTat?.soPhieu === 1)
+    const nkSn = PG.auditLog.rows.filter((x: any) => x.action === 'lich_ncc_so_ngay')
+    dung('nhật ký đổi số ngày ghi trước / sau', nkSn.length === 2 && JSON.parse(nkSn[1].details).truoc === null && JSON.parse(nkSn[1].details).sau === 7, nkSn.map((x: any) => x.details))
+    const gdm = await goiG('post', '/lien-ket-nhom/:groupId/doi-ma', { params: { groupId: 'g1' } })
+    const lkg2 = gdm.than?.data?.lienKet || {}
+    dung('đổi mã nhóm ⇒ mã mới, GIỮ cửa sổ 7 ngày, mã cũ chết', gdm.ma === 200 && !!lkg2.maNcc && lkg2.maNcc !== lkg.maNcc && lkg2.soNgayQuaKhu === 7 && saiChung(await xm(lkg.maNcc, lkg.maBiMat)), gdm.than)
+    const snTat = await goiG('post', '/lien-ket/:supplierId/so-ngay', { params: { supplierId: 'nB' }, body: { soNgayQuaKhu: 30 } })
+    dung('đổi số ngày khi NCC chưa có mã ⇒ 409 hướng dẫn cấp mã', snTat.ma === 409, snTat.than)
+
+    const gRieng = await goiG('post', '/lien-ket/:supplierId', { params: { supplierId: 'nA' }, body: { soNgayQuaKhu: 'tat-ca' } })
+    const lkA = gRieng.than?.data?.lienKet || {}
+    const xemA = await xm(lkA.maNcc, lkA.maBiMat)
+    dung('NCC trong nhóm vẫn có mã RIÊNG song song — chỉ thấy phiếu của mình', gRieng.ma === 200 && lkA.maNcc !== lkg2.maNcc && lkA.soNgayQuaKhu === null
+        && xemA.than?.data?.laNhom === false && xemA.than?.data?.tomTat?.soPhieu === 2 && !JSON.stringify(xemA.than).includes('Pháp Nhân Bình'), xemA.than?.data?.tomTat)
+    const dsG = await goiG('get', '/lien-ket', { ai: 'xemhan' })
+    dung('danh sách trạng thái tách NCC và nhóm, kèm số ngày, KHÔNG kèm mã', dsG.ma === 200 && dsG.than?.data?.length === 1 && dsG.than.data[0].supplierId === 'nA'
+        && dsG.than?.nhom?.length === 1 && dsG.than.nhom[0].groupId === 'g1' && dsG.than.nhom[0].dangMo === true && dsG.than.nhom[0].soNgayQuaKhu === 7
+        && !JSON.stringify(dsG.than).includes(lkg2.maNcc) && !JSON.stringify(dsG.than).includes(lkA.maNcc), dsG.than)
+
+    PG.supplier.rows.find((r: any) => r.id === 'nB').groupId = null
+    await goiG('post', '/lien-ket-nhom/:groupId/so-ngay', { params: { groupId: 'g1' }, body: { soNgayQuaKhu: 'tat-ca' } })
+    const gRa = await xm(lkg2.maNcc, lkg2.maBiMat)
+    dung('NCC rời nhóm (trang Nhà cung cấp) ⇒ lịch nhóm thôi hiện NCC đó', gRa.ma === 200 && gRa.than?.data?.thanhVien?.length === 1 && !JSON.stringify(gRa.than).includes('Pháp Nhân Bình') && gRa.than?.data?.tomTat?.soPhieu === 2, gRa.than?.data?.thanhVien)
+    const gRong = await goiG('get', '/lien-ket-nhom/:groupId', { params: { groupId: 'gRong' }, query: { soNgayQuaKhu: 'mac-dinh' } })
+    dung('nhóm chưa có NCC nào ⇒ 200, lịch rỗng (hộp thoại tự cảnh báo)', gRong.ma === 200 && gRong.than?.data?.xemTruoc?.thanhVien?.length === 0 && gRong.than?.data?.xemTruoc?.tomTat?.soPhieu === 0, gRong.than)
+
+    const gth = await goiG('post', '/lien-ket-nhom/:groupId/thu-hoi', { params: { groupId: 'g1' } })
+    dung('thu hồi mã nhóm ⇒ tắt, NCC gõ mã ⇒ 404 chung; mã RIÊNG của NCC trong nhóm vẫn sống', gth.ma === 200 && gth.than?.data?.lienKet?.dangMo === false && saiChung(await xm(lkg2.maNcc, lkg2.maBiMat))
+        && (await xm(lkA.maNcc, lkA.maBiMat)).ma === 200)
+    const gb3 = await goiG('post', '/lien-ket-nhom/:groupId', { params: { groupId: 'g1' }, body: { soNgayQuaKhu: 60 } })
+    const lkg3 = gb3.than?.data?.lienKet || {}
+    dung('cấp lại sau thu hồi ⇒ bộ mã MỚI, số ngày theo lần cấp này (60), vẫn MỘT dòng nhóm', gb3.than?.data?.moi === true && lkg3.maNcc !== lkg2.maNcc && lkg3.soNgayQuaKhu === 60
+        && PG.lienKetLichNcc.rows.filter((r: any) => r.groupId === 'g1').length === 1, gb3.than)
+    PG.supplierGroup.rows.splice(PG.supplierGroup.rows.findIndex((r: any) => r.id === 'g1'), 1)
+    dung('nhóm bị xoá sau khi gửi mã ⇒ 404 chung', saiChung(await xm(lkg3.maNcc, lkg3.maBiMat)))
+    PG.lienKetLichNcc.rows.push({ id: 'lk-hong', biMat: 'e'.repeat(24), maNcc: taoMaNcc('cuahangNhom'), maBiMat: '135790', thuHoiLuc: null, soLanSai: 0, soLanKhoa: 0 })
+    dung('dòng hỏng (không NCC, không nhóm) ⇒ 404 chung, không 500', saiChung(await xm(PG.lienKetLichNcc.rows[PG.lienKetLichNcc.rows.length - 1].maNcc, '135790')))
+
+    nhom('Nhóm + số ngày: quyền, chưa migrate')
+    const capDuongMoi: [string, string][] = [['post', '/lien-ket/:supplierId/so-ngay'], ['get', '/lien-ket-nhom/:groupId'], ['post', '/lien-ket-nhom/:groupId'],
+        ['post', '/lien-ket-nhom/:groupId/doi-ma'], ['post', '/lien-ket-nhom/:groupId/thu-hoi'], ['post', '/lien-ket-nhom/:groupId/so-ngay']]
+    dung('route nhóm + đổi số ngày: authMiddleware đứng đầu, đòi đúng suppliers.edit',
+        capDuongMoi.every(([m, d]) => cacBuoc(router, m, d)[0] === authMiddleware && JSON.stringify((cacBuoc(router, m, d)[1] as any)?.quyenCan) === '["suppliers.edit"]'))
+    const qG = async (ai: string, method: string, duong: string) => (await goiG(method, duong, { ai, params: { groupId: 'gRong', supplierId: 'nA' }, body: { soNgayQuaKhu: 30 } })).ma
+    dung('thu ngân / chỉ xem hạn KHÔNG lấy / cấp / đổi số ngày mã nhóm', (await qG('tn', 'get', '/lien-ket-nhom/:groupId')) === 403 && (await qG('tn', 'post', '/lien-ket-nhom/:groupId')) === 403
+        && (await qG('xemhan', 'get', '/lien-ket-nhom/:groupId')) === 403 && (await qG('xemhan', 'post', '/lien-ket/:supplierId/so-ngay')) === 403)
+    dung('quyền lẻ suppliers.edit ⇒ lấy mã nhóm được', (await qG('suancc', 'get', '/lien-ket-nhom/:groupId')) === 200)
+    const loiCotNhom = Object.assign(new Error('The column `LienKetLichNcc.groupId` does not exist in the current database.'), { code: 'P2022', meta: { column: 'LienKetLichNcc.groupId' } })
+    dung('thiếu cột groupId / soNgayQuaKhu (bản mới lên, chưa migrate) ⇒ coi là "đang cập nhật" (503), không 500',
+        cotLienKetChuaCo(loiCotNhom) && cotLienKetChuaCo({ code: 'P2022', message: 'The column `soNgayQuaKhu` does not exist' }) && !cotLienKetChuaCo({ code: 'P2025', message: 'groupId' }))
+    REG.store.push({ id: 'cuahang5', code: 'COT2', name: 'Thiếu cột nhóm', schema: 'store_thieucot2', status: 'active' })
+    const PTC2 = taoCuaHang('store_thieucot2', [], [{ id: 'ncc1', code: 'X', name: 'X' }], (() => {
+        const nem = async () => { throw loiCotNhom }
+        return { rows: [], findMany: nem, findFirst: nem, findUnique: nem, create: nem, update: nem, updateMany: nem }
+    })(), [{ id: 'g1', name: 'N' }])
+    const oTc = { schemaPhien: 'store_thieucot2', storeId: 'cuahang5' }
+    const tcG1 = await goi(router, 'get', '/lien-ket-nhom/:groupId', PTC2, { params: { groupId: 'g1' }, ...oTc })
+    const tcG2 = await goi(router, 'post', '/lien-ket-nhom/:groupId', PTC2, { params: { groupId: 'g1' }, ...oTc })
+    const tcG3 = await goi(router, 'get', '/lien-ket', PTC2, oTc)
+    dung('thiếu cột nhóm: hộp thoại vẫn mở (chuaSanSang), cấp mã ⇒ 503, danh sách ⇒ rỗng', tcG1.ma === 200 && tcG1.than?.data?.chuaSanSang === true && tcG2.ma === 503
+        && tcG3.ma === 200 && tcG3.than?.chuaSanSang === true && Array.isArray(tcG3.than?.nhom), [tcG1.ma, tcG2.ma, tcG3.than])
 
     console.log(`\n${tong - loi}/${tong} ca đạt`)
     if (loi) process.exit(1)

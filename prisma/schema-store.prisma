@@ -4296,7 +4296,11 @@ model ChatbotShop {
 /// đang lưu, chủ shop cần sao chép lại để gửi lại. Không khoá ngoại (như DacDiemSanPham).
 model LienKetLichNcc {
   id          String    @id @default(cuid())
-  supplierId  String    @unique
+  // Lịch của MỘT NCC (supplierId) HOẶC chung cả NHÓM NCC (groupId = SupplierGroup.id) — đúng một trong hai (routes/lichThanhToan)
+  supplierId  String?   @unique
+  groupId     String?   @unique
+  // Chỉ đưa phiếu NHẬP trong N ngày gần nhất (giờ VN, tính cả hôm nay — cửa sổ trượt); null = mọi phiếu còn nợ
+  soNgayQuaKhu Int?
   biMat       String    @unique
   moLuc       DateTime  @default(now())
   nguoiMo     String?
