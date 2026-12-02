@@ -5,6 +5,7 @@ import { enforcePeriodLock } from '../lib/periodLock'
 import { postDebtCollectionJournal, reverseJournalByReference } from '../lib/autoJournal'
 import { emitEntityEvent } from '../lib/webhookDispatch'
 import { docPhieuThuRiengKV } from '../lib/phieuThuKiotViet'
+import { mocNgayLoc } from '../lib/vnTime'
 
 const router = Router()
 
@@ -29,8 +30,8 @@ router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
         if (search) where.description = { contains: String(search) }
         if (startDate || endDate) {
             where.date = {}
-            if (startDate) where.date.gte = new Date(String(startDate))
-            if (endDate) where.date.lte = new Date(String(endDate))
+            if (startDate) where.date.gte = mocNgayLoc(String(startDate), 'dau')   // 'YYYY-MM-DD' = ngày VN (lib/vnTime)
+            if (endDate) where.date.lte = mocNgayLoc(String(endDate), 'cuoi')
         }
 
         const receipts = await prisma.cashReceipt.findMany({ where, orderBy: { date: 'desc' } })
@@ -49,8 +50,8 @@ router.get('/stats', authMiddleware, async (req: AuthRequest, res: Response) => 
         const where: any = { ...getBranchFilter(req), status: 'active' }
         if (startDate || endDate) {
             where.date = {}
-            if (startDate) where.date.gte = new Date(String(startDate))
-            if (endDate) where.date.lte = new Date(String(endDate))
+            if (startDate) where.date.gte = mocNgayLoc(String(startDate), 'dau')   // 'YYYY-MM-DD' = ngày VN (lib/vnTime)
+            if (endDate) where.date.lte = mocNgayLoc(String(endDate), 'cuoi')
         }
 
         const receipts = await prisma.cashReceipt.findMany({ where })

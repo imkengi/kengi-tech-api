@@ -7,6 +7,7 @@ import { cacheGet, cacheSet, cacheDel } from '../lib/cache'
 import { enforcePeriodLock } from '../lib/periodLock'
 import { emitEntityEvent } from '../lib/webhookDispatch'
 import { postExpenseJournal, refsOfExpense, reverseJournalRefs } from '../lib/autoJournalPurchase'
+import { mocNgayLoc } from '../lib/vnTime'
 
 const router = Router()
 
@@ -32,8 +33,8 @@ router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
         if (search) where.description = { contains: String(search) }
         if (startDate || endDate) {
             where.date = {}
-            if (startDate) where.date.gte = new Date(String(startDate))
-            if (endDate) where.date.lte = new Date(String(endDate))
+            if (startDate) where.date.gte = mocNgayLoc(String(startDate), 'dau')   // 'YYYY-MM-DD' = ngày VN (lib/vnTime)
+            if (endDate) where.date.lte = mocNgayLoc(String(endDate), 'cuoi')
         }
 
         const expenses = await prisma.expense.findMany({ where, orderBy: { date: 'desc' } })
@@ -242,6 +243,16 @@ router.delete('/:id', authMiddleware, requireRole('admin', 'manager'), async (re
         const existing = await prisma.expense.findUnique({ where: { id } })
         if (!existing) return res.status(404).json({ success: false, error: 'Không tìm thấy phiếu chi' })
         if (!canAccessBranch(req, existing.branchId)) return res.status(404).json({ success: false, error: 'Không tìm thấy phiếu chi' })
+        /* XOÁ CỨNG chỉ cho phiếu CHƯA vào sổ (02/12/2026). Bản cũ xoá mọi phiếu: phiếu hiệu lực đã có bút toán
+         * Nợ 64x/331 / Có 111|112 (+ dòng ngân hàng) ⇒ xoá xong sổ kế toán vẫn giữ khoản chi mà không còn chứng từ.
+         * Phiếu hiệu lực phải «Huỷ phiếu» (POST /:id/cancel đảo bút toán + dòng ngân hàng, giữ dấu vết).
+         * Phiếu sổ quỹ KiotViet: bảng nối của đồng bộ vẫn giữ mã ⇒ xoá ở Kengi thì lần đồng bộ sau KHÔNG kéo lại. */
+        if ((existing.status ?? 'active') === 'active') {
+            return res.status(409).json({ success: false, error: 'Phiếu chi đang có hiệu lực (đã ghi sổ kế toán) — bấm «Huỷ phiếu» để đảo bút toán thay vì xoá.' })
+        }
+        if (/^KV\|/.test(String((existing as any).sourceRef || ''))) {
+            return res.status(409).json({ success: false, error: 'Phiếu chi đồng bộ từ sổ quỹ KiotViet — xoá ở Kengi thì không kéo lại được nữa. Muốn bỏ khỏi Dòng Tiền thì bấm «Huỷ phiếu».' })
+        }
         await prisma.expense.delete({ where: { id } })
         cacheDel(`${req.user?.storeSchema || 'default'}:expenses:*`).catch(() => {})
         res.json({ success: true })

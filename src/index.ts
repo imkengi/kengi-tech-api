@@ -86,6 +86,7 @@ import eventRoutes from './routes/events'
 import warehouseRoutes from './routes/warehouses'
 import salesTripRoutes from './routes/salesTrips'
 import cashReceiptRoutes from './routes/cashReceipts'
+import dongTienRoutes from './routes/dongTien'
 import bankAccountRoutes from './routes/bankAccounts'
 import accountRoutes from './routes/accounts'
 import accountingRoutes from './routes/accounting'
@@ -382,6 +383,7 @@ app.use('/api/webhook-endpoints', webhookEndpointRoutes)
 app.use('/api/warehouses', warehouseRoutes)
 app.use('/api/sales-trips', salesTripRoutes)
 app.use('/api/cash-receipts', cashReceiptRoutes)
+app.use('/api/cash-flow', dongTienRoutes)   // trang Dòng Tiền — lib/dongTien.ts
 app.use('/api/bank-accounts', bankAccountRoutes)
 
 // ─── Accounting (Thông tư 99/2025) ──────────────────────────────────────────

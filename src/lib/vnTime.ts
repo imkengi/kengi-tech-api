@@ -25,3 +25,16 @@ export function khoangNgayVN(moc: Date = new Date()): { tu: Date; den: Date } {
 export function ngayVN(moc: Date = new Date()): string {
     return new Date(moc.getTime() + LECH_VN).toISOString().slice(0, 10)
 }
+
+/**
+ * Ô lọc ngày của các danh sách (02/12/2026): 'YYYY-MM-DD' là NGÀY VIỆT NAM — `dau` = 00:00, `cuoi` = 23:59:59.999 giờ VN.
+ * Bản cũ `new Date('2026-12-01')` = 07:00 sáng VN: lọc tới endDate mất gần trọn ngày cuối, lọc từ startDate mất
+ * 7 giờ đầu ngày. Chuỗi dạng khác (ISO đủ giờ) giữ nguyên cách cũ.
+ */
+export function mocNgayLoc(s: string, phia: 'dau' | 'cuoi'): Date {
+    if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+        const t = Date.parse(`${s}T00:00:00+07:00`)
+        if (Number.isFinite(t)) return new Date(phia === 'dau' ? t : t + 24 * 60 * 60_000 - 1)
+    }
+    return new Date(s)
+}
