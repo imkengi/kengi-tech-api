@@ -274,33 +274,45 @@ export const CreateWarrantySchema = z.object({
 export const UpdateWarrantySchema = CreateWarrantySchema.partial()
 
 // ─── Quotations ───────────────────────────────────────────────────────────────
+// 02/12/2026: máy chủ TỰ TÍNH tiền (lib/baoGia.ts) — total/totalAmount người gửi chỉ dùng khi không có gì khác.
+// App Android gửi `items: null` khi bỏ trống và `total` có thể ÂM (giảm > tạm tính) ⇒ không chặn hai chỗ đó.
+const DongBaoGiaSchema = z.object({
+    productId: z.string().max(100).optional().nullable(),
+    productName: z.string().max(500).optional().nullable(),
+    name: z.string().max(500).optional().nullable(),
+    sku: z.string().max(100).optional().nullable(),
+    unit: z.string().max(50).optional().nullable(),
+    quantity: z.number().min(0).max(1e9).optional().nullable(),
+    qty: z.number().min(0).max(1e9).optional().nullable(),
+    unitPrice: z.number().min(0).max(1e13).optional().nullable(),
+    price: z.number().min(0).max(1e13).optional().nullable(),
+    discount: z.number().min(0).max(1e13).optional().nullable(),
+    note: z.string().max(500).optional().nullable(),
+})
+
 export const CreateQuotationSchema = z.object({
     customerName: z.string().max(200).optional().nullable(),
     customerPhone: z.string().max(50).optional().nullable(),
     customerEmail: z.string().max(200).optional().nullable(),
-    customerId: z.string().optional().nullable(),
+    customerId: z.string().max(100).optional().nullable(),
+    customerAddress: z.string().max(500).optional().nullable(),
+    customerCompany: z.string().max(300).optional().nullable(),
+    customerTaxId: z.string().max(50).optional().nullable(),
     items: z.union([
-        z.string(),  // JSON string from frontend
-        z.array(z.object({
-            productId: z.string().optional(),
-            productName: z.string().optional(),
-            name: z.string().optional(),
-            sku: z.string().optional(),
-            quantity: z.number().int().min(1).optional(),
-            qty: z.number().int().min(1).optional(),
-            unitPrice: z.number().min(0).optional(),
-            price: z.number().min(0).optional(),
-            discount: z.number().min(0).default(0),
-        })),
-    ]).optional(),
-    subtotal: z.number().min(0).optional(),
-    discount: z.number().min(0).default(0),
-    total: z.number().min(0).optional(),
-    totalAmount: z.number().min(0).optional(),
-    validUntil: z.string().optional().nullable(),
-    notes: z.string().max(1000).optional().nullable(),
-    status: z.enum(['draft', 'sent', 'viewed', 'accepted', 'rejected', 'expired']).default('draft'),
-    code: z.string().optional(),
+        z.string().max(200_000),        // JSON (web) hoặc chữ tự do (app Android)
+        z.array(DongBaoGiaSchema).max(500),
+    ]).optional().nullable(),
+    subtotal: z.number().min(0).max(1e13).optional().nullable(),
+    discount: z.number().min(0).max(1e13).optional().nullable(),
+    discountPercent: z.number().min(0).max(100).optional().nullable(),
+    taxRate: z.number().min(0).max(100).optional().nullable(),
+    total: z.number().optional().nullable(),
+    totalAmount: z.number().optional().nullable(),
+    validUntil: z.string().max(40).optional().nullable(),
+    notes: z.string().max(2000).optional().nullable(),
+    status: z.enum(['draft', 'sent', 'viewed', 'accepted', 'rejected', 'expired']).optional(),
+    rejectReason: z.string().max(500).optional().nullable(),
+    code: z.string().max(50).optional(),
 })
 
 export const UpdateQuotationSchema = CreateQuotationSchema.partial()

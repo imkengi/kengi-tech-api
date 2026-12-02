@@ -820,6 +820,24 @@ model Quotation {
   notes         String?
   createdAt     DateTime  @default(now())
   updatedAt     DateTime  @updatedAt
+
+  // 02/12/2026 — báo giá làm lại (routes/quotations.ts, lib/baoGia.ts). `discount` từ nay LUÔN là tiền;
+  // discountPercent giữ % khi người nhập chọn %. Thuế GTGT tính trên phần sau giảm.
+  customerId      String?
+  customerAddress String?
+  customerCompany String?
+  customerTaxId   String?
+  discountPercent Float?
+  taxRate         Float?
+  taxAmount       Float     @default(0)
+  createdById     String?
+  createdByName   String?
+  sentAt          DateTime?
+  acceptedAt      DateTime?
+  rejectedAt      DateTime?
+  rejectReason    String?
+  /// Lúc bấm «Bán ở POS» — phiếu bán thật tìm theo ghi chú «Theo báo giá <mã>»
+  convertedAt     DateTime?
 }
 
 // ─── Audit Log ─────────────────────────────────────────────────────────────────

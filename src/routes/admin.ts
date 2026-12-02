@@ -4558,6 +4558,31 @@ router.post('/migrate', async (_req: Request, res: Response) => {
                 `)
                 await (sp as any).$executeRawUnsafe(`CREATE UNIQUE INDEX IF NOT EXISTS "LienKetLichNcc_groupId_key" ON "LienKetLichNcc"("groupId")`)
 
+                /* BÁO GIÁ làm lại (02/12/2026, routes/quotations.ts + lib/baoGia.ts) — khách, thuế GTGT, mốc gửi/chốt/từ chối,
+                 * lúc chuyển sang POS. Ba cột cũ customerEmail/subtotal/discount trước đây do route tự ALTER ở MỖI lần mở
+                 * danh sách — ghi lại đây cho đủ. Bọc riêng: schema thiếu bảng Quotation không được chặn các bước sau. */
+                try {
+                    await (sp as any).$executeRawUnsafe(`ALTER TABLE "Quotation" ADD COLUMN IF NOT EXISTS "customerEmail" TEXT`)
+                    await (sp as any).$executeRawUnsafe(`ALTER TABLE "Quotation" ADD COLUMN IF NOT EXISTS "subtotal" DOUBLE PRECISION NOT NULL DEFAULT 0`)
+                    await (sp as any).$executeRawUnsafe(`ALTER TABLE "Quotation" ADD COLUMN IF NOT EXISTS "discount" DOUBLE PRECISION NOT NULL DEFAULT 0`)
+                    await (sp as any).$executeRawUnsafe(`ALTER TABLE "Quotation" ADD COLUMN IF NOT EXISTS "customerId" TEXT`)
+                    await (sp as any).$executeRawUnsafe(`ALTER TABLE "Quotation" ADD COLUMN IF NOT EXISTS "customerAddress" TEXT`)
+                    await (sp as any).$executeRawUnsafe(`ALTER TABLE "Quotation" ADD COLUMN IF NOT EXISTS "customerCompany" TEXT`)
+                    await (sp as any).$executeRawUnsafe(`ALTER TABLE "Quotation" ADD COLUMN IF NOT EXISTS "customerTaxId" TEXT`)
+                    await (sp as any).$executeRawUnsafe(`ALTER TABLE "Quotation" ADD COLUMN IF NOT EXISTS "discountPercent" DOUBLE PRECISION`)
+                    await (sp as any).$executeRawUnsafe(`ALTER TABLE "Quotation" ADD COLUMN IF NOT EXISTS "taxRate" DOUBLE PRECISION`)
+                    await (sp as any).$executeRawUnsafe(`ALTER TABLE "Quotation" ADD COLUMN IF NOT EXISTS "taxAmount" DOUBLE PRECISION NOT NULL DEFAULT 0`)
+                    await (sp as any).$executeRawUnsafe(`ALTER TABLE "Quotation" ADD COLUMN IF NOT EXISTS "createdById" TEXT`)
+                    await (sp as any).$executeRawUnsafe(`ALTER TABLE "Quotation" ADD COLUMN IF NOT EXISTS "createdByName" TEXT`)
+                    await (sp as any).$executeRawUnsafe(`ALTER TABLE "Quotation" ADD COLUMN IF NOT EXISTS "sentAt" TIMESTAMP(3)`)
+                    await (sp as any).$executeRawUnsafe(`ALTER TABLE "Quotation" ADD COLUMN IF NOT EXISTS "acceptedAt" TIMESTAMP(3)`)
+                    await (sp as any).$executeRawUnsafe(`ALTER TABLE "Quotation" ADD COLUMN IF NOT EXISTS "rejectedAt" TIMESTAMP(3)`)
+                    await (sp as any).$executeRawUnsafe(`ALTER TABLE "Quotation" ADD COLUMN IF NOT EXISTS "rejectReason" TEXT`)
+                    await (sp as any).$executeRawUnsafe(`ALTER TABLE "Quotation" ADD COLUMN IF NOT EXISTS "convertedAt" TIMESTAMP(3)`)
+                } catch (e: any) {
+                    storeResults.push(`${store.name}: Quotation — ${e.message}`)
+                }
+
                 /**
                  * GỠ INDEX HÀM đã thử ngày 18/08/2026 — CHÚNG LÀM CHẬM HẲN.
                  * Ý định: giúp các join LOWER(TRIM(sku)). Thực tế planner chuyển
