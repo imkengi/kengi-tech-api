@@ -4536,6 +4536,18 @@ router.post('/migrate', async (_req: Request, res: Response) => {
                 `)
                 await (sp as any).$executeRawUnsafe(`CREATE UNIQUE INDEX IF NOT EXISTS "LienKetLichNcc_supplierId_key" ON "LienKetLichNcc"("supplierId")`)
                 await (sp as any).$executeRawUnsafe(`CREATE UNIQUE INDEX IF NOT EXISTS "LienKetLichNcc_biMat_key" ON "LienKetLichNcc"("biMat")`)
+                /* Mã NCC + Mã bí mật NCC tự gõ ở kengi.vn/lich-thanh-toan + bộ đếm khoá khi gõ sai (02/12/2026) */
+                await (sp as any).$executeRawUnsafe(`
+                    ALTER TABLE "LienKetLichNcc"
+                        ADD COLUMN IF NOT EXISTS "maNcc" TEXT,
+                        ADD COLUMN IF NOT EXISTS "maBiMat" TEXT,
+                        ADD COLUMN IF NOT EXISTS "soLanSai" INTEGER NOT NULL DEFAULT 0,
+                        ADD COLUMN IF NOT EXISTS "soLanKhoa" INTEGER NOT NULL DEFAULT 0,
+                        ADD COLUMN IF NOT EXISTS "khoaDen" TIMESTAMP(3),
+                        ADD COLUMN IF NOT EXISTS "tongLanSai" INTEGER NOT NULL DEFAULT 0,
+                        ADD COLUMN IF NOT EXISTS "saiLanCuoi" TIMESTAMP(3)
+                `)
+                await (sp as any).$executeRawUnsafe(`CREATE UNIQUE INDEX IF NOT EXISTS "LienKetLichNcc_maNcc_key" ON "LienKetLichNcc"("maNcc")`)
 
                 /**
                  * GỠ INDEX HÀM đã thử ngày 18/08/2026 — CHÚNG LÀM CHẬM HẲN.

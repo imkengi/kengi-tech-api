@@ -4304,6 +4304,14 @@ model LienKetLichNcc {
   nguoiThuHoi String?
   soLanXem    Int       @default(0)
   xemLanCuoi  DateTime?
+  // Mã NCC (8 ký tự, 2 đầu = thẻ cửa hàng) + Mã bí mật (6 số) NCC gõ ở kengi.vn/lich-thanh-toan (lib/lichThanhToanNcc)
+  maNcc       String?   @unique
+  maBiMat     String?
+  soLanSai    Int       @default(0) // lượt đã dùng trong cửa sổ hiện tại (giành TRƯỚC khi so mã)
+  soLanKhoa   Int       @default(0) // số lần đã khoá liên tiếp — lần sau khoá lâu hơn; đúng mã thì về 0
+  khoaDen     DateTime?
+  tongLanSai  Int       @default(0) // cho chủ shop thấy có ai đang dò mã
+  saiLanCuoi  DateTime?
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
 }

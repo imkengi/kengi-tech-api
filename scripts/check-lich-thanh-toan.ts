@@ -16,6 +16,7 @@
 import Module from 'module'
 import {
     dungLichThanhToan, tachMaChiaSe, ghepMaChiaSe, taoBiMat, soNgayGiua, SO_NGAY_LICH, TRAN_PHIEU_LICH,
+    taoMaNcc, taoMaBiMat, chuanMaNcc, chuanMaBiMat, hienMaNcc, theCuaHang, phutKhoaLanThu, BANG_CHU_MA,
 } from '../src/lib/lichThanhToanNcc'
 import { ngayVN } from '../src/lib/vnTime'
 
@@ -41,12 +42,15 @@ function khopDieuKien(v: any, dk: any): boolean {
         if ('not' in dk) return dk.not === null ? v !== null && v !== undefined : v !== dk.not
         const x = soMoc(v)
         if (dk.gte !== undefined && !(x >= soMoc(dk.gte))) return false
+        if (dk.gt !== undefined && !(x > soMoc(dk.gt))) return false
         if (dk.lt !== undefined && !(x < soMoc(dk.lt))) return false
+        if (dk.lte !== undefined && !(x <= soMoc(dk.lte))) return false
         return true
     }
     return v === dk
 }
-const khop = (r: Dong, where: any) => Object.entries(where || {}).every(([k, dk]) => khopDieuKien(r[k], dk))
+const khop = (r: Dong, where: any): boolean => Object.entries(where || {}).every(([k, dk]) =>
+    k === 'OR' ? (dk as any[]).some(w => khop(r, w)) : khopDieuKien(r[k], dk))
 function sapXep(ds: Dong[], orderBy: any): Dong[] {
     if (!orderBy) return ds
     const tieuChi = Array.isArray(orderBy) ? orderBy : [orderBy]
@@ -103,11 +107,28 @@ function bang(ten: string, rows: Dong[] = [], tuyChon: { duyNhat?: string[]; hon
             Object.assign(r, thu, { updatedAt: new Date() })
             return chon(r, a.select)
         },
+        /* Như Postgres: xét điều kiện + ghi trong MỘT bước (không await giữa chừng) ⇒ lượt song song thấy giá trị mới. */
+        updateMany: async (a: any) => {
+            const ds = rows.filter((x) => khop(x, a.where))
+            for (const r of ds) {
+                const thu = { ...r }
+                ghiGiaTri(thu, a.data)
+                if (trung(thu, r)) throw Object.assign(new Error('Unique constraint failed'), { code: 'P2002' })
+                Object.assign(r, thu, { updatedAt: new Date() })
+            }
+            return { count: ds.length }
+        },
     }
 }
 const bangChuaMigrate = () => {
     const nem = async () => { throw loiP2021() }
-    return { rows: [], findMany: nem, findFirst: nem, findUnique: nem, create: nem, update: nem }
+    return { rows: [], findMany: nem, findFirst: nem, findUnique: nem, create: nem, update: nem, updateMany: nem }
+}
+/* Bảng có mà thiếu cột mới — vài phút giữa lúc bản mới lên và lúc chạy /admin/migrate */
+const loiP2022 = () => Object.assign(new Error('The column `LienKetLichNcc.maNcc` does not exist in the current database.'), { code: 'P2022', meta: { column: 'LienKetLichNcc.maNcc' } })
+const bangThieuCot = () => {
+    const nem = async () => { throw loiP2022() }
+    return { rows: [], findMany: nem, findFirst: nem, findUnique: nem, create: nem, update: nem, updateMany: nem }
 }
 
 // Registry + cửa hàng giả
@@ -156,7 +177,7 @@ function taoCuaHang(schema: string, phieu: Dong[], ncc: Dong[], lienKet: any = n
     const p: any = {
         supplier: bang('ncc', ncc),
         importReceipt: bang('phieu', phieu, { hongDoc: () => docPhieuHong }),
-        lienKetLichNcc: lienKet || bang('lk', [], { duyNhat: ['supplierId', 'biMat'] }),
+        lienKetLichNcc: lienKet || bang('lk', [], { duyNhat: ['supplierId', 'biMat', 'maNcc'] }),
         storeSettings: bang('cai', [{ id: 'default', name: 'Cửa Hàng Thử Nghiệm', phone: '0900000000' }]),
         auditLog: bang('nhatky'),
         user: bang('user', [
@@ -193,6 +214,11 @@ async function goi(r: any, method: string, duong: string, prisma: any, o: { ai?:
     return { ma: res.ma, than: res.than, dau: res.dau }
 }
 const xem = (ma: unknown, xemTruoc = false) => goi(router, 'post', '/xem', null, { body: xemTruoc ? { ma, xemTruoc } : { ma }, chiHandler: true })
+/** NCC gõ Mã NCC + Mã bí mật ở trang công khai */
+const xm = (maNcc: unknown, maBiMat: unknown) => goi(router, 'post', '/xem', null, { body: { maNcc, maBiMat }, chiHandler: true })
+const SAI_MA_CAU = 'Mã NCC hoặc mã bí mật không đúng. Kiểm tra lại tin nhắn cửa hàng gửi, hoặc liên hệ cửa hàng để nhận mã mới.'
+const saiChung = (r: any) => r.ma === 404 && r.than?.error === SAI_MA_CAU
+const MAU_MA_NCC = new RegExp(`^[${BANG_CHU_MA}]{8}$`)
 
 async function main() {
     // ═══ 1. LUẬT DỰNG LỊCH (hàm thuần) ═══════════════════════════════════════════════════════════════════════
@@ -248,6 +274,21 @@ async function main() {
     dung('tách lại đúng (kể cả có # đầu, khoảng trắng)', JSON.stringify(tachMaChiaSe(ma)) === JSON.stringify({ storeId: 'cuahang1', biMat: bm }) && tachMaChiaSe(`  #${ma} `)?.biMat === bm)
     dung('sai dạng ⇒ null', [null, 123, '', 'khongcodaucham', `cuahang1.${'a'.repeat(10)}`, `cua.hang.${bm}`, `cuahang1.${bm}x/`, `${'a'.repeat(100)}.${bm}`].every(x => tachMaChiaSe(x) === null))
 
+    nhom('Mã NCC + mã bí mật (hàm thuần)')
+    const mn = taoMaNcc('cuahang1')
+    dung('mã NCC 8 ký tự trong bảng chữ, 2 ký tự đầu = thẻ cửa hàng', MAU_MA_NCC.test(mn) && mn.startsWith(theCuaHang('cuahang1')), mn)
+    dung('bảng chữ 31 ký tự, không có 0 O 1 I L (đọc qua điện thoại không nhầm)', BANG_CHU_MA.length === 31 && !/[0O1IL]/.test(BANG_CHU_MA) && new Set(BANG_CHU_MA).size === 31)
+    dung('1.000 mã NCC không trùng', new Set(Array.from({ length: 1000 }, () => taoMaNcc('cuahang1'))).size === 1000)
+    dung('thẻ cố định theo Store.id, cửa hàng khác thường ra thẻ khác', theCuaHang('cuahang1') === theCuaHang('cuahang1') && new Set(['a1', 'b2', 'c3', 'd4', 'e5', 'f6'].map(theCuaHang)).size > 1)
+    const nghin = Array.from({ length: 2000 }, taoMaBiMat)
+    dung('mã bí mật 6 chữ số, có cả mã bắt đầu bằng 0 (không cắt mất số 0)', nghin.every(x => /^\d{6}$/.test(x)) && nghin.some(x => x.startsWith('0')))
+    dung('gõ mã NCC kiểu gì cũng nhận: chữ thường, có gạch, khoảng trắng, dấu chấm',
+        [mn.toLowerCase(), hienMaNcc(mn), ` ${mn.slice(0, 4)} ${mn.slice(4)} `, `${mn.slice(0, 4)}.${mn.slice(4)}`].every(x => chuanMaNcc(x) === mn), hienMaNcc(mn))
+    dung('mã NCC sai dạng ⇒ null', [null, 123, '', mn.slice(0, 7), mn + 'A', mn.slice(0, 7) + '0', mn.slice(0, 7) + 'O', mn.slice(0, 7) + 'I', 'A'.repeat(50)].every(x => chuanMaNcc(x) === null))
+    dung('mã bí mật: nhận "012 345", loại chữ / thiếu / thừa / kiểu số',
+        chuanMaBiMat('012 345') === '012345' && chuanMaBiMat('012345') === '012345' && [null, 12345, '12345', '1234567', 'abcdef', '12a456'].every(x => chuanMaBiMat(x) === null))
+    dung('khoá dài dần 15 phút → 1 giờ → 4 giờ → 24 giờ (rồi giữ 24 giờ)', [1, 2, 3, 4, 9].map(phutKhoaLanThu).join() === '15,60,240,1440,1440')
+
     // ═══ 2. ROUTE CHỦ SHOP + TRANG CÔNG KHAI ══════════════════════════════════════════════════════════════════
     const now = Date.now()
     const ngayCach = (n: number) => new Date(now + n * NGAY)
@@ -298,12 +339,14 @@ async function main() {
     const ma1: string = b1.than?.data?.lienKet?.ma
     dung('bật: mã = <Store.id>.<bí mật>, đang mở, mới', b1.ma === 200 && b1.than?.data?.moi === true && b1.than?.data?.lienKet?.dangMo === true && /^cuahang1\.[A-Za-z0-9_-]{24}$/.test(ma1 || ''), b1.than)
     dung('ghi người bật (tên lấy từ bảng người dùng)', b1.than?.data?.lienKet?.nguoiMo === 'Chủ Tiệm', b1.than?.data?.lienKet)
+    const lk1 = b1.than?.data?.lienKet || {}
+    dung('bật ⇒ cấp Mã NCC (thẻ cửa hàng + 6 ký tự) + Mã bí mật 6 số', MAU_MA_NCC.test(lk1.maNcc || '') && lk1.maNcc.startsWith(theCuaHang('cuahang1')) && /^\d{6}$/.test(lk1.maBiMat || ''), lk1)
     const b2 = await goi(router, 'post', '/lien-ket/:supplierId', P, { params: { supplierId: 'ncc1' } })
-    dung('bấm bật lần hai ⇒ TRẢ LẠI mã cũ, không đẻ dòng mới', b2.than?.data?.moi === false && b2.than?.data?.lienKet?.ma === ma1 && P.lienKetLichNcc.rows.length === 1, b2.than)
+    dung('bấm bật lần hai ⇒ TRẢ LẠI mã cũ, không đẻ dòng mới', b2.than?.data?.moi === false && b2.than?.data?.lienKet?.ma === ma1 && b2.than?.data?.lienKet?.maNcc === lk1.maNcc && b2.than?.data?.lienKet?.maBiMat === lk1.maBiMat && P.lienKetLichNcc.rows.length === 1, b2.than)
     const nk = P.auditLog.rows.filter((x: any) => x.action === 'lich_ncc_bat')
-    dung('nhật ký ghi MỘT lần bật, không chứa mã bí mật', nk.length === 1 && !JSON.stringify(nk).includes(ma1.split('.')[1]), nk)
+    dung('nhật ký ghi MỘT lần bật, không chứa bí mật liên kết / mã NCC / mã bí mật', nk.length === 1 && !JSON.stringify(nk).includes(ma1.split('.')[1]) && !JSON.stringify(nk).includes(lk1.maNcc) && !JSON.stringify(nk).includes(`"${lk1.maBiMat}"`), nk)
     const xt1 = await goi(router, 'get', '/lien-ket/:supplierId', P, { params: { supplierId: 'ncc1' } })
-    dung('xem lại: trả đúng mã đang mở để chủ shop sao chép', xt1.than?.data?.lienKet?.ma === ma1, xt1.than?.data?.lienKet)
+    dung('xem lại: trả đúng bộ mã đang mở để chủ shop gửi lại + tên cửa hàng cho câu nhắn', xt1.than?.data?.lienKet?.ma === ma1 && xt1.than?.data?.lienKet?.maNcc === lk1.maNcc && xt1.than?.data?.lienKet?.maBiMat === lk1.maBiMat && xt1.than?.data?.cuaHang?.ten === 'Cửa Hàng Thử Nghiệm', xt1.than?.data)
 
     nhom('Trang công khai /xem')
     const x1 = await xem(ma1)
@@ -333,25 +376,87 @@ async function main() {
     docPhieuHong = false
     dung('đọc phiếu hỏng ⇒ 500 có lời nhắn, KHÔNG trả "không nợ đồng nào"', hong.ma === 500 && !hong.than?.data && /thử lại/.test(hong.than?.error || ''), hong.than)
 
+    nhom('NCC gõ Mã NCC + Mã bí mật')
+    const dongP = () => P.lienKetLichNcc.rows[0]
+    const truocXem = dongP().soLanXem
+    const g1 = await xm(hienMaNcc(lk1.maNcc).toLowerCase(), lk1.maBiMat)
+    dung('đúng mã (gõ chữ thường, có gạch) ⇒ 200, cùng tóm tắt với xem trước', g1.ma === 200 && JSON.stringify(g1.than?.data?.tomTat) === JSON.stringify(lich0?.tomTat) && g1.than?.data?.ncc?.ten === 'Công ty Cung Ứng Một', g1.than)
+    dung('NCC tự gõ mã ⇒ CÓ đếm lượt xem', dongP().soLanXem === truocXem + 1, [truocXem, dongP().soLanXem])
+    dung('không cho lưu đệm / lập chỉ mục ở lối gõ mã', g1.dau['Cache-Control'] === 'no-store' && /noindex/.test(g1.dau['X-Robots-Tag'] || ''))
+    const chuoiC1 = JSON.stringify(g1.than)
+    dung('trả về KHÔNG kèm mã bí mật, bí mật liên kết, id nội bộ', !chuoiC1.includes(`"${lk1.maBiMat}"`) && !chuoiC1.includes(ma1.split('.')[1]) && !chuoiC1.includes('"ncc1"') && !chuoiC1.includes('"r1"'))
+    const pinSai = lk1.maBiMat === '000000' ? '111111' : '000000'
+    dung('mã NCC lạ / sai dạng / thiếu một trong hai ⇒ CÙNG câu 404', saiChung(await xm(taoMaNcc('cuahang1'), lk1.maBiMat)) && saiChung(await xm('abc', lk1.maBiMat))
+        && saiChung(await xm(lk1.maNcc, undefined)) && saiChung(await xm(undefined, lk1.maBiMat)) && saiChung(await xm(lk1.maNcc, '12ab56')))
+    dung('gõ sai dạng / mã NCC lạ KHÔNG ăn vào lượt thử của mã NCC thật', (dongP().soLanSai || 0) === 0 && (dongP().tongLanSai || 0) === 0, dongP())
+    const s1 = await xm(lk1.maNcc, pinSai)
+    dung('đúng mã NCC + SAI mã bí mật ⇒ cùng câu 404 (không lộ mã NCC nào có thật)', saiChung(s1), s1.than)
+    dung('ghi lần sai + giờ sai cho chủ shop thấy', dongP().tongLanSai === 1 && !!dongP().saiLanCuoi && dongP().soLanSai === 1, dongP())
+    const s2 = await xm(lk1.maNcc, lk1.maBiMat)
+    dung('gõ lại đúng ⇒ xem được, lượt sai trong cửa sổ về 0 (tổng sai vẫn giữ)', s2.ma === 200 && dongP().soLanSai === 0 && dongP().tongLanSai === 1, dongP())
+
+    nhom('Gõ sai mã bí mật nhiều lần ⇒ khoá')
+    for (let i = 0; i < 4; i++) await xm(lk1.maNcc, pinSai)
+    const lan5 = await xm(lk1.maNcc, pinSai)
+    const den5 = Date.parse(lan5.than?.khoaDen || '')
+    dung('lần sai thứ 5 ⇒ 429, khoá ~15 phút, câu nói rõ giờ mở', lan5.ma === 429 && Math.abs(den5 - Date.now() - 15 * 60_000) < 10_000 && /tạm khoá đến \d{2}:\d{2} ngày \d{2}\/\d{2}/.test(lan5.than?.error || ''), lan5.than)
+    const dungKhiKhoa = await xm(lk1.maNcc, lk1.maBiMat)
+    dung('đang khoá thì gõ ĐÚNG mã cũng chưa cho xem (429)', dungKhiKhoa.ma === 429 && !dungKhiKhoa.than?.data, dungKhiKhoa.than)
+    const tongKhiKhoa = dongP().tongLanSai
+    await xm(lk1.maNcc, pinSai)
+    dung('đang khoá: lượt gõ thêm KHÔNG được so mã (tổng sai đứng yên)', dongP().tongLanSai === tongKhiKhoa, [tongKhiKhoa, dongP().tongLanSai])
+    const xtK = await goi(router, 'get', '/lien-ket/:supplierId', P, { params: { supplierId: 'ncc1' } })
+    dung('chủ shop thấy tổng lần sai + giờ mở khoá', xtK.than?.data?.lienKet?.tongLanSai === tongKhiKhoa && Math.abs(new Date(xtK.than?.data?.lienKet?.khoaDen).getTime() - den5) < 1000, xtK.than?.data?.lienKet)
+    dongP().khoaDen = new Date(Date.now() - 1000)   // hết giờ khoá
+    let lan10: any = null
+    for (let i = 0; i < 5; i++) lan10 = await xm(lk1.maNcc, pinSai)
+    const den10 = Date.parse(lan10?.than?.khoaDen || '')
+    dung('hết khoá, sai đủ 5 lần nữa ⇒ khoá lần hai DÀI HƠN (1 giờ)', lan10?.ma === 429 && Math.abs(den10 - Date.now() - 60 * 60_000) < 10_000, lan10?.than)
+    dongP().khoaDen = new Date(Date.now() - 1000)
+    const moKhoa = await xm(lk1.maNcc, lk1.maBiMat)
+    dung('hết khoá, gõ đúng ⇒ xem được, xoá khoá + bậc khoá về 0', moKhoa.ma === 200 && dongP().khoaDen === null && dongP().soLanKhoa === 0 && dongP().soLanSai === 0, dongP())
+    const xtMo = await goi(router, 'get', '/lien-ket/:supplierId', P, { params: { supplierId: 'ncc1' } })
+    dung('hết khoá ⇒ chủ shop không còn thấy "đang khoá"', xtMo.than?.data?.lienKet?.khoaDen === null, xtMo.than?.data?.lienKet)
+
+    const tongTruocDon = dongP().tongLanSai
+    const don = await Promise.all(Array.from({ length: 30 }, () => xm(lk1.maNcc, pinSai)))
+    dung('30 lượt sai bắn CÙNG LÚC ⇒ chỉ 5 lượt được so mã, còn lại 429 khoá', dongP().tongLanSai - tongTruocDon === 5 && don.filter(r => r.ma === 429).length >= 25 && don.every(r => r.ma === 429 || saiChung(r)),
+        [dongP().tongLanSai - tongTruocDon, don.map(r => r.ma).join(',')])
+    dongP().khoaDen = new Date(Date.now() - 1000)
+    dung('gõ đúng sau đợt bắn (hết khoá) ⇒ vẫn xem được', (await xm(lk1.maNcc, lk1.maBiMat)).ma === 200)
+    Object.assign(dongP(), { soLanSai: 5, khoaDen: null })   // lượt trước chết giữa "đủ 5" và "đặt khoá"
+    const ket = await xm(lk1.maNcc, lk1.maBiMat)
+    dung('dòng kẹt đủ lượt mà chưa có khoá ⇒ tự khoá nốt (429), không kẹt vĩnh viễn', ket.ma === 429 && !!dongP().khoaDen && dongP().soLanSai === 0, [ket.than, dongP()])
+    dongP().khoaDen = new Date(Date.now() - 1000)
+    dung('…hết khoá đó ⇒ gõ đúng xem được', (await xm(lk1.maNcc, lk1.maBiMat)).ma === 200)
+
     nhom('Đổi mã, thu hồi, bật lại')
     const dm = await goi(router, 'post', '/lien-ket/:supplierId/doi-ma', P, { params: { supplierId: 'ncc1' } })
     const ma2: string = dm.than?.data?.lienKet?.ma
     dung('đổi mã ⇒ mã mới khác mã cũ, đếm lượt xem về 0', dm.ma === 200 && !!ma2 && ma2 !== ma1 && dm.than.data.lienKet.soLanXem === 0, dm.than)
     dung('mã CŨ chết ngay', cungCau(await xem(ma1)))
     dung('mã mới xem được', (await xem(ma2)).ma === 200)
+    const lk2 = dm.than?.data?.lienKet || {}
+    dung('đổi mã ⇒ ra CẢ Mã NCC lẫn Mã bí mật mới, xoá bộ đếm sai', MAU_MA_NCC.test(lk2.maNcc || '') && lk2.maNcc !== lk1.maNcc && /^\d{6}$/.test(lk2.maBiMat || '') && lk2.tongLanSai === 0 && lk2.khoaDen === null, lk2)
+    dung('bộ mã CŨ chết ngay, bộ mã mới xem được', saiChung(await xm(lk1.maNcc, lk1.maBiMat)) && (await xm(lk2.maNcc, lk2.maBiMat)).ma === 200)
+    const nkDoi = P.auditLog.rows.filter((x: any) => x.action === 'lich_ncc_doi_ma')
+    dung('nhật ký đổi mã ghi số lần sai của mã cũ, không ghi mã', nkDoi.length === 1 && JSON.parse(nkDoi[0].details).soLanSaiMaCu > 0 && !nkDoi[0].details.includes(lk2.maNcc), nkDoi)
     const th = await goi(router, 'post', '/lien-ket/:supplierId/thu-hoi', P, { params: { supplierId: 'ncc1' } })
-    dung('thu hồi ⇒ tắt, không còn trả mã, ghi người thu hồi', th.ma === 200 && th.than?.data?.lienKet?.dangMo === false && th.than.data.lienKet.ma === null && th.than.data.lienKet.nguoiThuHoi === 'Chủ Tiệm', th.than)
+    dung('thu hồi ⇒ tắt, không còn trả mã nào, ghi người thu hồi', th.ma === 200 && th.than?.data?.lienKet?.dangMo === false && th.than.data.lienKet.ma === null && th.than.data.lienKet.maNcc === null && th.than.data.lienKet.maBiMat === null && th.than.data.lienKet.nguoiThuHoi === 'Chủ Tiệm', th.than)
     dung('mã đã thu hồi ⇒ 404 chung', cungCau(await xem(ma2)))
+    dung('Mã NCC + Mã bí mật đã thu hồi ⇒ 404 chung', saiChung(await xm(lk2.maNcc, lk2.maBiMat)))
     const th2 = await goi(router, 'post', '/lien-ket/:supplierId/thu-hoi', P, { params: { supplierId: 'ncc1' } })
     dung('thu hồi lần hai ⇒ vô hại', th2.ma === 200 && th2.than?.data?.daTatTuTruoc === true)
     const dmTat = await goi(router, 'post', '/lien-ket/:supplierId/doi-ma', P, { params: { supplierId: 'ncc1' } })
     dung('đổi mã khi đang tắt ⇒ 409 hướng dẫn bật lại', dmTat.ma === 409, dmTat.than)
     const xtTat = await goi(router, 'get', '/lien-ket/:supplierId', P, { params: { supplierId: 'ncc1' } })
-    dung('xem khi đang tắt ⇒ không trả mã cũ', xtTat.than?.data?.lienKet?.dangMo === false && xtTat.than.data.lienKet.ma === null, xtTat.than?.data?.lienKet)
+    dung('xem khi đang tắt ⇒ không trả mã cũ', xtTat.than?.data?.lienKet?.dangMo === false && xtTat.than.data.lienKet.ma === null && xtTat.than.data.lienKet.maNcc === null && xtTat.than.data.lienKet.maBiMat === null, xtTat.than?.data?.lienKet)
     const b3 = await goi(router, 'post', '/lien-ket/:supplierId', P, { params: { supplierId: 'ncc1' } })
     const ma3: string = b3.than?.data?.lienKet?.ma
-    dung('bật lại sau thu hồi ⇒ mã MỚI (không hồi sinh mã cũ), vẫn MỘT dòng', !!ma3 && ma3 !== ma1 && ma3 !== ma2 && P.lienKetLichNcc.rows.length === 1, b3.than)
+    const lk3 = b3.than?.data?.lienKet || {}
+    dung('bật lại sau thu hồi ⇒ mã MỚI (không hồi sinh mã cũ), vẫn MỘT dòng', !!ma3 && ma3 !== ma1 && ma3 !== ma2 && lk3.maNcc !== lk2.maNcc && lk3.maNcc !== lk1.maNcc && P.lienKetLichNcc.rows.length === 1, b3.than)
     dung('mã cũ vẫn chết sau khi bật lại', cungCau(await xem(ma1)) && cungCau(await xem(ma2)) && (await xem(ma3)).ma === 200)
+    dung('bộ Mã NCC cũ vẫn chết, bộ mới xem được', saiChung(await xm(lk2.maNcc, lk2.maBiMat)) && (await xm(lk3.maNcc, lk3.maBiMat)).ma === 200)
 
     nhom('NCC không tồn tại / bị xoá')
     const khongNcc = await goi(router, 'post', '/lien-ket/:supplierId', P, { params: { supplierId: 'ncc-khong-co' } })
@@ -383,6 +488,49 @@ async function main() {
     dung('danh sách ⇒ rỗng + chuaSanSang (trang Hạn thanh toán không vỡ)', c2.ma === 200 && c2.than?.chuaSanSang === true && c2.than?.data?.length === 0, c2.than)
     const c3 = await goi(router, 'get', '/lien-ket/:supplierId', PC, { params: { supplierId: 'ncc1' }, schemaPhien: 'store_cu', storeId: 'cuahang3' })
     dung('xem trước vẫn chạy, báo chuaSanSang', c3.ma === 200 && c3.than?.data?.chuaSanSang === true && c3.than?.data?.lienKet === null, c3.than)
+    dung('mã NCC mang thẻ cửa hàng chưa migrate ⇒ 404 chung (không 500)', saiChung(await xm(taoMaNcc('cuahang3'), '123456')))
+
+    nhom('Bảng có mà THIẾU cột mới (bản mới vừa lên, chưa chạy /admin/migrate)')
+    REG.store.push({ id: 'cuahang4', code: 'COT', name: 'Thiếu cột', schema: 'store_thieucot', status: 'active' })
+    const PTC = taoCuaHang('store_thieucot', [], [{ id: 'ncc1', code: 'X', name: 'X' }], bangThieuCot())
+    dung('liên kết cũ ⇒ 503 "đang cập nhật", không 500', (await xem(ghepMaChiaSe('cuahang4', taoBiMat()))).ma === 503)
+    dung('mã NCC ⇒ 404 chung (cửa hàng đó chưa phát mã NCC nào)', saiChung(await xm(taoMaNcc('cuahang4'), '123456')))
+    const tc1 = await goi(router, 'get', '/lien-ket/:supplierId', PTC, { params: { supplierId: 'ncc1' }, schemaPhien: 'store_thieucot', storeId: 'cuahang4' })
+    dung('hộp thoại chủ shop vẫn mở, báo chuaSanSang', tc1.ma === 200 && tc1.than?.data?.chuaSanSang === true && tc1.than?.data?.lienKet === null, tc1.than)
+    const tc2 = await goi(router, 'post', '/lien-ket/:supplierId', PTC, { params: { supplierId: 'ncc1' }, schemaPhien: 'store_thieucot', storeId: 'cuahang4' })
+    dung('bật ⇒ 503 nói rõ đang cập nhật', tc2.ma === 503 && /cập nhật/.test(tc2.than?.error || ''), tc2.than)
+    const tc3 = await goi(router, 'get', '/lien-ket', PTC, { schemaPhien: 'store_thieucot', storeId: 'cuahang4' })
+    dung('danh sách trạng thái ⇒ rỗng + chuaSanSang', tc3.ma === 200 && tc3.than?.chuaSanSang === true, tc3.than)
+
+    nhom('Liên kết bật TRƯỚC khi có mã NCC')
+    // Dòng bản đầu SAU khi /admin/migrate thêm cột: mã NCC / mã bí mật NULL, bộ đếm nhận DEFAULT 0
+    P.lienKetLichNcc.rows.push({ id: 'lk-cu', supplierId: 'ncc2', biMat: 'c'.repeat(24), moLuc: new Date(), nguoiMo: 'Chủ Tiệm', thuHoiLuc: null, soLanXem: 2,
+        maNcc: null, maBiMat: null, soLanSai: 0, soLanKhoa: 0, khoaDen: null, tongLanSai: 0, saiLanCuoi: null, createdAt: new Date(), updatedAt: new Date() })
+    const xtCu = await goi(router, 'get', '/lien-ket/:supplierId', P, { params: { supplierId: 'ncc2' } })
+    const lkCu = xtCu.than?.data?.lienKet || {}
+    dung('mở hộp thoại ⇒ tự cấp Mã NCC + Mã bí mật, GIỮ liên kết cũ + lượt xem', MAU_MA_NCC.test(lkCu.maNcc || '') && /^\d{6}$/.test(lkCu.maBiMat || '') && lkCu.ma === `cuahang1.${'c'.repeat(24)}` && lkCu.soLanXem === 2, lkCu)
+    dung('liên kết cũ vẫn mở được', (await xem(`cuahang1.${'c'.repeat(24)}`)).ma === 200)
+    dung('bộ mã vừa cấp xem được', (await xm(lkCu.maNcc, lkCu.maBiMat)).ma === 200)
+    const xtCu2 = await goi(router, 'get', '/lien-ket/:supplierId', P, { params: { supplierId: 'ncc2' } })
+    dung('mở lại hộp thoại ⇒ CÙNG bộ mã (không cấp lại mỗi lần mở)', xtCu2.than?.data?.lienKet?.maNcc === lkCu.maNcc && xtCu2.than?.data?.lienKet?.maBiMat === lkCu.maBiMat)
+
+    nhom('Hai cửa hàng trùng thẻ 2 ký tự')
+    let idTrung = ''
+    for (let i = 0; i < 200_000 && !idTrung; i++) if (theCuaHang(`cuahangT${i}`) === theCuaHang('cuahang1')) idTrung = `cuahangT${i}`
+    REG.store.push({ id: idTrung, code: 'TRUNG', name: 'Trùng thẻ', schema: 'store_trung', status: 'active' })
+    const PT = taoCuaHang('store_trung', phieuThat.map(r => ({ ...r })), nccThat.map(r => ({ ...r, name: `${r.name} (cửa hàng trùng thẻ)` })))
+    const bt = await goi(router, 'post', '/lien-ket/:supplierId', PT, { params: { supplierId: 'ncc1' }, schemaPhien: 'store_trung', storeId: idTrung })
+    const lkT = bt.than?.data?.lienKet || {}
+    dung('cửa hàng khác mà trùng thẻ ⇒ mã NCC cùng 2 ký tự đầu', !!idTrung && lkT.maNcc?.slice(0, 2) === lk3.maNcc.slice(0, 2), [idTrung, lkT.maNcc, lk3.maNcc])
+    const xT = await xm(lkT.maNcc, lkT.maBiMat)
+    dung('tra ra ĐÚNG cửa hàng mang mã (không lẫn sang cửa hàng kia)', xT.ma === 200 && /trùng thẻ/.test(xT.than?.data?.ncc?.ten || '') && PT.lienKetLichNcc.rows[0].soLanXem === 1, xT.than?.data?.ncc)
+    dung('mã của cửa hàng kia vẫn đúng chỗ', (await xm(lk3.maNcc, lk3.maBiMat)).than?.data?.ncc?.ten === 'Công ty Cung Ứng Một')
+    dung('mã bí mật của cửa hàng này KHÔNG mở được mã NCC cửa hàng kia', lkT.maBiMat === lk3.maBiMat || saiChung(await xm(lk3.maNcc, lkT.maBiMat)))
+
+    nhom('Cửa hàng ngừng hoạt động')
+    const maNgung = taoMaNcc('cuahang2')
+    cuaHangGia.get('store_ngung').lienKetLichNcc.rows.push({ id: 'lk-ngung', supplierId: 'x', biMat: 'd'.repeat(24), maNcc: maNgung, maBiMat: '123456', thuHoiLuc: null, soLanSai: 0, soLanKhoa: 0 })
+    dung('đúng mã nhưng cửa hàng ngừng ⇒ 404 chung', saiChung(await xm(maNgung, '123456')))
 
     nhom('Quyền')
     const q = async (ai: string, method: string, duong: string) => (await goi(router, method, duong, P, { ai, params: { supplierId: 'ncc1' } })).ma
