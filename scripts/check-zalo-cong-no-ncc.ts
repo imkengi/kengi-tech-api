@@ -6,6 +6,8 @@
  * số NCC lệch số trang Nhà cung cấp (kẹp theo nhóm thay vì từng NCC, quên PO / phiếu), tin bị coi là nhắc nợ KHÁCH nên
  * nhóm nội bộ bị bỏ, nợ NCC lọt vào nhóm KHÁCH HÀNG ("tất cả nhóm đã nối khách"), gửi số cũ khi KiotViet ngừng đối chiếu,
  * đọc hỏng mà vẫn gửi "0đ", bảng dài bị cắt mà không nói — nên mỗi thứ một ca.
+ * Theo ĐỢT thanh toán (chiều cùng ngày, "theo đợt như này nè"): đợt = ngày hạn trong 30 ngày tới, CÙNG lịch trang
+ * kengi.vn/lich-thanh-toan; phần quá hạn / chưa hẹn / sau kỳ không vào đợt nhưng xem trước phải nói ra (khối 9).
  * Dữ liệu GIẢ hoàn toàn (repo công khai): tên NCC / số tiền bịa, Prisma giả, không gọi Zalo / KiotViet thật.
  */
 process.env.MARKETING_VAULT_KEY = process.env.MARKETING_VAULT_KEY || 'ab'.repeat(32)
@@ -15,9 +17,14 @@ import path from 'path'
 import {
     dungBienCongNoNcc, docCauHinhCongNoNcc, gopCongNoNcc, soanBangCongNoNcc, bienCongNoNcc, docBangCongNoNcc,
     TOI_DA_NHOM_NHAN, KHOA_BIEN_NCC, type CauHinhCongNoNcc,
+    dungBienBangNcc, dungBienDotNcc, gopDotThanhToanNcc, soanBangDotNcc, bienDotNcc, docDotThanhToanNcc, thuCuaNgay, tienDot,
+    type DotThanhToanNcc,
 } from '../src/lib/zaloCongNoNcc'
 import { dungBienCongNo, docDuLieuLich, soanNguoiNhan, chayLich, nhipLichGui, type LichGui } from '../src/lib/zaloLichGui'
 import { dienMau } from '../src/lib/zaloGui'
+import { dungLichNhom } from '../src/lib/lichThanhToanNcc'
+import { dungBienDoanhSo } from '../src/lib/zaloDoanhSo'
+import { dungBienHomNay } from '../src/lib/zaloGiaoDichNgay'
 
 let dat = 0, hong = 0
 function ok(ten: string, dk: boolean, thucTe?: any) {
@@ -35,7 +42,7 @@ const NHOM_NCC = [
 const NCC = [
     { id: 's1', code: 'NCC001', name: 'Alpha Miền Nam', payable: 1_000_000, groupId: 'gA' },
     { id: 's2', code: 'NCC002', name: 'Alpha Miền Bắc', payable: -400_000, groupId: 'gA' },   // dư trả trước 400k, phiếu 100k ⇒ 0
-    { id: 's3', code: 'NCC003', name: 'Alpha Kho Lẻ', payable: 0, groupId: 'gA' },           // chỉ có phiếu + PO
+    { id: 's3', code: 'NCC003', name: 'Alpha Kho Lẻ', payable: 0, groupId: 'gA', paymentTermType: 'net', paymentTermDays: 10 },   // chỉ có phiếu + PO; trả sau 10 ngày
     { id: 's4', code: 'NCC004', name: 'Beta Một', payable: 0, groupId: 'gB' },
     { id: 's5', code: 'NCC005', name: 'Lẻ Lớn', payable: 5_000_000, groupId: null },
     { id: 's6', code: 'NCC006', name: 'Lẻ Hết Nợ', payable: 0, groupId: null },
@@ -59,8 +66,9 @@ const PO = [
 //   gA = 3.400.000 (KHÔNG phải 3.100.000 nếu kẹp cả nhóm) · gB = 0 · s5 = 5.000.000 · s7 = 300.000 · tổng = 8.700.000
 const NO = { s1: 2_500_000, s3: 900_000, gA: 3_400_000, s5: 5_000_000, s7: 300_000, tong: 8_700_000 }
 
-function giaSp(o: { docHong?: boolean; kv?: any; doiChieu?: Date | null; webhook?: Date | null; lich?: any[]; zaloNhom?: any[]; quet?: any[]; khach?: any[] } = {}) {
-    const st = { dot: [] as any[], dong: [] as any[], thongBao: [] as any[], lich: (o.lich || []).map(l => ({ ...l })), docNcc: 0 }
+function giaSp(o: { docHong?: boolean; kv?: any; doiChieu?: Date | null; webhook?: Date | null; lich?: any[]; zaloNhom?: any[]; quet?: any[]; khach?: any[]; phieu?: any[] } = {}) {
+    const st = { dot: [] as any[], dong: [] as any[], thongBao: [] as any[], lich: (o.lich || []).map(l => ({ ...l })), docNcc: 0, docPo: 0 }
+    const DS_PHIEU = o.phieu || PHIEU
     const theoIn = (w: any, v: any) => !w || (w.in ? w.in.includes(v) : w.notIn ? !w.notIn.includes(v) : w.not === null ? v !== null : v === w)
     const sp: any = {
         __schema: `kiem_ncc_${Math.random().toString(36).slice(2, 8)}`,
@@ -72,10 +80,10 @@ function giaSp(o: { docHong?: boolean; kv?: any; doiChieu?: Date | null; webhook
             },
         },
         importReceipt: {
-            findMany: async ({ where }: any) => PHIEU.filter(p => theoIn(where.status, p.status) && theoIn(where.supplierId, p.supplierId)).map(p => ({ ...p })),
+            findMany: async ({ where }: any) => DS_PHIEU.filter((p: any) => theoIn(where.status, p.status) && theoIn(where.supplierId, p.supplierId) && theoIn(where.paymentStatus, p.paymentStatus)).map((p: any) => ({ ...p })),
         },
         purchaseOrder: {
-            findMany: async ({ where }: any) => PO.filter(p => theoIn(where.status, p.status) && theoIn(where.supplierId, p.supplierId)).map(p => ({ ...p })),
+            findMany: async ({ where }: any) => { st.docPo++; return PO.filter(p => theoIn(where.status, p.status) && theoIn(where.supplierId, p.supplierId)).map(p => ({ ...p })) },
         },
         // ─── phần Zalo (cùng nếp scripts/check-zalo-lich-gui.ts) ───
         $executeRawUnsafe: async (sql: string, ...p: any[]) => {
@@ -126,6 +134,29 @@ function giaSp(o: { docHong?: boolean; kv?: any; doiChieu?: Date | null; webhook
 
 const TAT_CA: CauHinhCongNoNcc = { phamVi: 'tat_ca', nhomIds: [], chiTiet: true }
 const MAU = '[đậm]CÔNG NỢ PHẢI TRẢ NCC[/đậm]\nChốt lúc {ngayChotNcc}\n{bangCongNoNcc}\nTổng: {congNoNcc} ({soNccConNo} NCC)'
+/** Mẫu theo đợt — đúng khuôn tin chủ shop gửi ảnh 02/12 */
+const MAU_DOT = '📋 THÔNG BÁO CÔNG NỢ\nTổng nợ: {tongDotNcc} ({soDotNcc} đợt thanh toán)\n\n{bangDotNcc}'
+/* Phiếu cho khối 9 — mốc "bây giờ" = 07:30 thứ Tư 02/12/2026 giờ VN; 30 ngày tới ⇒ hết 01/01/2027. Số bịa. */
+const LUC_DOT = new Date('2026-12-02T00:30:00Z')
+const pd = (code: string, supplierId: string, totalCost: number, x: any = {}) => ({
+    code, supplierId, totalCost, paidAmount: 0, paymentStatus: 'unpaid', status: 'completed', dueDate: null, paymentTerm: null,
+    vatInvoiceNo: null, transactionDate: new Date('2026-11-25T03:00:00Z'), createdAt: new Date('2026-11-25T03:00:00Z'), ...x,
+})
+const PHIEU_DOT = [
+    pd('PN-D01', 's1', 1_000_000, { dueDate: new Date('2026-12-05') }),                                              // T7 05/12
+    pd('PN-D02', 's1', 2_000_000, { paidAmount: 500_000, paymentStatus: 'partial', dueDate: new Date('2026-12-05') }), // còn 1,5tr
+    pd('PN-D03', 's2', 700_000, { dueDate: new Date('2026-12-06') }),                                                 // CN 06/12
+    pd('PN-D12', 's2', 250_000, { dueDate: new Date('2026-12-05T17:00:00Z') }),                                       // = 00:00 06/12 giờ VN
+    pd('PN-D04', 's3', 400_000, { transactionDate: new Date('2026-12-01T03:00:00Z'), createdAt: new Date('2026-12-01T03:00:00Z') }),   // hạn SUY: 01/12 + 10 ngày
+    pd('PN-D05', 's1', 900_000, { dueDate: new Date('2026-11-20') }),                                                 // QUÁ HẠN
+    pd('PN-D06', 's5', 300_000, { dueDate: new Date('2026-12-02') }),                                                 // NCC lẻ, hạn hôm nay
+    pd('PN-D07', 's1', 5_000_000, { dueDate: new Date('2027-01-15') }),                                               // sau 30 ngày
+    pd('PN-D08', 's4', 600_000),                                                                                     // nhóm Beta, chưa hẹn ngày
+    pd('PN-D09', 's1', 800_000, { paymentStatus: 'paid', dueDate: new Date('2026-12-05') }),                          // đã trả
+    pd('PN-D10', 's1', 1_200_000, { status: 'cancelled', dueDate: new Date('2026-12-05') }),                          // huỷ
+    pd('PN-D11', 's2', 100_000, { paidAmount: 100_000, paymentStatus: 'partial', dueDate: new Date('2026-12-05') }),  // ghi "trả một phần" mà hết nợ
+]
+const NHOM_A: CauHinhCongNoNcc = { phamVi: 'nhom', nhomIds: ['gA'], chiTiet: true }
 const ZNHOM = [{ groupId: '2000000001', customerId: 'k1', tenNhom: 'Nhóm khách giả' }]
 const ZQUET = [{ groupId: '2000000009', tenNhom: 'Nhóm kế toán nội bộ giả' }]
 const KHACH = [{ id: 'k1', code: 'KH01', name: 'Khách Giả', debt: 123_000 }]
@@ -142,10 +173,13 @@ async function main() {
 
     /* 1 — Nhận biến: biến NCC KHÔNG được bị coi là nhắc nợ khách (không thì nhóm nội bộ chưa nối khách bị bỏ hết) */
     {
-        ok('1a. Nhận đủ 4 biến NCC (cả khi có khoảng trắng)', ['{congNoNcc}', '{ bangCongNoNcc }', '{soNccConNo}', '{ngayChotNcc}'].every(dungBienCongNoNcc))
+        ok('1a. Nhận đủ 8 biến NCC (cả khi có khoảng trắng)', ['{congNoNcc}', '{ bangCongNoNcc }', '{soNccConNo}', '{ngayChotNcc}', '{bangDotNcc}', '{ tongDotNcc }', '{soDotNcc}', '{quaHanNcc}'].every(dungBienCongNoNcc))
         ok('1b. {congNo} / {ngayChot} của khách KHÔNG phải biến NCC', !dungBienCongNoNcc('{congNo} {ngayChot}'))
         ok('1c. Biến NCC KHÔNG kích hoạt đường nhắc nợ khách (dungBienCongNo)', !dungBienCongNo('{congNoNcc}') && !dungBienCongNo('{ngayChotNcc}') && !dungBienCongNo(MAU))
-        ok('1d. Danh sách khoá để giấu đủ 4 biến', KHOA_BIEN_NCC.length === 4 && ['congNoNcc', 'bangCongNoNcc', 'soNccConNo', 'ngayChotNcc'].every(k => (KHOA_BIEN_NCC as readonly string[]).includes(k)))
+        ok('1d. Danh sách khoá để giấu đủ 8 biến', KHOA_BIEN_NCC.length === 8 && ['congNoNcc', 'bangCongNoNcc', 'soNccConNo', 'ngayChotNcc', 'bangDotNcc', 'tongDotNcc', 'soDotNcc', 'quaHanNcc'].every(k => (KHOA_BIEN_NCC as readonly string[]).includes(k)))
+        const dotVa = ['{bangDotNcc}', '{tongDotNcc}', '{soDotNcc}', '{quaHanNcc}']
+        ok('1e. Biến theo đợt KHÔNG kích hoạt đường của khách (nợ / doanh số / hôm nay)', dotVa.every(b => !dungBienCongNo(b) && !dungBienDoanhSo(b) && !dungBienHomNay(b)))
+        ok('1f. Tách đúng phần cần đọc: bảng công nợ ↔ đợt', dungBienBangNcc(MAU) && !dungBienDotNcc(MAU) && dungBienDotNcc(MAU_DOT) && !dungBienBangNcc(MAU_DOT) && !dungBienBangNcc('{ngayChotNcc}') && !dungBienDotNcc('{ngayChotNcc}'))
     }
 
     /* 2 — Đọc cấu hình */
@@ -289,6 +323,96 @@ async function main() {
         ok('8i. Gửi lẻ (POST /dot-gui) từ chối biến NCC — không gửi nguyên chữ "{congNoNcc}"', /if \(dungBienCongNoNcc\(noiDung\)\) \{ res\.status\(400\)/.test(khoi("router.post('/dot-gui'")))
         const lib = fs.readFileSync(path.join(__dirname, '../src/lib/zaloCongNoNcc.ts'), 'utf8')
         ok('8h. Lõi NCC không nuốt lỗi đọc (.catch)', !/\.catch\(/.test(lib))
+    }
+
+    /* 9 — THEO ĐỢT THANH TOÁN ("theo đợt như này nè"): đợt = ngày hạn trong 30 ngày tới, cùng lịch trang kengi.vn/lich-thanh-toan */
+    {
+        const { sp } = giaSp({ phieu: PHIEU_DOT })
+        const a = await docDotThanhToanNcc(sp, NHOM_A, LUC_DOT)
+        const tom = (d: DotThanhToanNcc) => d.dot.map(x => `${x.ngay}=${x.tien}/${x.soPhieu}`).join(' ')
+        ok('9a. Nhóm Alpha: đúng 3 đợt — 05/12 (2,5tr · 2 phiếu), 06/12 (950k · 2), 11/12 (400k · 1)',
+            tom(a) === '2026-12-05=2500000/2 2026-12-06=950000/2 2026-12-11=400000/1', tom(a))
+        ok('9b. Tổng đợt 3.850.000 · 5 phiếu', a.tong === 3_850_000 && a.soPhieu === 5, { tong: a.tong, so: a.soPhieu })
+        ok('9c. Phiếu QUÁ HẠN không vào đợt nào, nhưng con số vẫn được đưa ra', !a.dot.some(x => x.ngay < a.homNay) && a.quaHan.tien === 900_000 && a.quaHan.so === 1, a.quaHan)
+        ok('9d. Hạn sau 30 ngày: không vào đợt, đếm riêng (kèm ngày gần nhất)', a.sauKy.tien === 5_000_000 && a.sauKy.so === 1 && a.sauKy.ganNhat === '2027-01-15' && a.denNgay === '2027-01-01', a.sauKy)
+        ok('9e. Phiếu đã trả / huỷ / ghi "một phần" mà hết nợ: không tính', a.tong + a.quaHan.tien + a.sauKy.tien + a.chuaHen.tien === 3_850_000 + 900_000 + 5_000_000)
+        ok('9f. Hạn SUY từ điều khoản NCC (01/12 + 10 ngày ⇒ 11/12) khi phiếu không tự ghi hạn', a.dot.some(x => x.ngay === '2026-12-11' && x.tien === 400_000))
+        ok('9g. Hạn lưu kiểu 17:00 UTC hôm trước ⇒ xếp theo NGÀY VN (06/12)', a.dot.find(x => x.ngay === '2026-12-06')?.tien === 950_000)
+        const t = await docDotThanhToanNcc(sp, TAT_CA, LUC_DOT)
+        ok('9h. "Tất cả": thêm đợt của NCC lẻ (hôm nay = đợt 1) và phần chưa hẹn ngày của nhóm Beta',
+            t.dot[0]?.ngay === '2026-12-02' && t.dot.length === 4 && t.tong === 4_150_000 && t.chuaHen.tien === 600_000 && t.chuaHen.so === 1, { dot: tom(t), ch: t.chuaHen })
+        // CÙNG LUẬT với trang NCC: dựng thẳng bằng dungLichNhom từ cùng dữ liệu ⇒ phần "trong kỳ" phải trùng từng đồng
+        const nccA = NCC.filter(n => n.groupId === 'gA').map(n => ({ ...n, ten: n.name, ma: n.code }))
+        const lich = dungLichNhom(nccA, PHIEU_DOT.filter(x => x.status === 'completed' && ['unpaid', 'partial'].includes(x.paymentStatus)) as any, LUC_DOT)
+        ok('9i. Trùng trang lịch thanh toán NCC: Σ đợt = "trong kỳ", quá hạn = "quá hạn"', a.tong === lich.tomTat.trongKy.tien && a.soPhieu === lich.tomTat.trongKy.so && a.quaHan.tien === lich.tomTat.quaHan.tien, { a: a.tong, trang: lich.tomTat })
+        const g = gopDotThanhToanNcc(nccA, [], LUC_DOT, ['gX'])
+        ok('9j. Không phiếu nào ⇒ 0 đợt; nhóm đã xoá được nêu ra', g.dot.length === 0 && g.tong === 0 && g.thieuNhom.join() === 'gX')
+        const b = await docDotThanhToanNcc(sp, { phamVi: 'nhom', nhomIds: ['gA', 'gDaXoa'], chiTiet: true }, LUC_DOT)
+        ok('9k. Chọn nhóm đã bị xoá ⇒ thieuNhom, không lặng lẽ tính thiếu', b.thieuNhom.join() === 'gDaXoa' && b.tong === a.tong, b.thieuNhom)
+    }
+
+    /* 10 — Chữ của tin theo đợt: đúng khuôn ảnh chủ shop */
+    {
+        const { sp } = giaSp({ phieu: PHIEU_DOT })
+        const a = await docDotThanhToanNcc(sp, NHOM_A, LUC_DOT)
+        const bang = soanBangDotNcc(a)
+        ok('10a. Mỗi đợt một dòng: "• Đợt k: dd/mm/yyyy (Thứ …) - X đ (N phiếu)"', bang === [
+            '• Đợt 1: 05/12/2026 (Thứ Bảy) - 2.500.000 đ (2 phiếu)',
+            '• Đợt 2: 06/12/2026 (Chủ Nhật) - 950.000 đ (2 phiếu)',
+            '• Đợt 3: 11/12/2026 (Thứ Sáu) - 400.000 đ (1 phiếu)',
+        ].join('\n'), bang)
+        ok('10b. Thứ trong tuần đúng lịch (02/12/2026 thứ Tư · 07/12 thứ Hai · 31/12 thứ Năm)', thuCuaNgay('2026-12-02') === 'Thứ Tư' && thuCuaNgay('2026-12-07') === 'Thứ Hai' && thuCuaNgay('2026-12-31') === 'Thứ Năm')
+        ok('10c. Tiền có dấu cách trước "đ" như ảnh', tienDot(1_234_567_890) === '1.234.567.890 đ', tienDot(1_234_567_890))
+        const bien = bienDotNcc(a)
+        ok('10d. Bốn biến theo đợt', bien.tongDotNcc === '3.850.000 đ' && bien.soDotNcc === '3' && bien.quaHanNcc === '900.000 đ (1 phiếu)' && bien.bangDotNcc === bang, bien)
+        const tin = dienMau(MAU_DOT, { bien })
+        ok('10e. Điền mẫu ra đúng khuôn tin của chủ shop', tin === `📋 THÔNG BÁO CÔNG NỢ\nTổng nợ: 3.850.000 đ (3 đợt thanh toán)\n\n${bang}`, tin)
+        const rong = bienDotNcc(gopDotThanhToanNcc([], [], LUC_DOT))
+        ok('10f. Không có đợt nào ⇒ câu rõ ràng, số 0 — không bỏ trống', rong.bangDotNcc === '(không có đợt thanh toán nào trong 30 ngày tới)' && rong.tongDotNcc === '0 đ' && rong.soDotNcc === '0' && rong.quaHanNcc === '0 đ', rong)
+        // 31 ngày hạn liền nhau (hôm nay → hết kỳ) — quá trần ⇒ giữ đợt GẦN nhất, dòng cuối nói rõ phần còn lại
+        const nhieu = Array.from({ length: 31 }, (_, i) => pd(`PN-N${i}`, 's1', 1_000_000 + i * 1_000, { dueDate: new Date(Date.parse('2026-12-02') + i * 86_400_000) }))
+        const dai = gopDotThanhToanNcc([{ id: 's1', ten: 'Alpha Miền Nam', ma: 'NCC001' }], nhieu as any, LUC_DOT)
+        const cat = soanBangDotNcc(dai, 1500)
+        const m = /… và (\d+) đợt nữa đến (\d\d\/\d\d\/\d{4}): ([\d.]+) đ \((\d+) phiếu\)$/.exec(cat)
+        const hien = cat.split('\n').filter(l => l.startsWith('• Đợt')).map(l => Number((/ - ([\d.]+) đ \(\d+ phiếu\)$/.exec(l)?.[1] || 'NaN').replace(/\./g, '')))
+        ok('10g. 31 đợt: đủ cả 31 ngày trong kỳ', dai.dot.length === 31, dai.dot.length)
+        ok('10h. Bảng dài không vượt trần, dòng cuối nói rõ số đợt / ngày cuối / tiền / phiếu', cat.length <= 1500 && !!m && m[2] === '01/01/2027', cat.slice(-160))
+        ok('10i. Phần hiện + phần cắt = đúng tổng (không mất tiền khi cắt)', !!m && hien.reduce((t, x) => t + x, 0) + Number(m![3].replace(/\./g, '')) === dai.tong && hien.length + Number(m![1]) === 31, { hien: hien.length, m: m?.[0] })
+        ok('10j. Giữ các đợt GẦN nhất (đợt 1 = hôm nay)', cat.startsWith('• Đợt 1: 02/12/2026 (Thứ Tư)'))
+    }
+
+    /* 11 — Gắn vào «Gửi định kỳ»: chỉ đọc phần mẫu dùng tới, cùng mọi lớp an toàn */
+    {
+        const chon = (ids: string[]) => ({ loai: 'chon' as const, groupIds: ids, chiKhachCoNo: false, noToiThieu: 0 })
+        const a = giaSp({ phieu: PHIEU_DOT, zaloNhom: ZNHOM, quet: ZQUET, khach: KHACH })
+        const s = await soanNguoiNhan(a.sp, { noiDung: MAU_DOT, doiTuong: chon(['2000000009']), doanhSo: null, congNoNcc: NHOM_A }, LUC_DOT)
+        ok('11a. Tin chỉ có biến đợt: nhóm nội bộ chưa nối khách VẪN nhận', s.dong.length === 1 && s.boChuaNoi === 0, { n: s.dong.length, bo: s.boChuaNoi })
+        ok('11b. Có đủ đợt trong biến của nhóm + trả về cho xem trước', s.dong[0]?.bien?.tongDotNcc === '3.850.000 đ' && s.dotNcc?.tong === 3_850_000, s.dong[0]?.bien)
+        ok('11c. Tin chỉ có biến đợt KHÔNG đọc bảng công nợ (không đọc PO, congNoNcc = null)', a.st.docPo === 0 && s.congNoNcc == null, { po: a.st.docPo, c: s.congNoNcc })
+        const b = giaSp({ phieu: PHIEU_DOT, quet: ZQUET })
+        const s2 = await soanNguoiNhan(b.sp, { noiDung: MAU, doiTuong: chon(['2000000009']), doanhSo: null, congNoNcc: TAT_CA }, LUC_DOT)
+        ok('11d. Tin chỉ có bảng công nợ KHÔNG dựng đợt (dotNcc = null)', s2.dotNcc == null && s2.congNoNcc != null)
+        const c = giaSp({ phieu: PHIEU_DOT, quet: ZQUET })
+        const s3 = await soanNguoiNhan(c.sp, { noiDung: `${MAU}\n${MAU_DOT}`, doiTuong: chon(['2000000009']), doanhSo: null, congNoNcc: TAT_CA }, LUC_DOT)
+        ok('11e. Mẫu có cả hai ⇒ đủ cả hai, cùng một giờ chốt', !!s3.congNoNcc && !!s3.dotNcc && s3.dong[0]?.bien?.ngayChotNcc === '07:30 02/12/2026', s3.dong[0]?.bien?.ngayChotNcc)
+        const r1 = docDuLieuLich({ ten: 'Theo đợt', noiDung: MAU_DOT, tanSuat: { loai: 'ngay', gio: '07:00' }, congNoNcc: { phamVi: 'nhom', nhomIds: ['gA'] }, doiTuong: { loai: 'tat_ca' } })
+        ok('11f. Tin theo đợt + "tất cả nhóm đã nối khách" ⇒ lỗi (cùng chốt chặn)', typeof r1 === 'string' && /nội bộ/.test(r1), r1)
+        const r2 = docDuLieuLich({ ten: 'Theo đợt', noiDung: MAU_DOT, tanSuat: { loai: 'ngay', gio: '07:00' }, congNoNcc: { phamVi: 'nhom', nhomIds: [] }, doiTuong: chon(['2000000009']) })
+        ok('11g. Mẫu "gửi nhóm NCC" mà chưa chọn nhóm NCC ⇒ lỗi, không rơi về "mọi NCC"', typeof r2 === 'string', r2)
+        const d = giaSp({ phieu: PHIEU_DOT, quet: ZQUET, docHong: true })
+        let loi = ''
+        try { await soanNguoiNhan(d.sp, { noiDung: MAU_DOT, doiTuong: chon(['2000000009']), doanhSo: null, congNoNcc: NHOM_A }, LUC_DOT) } catch (e: any) { loi = String(e?.message || e) }
+        ok('11h. Đọc hỏng ⇒ ném lỗi (lượt bị bỏ + báo chuông), không gửi "0 đợt"', /mất kết nối/.test(loi), loi)
+        const e = giaSp({ phieu: PHIEU_DOT, quet: ZQUET, kv: { enabled: true }, doiChieu: new Date('2026-11-29T00:00:00Z'), webhook: LUC_DOT })
+        const kq = await chayLich(e.sp, lichNcc({ noiDung: MAU_DOT, congNoNcc: NHOM_A }), { bayGio: LUC_DOT })
+        ok('11i. Tin theo đợt cũng qua cổng "số nợ còn mới" của KiotViet (bỏ lượt + báo chuông)', kq.boQua && e.st.dot.length === 0 && e.st.thongBao.length === 1, kq)
+        const f = giaSp({ phieu: PHIEU_DOT, quet: ZQUET })
+        const kq2 = await chayLich(f.sp, lichNcc({ noiDung: MAU_DOT, congNoNcc: NHOM_A }), { bayGio: LUC_DOT })
+        const bien = f.st.dong[0]?.bien ? JSON.parse(f.st.dong[0].bien) : null
+        ok('11j. Chạy lượt: một đợt gửi, biến có bảng đợt; kết quả lượt không lộ số tiền', !kq2.boQua && f.st.dot.length === 1 && /• Đợt 1: 05\/12\/2026/.test(bien?.bangDotNcc || '') && !kq2.ketQua.includes('3.850.000'), { kq2, bien })
+        const route = fs.readFileSync(path.join(__dirname, '../src/routes/zalo.ts'), 'utf8')
+        ok('11k. Xem trước: cảnh báo "nhóm khách" xét theo BIẾN NCC của mẫu (tin chỉ có đợt cũng được canh)', /const nhomNoiKhach = dungBienCongNoNcc\(d\.noiDung\) \?/.test(route))
+        ok('11l. Xem trước trả các đợt + phần quá hạn / chưa hẹn / sau kỳ', /dotNcc: dot \? \{/.test(route) && /quaHan: dot\.quaHan, sauKy: dot\.sauKy, chuaHen: dot\.chuaHen/.test(route))
     }
 
     console.log(`\n${hong === 0 ? '✅' : '❌'} ${dat} đạt, ${hong} hỏng\n`)

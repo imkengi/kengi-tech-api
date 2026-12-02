@@ -26,10 +26,13 @@
  *  - Đọc hỏng / chạm trần ⇒ NÉM LỖI (lượt bị bỏ + báo chuông). KHÔNG bao giờ gửi "0đ" vì đọc không được.
  *  - Cửa hàng nối KiotViet: dùng chung cổng "số nợ còn mới" với nhắc nợ khách (zaloLichGui kiemSoNoTuoi) — lượt đối
  *    chiếu nợ hằng ngày (cron/doiChieuNoKiotViet.ts) chỉ ghi 'success' khi đối chiếu XONG CẢ khách lẫn NCC.
+ *
+ * THEO ĐỢT THANH TOÁN (cùng ngày, chiều): thêm {bangDotNcc} {tongDotNcc} {soDotNcc} {quaHanNcc} — xem khối cuối tệp.
  */
 
 import { congNoHienThi, tongPhieuChuaTraTheoNcc } from './congNoNcc'
 import { dinhTien } from './zaloDoanhSo'
+import { dungLichNhom, SO_NGAY_LICH, CHON_PHIEU_NO, PHIEU_CON_NO, type NccTrongNhom, type PhieuNoNcc } from './lichThanhToanNcc'
 
 /** Tin có biến công nợ NCC thì chỉ được gửi tối đa chừng này nhóm chọn tay */
 export const TOI_DA_NHOM_NHAN = 10
@@ -38,11 +41,11 @@ export const TRAN_KY_TU_BANG = 1500
 const TRAN_NCC = 5000
 const TRAN_NHOM = 2000
 
-const BIEN_NCC = /\{\s*(congNoNcc|bangCongNoNcc|soNccConNo|ngayChotNcc)\s*\}/i
+const BIEN_NCC = /\{\s*(congNoNcc|bangCongNoNcc|soNccConNo|ngayChotNcc|bangDotNcc|tongDotNcc|soDotNcc|quaHanNcc)\s*\}/i
 /** Mẫu tin có dùng biến công nợ NCC? */
 export const dungBienCongNoNcc = (noiDung: string) => BIEN_NCC.test(String(noiDung || ''))
 /** Tên các biến NCC trong `bien` của một dòng gửi — để giấu với người không có quyền xem NCC */
-export const KHOA_BIEN_NCC = ['congNoNcc', 'bangCongNoNcc', 'soNccConNo', 'ngayChotNcc'] as const
+export const KHOA_BIEN_NCC = ['congNoNcc', 'bangCongNoNcc', 'soNccConNo', 'ngayChotNcc', 'bangDotNcc', 'tongDotNcc', 'soDotNcc', 'quaHanNcc'] as const
 
 export interface CauHinhCongNoNcc {
     /** 'tat_ca' = mọi NCC (cả NCC chưa vào nhóm nào); 'nhom' = chỉ NCC thuộc các nhóm trong nhomIds */
@@ -172,4 +175,124 @@ export async function docBangCongNoNcc(sp: any, cfg: CauHinhCongNoNcc): Promise<
     const poTheoNcc = new Map<string, number>()
     for (const x of po) if (x.supplierId) poTheoNcc.set(x.supplierId, (poTheoNcc.get(x.supplierId) || 0) + (Number(x.totalAmount) || 0))
     return gopCongNoNcc(nccDs, nhomDs, phieu, poTheoNcc, cfg)
+}
+
+/* ─── THEO ĐỢT THANH TOÁN (02/12/2026 chiều) ──────────────────────────────────────────────────────────────────
+ * Chủ shop gửi ảnh một tin «THÔNG BÁO CÔNG NỢ / Tổng nợ: … (n đợt thanh toán) / • Đợt 1: dd/mm/yyyy (Thứ …) - … đ
+ * (n phiếu) …» kèm lời "theo đợt như này nè". ĐỢT = một NGÀY HẠN trong SO_NGAY_LICH ngày tới (tính cả hôm nay) — CÙNG
+ * lịch với trang công khai kengi.vn/lich-thanh-toan (dungLichNhom): phiếu đã hoàn thành còn nợ, hạn = dueDate phiếu tự
+ * ghi, không có thì SUY theo điều khoản TỪNG NCC, so NGÀY VN. Đo 02/12 trên dữ liệu thật: tin trong ảnh = đúng các ngày
+ * hạn "trong kỳ" của một nhóm NCC — khớp từng ngày, từng đồng, từng số phiếu.
+ *   {bangDotNcc}  • Đợt k: dd/mm/yyyy (Thứ …) - X đ (N phiếu) — mỗi ngày hạn một dòng, ngày gần lên trước
+ *   {tongDotNcc}  Σ các đợt, kiểu tiền như ảnh ("1.234.567 đ")
+ *   {soDotNcc}    số đợt
+ *   {quaHanNcc}   phần ĐÃ QUÁ HẠN — không thuộc đợt nào (ảnh cũng không có). Biến riêng để chủ shop tự quyết có cho NCC
+ *                 thấy không; xem trước LUÔN nói ra con số này để "Tổng" của tin không bị tưởng là toàn bộ nợ.
+ * Phiếu chưa hẹn ngày / hạn sau kỳ: không vào đợt, xem trước nói ra. Nợ đầu kỳ (payable) không có hạn nên không vào đợt.
+ * Phạm vi + an toàn y như bốn biến trên (cùng regex BIEN_NCC ⇒ cùng mọi lớp chặn).
+ */
+const BIEN_BANG = /\{\s*(congNoNcc|bangCongNoNcc|soNccConNo)\s*\}/i
+const BIEN_DOT = /\{\s*(bangDotNcc|tongDotNcc|soDotNcc|quaHanNcc)\s*\}/i
+/** Tin cần BẢNG công nợ (công thức trang Nhà cung cấp)? */
+export const dungBienBangNcc = (noiDung: string) => BIEN_BANG.test(String(noiDung || ''))
+/** Tin cần các ĐỢT thanh toán (lịch hạn trả)? */
+export const dungBienDotNcc = (noiDung: string) => BIEN_DOT.test(String(noiDung || ''))
+/** Trần phiếu còn nợ đọc cho tin theo đợt — chạm trần ⇒ NÉM (không gửi đợt thiếu) */
+const TRAN_PHIEU_DOT = 20_000
+
+export interface DotNcc { ngay: string; tien: number; soPhieu: number }
+export interface DotThanhToanNcc {
+    homNay: string
+    denNgay: string
+    soNgay: number
+    /** Các ngày hạn từ hôm nay tới denNgay (giờ VN), ngày gần trước */
+    dot: DotNcc[]
+    tong: number
+    soPhieu: number
+    /** Ba phần KHÔNG thuộc đợt nào — xem trước nói ra */
+    quaHan: { tien: number; so: number }
+    sauKy: { tien: number; so: number; ganNhat: string | null }
+    chuaHen: { tien: number; so: number }
+    /** id nhóm đã chọn mà nay không còn */
+    thieuNhom: string[]
+}
+
+/** Gom đợt — THUẦN, dựng trên lịch của trang NCC (dungLichNhom) để hai nơi không bao giờ ra hai số. */
+export function gopDotThanhToanNcc(cacNcc: NccTrongNhom[], phieu: PhieuNoNcc[], homNay: Date, thieuNhom: string[] = [], soNgay = SO_NGAY_LICH): DotThanhToanNcc {
+    const l = dungLichNhom(cacNcc, phieu, homNay, soNgay)
+    // l.ngay = quá hạn + trong kỳ; đợt chỉ là phần trong kỳ (soNgay ≥ 0)
+    const dot = l.ngay.filter(x => x.soNgay >= 0).map(x => ({ ngay: x.ngay, tien: x.tien, soPhieu: x.phieu.length }))
+    return {
+        homNay: l.homNay, denNgay: l.denNgay, soNgay,
+        dot,
+        tong: dot.reduce((t, x) => t + x.tien, 0),
+        soPhieu: dot.reduce((t, x) => t + x.soPhieu, 0),
+        quaHan: { tien: l.tomTat.quaHan.tien, so: l.tomTat.quaHan.so },
+        sauKy: { tien: l.tomTat.sauKy.tien, so: l.tomTat.sauKy.so, ganNhat: l.tomTat.sauKy.ganNhat },
+        chuaHen: { tien: l.tomTat.chuaHen.tien, so: l.tomTat.chuaHen.so },
+        thieuNhom,
+    }
+}
+
+const THU = ['Chủ Nhật', 'Thứ Hai', 'Thứ Ba', 'Thứ Tư', 'Thứ Năm', 'Thứ Sáu', 'Thứ Bảy']
+/** 'YYYY-MM-DD' ⇒ "Thứ Bảy" / "Chủ Nhật" */
+export const thuCuaNgay = (ngay: string) => THU[new Date(`${ngay}T00:00:00Z`).getUTCDay()]
+const ngayVietNam = (ngay: string) => `${ngay.slice(8, 10)}/${ngay.slice(5, 7)}/${ngay.slice(0, 4)}`
+/** Tiền đúng kiểu tin mẫu của chủ shop: "1.234.567 đ" (có dấu cách) */
+export const tienDot = (n: number) => `${Math.round(n || 0).toLocaleString('vi-VN')} đ`
+
+/** Bảng chữ cho {bangDotNcc}. Quá trần (nhiều ngày hạn): giữ các đợt GẦN nhất, dòng cuối NÓI RÕ phần còn lại. */
+export function soanBangDotNcc(d: DotThanhToanNcc, tran = TRAN_KY_TU_BANG): string {
+    if (!d.dot.length) return `(không có đợt thanh toán nào trong ${d.soNgay} ngày tới)`
+    const dong = d.dot.map((x, i) => `• Đợt ${i + 1}: ${ngayVietNam(x.ngay)} (${thuCuaNgay(x.ngay)}) - ${tienDot(x.tien)} (${x.soPhieu} phiếu)`)
+    const day = dong.join('\n')
+    if (day.length <= tran) return day
+    const giu: string[] = []
+    let dai = 0, i = 0
+    for (; i < dong.length; i++) {
+        if (dai + dong[i].length + 1 > tran - 110) break
+        giu.push(dong[i]); dai += dong[i].length + 1
+    }
+    const con = d.dot.slice(i)
+    giu.push(`… và ${con.length} đợt nữa đến ${ngayVietNam(con[con.length - 1].ngay)}: ${tienDot(con.reduce((t, x) => t + x.tien, 0))} (${con.reduce((t, x) => t + x.soPhieu, 0)} phiếu)`)
+    return giu.join('\n')
+}
+
+/** Bốn biến theo đợt của một lượt gửi (chung mọi nhóm nhận). */
+export function bienDotNcc(d: DotThanhToanNcc): Record<string, string> {
+    return {
+        bangDotNcc: soanBangDotNcc(d),
+        tongDotNcc: tienDot(d.tong),
+        soDotNcc: String(d.dot.length),
+        quaHanNcc: d.quaHan.so ? `${tienDot(d.quaHan.tien)} (${d.quaHan.so} phiếu)` : tienDot(0),
+    }
+}
+
+/**
+ * Đọc DB (tuần tự — pool prod = 1) rồi gom đợt. KHÔNG `.catch` — đọc hỏng / chạm trần ⇒ NÉM, như docBangCongNoNcc.
+ * `luc` = mốc của lượt gửi ("hôm nay" theo giờ VN).
+ */
+export async function docDotThanhToanNcc(sp: any, cfg: CauHinhCongNoNcc, luc: Date): Promise<DotThanhToanNcc> {
+    let thieuNhom: string[] = []
+    if (cfg.phamVi === 'nhom') {
+        const nhomCon: any[] = await sp.supplierGroup.findMany({ where: { id: { in: cfg.nhomIds } }, select: { id: true } })
+        const conId = new Set(nhomCon.map(g => g.id))
+        thieuNhom = cfg.nhomIds.filter(id => !conId.has(id))
+    }
+    const where = cfg.phamVi === 'nhom' ? { groupId: { in: cfg.nhomIds } } : {}
+    const nccDs: any[] = await sp.supplier.findMany({
+        where,
+        select: { id: true, code: true, name: true, paymentTerms: true, paymentTermType: true, paymentTermDays: true, paymentTermDom: true, paymentTermMonthOffset: true },
+        take: TRAN_NCC,
+    })
+    if (nccDs.length >= TRAN_NCC) throw new Error(`Có từ ${TRAN_NCC} nhà cung cấp trở lên — chưa đọc hết được, không gửi đợt thiếu`)
+    const cacNcc: NccTrongNhom[] = nccDs.map(n => ({ ...n, ten: String(n.name || ''), ma: n.code || null }))
+    if (!cacNcc.length) return gopDotThanhToanNcc([], [], luc, thieuNhom)
+    const phieuNo: PhieuNoNcc[] = await sp.importReceipt.findMany({
+        where: { ...PHIEU_CON_NO, supplierId: cfg.phamVi === 'nhom' ? { in: cacNcc.map(n => n.id) } : { not: null } },
+        select: CHON_PHIEU_NO,
+        take: TRAN_PHIEU_DOT + 1,
+    })
+    if (phieuNo.length > TRAN_PHIEU_DOT) throw new Error(`Có hơn ${TRAN_PHIEU_DOT} phiếu nhập còn nợ — chưa đọc hết được, không gửi đợt thiếu`)
+    return gopDotThanhToanNcc(cacNcc, phieuNo, luc, thieuNhom)
 }

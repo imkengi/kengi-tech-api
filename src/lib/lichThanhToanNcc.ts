@@ -421,11 +421,12 @@ export function dungLichNhom(cacNcc: NccTrongNhom[], phieu: PhieuNoNcc[], homNay
     return { ...lich, thanhVien }
 }
 
-const CHON_PHIEU_NO = {
+/** Cột / điều kiện "phiếu còn nợ" của lịch — xuất cho tin Zalo theo đợt (lib/zaloCongNoNcc) dùng CHUNG một luật */
+export const CHON_PHIEU_NO = {
     code: true, supplierId: true, vatInvoiceNo: true, totalCost: true, paidAmount: true, paymentStatus: true,
     dueDate: true, paymentTerm: true, transactionDate: true, createdAt: true,
 } as const
-const PHIEU_CON_NO = { status: 'completed', paymentStatus: { in: ['unpaid', 'partial'] } }
+export const PHIEU_CON_NO = { status: 'completed', paymentStatus: { in: ['unpaid', 'partial'] } }
 
 /** Mốc lọc THÔ ở CSDL = nửa đêm VN của tuNgay lùi thêm 1 ngày (phòng ngày lưu lệch múi giờ) — cắt ĐÚNG theo ngày VN
  *  ở dongCuaNcc. Ngày nhập = transactionDate, thiếu thì createdAt (như dongCuaNcc). */

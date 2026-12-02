@@ -1063,9 +1063,11 @@ router.post('/lich-gui/xem', authMiddleware, requirePermission('customers.create
         const noTuoi = dungBienCongNo(d.noiDung) || canNoDauNgay(d.noiDung) || dungBienCongNoNcc(d.noiDung) ? await kiemSoNoTuoi(sp, luc) : { ok: true, lyDo: null }
         const gt = soan.gioiThieu
         const ncc = soan.congNoNcc
+        const dot = soan.dotNcc
         /* Nhóm Zalo đang nối với một KHÁCH HÀNG mà lại nhận nợ phải trả NCC: gần như chắc là chọn nhầm ⇒ nêu tên để giao diện
-         * cảnh báo đỏ trước khi lưu (không chặn: có cửa hàng nối nhóm chung với NCC vào mã khách của chính NCC đó). */
-        const nhomNoiKhach = ncc ? soan.dong.filter(x => x.customerId).map(x => ({ groupId: x.groupId, tenNhom: x.tenNhom, tenKhach: x.tenKhach, maKhach: x.maKhach })) : []
+         * cảnh báo đỏ trước khi lưu (không chặn: có cửa hàng nối nhóm chung với NCC vào mã khách của chính NCC đó).
+         * Xét theo BIẾN của mẫu (không theo bảng số): tin chỉ có biến theo đợt cũng là số nội bộ. */
+        const nhomNoiKhach = dungBienCongNoNcc(d.noiDung) ? soan.dong.filter(x => x.customerId).map(x => ({ groupId: x.groupId, tenNhom: x.tenNhom, tenKhach: x.tenKhach, maKhach: x.maKhach })) : []
         res.json({
             success: true,
             data: {
@@ -1085,6 +1087,11 @@ router.post('/lich-gui/xem', authMiddleware, requirePermission('customers.create
                     tong: ncc.tong, soNccConNo: ncc.soNccConNo, thieuNhom: ncc.thieuNhom,
                     nhom: ncc.nhom.map(g => ({ id: g.id, name: g.name, no: g.no, soNcc: g.soNcc, soNccConNo: g.soNccConNo })),
                     soNccLe: ncc.le.length, noNccLe: ncc.le.reduce((s, x) => s + x.no, 0),
+                } : null,
+                // Các đợt thanh toán + ba phần KHÔNG vào đợt nào (quá hạn / chưa hẹn / sau kỳ) — chủ shop phải thấy, tin có thể không nói
+                dotNcc: dot ? {
+                    soNgay: dot.soNgay, homNay: dot.homNay, denNgay: dot.denNgay, dot: dot.dot, tong: dot.tong, soPhieu: dot.soPhieu,
+                    quaHan: dot.quaHan, sauKy: dot.sauKy, chuaHen: dot.chuaHen, thieuNhom: dot.thieuNhom,
                 } : null,
                 nhomNoiKhach,
             },

@@ -34,6 +34,8 @@
  * CÔNG NỢ PHẢI TRẢ NCC THEO NHÓM (02/12/2026, lib/zaloCongNoNcc.ts): {congNoNcc} {bangCongNoNcc} {soNccConNo} {ngayChotNcc} —
  * số CỦA CỬA HÀNG, chốt một lần mỗi lượt, giống nhau cho mọi nhóm nhận; phạm vi ở cột "congNoNcc". Chỉ gửi nhóm chọn tay
  * (≤ TOI_DA_NHOM_NHAN), cùng cổng "số nợ còn mới" với {congNo}.
+ * Theo ĐỢT thanh toán (cùng ngày): {bangDotNcc} {tongDotNcc} {soDotNcc} {quaHanNcc} — mỗi ngày hạn trong 30 ngày tới một đợt,
+ * cùng lịch trang kengi.vn/lich-thanh-toan. Bảng công nợ và đợt chỉ đọc khi mẫu tin thật sự dùng tới.
  */
 
 import crypto from 'crypto'
@@ -49,7 +51,8 @@ import {
 import { docKhachThem, capGopTheoNhom, khachCuaNhom } from './zaloNhomKhach'
 import {
     dungBienCongNoNcc, docCauHinhCongNoNcc, docBangCongNoNcc, bienCongNoNcc, TOI_DA_NHOM_NHAN,
-    type CauHinhCongNoNcc, type BangCongNoNcc,
+    dungBienBangNcc, dungBienDotNcc, docDotThanhToanNcc, bienDotNcc,
+    type CauHinhCongNoNcc, type BangCongNoNcc, type DotThanhToanNcc,
 } from './zaloCongNoNcc'
 
 const BANG = '"ZaloLichGui"'
@@ -247,8 +250,10 @@ export interface KetQuaSoan {
     doanhSo: (CauHinhDoanhSo & { nhomHang: string }) | null
     /** Giới thiệu sản phẩm (lib/zaloGioiThieuSp.ts): các món của lượt này + thứ tự sắp tới; ds rỗng = không món nào đủ điều kiện */
     gioiThieu: { ds: SanPhamGioiThieu[]; soUngVien: number; sapToi: SanPhamGioiThieu[]; soAnh: number; soMon: number; cachChon: CachChon; guiGia: boolean } | null
-    /** Công nợ phải trả NCC chốt cho lượt này (lib/zaloCongNoNcc.ts) — chỉ khi tin dùng biến NCC */
+    /** Công nợ phải trả NCC chốt cho lượt này (lib/zaloCongNoNcc.ts) — chỉ khi tin dùng biến bảng công nợ NCC */
     congNoNcc?: BangCongNoNcc | null
+    /** Các đợt thanh toán NCC chốt cho lượt này — chỉ khi tin dùng biến theo đợt ({bangDotNcc}…) */
+    dotNcc?: DotThanhToanNcc | null
 }
 
 /** Mô tả các nhóm bị bỏ (xem trước / kết quả lượt chạy) */
@@ -288,10 +293,20 @@ export async function soanNguoiNhan(
     // Công nợ phải trả NCC (lib/zaloCongNoNcc.ts): số của CỬA HÀNG, chốt MỘT lần cho mọi nhóm nhận. Đọc hỏng ⇒ ném lỗi
     // (lượt bị bỏ + báo chuông) — không gửi số thiếu. Không cần nối khách: nhóm nội bộ / nhóm NCC chỉ quét thấy vẫn nhận được.
     let congNoNcc: BangCongNoNcc | null = null
+    let dotNcc: DotThanhToanNcc | null = null
     if (dungBienCongNoNcc(lich.noiDung)) {
         if (!lich.congNoNcc) throw new Error('Tin có biến công nợ NCC nhưng lịch chưa chọn phạm vi NCC — mở lịch, chọn phạm vi rồi lưu lại')
-        congNoNcc = await docBangCongNoNcc(sp, lich.congNoNcc)
-        bienSp = { ...bienSp, ...bienCongNoNcc(congNoNcc, lich.congNoNcc, gioVN(luc)) }
+        const chot = gioVN(luc)
+        bienSp = { ...bienSp, ngayChotNcc: chot }
+        // Chỉ đọc phần mẫu tin dùng tới: bảng công nợ (công thức trang Nhà cung cấp) và / hoặc các đợt (lịch hạn trả)
+        if (dungBienBangNcc(lich.noiDung)) {
+            congNoNcc = await docBangCongNoNcc(sp, lich.congNoNcc)
+            bienSp = { ...bienSp, ...bienCongNoNcc(congNoNcc, lich.congNoNcc, chot) }
+        }
+        if (dungBienDotNcc(lich.noiDung)) {
+            dotNcc = await docDotThanhToanNcc(sp, lich.congNoNcc, luc)
+            bienSp = { ...bienSp, ...bienDotNcc(dotNcc) }
+        }
     }
     const canCongNo = dungBienCongNo(lich.noiDung)
     const canDoanhSo = dungBienDoanhSo(lich.noiDung) && !!lich.doanhSo
@@ -366,7 +381,7 @@ export async function soanNguoiNhan(
             soMaThem: Math.max(0, thanhVien.length - 1),
         })
     }
-    return { dong, boChuaNoi, boKhongNo, boKhongMua, boKhongGiaoDich, boKhongMuaHomNay, boKhongDenLuot, thieuNoDau, doanhSo: cfgDs && ds ? { ...cfgDs, nhomHang: ds.nhomHang } : null, gioiThieu, congNoNcc }
+    return { dong, boChuaNoi, boKhongNo, boKhongMua, boKhongGiaoDich, boKhongMuaHomNay, boKhongDenLuot, thieuNoDau, doanhSo: cfgDs && ds ? { ...cfgDs, nhomHang: ds.nhomHang } : null, gioiThieu, congNoNcc, dotNcc }
 }
 
 /** Tin mẫu đã điền cho một dòng (xem trước) */
