@@ -134,22 +134,44 @@ router.get('/store-info', authMiddleware, async (req: AuthRequest, res: Response
 router.put('/store-info', authMiddleware, SUA_THONG_TIN_CH, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
-        const { name, address, phone, email, website, businessType, taxCode, ownerName, ownerIdNumber, representativeName } = req.body
+        const { businessType, ...conLai } = req.body ?? {}
+        /* Kiểm đầu vào (03/12/2026). Trước đây lưu NGUYÊN giá trị gửi lên:
+         *  - businessType gõ sai (vd 'hkd' như ví dụ cũ trong tài liệu API) ⇒ thanh menu, sổ thuế, luật thuế HKD đều coi là
+         *    công ty mà không ai biết. Giá trị lạ ĐANG nằm sẵn trong CSDL thì vẫn cho gửi lại y nguyên (form gửi cả hàng
+         *    mỗi lần lưu — chặn là cửa hàng đó không lưu nổi tên/địa chỉ nữa), chỉ chặn ĐỔI SANG giá trị lạ.
+         *  - chuỗi thừa dấu cách đầu/cuối lọt thẳng lên hoá đơn; số / đối tượng lọt vào cột chữ ⇒ 500. */
+        const LOAI_HINH = ['company', 'household', 'individual']
+        if (businessType !== undefined && !LOAI_HINH.includes(businessType)) {
+            const hienTai = (await prisma.storeSettings.findFirst({ select: { businessType: true } }) as any)?.businessType
+            if (businessType !== hienTai) {
+                res.status(400).json({ success: false, error: 'Loại hình kinh doanh phải là company (doanh nghiệp), household (hộ kinh doanh) hoặc individual (cá nhân kinh doanh)' })
+                return
+            }
+        }
         const data: any = {}
-        if (name !== undefined) data.name = name
-        if (address !== undefined) data.address = address
-        if (phone !== undefined) data.phone = phone
-        if (email !== undefined) data.email = email
-        if (website !== undefined) data.website = website
+        for (const k of ['name', 'address', 'phone', 'email', 'website', 'taxCode', 'ownerName', 'ownerIdNumber', 'representativeName'] as const) {
+            const v = (conLai as any)[k]
+            if (v === undefined) continue
+            if (v !== null && typeof v !== 'string') {
+                res.status(400).json({ success: false, error: `Trường ${k} phải là chữ` })
+                return
+            }
+            const s = (v ?? '').trim()
+            if (s.length > 500) {
+                res.status(400).json({ success: false, error: `Trường ${k} dài quá 500 ký tự` })
+                return
+            }
+            data[k] = s
+        }
+        if (data.name === '') {
+            res.status(400).json({ success: false, error: 'Cần có tên cửa hàng — tên này in lên hoá đơn' })
+            return
+        }
         if (businessType !== undefined) data.businessType = businessType
-        if (taxCode !== undefined) data.taxCode = taxCode
-        if (ownerName !== undefined) data.ownerName = ownerName
-        if (ownerIdNumber !== undefined) data.ownerIdNumber = ownerIdNumber
-        if (representativeName !== undefined) data.representativeName = representativeName
 
         const updated = await prisma.storeSettings.upsert({
             where: { id: 'default' },
-            create: { id: 'default', name: name || 'My Store', updatedAt: new Date(), ...data },
+            create: { id: 'default', name: data.name || 'My Store', updatedAt: new Date(), ...data },
             update: data,
         }) as any
         res.json({

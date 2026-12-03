@@ -240,6 +240,12 @@ async function drainStore(sp: AnyPrisma): Promise<void> {
             await sp.webhookDelivery.update({ where: { id: d.id }, data: { status: 'dead', lastError: 'endpoint removed' } }).catch(() => { })
             return
         }
+        if (ep.isActive === false) {
+            /* Endpoint đã TẮT ⇒ thôi gửi (03/12/2026). enqueue chỉ chèn cho endpoint đang bật, nhưng lượt GỬI LẠI của sự
+             * kiện chèn trước lúc tắt vẫn chạy đủ 6 lần vào URL người dùng đã tắt. */
+            await sp.webhookDelivery.update({ where: { id: d.id }, data: { status: 'dead', lastError: 'endpoint đã tắt' } }).catch(() => { })
+            return
+        }
         const attempt = (d.attempts || 0) + 1
         const result = await deliver(ep, d)
         if (result.ok) {
@@ -270,6 +276,27 @@ async function drainStore(sp: AnyPrisma): Promise<void> {
             }).catch(() => { })
         }
     }, 6)
+}
+
+/**
+ * Gửi MỘT lượt cho đúng một delivery — nút «Gửi thử» (POST /webhook-endpoints/:id/test), 03/12/2026.
+ * Trước đây nút thử gọi drainStore ⇒ quét CẢ hàng đợi ngay trong request (tới 50 lượt × 10 giây) trong khi trình duyệt chỉ
+ * chờ 15 giây ⇒ báo lỗi dù ping đã đi, và mỗi lần bấm là đẩy luôn các sự kiện thật đang chờ. Lượt thử không đếm vào
+ * failureCount (đó là sức khoẻ của sự kiện thật) và không gửi lại.
+ */
+export async function guiThuMotLan(sp: AnyPrisma, ep: any, d: any): Promise<{ ok: boolean; code?: number; error?: string }> {
+    const result = await deliver(ep, d)
+    await sp.webhookDelivery.update({
+        where: { id: d.id },
+        data: result.ok
+            ? { status: 'success', attempts: 1, responseCode: result.code, deliveredAt: new Date(), lastError: null, nextRetryAt: null }
+            : { status: 'dead', attempts: 1, responseCode: result.code || null, lastError: (result.error || '').slice(0, 500), nextRetryAt: null },
+    }).catch(() => { })
+    await sp.webhookEndpoint.update({
+        where: { id: ep.id },
+        data: { lastStatus: (result.ok ? `✅ ${result.code}` : `❌ ${result.code || result.error || 'lỗi'}`).slice(0, 120), lastFiredAt: new Date() },
+    }).catch(() => { })
+    return result
 }
 
 async function deliver(ep: any, d: any): Promise<{ ok: boolean; code?: number; error?: string }> {

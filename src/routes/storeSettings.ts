@@ -12,6 +12,58 @@ const DEFAULT_SHIFT_CONFIG = {
     evening: { start: '20:00', end: '23:00' },
 }
 
+/**
+ * Các trường của StoreSettings ĐƯỢC trả ra trình duyệt — GET và PUT dùng chung một khuôn.
+ *
+ * Bảng này còn giữ mật khẩu SMTP / hộp thư, khoá Gemini/DeepSeek, refresh token Google Drive, bí mật TikTok, CCCD chủ…
+ * Trước 03/12/2026 PUT trả `{ ...updated }` — NGUYÊN hàng — nên ai lưu giờ mở cửa / logo là nhận về toàn bộ bí mật đó
+ * trong phản hồi (xem được ở tab Network). Thêm cột bí mật mới vào bảng thì KHÔNG cần sửa gì ở đây: chỉ những trường
+ * liệt kê dưới mới ra ngoài.
+ */
+function phanCongKhai(store: any) {
+    let shiftConfig = DEFAULT_SHIFT_CONFIG
+    if (store?.shiftConfig) {
+        try { shiftConfig = JSON.parse(store.shiftConfig) } catch { /* use default */ }
+    }
+    return {
+        name: store?.name || '',
+        address: store?.address || '',
+        phone: store?.phone || '',
+        logo: store?.logo || '',
+        /* Logo đã bị GỠ (cột lưu '') khác với CHƯA TỪNG đặt (null): máy khác cần biết để gỡ logo trên phiếu in của nó,
+         * còn chưa từng đặt thì giữ logo máy đó tự có. `logo` ở trên gộp cả hai thành '' nên phải có cờ riêng. */
+        logoDaGo: store?.logo === '',
+        /* Thông tin công ty IN LÊN PHIẾU. Bảng có cột từ lâu nhưng đường này
+         * không trả, và PUT không nhận ⇒ MST/email/website chưa bao giờ đi
+         * được giữa các máy: chủ shop báo 11/09/2026 "in thử mà các biến thông
+         * tin công ty không nhảy theo". Máy chủ là bản gốc cho mọi máy. */
+        taxCode: store?.taxCode || '',
+        email: store?.email || '',
+        website: store?.website || '',
+        costPriceMethod: store?.costPriceMethod || 'fixed',
+        trackSerial: store?.trackSerial ?? false,
+        trackBatch: store?.trackBatch ?? false,
+        allowNegativeStock: store?.allowNegativeStock ?? false,
+        /* Trả hàng có cộng lại tồn kho không (routes/returns.ts đọc). Cột có từ lâu, mặc định BẬT, nhưng trước
+         * 03/12/2026 không đường nào đọc/ghi được ⇒ Cài đặt › Bán hàng không tắt được. */
+        autoRestockOnReturn: store?.autoRestockOnReturn ?? true,
+        shiftConfig,
+        notifyLowStock: store?.notifyLowStock ?? true,
+        notifyNewOrder: store?.notifyNewOrder ?? true,
+        notifyDailyReport: store?.notifyDailyReport ?? false,
+        notifyWeeklyReport: store?.notifyWeeklyReport ?? true,
+        openTime: store?.openTime ?? null,
+        closeTime: store?.closeTime ?? null,
+        dailyRevenueTarget: store?.dailyRevenueTarget ?? null,
+        monthlyRevenueTarget: store?.monthlyRevenueTarget ?? null,
+        dailyOrderTarget: store?.dailyOrderTarget ?? null,
+        // Trợ lý AI: chỉ báo ĐÃ cấu hình hay chưa (không lộ key)
+        geminiConfigured: Boolean(store?.geminiApiKey),
+        driveFolderId: store?.driveFolderId || null,
+        driveAppsScriptUrl: store?.driveAppsScriptUrl || null,
+    }
+}
+
 // GET /api/store-settings
 router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
     try {
@@ -21,10 +73,6 @@ router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
         if (cached) return res.json(cached)
         const prisma = req.storePrisma!
         const store = await prisma.storeSettings.findFirst() as any
-        let shiftConfig = DEFAULT_SHIFT_CONFIG
-        if (store?.shiftConfig) {
-            try { shiftConfig = JSON.parse(store.shiftConfig) } catch { /* use default */ }
-        }
         // Get plan info from registry
         let plan = 'full'
         let addOns: string[] = []
@@ -50,39 +98,11 @@ router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
         res.json({
             success: true,
             data: {
-                name: store?.name || '',
-                address: store?.address || '',
-                phone: store?.phone || '',
-                logo: store?.logo || '',
-                /* Thông tin công ty IN LÊN PHIẾU. Bảng có cột từ lâu nhưng đường này
-                 * không trả, và PUT không nhận ⇒ MST/email/website chưa bao giờ đi
-                 * được giữa các máy: chủ shop báo 11/09/2026 "in thử mà các biến thông
-                 * tin công ty không nhảy theo". Máy chủ là bản gốc cho mọi máy. */
-                taxCode: store?.taxCode || '',
-                email: store?.email || '',
-                website: store?.website || '',
-                costPriceMethod: store?.costPriceMethod || 'fixed',
-                trackSerial: store?.trackSerial ?? false,
-                trackBatch: store?.trackBatch ?? false,
-                allowNegativeStock: store?.allowNegativeStock ?? false,
-                shiftConfig,
-                notifyLowStock: store?.notifyLowStock ?? true,
-                notifyNewOrder: store?.notifyNewOrder ?? true,
-                notifyDailyReport: store?.notifyDailyReport ?? false,
-                notifyWeeklyReport: store?.notifyWeeklyReport ?? true,
-                openTime: store?.openTime ?? null,
-                closeTime: store?.closeTime ?? null,
-                dailyRevenueTarget: store?.dailyRevenueTarget ?? null,
-                monthlyRevenueTarget: store?.monthlyRevenueTarget ?? null,
-                dailyOrderTarget: store?.dailyOrderTarget ?? null,
+                ...phanCongKhai(store),
                 plan,
                 addOns,
                 extraBranches,
                 branchCount,
-                // Trợ lý AI: chỉ báo ĐÃ cấu hình hay chưa (không lộ key)
-                geminiConfigured: Boolean((store as any)?.geminiApiKey),
-                driveFolderId: (store as any)?.driveFolderId || null,
-                driveAppsScriptUrl: (store as any)?.driveAppsScriptUrl || null,
             },
         })
     } catch (err) {
@@ -95,7 +115,7 @@ router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
 router.put('/', authMiddleware, requireRole('admin'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
-        const { name, address, phone, logo, taxCode, email, website, costPriceMethod, trackSerial, trackBatch, allowNegativeStock, shiftConfig,
+        const { name, address, phone, logo, taxCode, email, website, costPriceMethod, trackSerial, trackBatch, allowNegativeStock, autoRestockOnReturn, shiftConfig,
             notifyLowStock, notifyNewOrder, notifyDailyReport, notifyWeeklyReport,
             openTime, closeTime, dailyRevenueTarget, monthlyRevenueTarget, dailyOrderTarget,
             driveFolderId, driveAppsScriptUrl } = req.body
@@ -145,6 +165,7 @@ router.put('/', authMiddleware, requireRole('admin'), async (req: AuthRequest, r
         if (trackSerial !== undefined) data.trackSerial = Boolean(trackSerial)
         if (trackBatch !== undefined) data.trackBatch = Boolean(trackBatch)
         if (allowNegativeStock !== undefined) data.allowNegativeStock = Boolean(allowNegativeStock)
+        if (autoRestockOnReturn !== undefined) data.autoRestockOnReturn = Boolean(autoRestockOnReturn)
         if (shiftConfig !== undefined) data.shiftConfig = JSON.stringify(shiftConfig)
         if (notifyLowStock !== undefined) data.notifyLowStock = Boolean(notifyLowStock)
         if (notifyNewOrder !== undefined) data.notifyNewOrder = Boolean(notifyNewOrder)
@@ -167,12 +188,8 @@ router.put('/', authMiddleware, requireRole('admin'), async (req: AuthRequest, r
             update: data,
         })
 
-        let parsedShift = DEFAULT_SHIFT_CONFIG
-        if (updated.shiftConfig) {
-            try { parsedShift = JSON.parse(updated.shiftConfig) } catch { /* use default */ }
-        }
-
-        res.json({ success: true, data: { ...updated, shiftConfig: parsedShift } })
+        // ⛔ KHÔNG trả `updated` nguyên hàng — xem phanCongKhai.
+        res.json({ success: true, data: phanCongKhai(updated) })
     } catch (err) {
         console.error('Update store settings error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })
@@ -193,6 +210,10 @@ router.get('/gemini', authMiddleware, requireRole('admin'), async (req: AuthRequ
                 configured: Boolean(key),
                 // che: chỉ lộ 4 ký tự cuối để admin nhận ra key nào đang dùng
                 mask: key ? `••••••••${key.slice(-4)}` : '',
+                /* Cửa hàng chưa nhập khoá thì lib/keyAi.ts dùng khoá CHUNG trong biến môi trường ⇒ trợ lý VẪN chạy.
+                 * Thẻ cũ ghi «Chưa cấu hình — Trợ lý AI đang tắt» là sai; trả cờ này để giao diện nói đúng. Chỉ báo
+                 * có/không, không lộ gì của khoá chung. */
+                coKhoaChung: Boolean(process.env.GEMINI_API_KEY || process.env.DEEPSEEK_API_KEY),
             },
         })
     } catch (err) {

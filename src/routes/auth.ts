@@ -55,10 +55,19 @@ async function persistRefreshToken(token: string, rec: RefreshTokenRecord): Prom
 }
 
 async function loadRefreshToken(token: string): Promise<RefreshTokenRecord | null> {
-    const cached = refreshTokenCache.get(token)
-    if (cached) return cached
-    const row = await registryPrisma.refreshToken.findUnique({ where: { token } })
-    if (!row) return null
+    /* LUÔN hỏi CSDL (03/12/2026). Trước đây có bản trong RAM là trả luôn ⇒ prod chạy tới 3 bản Cloud Run: thu hồi phiên
+     * (đổi / đặt lại mật khẩu, khoá tài khoản, tạm dừng cửa hàng) chỉ xoá hàng ở CSDL + RAM của bản ĐANG chạy lệnh đó,
+     * bản khác vẫn giữ token trong RAM và cứ thế cấp access token mới tới 90 ngày. Mỗi lượt làm mới (~15 phút/máy) một
+     * lần đọc theo khoá chính là rẻ. CSDL chập chờn (P1001 ở bản phụ) thì tạm tin bản RAM thay vì đá người dùng ra. */
+    let row: Awaited<ReturnType<typeof registryPrisma.refreshToken.findUnique>>
+    try {
+        row = await registryPrisma.refreshToken.findUnique({ where: { token } })
+    } catch (e) {
+        const cached = refreshTokenCache.get(token)
+        if (cached) return cached
+        throw e
+    }
+    if (!row) { refreshTokenCache.delete(token); return null }
     const rec: RefreshTokenRecord = {
         userId: row.userId, email: row.email, role: row.role,
         storeId: row.storeId, storeCode: row.storeCode,
@@ -1184,7 +1193,25 @@ router.put('/change-password', authMiddleware, async (req: AuthRequest, res: Res
         if (!valid) { res.status(400).json({ success: false, error: 'Mật khẩu cũ không đúng' }); return }
 
         await storePrisma.user.update({ where: { id: user.id }, data: { password: await bcrypt.hash(newPassword, 10) } })
-        res.json({ success: true, message: 'Đổi mật khẩu thành công' })
+
+        /* Thu hồi phiên ở MỌI máy khác (03/12/2026). Người ta đổi mật khẩu thường vì NGHI LỘ — trước đây đổi xong, máy đã
+         * đăng nhập (kể cả máy kẻ gian) vẫn làm mới phiên được tới 90 ngày. Giữ phiên của chính máy đang đổi nếu nó gửi kèm
+         * refreshToken của nó. Access token đang cầm hết hạn sau ≤15 phút (ACCESS_TOKEN_TTL). Thu hồi lỗi thì mật khẩu VẪN
+         * đã đổi ⇒ không trả lỗi, chỉ ghi log (đặt lại mật khẩu ở /reset-password cũng thu hồi theo cùng cách). */
+        const giu = typeof req.body?.refreshToken === 'string' && req.body.refreshToken ? String(req.body.refreshToken) : null
+        let soPhienThuHoi: number | null = null
+        try {
+            for (const [t, rec] of refreshTokenCache) {
+                if (rec.userId === user.id && t !== giu) refreshTokenCache.delete(t)
+            }
+            const r = await registryPrisma.refreshToken.deleteMany({
+                where: { userId: user.id, ...(giu ? { token: { not: giu } } : {}) },
+            })
+            soPhienThuHoi = r.count
+        } catch (e) {
+            console.error('change-password: chưa thu hồi được phiên ở máy khác:', (e as any)?.message || e)
+        }
+        res.json({ success: true, message: 'Đổi mật khẩu thành công', data: { soPhienThuHoi } })
     } catch (err) {
         console.error('Change password error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })

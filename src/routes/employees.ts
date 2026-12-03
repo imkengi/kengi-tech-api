@@ -9,6 +9,7 @@ import { CreateEmployeeSchema, UpdateEmployeeSchema } from '../schemas'
 import { nextCode } from '../lib/codeGenerator'
 import { CHON_NHAN_VIEN_AN_TOAN } from '../lib/nhanVienAnToan'
 import { lyDoChanQuanLyTaiKhoan, truongCoMat } from '../lib/phamViKhoaApi'
+import { ROLE_PERMISSIONS } from '../lib/rolePermissions'
 
 /* Mọi tuyến tạo / khoá / xoá / phân quyền / đặt mật khẩu nhân viên = quản lý tài khoản đăng nhập ⇒ khoá API (kể cả
  * "API Secret" vai trò admin) KHÔNG làm được, chỉ người đăng nhập kengi.vn (02/12/2026, lyDoChanQuanLyTaiKhoan). PUT /:id
@@ -328,8 +329,20 @@ router.delete('/:id', authMiddleware, requireRole('admin'), async (req: AuthRequ
     }
 })
 
+/* Trình sửa quyền (Cài đặt › Phân quyền) — chỉ người TOÀN QUYỀN (admin/owner/superadmin, cùng bộ với '*' trong
+ * ROLE_PERMISSIONS). Trước 03/12/2026 chỉ đúng chuỗi 'admin' qua được, chủ cửa hàng mang vai trò 'owner' bị 403. */
+const NGUOI_PHAN_QUYEN = requireRole('admin', 'owner', 'superadmin')
+
+/** Đọc cột permissions y như permissionMiddleware: hỏng / không phải mảng ⇒ [] ⇒ máy chủ dùng mặc định vai trò. */
+function docQuyen(raw: string | null | undefined): string[] {
+    try {
+        const p = JSON.parse(raw || '[]')
+        return Array.isArray(p) ? p.filter((x: unknown): x is string => typeof x === 'string') : []
+    } catch { return [] }
+}
+
 // ─── GET /api/employees/:id/permissions ───────────────────────────────────────
-router.get('/:id/permissions', authMiddleware, requireRole('admin'), async (req: AuthRequest, res: Response) => {
+router.get('/:id/permissions', authMiddleware, NGUOI_PHAN_QUYEN, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const user = await prisma.user.findFirst({
@@ -337,8 +350,14 @@ router.get('/:id/permissions', authMiddleware, requireRole('admin'), async (req:
             select: { id: true, name: true, role: true, permissions: true },
         })
         if (!user) return res.status(404).json({ success: false, error: 'Nhân viên không tồn tại' })
-        const permissions = JSON.parse(user.permissions || '[]')
-        res.json({ success: true, data: { ...user, permissions } })
+        /* JSON.parse thẳng từng làm hàng hỏng ra 500 ⇒ không mở được trình sửa để sửa chính hàng đó.
+         * macDinhVaiTro: danh sách rỗng NGHĨA LÀ «theo mặc định vai trò» (effectivePermissions) — trình sửa cần đúng bảng
+         * máy chủ đang áp, không phải bản chép tay ở trình duyệt (bản chép cũ lệch: tick theo NHÃN vai trò, staff/warranty
+         * rơi về «tất cả quyền»). warehouse/accountant không có mặc định ⇒ [] = không quyền gì. */
+        res.json({
+            success: true,
+            data: { ...user, permissions: docQuyen(user.permissions), macDinhVaiTro: ROLE_PERMISSIONS[String(user.role || '').toLowerCase()] ?? [] },
+        })
     } catch (err: any) {
         console.error('Get permissions error:', err)
         res.status(500).json({ success: false, error: 'Internal server error', detail: errorDetail(err) })
@@ -346,13 +365,24 @@ router.get('/:id/permissions', authMiddleware, requireRole('admin'), async (req:
 })
 
 // ─── PUT /api/employees/:id/permissions ───────────────────────────────────────
-router.put('/:id/permissions', authMiddleware, requireRole('admin'), async (req: AuthRequest, res: Response) => {
+router.put('/:id/permissions', authMiddleware, NGUOI_PHAN_QUYEN, async (req: AuthRequest, res: Response) => {
     try {
         if (chanKhoa(req, res, 'phân quyền được cho tài khoản')) return
         const prisma = req.storePrisma!
-        const { permissions } = req.body
-        if (!Array.isArray(permissions)) {
+        const raw = req.body?.permissions
+        if (!Array.isArray(raw)) {
             return res.status(400).json({ success: false, error: 'permissions phải là một mảng' })
+        }
+        /* Trước 03/12/2026 lưu NGUYÊN mảng gửi lên (số, đối tượng, chuỗi dài bao nhiêu cũng được). Giờ: chỉ chuỗi dạng khoá
+         * quyền (chữ, số, _ . - *), gọt khoảng trắng, bỏ trùng, tối đa 500 khoá × 80 ký tự. [] = về mặc định vai trò. */
+        if (raw.length > 500) return res.status(400).json({ success: false, error: 'Tối đa 500 quyền' })
+        const permissions: string[] = []
+        for (const x of raw) {
+            const k = typeof x === 'string' ? x.trim() : ''
+            if (!/^[\w.*-]{1,80}$/.test(k)) {
+                return res.status(400).json({ success: false, error: `Khoá quyền không hợp lệ: ${String(x).slice(0, 40)}` })
+            }
+            if (!permissions.includes(k)) permissions.push(k)
         }
         const user = await prisma.user.findFirst({ where: { id: String(req.params.id) } })
         if (!user) return res.status(404).json({ success: false, error: 'Nhân viên không tồn tại' })

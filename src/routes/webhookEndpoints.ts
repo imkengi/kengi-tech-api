@@ -12,7 +12,7 @@ import {
     WEBHOOK_EVENTS,
     WEBHOOK_EVENT_TYPES,
     markSchemaHasWebhooks,
-    drainStoreBySchema,
+    guiThuMotLan,
 } from '../lib/webhookDispatch'
 
 const router = Router()
@@ -231,14 +231,16 @@ router.post('/:id/test', authMiddleware, async (req: AuthRequest, res: Response)
             data: { message: 'Đây là sự kiện test từ Kengi', endpointId: id },
             timestamp: new Date().toISOString(),
         })
+        /* Tạo sẵn ở trạng thái 'sending' + hạn giữ 2 phút (như lượt nhận của drainStore) để cron không nhặt trùng, và
+         * maxAttempts 1: gửi đúng MỘT lượt cho đúng ping này (guiThuMotLan) — không quét cả hàng đợi trong request. */
         const delivery = await prisma.webhookDelivery.create({
-            data: { endpointId: id, eventType: 'ping', payload, status: 'pending', nextRetryAt: new Date() },
+            data: {
+                endpointId: id, eventType: 'ping', payload, status: 'sending', maxAttempts: 1,
+                nextRetryAt: new Date(Date.now() + 2 * 60_000),
+            },
         })
-        // Gửi ngay thay vì đợi cron.
-        if (req.user?.storeSchema) {
-            markSchemaHasWebhooks(req.user.storeSchema)
-            await drainStoreBySchema(req.user.storeSchema)
-        }
+        if (req.user?.storeSchema && ep.isActive) markSchemaHasWebhooks(req.user.storeSchema)
+        await guiThuMotLan(prisma, ep, delivery)
         const result = await prisma.webhookDelivery.findUnique({ where: { id: delivery.id } })
         res.json({
             success: true,

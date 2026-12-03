@@ -1,18 +1,38 @@
 import { Router, Response } from 'express'
 import { authMiddleware, AuthRequest } from '../middleware/auth'
+import { requireRole } from '../middleware/roleMiddleware'
 import { registryPrisma } from '../lib/prisma'
-import { cacheGet, cacheSet, cacheDel } from '../lib/cache'
+import { cacheDel } from '../lib/cache'
 
 const router = Router()
 
+/* Gửi / huỷ yêu cầu đổi gói = việc TIỀN của cửa hàng ⇒ chỉ chủ cửa hàng (03/12/2026). Trước đây ai đăng nhập cũng gửi
+ * được — kể cả thu ngân — và yêu cầu được duyệt là thay NGUYÊN bộ tiện ích của cửa hàng. Xem (GET) vẫn mở cho mọi người. */
+const CHU_CUA_HANG = requireRole('admin', 'owner', 'superadmin')
+
 // ─── POST /api/upgrade-requests — Submit upgrade request ────────────────────
-router.post('/', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/', authMiddleware, CHU_CUA_HANG, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
-        const { requestedPlan, addOns, extraBranches, monthlyTotal } = req.body
+        const { requestedPlan, addOns, extraBranches, monthlyTotal } = req.body ?? {}
 
         if (!requestedPlan || !['retail', 'wholesale', 'full'].includes(requestedPlan)) {
             return res.status(400).json({ success: false, error: 'Gói không hợp lệ (retail/wholesale/full)' })
+        }
+        /* Kiểm đầu vào (03/12/2026): trước đây lưu nguyên — addOns là gì cũng được (duyệt là ghi thẳng vào registry),
+         * extraBranches âm / 9999 (duyệt là TẠO chừng đó chi nhánh), monthlyTotal chữ ⇒ 500. */
+        if (addOns !== undefined && (!Array.isArray(addOns) || addOns.length > 30
+            || addOns.some((a: unknown) => typeof a !== 'string' || !/^[a-z0-9_]{1,40}$/.test(a)))) {
+            return res.status(400).json({ success: false, error: 'Danh sách tiện ích không hợp lệ' })
+        }
+        const dsTienIch: string[] = Array.from(new Set((addOns ?? []) as string[]))
+        const soChiNhanhThem = extraBranches === undefined || extraBranches === null ? 0 : Number(extraBranches)
+        if (!Number.isInteger(soChiNhanhThem) || soChiNhanhThem < 0 || soChiNhanhThem > 50) {
+            return res.status(400).json({ success: false, error: 'Số chi nhánh thêm phải là số nguyên từ 0 tới 50' })
+        }
+        const tongThang = monthlyTotal === undefined || monthlyTotal === null ? 0 : Number(monthlyTotal)
+        if (!Number.isFinite(tongThang) || tongThang < 0 || tongThang > 1_000_000_000) {
+            return res.status(400).json({ success: false, error: 'Tổng tiền tháng không hợp lệ' })
         }
 
         // Get current plan from registry
@@ -60,7 +80,7 @@ router.post('/', authMiddleware, async (req: AuthRequest, res: Response) => {
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending')
         `, id, storeCode, store.name || '', req.user!.userId, user?.name || '',
             store.plan || 'full', requestedPlan,
-            JSON.stringify(addOns || []), extraBranches || 0, monthlyTotal || 0
+            JSON.stringify(dsTienIch), soChiNhanhThem, Math.round(tongThang)
         )
 
         cacheDel(`${req.user?.storeSchema || 'default'}:upgradeRequests:*`).catch(() => {})
@@ -78,10 +98,8 @@ router.post('/', authMiddleware, async (req: AuthRequest, res: Response) => {
 // ─── GET /api/upgrade-requests — List my store's upgrade requests ───────────
 router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
     try {
-        const schema = req.user?.storeSchema || 'default'
-        const cacheKey = `${schema}:upgradeRequests:${JSON.stringify(req.query)}`
-        const cached = await cacheGet(cacheKey)
-        if (cached) return res.json(cached)
+        /* KHÔNG đệm (03/12/2026): bản đệm 5 phút không được xoá khi huỷ (DELETE) hay khi quản trị duyệt / từ chối
+         * (admin.ts) ⇒ chủ shop thấy yêu cầu vẫn «chờ duyệt» tới 5 phút sau khi đã xong, bấm gửi lại thì bị 409. */
         const prisma = req.storePrisma!
 
         // Ensure table exists first
@@ -105,13 +123,11 @@ router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
             )
         `).catch(() => { })
 
+        // Đọc lỗi thì báo lỗi — trước đây `.catch(() => [])` ⇒ giao diện nói «chưa có yêu cầu nào» khi thật ra là không đọc được.
         const requests = await (prisma as any).$queryRawUnsafe(`
             SELECT * FROM "UpgradeRequest" ORDER BY "createdAt" DESC
-        `).catch(() => [])
-
-        const _response = { success: true, data: requests || [] }
-        await cacheSet(cacheKey, _response, 300)
-        res.json(_response)
+        `)
+        res.json({ success: true, data: requests || [] })
     } catch (err) {
         console.error('List upgrade requests error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })
@@ -119,14 +135,18 @@ router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
 })
 
 // ─── DELETE /api/upgrade-requests/:id — Cancel pending request ──────────────
-router.delete('/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.delete('/:id', authMiddleware, CHU_CUA_HANG, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const id = req.params.id
 
-        await (prisma as any).$executeRawUnsafe(`
+        const soXoa = await (prisma as any).$executeRawUnsafe(`
             DELETE FROM "UpgradeRequest" WHERE "id" = $1 AND "status" = 'pending'
         `, id)
+        // Trước đây luôn báo «đã huỷ» — kể cả khi yêu cầu vừa được duyệt (không còn 'pending' ⇒ không xoá gì).
+        if (!soXoa) {
+            return res.status(409).json({ success: false, error: 'Yêu cầu này không còn chờ duyệt (đã được duyệt, từ chối hoặc huỷ trước đó) — tải lại để xem' })
+        }
 
         res.json({ success: true, message: 'Đã hủy yêu cầu nâng cấp' })
     } catch (err) {

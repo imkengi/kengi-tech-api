@@ -486,7 +486,10 @@ router.get('/oauth/status', authMiddleware, requirePermission('settings.view', '
 })
 
 // GET /api/drive-videos/oauth/url — lấy link đưa chủ shop sang Google đồng ý
-router.get('/oauth/url', authMiddleware, requirePermission('settings.edit_store', 'settings.view'), async (req: AuthRequest, res: Response) => {
+/* Kết nối / ngắt Google Drive của CỬA HÀNG = đổi nơi cất video đóng gói của mọi máy ⇒ chỉ người sửa được thông tin cửa
+ * hàng (settings.edit_store: chủ, quản lý). Trước 03/12/2026 ba đường dưới nhận cả settings.view (OR) ⇒ ai XEM được
+ * Cài đặt cũng gắn được Drive của mình vào cửa hàng hoặc ngắt Drive đang chạy. */
+router.get('/oauth/url', authMiddleware, requirePermission('settings.edit_store'), async (req: AuthRequest, res: Response) => {
     try {
         const { driveOAuthConfigured, buildDriveAuthUrl } = await import('../lib/driveOAuth')
         if (!driveOAuthConfigured()) {
@@ -533,7 +536,7 @@ router.get('/oauth/callback', async (req, res: Response) => {
 // POST /api/drive-videos/oauth/complete { code } — đổi mã lấy token và lưu vào
 // cửa hàng CỦA NGƯỜI ĐANG ĐĂNG NHẬP (req.storePrisma từ JWT). Đây là chỗ duy
 // nhất được ghi token Drive.
-router.post('/oauth/complete', authMiddleware, requirePermission('settings.edit_store', 'settings.view'), async (req: AuthRequest, res: Response) => {
+router.post('/oauth/complete', authMiddleware, requirePermission('settings.edit_store'), async (req: AuthRequest, res: Response) => {
     try {
         const code = String(req.body?.code || '').trim()
         if (!code) return res.status(400).json({ success: false, error: 'Thiếu mã xác thực' })
@@ -569,7 +572,7 @@ router.post('/oauth/complete', authMiddleware, requirePermission('settings.edit_
 })
 
 // POST /api/drive-videos/oauth/disconnect — gỡ kết nối (xoá token đã lưu)
-router.post('/oauth/disconnect', authMiddleware, requirePermission('settings.edit_store', 'settings.view'), async (req: AuthRequest, res: Response) => {
+router.post('/oauth/disconnect', authMiddleware, requirePermission('settings.edit_store'), async (req: AuthRequest, res: Response) => {
     try {
         const sp = req.storePrisma as any
         const cur = await sp.storeSettings.findFirst({ select: { id: true } }).catch(() => null)

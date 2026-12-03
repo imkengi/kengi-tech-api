@@ -23,7 +23,7 @@ import { SQL_TAO_BANG_FB_PILOT } from '../lib/facebookPilot'
 import { SQL_TAO_BANG_ADS_PILOT } from '../lib/facebookAdsPilot'
 import { SQL_TAO_BANG_TIKTOK_PILOT } from '../lib/tiktokPilot'
 import { SQL_TAO_BANG_LAZADA_PILOT } from '../lib/lazadaPilot'
-import { giuTienIchQuanTri, xoaDemTienIch } from '../lib/tienIchCuaHang'
+import { docTienIch, giuTienIchQuanTri, xoaDemTienIch } from '../lib/tienIchCuaHang'
 import { CHON_NHAN_VIEN_AN_TOAN } from '../lib/nhanVienAnToan'
 import { docThongTinPhapLy, luuThongTinPhapLy, chuanHoaThongTin } from '../lib/thongTinPhapLy'
 import { laLoiTikTokGioiHan } from '../lib/congTaiChinhTikTok'
@@ -4666,10 +4666,14 @@ router.put('/upgrade-requests/:storeCode/:id/approve', async (req: Request, res:
 
         const sp = getStorePrisma(store.schema)
 
-        // Update request status
-        await (sp as any).$executeRawUnsafe(
-            `UPDATE "UpgradeRequest" SET "status" = 'approved', "updatedAt" = NOW() WHERE "id" = $1`, id
+        /* Chỉ duyệt yêu cầu ĐANG CHỜ (03/12/2026). Trước đây duyệt lần hai (bấm đúp, mở hai tab) vẫn chạy lại toàn bộ —
+         * kể cả tạo chi nhánh — và duyệt được cả yêu cầu đã bị từ chối / đã huỷ. */
+        const soDuyet = await (sp as any).$executeRawUnsafe(
+            `UPDATE "UpgradeRequest" SET "status" = 'approved', "updatedAt" = NOW() WHERE "id" = $1 AND "status" = 'pending'`, id
         )
+        if (!soDuyet) {
+            return res.status(409).json({ success: false, error: 'Yêu cầu không còn chờ duyệt (đã duyệt / từ chối / huỷ) hoặc không tồn tại' })
+        }
 
         // Get the request details
         const rows: any[] = await (sp as any).$queryRawUnsafe(`SELECT * FROM "UpgradeRequest" WHERE "id" = $1`, id)
@@ -4689,11 +4693,16 @@ router.put('/upgrade-requests/:storeCode/:id/approve', async (req: Request, res:
             })
             xoaDemTienIch(String(storeCode))
 
-            // Auto-create extra branches if requested
+            /* Tự tạo chi nhánh cho PHẦN TĂNG thêm (03/12/2026). Trước đây mỗi lần duyệt tạo ĐỦ `extraBranches` chi nhánh mới —
+             * cửa hàng đang có 2 chi nhánh thêm, xin đổi gói (vẫn 2) là bị đẻ thêm 2 chi nhánh «Chi nhánh 4/5» trống. Giờ:
+             * chỉ tạo số tăng so với gói cũ, và không vượt hạn mức 1 + extraBranches tính trên chi nhánh đang hoạt động. */
             const addOns = typeof request.addOns === 'string' ? (() => { try { return JSON.parse(request.addOns) } catch { return [] } })() : (request.addOns || [])
+            const truoc = docTienIch(store.addOns).includes('extra_branch') ? Number((store as any).extraBranches || 0) : 0
+            let soDaTao = 0
             if (Array.isArray(addOns) && addOns.includes('extra_branch') && request.extraBranches > 0) {
-                const existingBranches = await sp.branch.count()
-                for (let i = 0; i < request.extraBranches; i++) {
+                const existingBranches = await sp.branch.count({ where: { status: 'active' } })
+                const canTao = Math.max(0, Math.min(Number(request.extraBranches) - truoc, 1 + Number(request.extraBranches) - existingBranches))
+                for (let i = 0; i < canTao; i++) {
                     const branchNum = existingBranches + i + 1
                     try {
                         await sp.branch.create({
@@ -4703,6 +4712,7 @@ router.put('/upgrade-requests/:storeCode/:id/approve', async (req: Request, res:
                                 status: 'active',
                             },
                         })
+                        soDaTao++
                         console.log(`[Admin] Auto-created branch: ${storeCode}-CN${branchNum}`)
                     } catch (branchErr) {
                         console.error(`[Admin] Failed to create branch ${branchNum}:`, branchErr)
@@ -4718,7 +4728,7 @@ router.put('/upgrade-requests/:storeCode/:id/approve', async (req: Request, res:
                 await sp.notification.create({
                     data: {
                         title: '✅ Yêu cầu nâng cấp đã được duyệt',
-                        message: `Gói dịch vụ của bạn đã được nâng cấp lên ${planNames[request.requestedPlan] || request.requestedPlan}${request.extraBranches > 0 ? `. ${request.extraBranches} chi nhánh mới đã được tạo.` : ''}`,
+                        message: `Gói dịch vụ của bạn đã được nâng cấp lên ${planNames[request.requestedPlan] || request.requestedPlan}${soDaTao > 0 ? `. ${soDaTao} chi nhánh mới đã được tạo.` : ''}`,
                         type: 'success',
                     },
                 })

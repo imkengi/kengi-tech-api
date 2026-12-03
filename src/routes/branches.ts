@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express'
 import { authMiddleware, AuthRequest, getBranchFilter } from '../middleware/auth'
 import { chayTheoDot } from '../lib/poolGuard'
 import { requireRole } from '../middleware/roleMiddleware'
+import { requirePermission } from '../middleware/permissionMiddleware'
 import { errMsg } from '../lib/errorResponse'
 import { cacheGet, cacheSet, cacheDel } from '../lib/cache'
 import { ensureDefaultWarehouses } from './warehouses'
@@ -51,7 +52,10 @@ router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
 })
 
 // ─── POST /api/branches/request — Submit branch request for superadmin approval
-router.post('/request', authMiddleware, async (req: AuthRequest, res: Response) => {
+/* Quyền ghi chi nhánh (03/12/2026): trước đây POST / , POST /request, PUT /:id, DELETE /:id chỉ cần ĐĂNG NHẬP — thu ngân
+ * đổi được tên / mã / trạng thái chi nhánh, gửi yêu cầu mở / xoá chi nhánh. Giờ theo quyền branches.* (quản lý có sẵn qua
+ * mặc định vai trò 'branches'; chủ cửa hàng qua '*'). */
+router.post('/request', authMiddleware, requirePermission('branches.create'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const { name, code, address, phone } = req.body
@@ -155,7 +159,7 @@ router.get('/limit', authMiddleware, async (req: AuthRequest, res: Response) => 
 })
 
 // POST /api/branches — Self-create branch if within paid limit
-router.post('/', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/', authMiddleware, requirePermission('branches.create'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const { name, code, address, phone } = req.body
@@ -303,23 +307,49 @@ router.get('/:id/detail', authMiddleware, async (req: AuthRequest, res: Response
 })
 
 // PUT /api/branches/:id
-router.put('/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.put('/:id', authMiddleware, requirePermission('branches.edit'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const id = req.params.id as string
-        const { name, code, address, phone, status } = req.body
+        const { name, code, address, phone, status } = req.body ?? {}
         const existing = await prisma.branch.findFirst({ where: { id } })
-        if (!existing) return res.status(404).json({ success: false, error: 'Not found' })
+        if (!existing) return res.status(404).json({ success: false, error: 'Không tìm thấy chi nhánh' })
+
+        /* Kiểm đầu vào (03/12/2026): name/code không phải chuỗi ⇒ .trim() ném ⇒ 500; mã trùng chi nhánh khác ⇒ lỗi ràng
+         * buộc duy nhất ⇒ 500 «Internal server error» thay vì nói «mã đã có». */
+        for (const [k, v] of [['name', name], ['code', code], ['address', address], ['phone', phone]] as const) {
+            if (v !== undefined && v !== null && typeof v !== 'string') {
+                return res.status(400).json({ success: false, error: `Trường ${k} phải là chữ` })
+            }
+        }
+        if (status !== undefined && status !== 'active' && status !== 'inactive') {
+            return res.status(400).json({ success: false, error: 'Trạng thái chỉ nhận active hoặc inactive' })
+        }
+        // Chi nhánh chính giữ kho chính (tồn = Product.stock) — ngừng nó là gãy bán hàng / nhập kho của cả cửa hàng.
+        if (existing.isMainBranch && status === 'inactive') {
+            return res.status(400).json({ success: false, error: 'Không ngừng hoạt động được chi nhánh chính' })
+        }
 
         // Cannot change isMainBranch
         const data: any = {}
-        if (name !== undefined) data.name = name.trim()
-        if (code !== undefined) data.code = code.trim().toUpperCase()
-        if (address !== undefined) data.address = address
-        if (phone !== undefined) data.phone = phone
+        if (name !== undefined) {
+            data.name = String(name ?? '').trim()
+            if (!data.name) return res.status(400).json({ success: false, error: 'Tên chi nhánh không được để trống' })
+        }
+        if (code !== undefined) {
+            data.code = String(code ?? '').trim().toUpperCase()
+            if (!data.code) return res.status(400).json({ success: false, error: 'Mã chi nhánh không được để trống' })
+            if (data.code !== existing.code) {
+                const trung = await prisma.branch.findFirst({ where: { code: data.code, id: { not: id } } })
+                if (trung) return res.status(409).json({ success: false, error: `Mã ${data.code} đã thuộc chi nhánh «${trung.name}»` })
+            }
+        }
+        if (address !== undefined) data.address = address === null ? null : String(address).trim() || null
+        if (phone !== undefined) data.phone = phone === null ? null : String(phone).trim() || null
         if (status !== undefined) data.status = status
 
         const updated = await prisma.branch.update({ where: { id }, data })
+        cacheDel(`${req.user?.storeSchema || 'default'}:branches:*`).catch(() => { })
         res.json({ success: true, data: updated })
     } catch (err) {
         console.error('Update branch error:', err)
@@ -328,7 +358,7 @@ router.put('/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
 })
 
 // DELETE /api/branches/:id — Main branch: blocked. Sub-branch: needs admin approval
-router.delete('/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.delete('/:id', authMiddleware, requirePermission('branches.delete'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const id = req.params.id as string

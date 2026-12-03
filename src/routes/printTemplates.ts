@@ -11,6 +11,7 @@
 
 import { Router, Response } from 'express'
 import { authMiddleware, AuthRequest } from '../middleware/auth'
+import { requirePermission } from '../middleware/permissionMiddleware'
 import { errMsg } from '../lib/errorResponse'
 
 const router = Router()
@@ -76,7 +77,14 @@ router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
  * hơn thì GIỮ NGUYÊN. Nếu ghi đè vô điều kiện thì một máy mở lâu ngày, còn giữ
  * bản cũ trong bộ nhớ, đồng bộ lên là xoá mất sửa đổi vừa làm ở máy khác.
  */
-router.put('/', authMiddleware, async (req: AuthRequest, res: Response) => {
+/* GHI / XOÁ mẫu cần settings.edit_store (chủ, quản lý) — 03/12/2026. Trước đây chỉ cần ĐĂNG NHẬP. Mẫu in là HTML được
+ * dựng vào iframe CÙNG NGUỒN với app lúc in ⇒ ai ghi được mẫu là chèn được mã chạy trên máy người khác bằng phiên đăng
+ * nhập của họ (XSS lưu trữ). Trình duyệt cũng lọc khi hiện / in (FE lib/print/lamSachMauIn.ts) — hai lớp, không lớp nào
+ * được bỏ. Máy chủ KHÔNG tự lọc htmlSource: mẫu có {{#each_item}} nằm thẳng trong <tbody>, chạy qua bộ phân tích HTML
+ * là các dấu đó bị đẩy ra ngoài bảng và mẫu hỏng. */
+const GHI_MAU_IN = requirePermission('settings.edit_store')
+
+router.put('/', authMiddleware, GHI_MAU_IN, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const dsGui: any[] = Array.isArray(req.body?.templates) ? req.body.templates : [req.body]
@@ -148,11 +156,13 @@ router.put('/', authMiddleware, async (req: AuthRequest, res: Response) => {
 })
 
 // DELETE /api/print-templates/:id — xoá mẫu (chỉ mẫu người dùng tự tạo)
-router.delete('/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.delete('/:id', authMiddleware, GHI_MAU_IN, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id
-        const cu = await prisma.printTemplate.findUnique({ where: { id } }).catch(() => null)
+        /* Không nuốt lỗi đọc nữa: trước đây CSDL lỗi ⇒ `null` ⇒ báo «đã xoá 0» thành công, máy gọi tưởng xong, mẫu vẫn
+         * nằm trên máy chủ và lần đồng bộ sau kéo về lại. */
+        const cu = await prisma.printTemplate.findUnique({ where: { id } })
         if (!cu) return res.json({ success: true, data: { daXoa: 0 } })
         if (cu.isBuiltIn) {
             return res.status(400).json({ success: false, error: 'Không xoá được mẫu có sẵn của hệ thống' })
@@ -160,6 +170,10 @@ router.delete('/:id', authMiddleware, async (req: AuthRequest, res: Response) =>
         await prisma.printTemplate.delete({ where: { id } })
         res.json({ success: true, data: { daXoa: 1 } })
     } catch (err: any) {
+        // Cửa hàng chưa migrate ⇒ chưa có bảng ⇒ trên máy chủ không có mẫu nào để xoá (cùng cách GET trả chuaCoBang).
+        if (/does not exist|P2021/i.test(String(err?.message))) {
+            return res.json({ success: true, data: { daXoa: 0 }, chuaCoBang: true })
+        }
         console.error('DELETE /print-templates/:id error:', err)
         res.status(500).json({ success: false, error: errMsg(err) })
     }
