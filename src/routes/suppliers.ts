@@ -5,9 +5,10 @@ import { requireRole } from '../middleware/roleMiddleware'
 import { validate } from '../middleware/validate'
 import { CreateSupplierSchema, UpdateSupplierSchema } from '../schemas'
 import { suySoNgayTuNhan, nhanQuyTac, type QuyTacDieuKhoan } from '../lib/dieuKhoanThanhToan'
-import { cacheGet, cacheSet, cacheDel } from '../lib/cache'
+import { cacheDel } from '../lib/cache'
 import { nextCode } from '../lib/codeGenerator'
 import { emitEntityEvent } from '../lib/webhookDispatch'
+import { conLaiPhieu } from '../lib/congNoNcc'
 
 const router = Router()
 
@@ -16,6 +17,70 @@ const supplierPayload = (s: any) => ({
     id: s?.id, code: s?.code, name: s?.name, contactName: s?.contactName ?? null,
     phone: s?.phone ?? null, email: s?.email ?? null, payable: s?.payable ?? null, status: s?.status ?? null,
 })
+
+/** Tài khoản DÙNG ĐỂ CHUYỂN TIỀN, đã chốt sẵn ở máy chủ: riêng thắng nhóm. Chốt ở đây thay vì để mỗi màn hình tự
+ *  suy — hai nơi suy hai kiểu là tiền đi nhầm tài khoản, mà loại sai đó rất khó đòi lại. */
+function bankHieuLucCua(s: any): any {
+    const g: any = s?.group
+    if (s?.bankBin && s?.bankAccountNo && s?.bankAccountName) {
+        return { bankBin: s.bankBin, bankAccountNo: s.bankAccountNo, bankAccountName: s.bankAccountName, nguon: 'ncc', tenNhom: null }
+    }
+    if (g && g.bankBin && g.bankAccountNo && g.bankAccountName) {
+        return { bankBin: g.bankBin, bankAccountNo: g.bankAccountNo, bankAccountName: g.bankAccountName, nguon: 'nhom', tenNhom: g.name }
+    }
+    return null
+}
+
+/**
+ * SỐ ĐƠN / TỔNG NHẬP / CÔNG NỢ của từng NCC — MỘT cách tính cho danh sách VÀ màn chi tiết (03/12/2026).
+ * Trước đây GET /:id tự đếm cả phiếu nháp + đã huỷ và không trả công nợ ⇒ màn chi tiết lệch danh sách.
+ *  - Công nợ = số dư đầu kỳ (payable) + Σ phiếu nhập chưa trả (conLaiPhieu) + Σ đơn đặt chưa nhận/chưa huỷ — như cũ
+ *    (lib/congNoNcc.ts), đừng đổi riêng ở đây.
+ *  - Số đơn / tổng nhập: phiếu nhập bỏ nháp + đã huỷ; đơn đặt bỏ đã huỷ và ĐÃ NHẬN — từ 03/12/2026 nhận hàng lập phiếu
+ *    nhập nên đếm cả đơn đã nhận là đếm đôi cùng một lô hàng.
+ * Đọc TUẦN TỰ (pool prod = 1 kết nối).
+ */
+async function thongKeTheoNcc(prisma: any, ncc: { id: string; payable?: number | null }[]) {
+    const agg = new Map<string, { orders: number; value: number; debt: number }>()
+    for (const s of ncc) agg.set(s.id, { orders: 0, value: 0, debt: Number(s.payable) || 0 })
+    const ids = ncc.map(s => s.id)
+    if (!ids.length) return agg
+    const phieu: any[] = await prisma.importReceipt.findMany({
+        where: { supplierId: { in: ids }, status: { notIn: ['cancelled', 'draft'] } },
+        select: { supplierId: true, totalCost: true, paidAmount: true, paymentStatus: true },
+    })
+    const donDat: any[] = await prisma.purchaseOrder.findMany({
+        where: { supplierId: { in: ids } },
+        select: { supplierId: true, totalAmount: true, status: true },
+    })
+    for (const ir of phieu) {
+        const a = ir.supplierId ? agg.get(ir.supplierId) : undefined
+        if (!a) continue
+        a.orders++
+        a.value += Number(ir.totalCost) || 0
+        a.debt += conLaiPhieu(ir)
+    }
+    for (const po of donDat) {
+        const a = po.supplierId ? agg.get(po.supplierId) : undefined
+        if (!a || po.status === 'cancelled' || po.status === 'received') continue
+        a.orders++
+        a.value += Number(po.totalAmount) || 0
+        a.debt += Number(po.totalAmount) || 0
+    }
+    return agg
+}
+
+/** Bản ghi NCC + số liệu tính động (danh sách và chi tiết dùng chung) */
+function ghepSoLieu(s: any, agg: Map<string, { orders: number; value: number; debt: number }>) {
+    const a = agg.get(s.id)
+    return {
+        ...s,
+        bankHieuLuc: bankHieuLucCua(s),
+        totalOrders: a?.orders ?? 0,
+        totalValue: a?.value ?? 0,
+        debt: Math.max(0, Math.round(a?.debt ?? 0)),
+    }
+}
 
 // GET /api/suppliers/stats
 router.get('/stats', authMiddleware, async (req: AuthRequest, res: Response) => {
@@ -35,17 +100,15 @@ router.get('/stats', authMiddleware, async (req: AuthRequest, res: Response) => 
         res.json({ success: true, data: { total, active, inactive, topSupplier } })
     } catch (err) {
         console.error('Supplier stats error:', err)
-        res.status(500).json({ success: false, error: 'Internal server error' })
+        res.status(500).json({ success: false, error: 'Không đọc được thống kê nhà cung cấp — thử tải lại trang' })
     }
 })
 
 // GET /api/suppliers
+/* KHÔNG ĐỆM (03/12/2026): đệm 300 s nằm trong TỪNG bản máy chủ — trả tiền NCC / nhập phiếu ở bản này chỉ xoá đệm của
+ * bản này, bản kia trả công nợ + số tài khoản cũ tới 5 phút (mã QR chuyển khoản dựng từ đây). Bảng NCC chỉ vài chục dòng. */
 router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
     try {
-        const schema = req.user?.storeSchema || 'default'
-        const cacheKey = `${schema}:suppliers:${JSON.stringify(req.query)}`
-        const cached = await cacheGet(cacheKey)
-        if (cached) return res.json(cached)
         const prisma = req.storePrisma!
         const { search, status } = req.query
         const where: any = {}
@@ -57,6 +120,8 @@ router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
                 { code: { contains: q, mode: 'insensitive' } },
                 { contactName: { contains: q, mode: 'insensitive' } },
                 { phone: { contains: q, mode: 'insensitive' } },
+                // MST: nhập từ hoá đơn điện tử khớp NCC theo mã số thuế người bán — tên trên hoá đơn hay khác tên đã lưu (03/12/2026)
+                { taxCode: { contains: q, mode: 'insensitive' } },
             ]
         }
         const suppliers = await prisma.supplier.findMany({
@@ -69,70 +134,12 @@ router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
             },
         })
 
-        // Tính động cho MỖI NCC: số đơn, tổng giá trị nhập, và CÔNG NỢ phải trả hiện tại.
-        // (Field totalOrders/totalValue lưu trên record NCC không được cập nhật → luôn 0;
-        //  công nợ = số dư đầu kỳ (payable) + Σ phiếu nhập chưa trả (totalCost - paidAmount)
-        //  + Σ PO chưa nhận. Khớp công thức debt-history ở endpoint chi tiết.)
-        const supplierIds = suppliers.map(s => s.id)
-        const agg: Record<string, { orders: number; value: number; debt: number }> = {}
-        for (const s of suppliers) agg[s.id] = { orders: 0, value: 0, debt: (s as any).payable || 0 }
-        if (supplierIds.length) {
-            const [receipts, pos] = await Promise.all([
-                prisma.importReceipt.findMany({
-                    where: { supplierId: { in: supplierIds }, status: { notIn: ['cancelled', 'draft'] } },
-                    select: { supplierId: true, totalCost: true, paidAmount: true, paymentStatus: true } as any,
-                }),
-                prisma.purchaseOrder.findMany({
-                    where: { supplierId: { in: supplierIds } },
-                    select: { supplierId: true, totalAmount: true, status: true },
-                }),
-            ])
-            for (const ir of receipts as any[]) {
-                const a = ir.supplierId && agg[ir.supplierId]; if (!a) continue
-                a.orders++; a.value += ir.totalCost || 0
-                const paid = ir.paymentStatus === 'paid' ? (ir.totalCost || 0) : Math.min(ir.totalCost || 0, ir.paidAmount || 0)
-                a.debt += Math.max(0, (ir.totalCost || 0) - paid)
-            }
-            for (const po of pos as any[]) {
-                const a = po.supplierId && agg[po.supplierId]; if (!a) continue
-                a.orders++; a.value += po.totalAmount || 0
-                // PO đã nhận coi như đã thanh toán; chưa nhận (và chưa hủy) còn nợ.
-                if (po.status !== 'received' && po.status !== 'cancelled') a.debt += po.totalAmount || 0
-            }
-        }
-        const enriched = suppliers.map(s => ({
-            ...s,
-            /* Tài khoản DÙNG ĐỂ CHUYỂN TIỀN, đã chốt sẵn ở máy chủ: riêng thắng nhóm.
-             * Chốt ở đây thay vì để mỗi màn hình tự suy — hai nơi suy hai kiểu là
-             * tiền đi nhầm tài khoản, mà loại sai đó rất khó đòi lại. */
-            bankHieuLuc: ((): any => {
-                const g: any = (s as any).group
-                const rieng = (s as any).bankBin && (s as any).bankAccountNo && (s as any).bankAccountName
-                if (rieng) {
-                    return {
-                        bankBin: (s as any).bankBin, bankAccountNo: (s as any).bankAccountNo,
-                        bankAccountName: (s as any).bankAccountName, nguon: 'ncc', tenNhom: null,
-                    }
-                }
-                if (g && g.bankBin && g.bankAccountNo && g.bankAccountName) {
-                    return {
-                        bankBin: g.bankBin, bankAccountNo: g.bankAccountNo,
-                        bankAccountName: g.bankAccountName, nguon: 'nhom', tenNhom: g.name,
-                    }
-                }
-                return null
-            })(),
-            totalOrders: agg[s.id]?.orders ?? 0,
-            totalValue: agg[s.id]?.value ?? 0,
-            debt: Math.max(0, Math.round(agg[s.id]?.debt ?? 0)),
-        }))
-
-        const _response = { success: true, data: enriched }
-        await cacheSet(cacheKey, _response, 300)
-        res.json(_response)
+        // Số đơn, tổng nhập, CÔNG NỢ phải trả hiện tại + tài khoản dùng để chuyển — tính động (cột lưu trên NCC luôn 0)
+        const agg = await thongKeTheoNcc(prisma, suppliers as any[])
+        res.json({ success: true, data: suppliers.map(s => ghepSoLieu(s, agg)) })
     } catch (err) {
         console.error('Get suppliers error:', err)
-        res.status(500).json({ success: false, error: 'Internal server error' })
+        res.status(500).json({ success: false, error: 'Không đọc được danh sách nhà cung cấp' })
     }
 })
 
@@ -142,37 +149,15 @@ router.get('/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
         const prisma = req.storePrisma!
         const supplier = await prisma.supplier.findUnique({
             where: { id: String(req.params.id) },
+            include: { group: { select: { id: true, name: true, bankBin: true, bankAccountNo: true, bankAccountName: true } } },
         })
-        if (!supplier) return res.status(404).json({ success: false, error: 'Not found' })
-
-        // Compute dynamic stats from BOTH PurchaseOrder AND ImportReceipt
-        const [poCount, poSum, irCount, irSum] = await chayTheoDot([
-            () => prisma.purchaseOrder.count({ where: { supplierId: supplier.id } }),
-            () => prisma.purchaseOrder.aggregate({
-                where: { supplierId: supplier.id },
-                _sum: { totalAmount: true },
-            }),
-            () => prisma.importReceipt.count({ where: { supplierId: supplier.id } }),
-            () => prisma.importReceipt.aggregate({
-                where: { supplierId: supplier.id },
-                _sum: { totalCost: true },
-            }),
-        ])
-
-        const totalOrders = poCount + irCount
-        const totalValue = (poSum._sum.totalAmount || 0) + (irSum._sum.totalCost || 0)
-
-        res.json({
-            success: true,
-            data: {
-                ...supplier,
-                totalOrders: totalOrders || supplier.totalOrders,
-                totalValue: totalValue || supplier.totalValue,
-            },
-        })
+        if (!supplier) return res.status(404).json({ success: false, error: 'Không tìm thấy nhà cung cấp — có thể đã bị xoá' })
+        // Cùng cách tính với danh sách (thongKeTheoNcc) — trước đây màn chi tiết tự đếm cả phiếu nháp/đã huỷ, không có công nợ
+        const agg = await thongKeTheoNcc(prisma, [supplier as any])
+        res.json({ success: true, data: ghepSoLieu(supplier, agg) })
     } catch (err) {
         console.error('Get supplier by ID error:', err)
-        res.status(500).json({ success: false, error: 'Internal server error' })
+        res.status(500).json({ success: false, error: 'Không đọc được nhà cung cấp' })
     }
 })
 
@@ -182,19 +167,17 @@ router.get('/:id/purchases', authMiddleware, async (req: AuthRequest, res: Respo
         const prisma = req.storePrisma!
         const supplierId = String(req.params.id)
 
-        // Fetch from both tables
-        const [purchaseOrders, importReceipts] = await Promise.all([
-            prisma.purchaseOrder.findMany({
-                where: { supplierId },
-                orderBy: { createdAt: 'desc' },
-                take: 100,
-            }),
-            prisma.importReceipt.findMany({
-                where: { supplierId },
-                orderBy: { createdAt: 'desc' },
-                take: 100,
-            }),
-        ])
+        // Hai bảng, đọc TUẦN TỰ (pool prod = 1). Trần 300 mỗi bảng (bản cũ 100 — NCC lớn có hơn 100 phiếu bị cắt im lặng)
+        const purchaseOrders = await prisma.purchaseOrder.findMany({
+            where: { supplierId },
+            orderBy: { createdAt: 'desc' },
+            take: 300,
+        })
+        const importReceipts = await prisma.importReceipt.findMany({
+            where: { supplierId },
+            orderBy: { createdAt: 'desc' },
+            take: 300,
+        })
 
         const purchases: any[] = []
 
@@ -230,7 +213,7 @@ router.get('/:id/purchases', authMiddleware, async (req: AuthRequest, res: Respo
         res.json(purchases)
     } catch (err) {
         console.error('Get supplier purchases error:', err)
-        res.status(500).json({ success: false, error: 'Internal server error' })
+        res.status(500).json({ success: false, error: 'Không đọc được lịch sử nhập hàng của NCC' })
     }
 })
 
@@ -244,7 +227,7 @@ router.get('/:id/debt-history', authMiddleware, async (req: AuthRequest, res: Re
             where: { id: supplierId },
             select: { name: true, totalValue: true, payable: true, createdAt: true },
         })
-        if (!supplier) return res.status(404).json({ success: false, error: 'Supplier not found' })
+        if (!supplier) return res.status(404).json({ success: false, error: 'Không tìm thấy nhà cung cấp — có thể đã bị xoá' })
 
         // Get from both tables and inventory returns
         const [purchaseOrders, importReceipts, inventoryReturns] = await Promise.all([
@@ -305,7 +288,8 @@ router.get('/:id/debt-history', authMiddleware, async (req: AuthRequest, res: Re
                      */
                     date: ((po as any).receivedDate || (po as any).checkedAt || po.createdAt).toISOString(),
                     type: 'payment',
-                    label: 'Thanh toán PO',
+                    // Từ 03/12/2026 nhận hàng lập phiếu nhập CHƯA TRẢ (dòng phiếu nhập ngay dưới mang nợ) — dòng này chỉ là đơn đặt khép lại, không phải tiền
+                    label: 'Nhận hàng — đơn đặt khép lại',
                     amount: -po.totalAmount,
                     balance: 0,
                 })
@@ -407,7 +391,7 @@ router.get('/:id/debt-history', authMiddleware, async (req: AuthRequest, res: Re
         res.json({ success: true, data: history })
     } catch (err) {
         console.error('Get supplier debt history error:', err)
-        res.status(500).json({ success: false, error: 'Internal server error' })
+        res.status(500).json({ success: false, error: 'Không đọc được lịch sử công nợ của NCC' })
     }
 })
 
@@ -450,7 +434,7 @@ router.post('/', authMiddleware, requireRole('admin', 'manager'), validate(Creat
         const prisma = req.storePrisma!
         const { name, contactName, phone, email, address, taxCode, status, notes, payable,
             bankBin, bankAccountNo, bankAccountName, groupId } = req.body
-        if (!name?.trim()) return res.status(400).json({ success: false, error: 'Name required' })
+        if (!name?.trim()) return res.status(400).json({ success: false, error: 'Thiếu tên nhà cung cấp' })
         const code = await nextCode(prisma, 'supplierCodeSeq', 'NCC', 3, '-', 'Supplier', 'code')
         /* Điều khoản thanh toán: nhận số ngày tường minh; chỉ có nhãn thì suy
          * ("Sau 30 ngày" → 30). Không có gì → null (chưa thoả thuận ≠ trả ngay). */
@@ -467,7 +451,7 @@ router.post('/', authMiddleware, requireRole('admin', 'manager'), validate(Creat
         emitEntityEvent(prisma, 'supplier.created', supplierPayload(supplier), req.user?.storeSchema).catch(() => { })
     } catch (err) {
         console.error('Create supplier error:', err)
-        res.status(500).json({ success: false, error: 'Internal server error' })
+        res.status(500).json({ success: false, error: 'Không thêm được nhà cung cấp — chưa lưu gì, thử lại.' })
     }
 })
 
@@ -477,8 +461,10 @@ router.put('/:id', authMiddleware, requireRole('admin', 'manager'), validate(Upd
         const prisma = req.storePrisma!
         const { name, contactName, phone, email, address, taxCode, status, notes, payable,
             bankBin, bankAccountNo, bankAccountName, groupId } = req.body
+        const cu = await prisma.supplier.findUnique({ where: { id: String(req.params.id) }, select: { id: true } })
+        if (!cu) return res.status(404).json({ success: false, error: 'Không tìm thấy nhà cung cấp — có thể đã bị xoá' })
         const supplier = await prisma.supplier.update({
-            where: { id: String(req.params.id) },
+            where: { id: cu.id },
             data: { name, contactName, phone, email, address, taxCode, status, notes, payable,
                 bankBin, bankAccountNo, bankAccountName, groupId,
                     ...docDieuKhoanTuBody(req.body) },
@@ -492,24 +478,42 @@ router.put('/:id', authMiddleware, requireRole('admin', 'manager'), validate(Upd
         cacheDel(`${req.user?.storeSchema || 'default'}:suppliers:*`).catch(() => { })
         emitEntityEvent(prisma, 'supplier.updated', supplierPayload(supplier), req.user?.storeSchema).catch(() => { })
     } catch (err) {
-        res.status(500).json({ success: false, error: 'Internal server error' })
+        console.error('Update supplier error:', err)
+        res.status(500).json({ success: false, error: 'Không lưu được nhà cung cấp — chưa thay đổi gì, thử lại.' })
     }
 })
 
 // DELETE /api/suppliers/:id
+/* CHẶN XOÁ NCC CÒN LỊCH SỬ (03/12/2026). Phiếu nhập trỏ NCC bằng supplierId KHÔNG có khoá ngoại ⇒ bản cũ xoá
+ * được NCC còn nợ: phiếu mồ côi, dòng công nợ của NCC biến mất khỏi danh sách và trang Hạn thanh toán — không ai
+ * đòi, không ai trả. Chỉ cho xoá NCC «trắng» (không phiếu nhập, không đặt hàng, số dư đầu kỳ 0); còn lại thì
+ * chuyển «Ngừng hợp tác» — giữ lịch sử mà không hiện ở chỗ chọn NCC. */
 router.delete('/:id', authMiddleware, requireRole('admin', 'manager'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
-        const poCount = await prisma.purchaseOrder.count({ where: { supplierId: String(req.params.id) } })
-        if (poCount > 0) return res.status(400).json({ success: false, error: `Supplier has ${poCount} purchase orders` })
-        const toDelete = await prisma.supplier.findUnique({ where: { id: String(req.params.id) } })
-        await prisma.supplier.delete({ where: { id: String(req.params.id) } })
+        const id = String(req.params.id)
+        const toDelete = await prisma.supplier.findUnique({ where: { id } })
+        // Đã xoá rồi (bấm hai lần / xoá hàng loạt trùng) ⇒ coi như xong
+        if (!toDelete) return res.json({ success: true, daXoaTruoc: true })
+        const soPhieu = await prisma.importReceipt.count({ where: { supplierId: id } })
+        if (soPhieu > 0) {
+            return res.status(409).json({ success: false, code: 'CO_PHIEU_NHAP', error: `«${toDelete.name}» đã có ${soPhieu} phiếu nhập — xoá sẽ làm mất chỗ dựa của lịch sử nhập hàng và công nợ. Chuyển sang «Ngừng hợp tác» thay vì xoá.` })
+        }
+        const poCount = await prisma.purchaseOrder.count({ where: { supplierId: id } })
+        if (poCount > 0) {
+            return res.status(409).json({ success: false, code: 'CO_DAT_HANG', error: `«${toDelete.name}» đã có ${poCount} đơn đặt hàng — chuyển sang «Ngừng hợp tác» thay vì xoá.` })
+        }
+        if (Math.round(Number((toDelete as any).payable) || 0) !== 0) {
+            return res.status(409).json({ success: false, code: 'CON_SO_DU', error: `«${toDelete.name}» còn số dư công nợ đầu kỳ ${Math.round(Number((toDelete as any).payable)).toLocaleString('vi-VN')}đ — đưa về 0 hoặc chuyển «Ngừng hợp tác».` })
+        }
+        await prisma.supplier.delete({ where: { id } })
         res.json({ success: true })
         // Xoá NCC cũng phải dọn cache danh sách, cùng lý do với lượt sửa
         cacheDel(`${req.user?.storeSchema || 'default'}:suppliers:*`).catch(() => { })
         if (toDelete) emitEntityEvent(prisma, 'supplier.deleted', supplierPayload(toDelete), req.user?.storeSchema).catch(() => { })
     } catch (err) {
-        res.status(500).json({ success: false, error: 'Internal server error' })
+        console.error('[suppliers] xoá NCC lỗi:', (err as any)?.message || err)
+        res.status(500).json({ success: false, error: 'Không xoá được nhà cung cấp — chưa thay đổi gì, thử lại.' })
     }
 })
 

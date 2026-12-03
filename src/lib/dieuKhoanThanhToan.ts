@@ -96,7 +96,10 @@ export function tinhHanTraTheoQuyTac(
 ): Date | null {
     if (dueDatePhieu) {
         const d = dueDatePhieu instanceof Date ? dueDatePhieu : new Date(dueDatePhieu)
-        if (!isNaN(d.getTime())) return d
+        /* Chuẩn hoá về 00:00 giờ VN của NGÀY VN đó (03/12/2026) — cùng dạng với hạn suy bên dưới. Hạn gõ tay
+         * cũ lưu new Date('YYYY-MM-DD') = 07:00 sáng VN: so ngày (quá hạn / còn N ngày) lệch một ngày trong
+         * 7 giờ đầu ngày, và hai phiếu cùng hạn một ngày lại rơi vào hai mốc khác nhau. */
+        if (!isNaN(d.getTime())) { const { y, m, day } = ymdVN(d); return mocVN(y, m, day) }
     }
     if (!quyTac || !quyTac.type) return null
     const g = ngayNhap instanceof Date ? new Date(ngayNhap.getTime()) : new Date(ngayNhap)

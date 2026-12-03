@@ -5,12 +5,249 @@ import { authMiddleware, getBranchFilter, AuthRequest, getBranchId, canAccessBra
 import { requirePermission } from '../middleware/permissionMiddleware'
 import { calculateCostPrice, getCostPriceMethod } from '../lib/costPrice'
 import { nextCode } from '../lib/codeGenerator'
-import { getOrCreateDefaultWarehouse, updateWarehouseStock, adjustSellableStock } from '../lib/warehouseHelper'
-import { emitStockChanged, emitEntityEvent, webhooksActive } from '../lib/webhookDispatch'
+import { adjustSellableStock } from '../lib/warehouseHelper'
+import { emitEntityEvent, webhooksActive } from '../lib/webhookDispatch'
 import { postImportReceiptJournal, postExpenseJournal, refsOfImport, reverseJournalRefs } from '../lib/autoJournalPurchase'
 import { tinhHanTraTheoQuyTac, quyTacTuSupplier, nhanQuyTac, mucHanTra } from '../lib/dieuKhoanThanhToan'
 import { tongPhieuChuaTraTheoNcc, congNoHienThi } from '../lib/congNoNcc'
 import { quyDoiDongMaGop, ghiChuQuyDoi, LoiQuyDoiMaGop, type DaQuyDoi } from '../lib/quyDoiMaGop'
+import { ngayVN, mocNgayLoc } from '../lib/vnTime'
+import { cacheDel } from '../lib/cache'
+
+/* ─── PHỤ TRỢ CHUNG CHO TẠO / XÁC NHẬN / HUỶ / XOÁ PHIẾU (03/12/2026) ─────────────────────────── */
+
+/** Danh sách NCC (GET /suppliers) đệm 300 giây và tính sẵn CÔNG NỢ từ phiếu nhập — phiếu đổi mà không dọn
+ *  đệm thì cột «Còn nợ» trễ tới 5 phút (trả xong vẫn thấy nợ, bấm trả lần nữa). Cùng khoá với suppliers.ts. */
+const donDemNcc = (req: AuthRequest) => {
+    cacheDel(`${req.user?.storeSchema || 'default'}:suppliers:*`).catch(() => { })
+}
+
+/** Thành tiền một dòng. Ưu tiên `total` client gửi (= cột «Thành tiền» trên hoá đơn, đã làm tròn chuẩn).
+ *  total = 0 CHỈ được tin khi dòng có chiết khấu ≥ giá gốc (hàng tặng / giảm 100%) — bản cũ coi mọi số 0 là
+ *  «không gửi» rồi lấy SL × đơn giá: dòng tặng kèm thành nợ NCC và giá vốn ma. Các client cũ gửi total 0 vì
+ *  chưa tính (không kèm chiết khấu) vẫn lùi về SL × đơn giá như trước. */
+export function thanhTienDong(item: any): number {
+    const goc = (Number(item?.quantity) || 0) * (Number(item?.costPrice) || 0)
+    const t = Number(item?.total)
+    if (item?.total !== undefined && item?.total !== null && item?.total !== '' && Number.isFinite(t)) {
+        if (t > 0) return t
+        if (t === 0 && Number(item?.discount) > 0 && Number(item.discount) >= goc - 0.5) return 0
+    }
+    return goc
+}
+
+/** Dòng ĐÃ LƯU trong phiếu: cột total là thành tiền tính lúc lập (đã trừ chiết khấu dòng) ⇒ tin nó, kể cả 0. */
+const thanhTienDaLuu = (it: any): number => {
+    const t = Number(it?.total)
+    return it?.total !== null && it?.total !== undefined && Number.isFinite(t) && t >= 0 ? t : (Number(it?.quantity) || 0) * (Number(it?.costPrice) || 0)
+}
+
+/** Hạn trả gõ tay 'YYYY-MM-DD' = NGÀY VN ⇒ lưu 00:00 giờ VN, cùng cách với hạn suy từ điều khoản NCC.
+ *  Bản cũ new Date('2026-12-05') = 07:00 sáng VN: so ngày lệch một ngày trong 7 giờ đầu. */
+export function hanTraGoTay(v: unknown): Date | null {
+    if (v === undefined || v === null || v === '') return null
+    const d = typeof v === 'string' ? mocNgayLoc(v.trim(), 'dau') : new Date(v as any)
+    return isNaN(d.getTime()) ? null : d
+}
+
+/**
+ * TIỀN TRẢ NCC SAU KHI LẬP PHIẾU — bằng nút «Trả tiền NCC» (PUT /:id/pay, phiếu chi «… phiếu nhập <mã>») hoặc lệnh
+ * trả gộp (POST /tra-nhom, nhật ký pay_supplier_batch ghi danh sách mã). Khoản đó đã RA KHỎI QUỸ thật: huỷ/xoá phiếu
+ * mà để nguyên phiếu chi thì tiền đã trả không còn gắn với phiếu nào — công nợ NCC tụt, sổ quỹ vẫn ghi chi.
+ * Phần trả NGAY lúc lập phiếu (bút toán IMPPAY-) đi cùng phiếu và được đảo cùng phiếu, không tính ở đây.
+ * Đọc hỏng thì NÉM — không đọc được ≠ chưa trả, và đây là cổng trước một thao tác phá huỷ.
+ */
+async function demLanTraSauKhiLap(prisma: any, r: { id: string; code: string }): Promise<number> {
+    const chi: number = await prisma.expense.count({
+        where: {
+            category: 'supplier_payment',
+            description: { endsWith: `phiếu nhập ${r.code}` },
+            status: { not: 'cancelled' },   // cột bắt buộc, mặc định 'active'
+        },
+    })
+    const nhatKy: number = await prisma.auditLog.count({
+        where: {
+            entity: 'ImportReceipt',
+            OR: [
+                { action: 'pay_supplier', entityId: r.id },
+                { action: 'pay_supplier_batch', details: { contains: `"code":${JSON.stringify(r.code)}` } },
+            ],
+        },
+    })
+    return chi + nhatKy
+}
+
+/**
+ * ĐẢO MỘT PHIẾU ĐÃ NHẬP KHO — dùng chung cho «Huỷ phiếu» (giữ phiếu ở trạng thái 'cancelled' để còn đối chiếu)
+ * và «Xoá phiếu» (xoá hẳn). Ba lỗi cũ của đường xoá (03/12/2026):
+ *  · trừ tồn KẸP Ở 0: mã đang âm 557 mà xoá phiếu 10 cái thì tồn về 0 — tức là CỘNG 557 cái không có thật;
+ *  · không đảo bút toán IMP-/IMPVAT-/IMPPAY-: kho trên sổ vẫn còn hàng, 331 vẫn còn nợ;
+ *  · chỉ đảo phiếu 'completed'.
+ * Tồn trừ đúng số đã nhập (không kẹp — âm thì âm, đó là con số thật), mọi dòng trong MỘT transaction
+ * (pool prod 1 kết nối ⇒ trong khối chỉ dùng tx). Bút toán đảo SAU khi commit — reverseJournalRefs tự nuốt lỗi,
+ * chạy trong transaction mà một lệnh hỏng thì cả khối hỏng theo; nên đảo xong ĐẾM LẠI, thiếu thì trả canhBaoSo.
+ */
+async function daoPhieuDaNhapKho(
+    prisma: any,
+    receipt: any,
+    cach: 'huy' | 'xoa',
+    nguoi: { userId: string | null; userName: string },
+): Promise<{ canhBaoSo: string | null; soButToanDao: number }> {
+    const method = await getCostPriceMethod(prisma as any)
+    await prisma.$transaction(async (tx: any) => {
+        // Giành phiếu: trạng thái phải còn y như lúc đọc — hai người bấm cùng lúc thì một người nhận 409
+        const gianh = await tx.importReceipt.updateMany({
+            where: { id: receipt.id, status: receipt.status },
+            data: { status: 'cancelled' },
+        })
+        if (gianh.count === 0) throw new Error('PHIEU_DA_DOI')
+        for (const item of receipt.items || []) {
+            const soDao = (Number(item.quantity) || 0) - (Number(item.returnedQuantity) || 0)
+            if (!item.productId || soDao === 0) continue
+            const sp = await tx.product.findUnique({ where: { id: item.productId }, select: { stock: true, costPrice: true } })
+            if (!sp) continue   // mã đã xoá khỏi danh mục — không còn gì để trừ
+            await adjustSellableStock(tx, item.productId, receipt.branchId ?? null, -soDao, 'import_cancel')
+            /* Giá vốn bình quân: rút phần phiếu này ra khỏi bình quân — CHỈ khi trước và sau đều còn tồn dương.
+             * Tồn âm/0 thì bình quân không có nghĩa; ra số ≤ 0 thì giữ giá cũ (bản cũ kẹp về 0 ⇒ giá vốn 0đ). */
+            const tonSau = (Number(sp.stock) || 0) - soDao
+            if (method === 'average' && (Number(sp.stock) || 0) > 0 && tonSau > 0) {
+                const giaTri = (Number(sp.costPrice) || 0) * Number(sp.stock) - (Number(item.costPrice) || 0) * soDao
+                const moi = Math.round(giaTri / tonSau)
+                if (Number.isFinite(moi) && moi > 0 && moi !== sp.costPrice) {
+                    await tx.product.update({ where: { id: item.productId }, data: { costPrice: moi } })
+                }
+            }
+        }
+        // Thẻ kho: bỏ các dòng nhập của phiếu — như thể chưa từng nhập (tồn đã trừ khớp ở trên)
+        await tx.inventoryTransaction.deleteMany({ where: { referenceId: receipt.code, referenceType: 'import_receipt' } })
+        if (cach === 'xoa') await tx.importReceipt.delete({ where: { id: receipt.id } })   // cascade xoá dòng
+    }, { timeout: 60000, maxWait: 15000 })
+
+    // Bút toán: đảo sau commit, rồi ĐẾM LẠI xem ref nào còn thiếu bút toán đảo
+    const refs = refsOfImport(receipt.code)
+    const soButToanDao = await reverseJournalRefs(prisma, refs, { branchId: receipt.branchId ?? null, userId: nguoi.userId })
+    let canhBaoSo: string | null = null
+    try {
+        const coSo: Array<{ reference: string | null }> = await prisma.journalEntry.findMany({
+            where: { reference: { in: [...refs, ...refs.map(x => `VOID-${x}`)] } }, select: { reference: true },
+        })
+        const co = new Set(coSo.map(e => String(e.reference || '')))
+        const thieu = refs.filter(x => co.has(x) && !co.has(`VOID-${x}`))
+        if (thieu.length) canhBaoSo = `Đã ${cach === 'huy' ? 'huỷ' : 'xoá'} phiếu và trừ lại tồn kho, nhưng CHƯA đảo được ${thieu.length} bút toán (${thieu.join(', ')}). Vào Kế toán → Đối chiếu sổ sách để ghi bù.`
+    } catch (e: any) {
+        canhBaoSo = `Đã ${cach === 'huy' ? 'huỷ' : 'xoá'} phiếu và trừ lại tồn kho, nhưng không kiểm lại được sổ kế toán (${moTaLoi(e)}). Vào Kế toán → Đối chiếu sổ sách để soát.`
+    }
+    if (canhBaoSo) console.error(`[phieu-nhap] ${receipt.code}: ${canhBaoSo}`)
+    try {
+        await prisma.auditLog.create({
+            data: {
+                userId: nguoi.userId, userName: nguoi.userName,
+                action: cach === 'huy' ? 'cancel_import_receipt' : 'delete_import_receipt', entity: 'ImportReceipt', entityId: receipt.id,
+                details: JSON.stringify({ code: receipt.code, trangThaiCu: receipt.status, soDong: (receipt.items || []).length, tongTien: receipt.totalCost, soButToanDao }),
+            },
+        })
+    } catch { /* nhật ký hỏng không được chặn việc đã làm xong */ }
+    return { canhBaoSo, soButToanDao }
+}
+
+/**
+ * NHẬP KHO CÁC DÒNG MỘT PHIẾU — cộng tồn (Product.stock + kho main + webhook, qua adjustSellableStock), giá vốn
+ * mới, dòng thẻ kho. CHẠY TRONG TRANSACTION: truyền tx, mọi thứ đọc từ prisma ngoài (phương pháp giá vốn, quy đổi
+ * mã gộp, người dùng) phải đọc xong TRƯỚC (pool prod 1 kết nối). Một hàm cho ba đường: tạo phiếu nhập kho ngay,
+ * xác nhận nháp, nhận hàng từ đơn đặt hàng NCC — ba bản chép tay trước đây lệch nhau dần (03/12/2026).
+ */
+export async function nhapKhoCacDong(tx: any, p: {
+    code: string; branchId: string | null
+    supplierId: string | null; supplierName: string | null
+    dongs: any[]
+    /** giá vốn / đơn vị của dòng đã phân bổ chi phí cấp phiếu (landed cost) */
+    giaVonDong: (it: any) => number
+    method: any
+    userId: string | null; userName: string
+    daDoi?: DaQuyDoi[]
+}): Promise<void> {
+    for (const item of p.dongs) {
+        // Đọc tồn/giá TRƯỚC khi cộng để tính giá vốn mới
+        const truoc = await tx.product.findUnique({ where: { id: item.productId }, select: { stock: true, costPrice: true } })
+        const currentStock = truoc?.stock ?? 0
+        const currentCostPrice = truoc?.costPrice ?? 0
+        const newCostPrice = calculateCostPrice(p.method, {
+            productId: item.productId,
+            currentStock,
+            currentCostPrice,
+            transactionQty: item.quantity,
+            transactionUnitPrice: p.giaVonDong(item),
+        })
+        await adjustSellableStock(tx, item.productId, p.branchId, item.quantity, 'import')
+        if (newCostPrice !== currentCostPrice) {
+            await tx.product.update({ where: { id: item.productId }, data: { costPrice: newCostPrice } })
+        }
+        await tx.inventoryTransaction.create({
+            data: {
+                type: 'import',
+                productId: item.productId,
+                productName: item.productName,
+                productSku: item.productSku,
+                quantity: item.quantity,
+                reason: `Nhập kho theo phiếu ${p.code}${ghiChuQuyDoi(p.daDoi || [], item.productSku)}`,
+                referenceId: p.code,
+                referenceType: 'import_receipt',
+                unitPrice: item.costPrice || 0,
+                costPriceAfter: newCostPrice,
+                supplierId: p.supplierId,
+                supplierName: p.supplierName,
+                userId: p.userId,
+                userName: p.userName,
+            },
+        })
+    }
+}
+
+/**
+ * GHI SỔ PHIẾU VỪA NHẬP KHO rồi ĐẾM LẠI. postImportReceiptJournal chỉ ném khi kỳ đã khoá sổ; lỗi ghi bút toán
+ * khác nó nuốt (ghi log, trả false) ⇒ không đếm lại thì «kho có hàng, sổ không có» vẫn im lặng.
+ * Trả null = sổ đã có; ngược lại là câu cảnh báo để trả về cho người bấm.
+ */
+export async function ghiSoPhieuNhap(prisma: any, r: any, opts: { branchId: string | null; userId: string | null; vatKhauTru: boolean }): Promise<string | null> {
+    let canh: string | null = null
+    try {
+        await postImportReceiptJournal(prisma, r, opts)
+        if ((Number(r.totalCost) || 0) > 0) {
+            const n: number = await prisma.journalEntry.count({ where: { reference: `IMP-${r.code}` } })
+            if (!n) canh = 'Đã nhập kho nhưng CHƯA ghi được sổ kế toán (bút toán nhập hàng không lưu được). Vào Kế toán → Đối chiếu sổ sách để ghi bù.'
+        }
+    } catch (e: any) {
+        canh = `Đã nhập kho nhưng CHƯA ghi được sổ kế toán (${moTaLoi(e)}). Vào Kế toán → Đối chiếu sổ sách để ghi bù.`
+    }
+    if (canh) console.error(`[phieu-nhap] ${r?.code}: ${canh}`)
+    return canh
+}
+
+/** Các cổng trước khi đảo phiếu đã nhập kho. Trả null = cho qua; ngược lại {status, error} để trả thẳng. */
+async function chanDaoPhieu(prisma: any, receipt: any, viec: 'huỷ' | 'xoá'): Promise<{ status: number; error: string } | null> {
+    if (receipt.status === 'processing') {
+        return { status: 409, error: 'Phiếu đang được xác nhận nhập kho — đợi vài giây, tải lại trang rồi thử lại.' }
+    }
+    const daTraHang = (receipt.items || []).some((i: any) => (Number(i.returnedQuantity) || 0) > 0)
+    if (receipt.status === 'partial_return' || receipt.status === 'returned' || daTraHang) {
+        return { status: 409, error: `Phiếu đã có hàng trả lại NCC — xoá các lần trả trong «Lịch sử trả hàng» của phiếu trước, rồi mới ${viec} phiếu.` }
+    }
+    let soLanTra = 0
+    try {
+        soLanTra = await demLanTraSauKhiLap(prisma, receipt)
+    } catch (e: any) {
+        console.error(`[phieu-nhap] không đọc được lịch sử trả NCC của ${receipt.code}:`, moTaLoi(e))
+        return { status: 500, error: `Không kiểm được lịch sử trả tiền NCC của phiếu — chưa ${viec} gì cả, thử lại sau.` }
+    }
+    if (soLanTra > 0) {
+        return {
+            status: 409,
+            error: `Phiếu đã được ghi trả tiền NCC sau khi lập (sổ quỹ có phiếu chi). Tiền đó đã chi thật nên không ${viec} phiếu được — `
+                + 'nhập sai số lượng thì dùng «Trả hàng NCC» cho phần sai; NCC hoàn tiền thì ghi phiếu thu.',
+        }
+    }
+    return null
+}
 
 /**
  * MỘT SỐ HOÁ ĐƠN CHỈ ĐƯỢC DÙNG MỘT LẦN CHO MỘT NHÀ CUNG CẤP.
@@ -142,7 +379,7 @@ router.get('/duplicates', authMiddleware, async (req: AuthRequest, res: Response
                 phieu: v.map((r: any, i: number) => ({
                     id: r.id, code: r.code,
                     tien: Math.round(Number(r.totalCost) || 0),
-                    ngay: new Date(r.transactionDate || r.createdAt).toISOString().slice(0, 10),
+                    ngay: ngayVN(new Date(r.transactionDate || r.createdAt)),
                     laPhieuGoc: i === 0,
                 })),
                 tienGhiThua: Math.round(v.slice(1).reduce((s: number, r: any) => s + (Number(r.totalCost) || 0), 0)),
@@ -205,7 +442,7 @@ router.get('/duplicates', authMiddleware, async (req: AuthRequest, res: Response
         })
     } catch (err) {
         console.error('GET /import-receipts/duplicates error:', err)
-        res.status(500).json({ success: false, error: 'Internal server error' })
+        res.status(500).json({ success: false, error: 'Không soát được phiếu trùng số hoá đơn — thử tải lại trang' })
     }
 })
 
@@ -267,6 +504,7 @@ router.get('/payment-due', authMiddleware, requirePermission('payment_due.view',
             const han = tinhHanTraTheoQuyTac(r.transactionDate || r.createdAt, r.dueDate, quyTacTuSupplier(ncc))
             const hanSuy = !r.dueDate && !!han
             const muc = mucHanTra(han, homNay, sapDenNgay)
+            // han luôn là 00:00 giờ VN (tinhHanTraTheoQuyTac chuẩn hoá cả hạn gõ tay) ⇒ ceil ra đúng số NGÀY VN còn lại
             const soNgay = han ? Math.ceil((han.getTime() - homNay.getTime()) / 86_400_000) : null
             return { id: r.id, code: r.code, supplierId: r.supplierId, supplierName: r.supplierName,
                 tong: Math.round(Number(r.totalCost) || 0), daTra: Math.round(Number(r.paidAmount) || 0), conLai: Math.round(conLai),
@@ -316,12 +554,14 @@ router.get('/payment-due', authMiddleware, requirePermission('payment_due.view',
                     tranNcc: TRAN_NCC,
                     tranHienNcc: TRAN_HIEN_NCC,
                 },
-                theoNcc: { soNcc: theoNcc.length, tongCongNo: theoNcc.reduce((s2, x) => s2 + x.congNo, 0), daTraChuaGanPhieu: theoNcc.reduce((s2, x) => s2 + x.daTraChuaGanPhieu, 0) },
+                /* Tổng tính trên TOÀN BỘ NCC (theoNccDay), không phải 300 dòng đem hiện — bản cũ cộng sau khi cắt
+                 * nên cửa hàng > 300 NCC còn nợ thấy tổng công nợ THẤP hơn thật (03/12/2026). soNcc cũng là số thật. */
+                theoNcc: { soNcc: theoNccDay.length, tongCongNo: theoNccDay.reduce((s2, x) => s2 + x.congNo, 0), daTraChuaGanPhieu: theoNccDay.reduce((s2, x) => s2 + x.daTraChuaGanPhieu, 0) },
             },
         } })
     } catch (err: any) {
         console.error('[payment-due]', err?.message || err)
-        res.status(500).json({ success: false, error: 'Internal server error' })
+        res.status(500).json({ success: false, error: 'Không đọc được hạn thanh toán — thử tải lại trang' })
     }
 })
 
@@ -400,6 +640,8 @@ router.post('/tra-nhom', authMiddleware, async (req: AuthRequest, res: Response)
         for (const r of phieuDs) {
             if (!canAccessBranch(req, r.branchId)) { res.status(404).json({ success: false, error: `Phiếu ${r.code} không thuộc chi nhánh đang xem` }); return }
             if (r.status === 'cancelled') { res.status(400).json({ success: false, error: `Phiếu ${r.code} đã huỷ — bỏ nó ra khỏi lệnh gộp` }); return }
+            // Nháp chưa nhập kho chưa phát sinh nợ (chưa có bút toán Có 331) — xem cùng rào ở PUT /:id/pay
+            if (r.status === 'draft' || r.status === 'processing') { res.status(400).json({ success: false, error: `Phiếu ${r.code} còn là nháp — xác nhận nhập kho trước rồi mới ghi trả tiền NCC` }); return }
             const daTra = r.paymentStatus === 'paid' ? r.totalCost : (r.paidAmount ?? 0)
             const conLai = Math.round(Math.max(0, r.totalCost - daTra))
             if (conLai <= 0) { res.status(400).json({ success: false, error: `Phiếu ${r.code} đã trả đủ — tải lại trang rồi chọn lại` }); return }
@@ -548,6 +790,7 @@ router.post('/tra-nhom', authMiddleware, async (req: AuthRequest, res: Response)
                 },
             })
         } catch { /* nhật ký hỏng không được chặn việc đã làm xong */ }
+        donDemNcc(req)
 
         res.json({
             success: true,
@@ -660,10 +903,24 @@ router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
             by: ['supplierName'], where: { ...where, status: 'completed' },
             _sum: { totalCost: true }, orderBy: { _sum: { totalCost: 'desc' } }, take: 5,
         })
+        /* CÒN NỢ NCC trong phạm vi lọc (03/12/2026, thẻ «Còn nợ NCC» của trang Nhập hàng): phiếu đã nhập kho chưa
+         * trả đủ. Nháp/huỷ không phải nợ — cùng luật lib/congNoNcc.ts. Bỏ lọc trạng thái/công nợ của người dùng để
+         * thẻ không về 0 khi đang xem tab «Nháp». Phiếu cũ 'paid' + paidAmount 0 = ĐÃ TRẢ ĐỦ nên không lọt vào. */
+        const noAgg = await prisma.importReceipt.aggregate({
+            where: { ...whereNoStatus, status: { notIn: ['draft', 'cancelled'] }, paymentStatus: { in: ['unpaid', 'partial'] } },
+            _sum: { totalCost: true, paidAmount: true }, _count: true,
+        })
 
         const byStatus: Record<string, number> = Object.fromEntries(statusGroups.map((g: any) => [g.status, g._count]))
         const completedValue = completedAgg._sum.totalCost || 0
         const summary = {
+            conNo: {
+                so: noAgg._count || 0,
+                tien: Math.max(0, Math.round((noAgg._sum.totalCost || 0) - (noAgg._sum.paidAmount || 0))),
+            },
+            processing: byStatus['processing'] || 0,
+            // Đếm thô theo từng trạng thái (chip «Trả một phần» / «Đã trả hết» cần tách riêng hai trạng thái trả hàng)
+            theoTrangThai: byStatus,
             total,
             draft: byStatus['draft'] || 0,
             completed: byStatus['completed'] || 0,
@@ -681,11 +938,10 @@ router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
                 items: receipts.map(r => ({
                     ...r,
                     createdAt: r.createdAt.toISOString(),
-                    importDate: (r as any).transactionDate
-                        ? (r as any).transactionDate.toISOString().slice(0, 10)
-                        : null,
+                    // Ngày theo GIỜ VN: hạn suy lưu 00:00 VN (= 17:00Z hôm trước) — cắt chuỗi UTC ra sớm một ngày
+                    importDate: (r as any).transactionDate ? ngayVN((r as any).transactionDate) : null,
                     transactionDate: (r as any).transactionDate?.toISOString() || r.createdAt.toISOString(),
-                    dueDate: (r as any).dueDate ? (r as any).dueDate.toISOString().slice(0, 10) : null,
+                    dueDate: (r as any).dueDate ? ngayVN((r as any).dueDate) : null,
                     updatedAt: r.updatedAt.toISOString(),
                     // returnedQtyMap: productId -> returnedQuantity (stored directly on items)
                     returnedQtyMap: Object.fromEntries(
@@ -700,7 +956,7 @@ router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
         })
     } catch (err) {
         console.error('Get import receipts error:', err)
-        res.status(500).json({ success: false, error: 'Internal server error' })
+        res.status(500).json({ success: false, error: 'Không đọc được danh sách phiếu nhập — thử tải lại trang' })
     }
 })
 
@@ -735,7 +991,7 @@ router.get('/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
         })
     } catch (err) {
         console.error('Get import receipt error:', err)
-        res.status(500).json({ success: false, error: 'Internal server error' })
+        res.status(500).json({ success: false, error: 'Không đọc được phiếu nhập — thử tải lại trang' })
     }
 })
 
@@ -789,14 +1045,13 @@ router.post('/', authMiddleware, async (req: AuthRequest, res: Response) => {
         const dbUser = await prisma.user.findUnique({ where: { id: user.userId || user.id } })
         const userName = dbUser?.name || user.email || 'Unknown'
 
-        // Generate code: NH-YYYYMMDD-XXX
-        const today = new Date()
-        const dateStr = today.toISOString().slice(0, 10).replace(/-/g, '')
+        // Mã NH-YYYYMMDD-XXX theo NGÀY VN — bản cũ lấy ngày UTC: phiếu lập 0–7 giờ sáng mang ngày hôm trước
+        const dateStr = ngayVN().replace(/-/g, '')
         const code = await nextCode(prisma, 'importReceiptNHCodeSeq', `NH-${dateStr}`, 3, '-', 'ImportReceipt', 'code')
 
         // Ưu tiên item.total do client gửi (= cột "Thành tiền" trên hoá đơn đầu vào,
-        // đã làm tròn chuẩn) — tự nhân SL × đơn giá sẽ lệch vài đồng khi đơn giá lẻ.
-        const lineTotal = (item: any) => (Number(item.total) > 0 ? Number(item.total) : item.quantity * item.costPrice)
+        // đã làm tròn chuẩn) — tự nhân SL × đơn giá sẽ lệch vài đồng khi đơn giá lẻ. Dòng tặng 0đ: xem thanhTienDong.
+        const lineTotal = thanhTienDong
         const totalCost = items.reduce((sum: number, item: any) => sum + lineTotal(item), 0)
 
         // GIÁ VỐN = giá nhập + PHÂN BỔ chi phí cấp phiếu theo tỷ trọng thành tiền.
@@ -817,7 +1072,7 @@ router.post('/', authMiddleware, async (req: AuthRequest, res: Response) => {
         const totalItems = items.reduce((sum: number, item: any) => sum + item.quantity, 0)
 
         // Điều khoản thanh toán mặc định của NCC — chỉ tra khi phiếu KHÔNG tự ghi hạn.
-        let hanTraTuNcc: Date | null = receiptData.dueDate ? new Date(receiptData.dueDate) : null
+        let hanTraTuNcc: Date | null = hanTraGoTay(receiptData.dueDate)
         let nhanDieuKhoanNcc: string | null = null
         if (!hanTraTuNcc && receiptData.supplierId) {
             const ncc = await (prisma as any).supplier.findUnique({
@@ -842,7 +1097,14 @@ router.post('/', authMiddleware, async (req: AuthRequest, res: Response) => {
             : totalCost
         const paymentStatus = paidAmount >= totalCost ? 'paid' : (paidAmount > 0 ? 'partial' : 'unpaid')
 
-        const receipt = await prisma.importReceipt.create({ data: { code,
+        /* PHIẾU + TỒN KHO TRONG MỘT TRANSACTION (03/12/2026). Bản cũ tạo phiếu 'completed' trước rồi mới cộng
+         * tồn từng dòng, kho main mirror kiểu `.catch(console.error)`: gãy ở dòng 30/64 là phiếu nói «đã nhập»
+         * mà 34 mã chưa vào kho, và WarehouseStock lệch Product.stock trong im lặng. Nay tất cả hoặc không gì;
+         * tồn đi qua adjustSellableStock (Product.stock + kho main + webhook). Pool prod 1 kết nối ⇒ trong khối
+         * chỉ dùng tx, mọi thứ đọc từ prisma ngoài đã đọc xong ở trên. */
+        const phuongPhapGia = (receiptData.status || 'draft') === 'completed' ? await getCostPriceMethod(prisma as any) : null
+        const receipt = await prisma.$transaction(async (tx: any) => {
+        const r0 = await tx.importReceipt.create({ data: { code,
                 branchId: branchId || null, // gắn chi nhánh của phiếu — thiếu sẽ khiến branch filter/canAccessBranch không có tác dụng
                 supplierId: receiptData.supplierId || null,
                 supplierName: receiptData.supplierName || null,
@@ -879,6 +1141,8 @@ router.post('/', authMiddleware, async (req: AuthRequest, res: Response) => {
                         productSku: item.productSku,
                         quantity: item.quantity,
                         costPrice: item.costPrice,
+                        // Chiết khấu dòng (tiền) — trước đây bị bỏ, phiếu in/đối chiếu không biết vì sao thành tiền < SL × giá
+                        discount: Math.max(0, Number(item.discount) || 0),
                         total: lineTotal(item),
                     })),
                 },
@@ -886,90 +1150,37 @@ router.post('/', authMiddleware, async (req: AuthRequest, res: Response) => {
             include: { items: true },
         })
 
-        // If completed immediately, update product stock + log inventory transactions
-        if (receipt.status === 'completed') {
-            const method = await getCostPriceMethod(prisma as any)
-            // Đồng bộ WarehouseStock theo kho mặc định của chi nhánh phiếu —
-            // POS check tồn theo WarehouseStock nên nhập hàng phải tăng cả kho này
-            const defaultWarehouse = await getOrCreateDefaultWarehouse(prisma as any, branchId || null)
-            const defaultWarehouseId: string | null = defaultWarehouse?.id || null
-            for (const item of receipt.items) {
-                // Fetch product BEFORE updating stock to get current state
-                const productBefore = await prisma.product.findUnique({ where: { id: item.productId } })
-                const currentStock = productBefore?.stock ?? 0
-                const currentCostPrice = productBefore?.costPrice ?? 0
-
-                // Calculate new cost price based on chosen method — dùng GIÁ VỐN đã
-                // phân bổ chi phí (landed cost), không phải giá nhập trần trên dòng
-                const newCostPrice = calculateCostPrice(method, {
-                    productId: item.productId,
-                    currentStock,
-                    currentCostPrice,
-                    transactionQty: item.quantity,
-                    transactionUnitPrice: landedUnitCost(item),
-                })
-
-                // Update stock AND costPrice
-                const _u = await prisma.product.update({
-                    where: { id: item.productId },
-                    data: {
-                        stock: { increment: item.quantity },
-                        costPrice: newCostPrice,
-                    },
-                })
-
-                // Tăng tồn theo kho (WarehouseStock) — best-effort như luồng inventory
-                if (defaultWarehouseId) {
-                    await updateWarehouseStock(prisma as any, defaultWarehouseId, item.productId, item.quantity)
-                        .catch((err: any) => console.error(`[ImportReceipt] WarehouseStock increment failed for product ${item.productId}:`, err))
-                }
-                // Webhook đầu ra: stock.changed khi nhập hàng (gated + fire-and-forget)
-                emitStockChanged(prisma as any, { productId: item.productId, sku: (_u as any).sku, name: (_u as any).name, branchId: branchId ?? null, delta: item.quantity, stock: (_u as any).stock, reason: 'import' }, req.user?.storeSchema).catch(() => { })
-
-                await prisma.inventoryTransaction.create({
-                    data: {
-                        type: 'import',
-                        productId: item.productId,
-                        productName: item.productName,
-                        productSku: item.productSku,
-                        quantity: item.quantity,
-                        reason: `Nhập kho theo phiếu ${code}${ghiChuQuyDoi(daDoi, item.productSku)}`,
-                        referenceId: code,
-                        referenceType: 'import_receipt',
-                        unitPrice: item.costPrice || 0,
-                        costPriceAfter: newCostPrice,
-                        supplierId: receiptData.supplierId || null,
-                        supplierName: receiptData.supplierName || null,
-                        userId: user.userId || user.id,
-                        userName,
-                    },
-                })
-            }
+        // Nhập kho ngay (không qua nháp): cộng tồn + giá vốn + thẻ kho, cùng transaction với phiếu
+        if (r0.status === 'completed') {
+            await nhapKhoCacDong(tx, {
+                code, branchId: branchId || null,
+                supplierId: receiptData.supplierId || null, supplierName: receiptData.supplierName || null,
+                dongs: r0.items, giaVonDong: landedUnitCost, method: phuongPhapGia,
+                userId: user.userId || user.id || null, userName, daDoi,
+            })
         }
+        return r0
+        }, { timeout: 60000, maxWait: 15000 })   // mặc định 5 giây không đủ cho phiếu 50–60 dòng
 
         /* Ghi sổ kế toán NGAY khi phiếu đã hoàn tất (Nợ 156 + 1331 / Có 331, và
          * phần trả ngay Nợ 331 / Có 111). Phiếu nháp chưa phải nghiệp vụ nên
-         * không ghi. Không chặn phản hồi nếu ghi sổ hỏng — bút toán còn có thể
-         * dựng lại bằng POST /api/tax/auto-journal. */
-        if (receipt.status === 'completed') {
-            await postImportReceiptJournal(prisma, receipt as any, {
-                branchId: receipt.branchId || branchId || null,
-                userId: user.userId || user.id,
-                vatKhauTru: !_vatIntoCost,
-            }).catch(() => { })
-        }
+         * không ghi. Ghi sổ hỏng KHÔNG chặn phiếu (hàng đã vào kho thật) nhưng phải NÓI RA:
+         * bản cũ `.catch(() => { })` rỗng ⇒ kho có hàng, sổ không có, không ai biết (03/12/2026). */
+        const canhBaoSo: string | null = receipt.status === 'completed'
+            ? await ghiSoPhieuNhap(prisma, receipt, { branchId: receipt.branchId || branchId || null, userId: user.userId || user.id || null, vatKhauTru: !_vatIntoCost })
+            : null
+        donDemNcc(req)
 
         res.status(201).json({
             success: true,
             data: {
                 ...receipt,
                 createdAt: receipt.createdAt.toISOString(),
-                importDate: (receipt as any).transactionDate
-                    ? (receipt as any).transactionDate.toISOString().slice(0, 10)
-                    : null,
+                importDate: (receipt as any).transactionDate ? ngayVN((receipt as any).transactionDate) : null,
                 updatedAt: receipt.updatedAt.toISOString(),
                 // Dòng nào đã đổi từ mã gộp sang mã đích — giao diện báo cho người nhập biết
                 quyDoiMaGop: daDoi,
+                canhBaoSo,
             },
         })
 
@@ -986,7 +1197,7 @@ router.post('/', authMiddleware, async (req: AuthRequest, res: Response) => {
         }
     } catch (err) {
         console.error('Create import receipt error:', err)
-        res.status(500).json({ success: false, error: 'Internal server error' })
+        res.status(500).json({ success: false, error: 'Không tạo được phiếu nhập — tải lại trang xem phiếu đã ghi chưa rồi mới tạo lại' })
     }
 })
 
@@ -1000,40 +1211,29 @@ router.put('/:id/complete', authMiddleware, async (req: AuthRequest, res: Respon
             include: { items: true },
         })
 
-        if (!receipt) { res.status(404).json({ success: false, error: 'Not found' }); return }
-        if (receipt.status !== 'draft') { res.status(400).json({ success: false, error: 'Only drafts can be completed' }); return }
-
-        // Claim trạng thái trước khi tăng kho (chống race): 2 request đồng thời cùng
-        // đọc status='draft' sẽ tăng kho 2 lần. updateMany có điều kiện status='draft'
-        // là atomic — chỉ 1 request claim được, request còn lại nhận count=0 → 409.
-        const claimed = await prisma.importReceipt.updateMany({
-            where: { id: String(req.params.id), status: 'draft' },
-            data: { status: 'processing' },
-        })
-        if (claimed.count === 0) {
-            res.status(409).json({ success: false, error: 'Phiếu đã được xử lý' })
+        if (!receipt || !canAccessBranch(req, receipt.branchId)) { res.status(404).json({ success: false, error: 'Không tìm thấy phiếu nhập — có thể đã bị xoá' }); return }
+        if (receipt.status !== 'draft') {
+            const vi: Record<string, string> = {
+                processing: 'Phiếu đang được xác nhận ở một thao tác khác — tải lại trang sau vài giây.',
+                completed: 'Phiếu đã nhập kho rồi — tải lại trang.',
+                partial_return: 'Phiếu đã nhập kho rồi — tải lại trang.',
+                returned: 'Phiếu đã nhập kho rồi — tải lại trang.',
+                cancelled: 'Phiếu đã huỷ — không xác nhận nhập kho được.',
+            }
+            res.status(409).json({ success: false, error: vi[receipt.status] || 'Chỉ phiếu nháp mới xác nhận nhập kho được.' })
             return
         }
 
         /* Nháp lập TRƯỚC khi có quy đổi (hoặc AI agent lập) có thể còn dòng trỏ vào
-         * MÃ ĐÃ GỘP → đổi sang mã đích và SỬA LUÔN dòng phiếu, để phiếu, thẻ kho và
-         * tồn kho thuế cùng nói một mã. Không đổi được thì trả phiếu về nháp. */
+         * MÃ ĐÃ GỘP → đổi sang mã đích và SỬA LUÔN dòng phiếu (trong transaction bên dưới), để phiếu,
+         * thẻ kho và tồn kho thuế cùng nói một mã. Không đổi được thì phiếu vẫn là nháp. */
         let dongs: any[] = receipt.items
         let daDoiNhap: DaQuyDoi[] = []
         try {
             ({ items: dongs, daDoi: daDoiNhap } = await quyDoiDongMaGop(prisma, receipt.items))
         } catch (e: any) {
-            await prisma.importReceipt.updateMany({ where: { id: String(req.params.id), status: 'processing' }, data: { status: 'draft' } }).catch(() => { })
             if (e instanceof LoiQuyDoiMaGop) { res.status(400).json({ success: false, error: e.message, code: 'QUY_DOI_MA_GOP' }); return }
             throw e
-        }
-        for (const [i, cu] of receipt.items.entries()) {
-            const moi = dongs[i]
-            if (moi.productId === cu.productId) continue
-            await prisma.importReceiptItem.update({
-                where: { id: cu.id },
-                data: { productId: moi.productId, productSku: moi.productSku, productName: moi.productName, quantity: moi.quantity, costPrice: moi.costPrice, total: moi.total },
-            })
         }
 
         const user = (req as any).user
@@ -1055,106 +1255,115 @@ router.put('/:id/complete', authMiddleware, async (req: AuthRequest, res: Respon
             + (Number(rAny.shippingFee) || 0)
             + (Number(rAny.importTax) || 0) + (Number(rAny.otherFees) || 0)
             - (Number(rAny.totalDiscount) || 0)
-        const cTotal = dongs.reduce((s: number, it: any) => s + (Number(it.total) > 0 ? Number(it.total) : it.quantity * it.costPrice), 0)
+        // Thành tiền ĐÃ LƯU của dòng (dòng tặng 0đ là 0 thật, không lùi về SL × giá)
+        const cTotal = dongs.reduce((s: number, it: any) => s + thanhTienDaLuu(it), 0)
         const landedUnit = (it: any) => {
-            const lt = Number(it.total) > 0 ? Number(it.total) : it.quantity * it.costPrice
+            const lt = thanhTienDaLuu(it)
             const alloc = cTotal > 0 ? cExtra * (lt / cTotal) : 0
             return Math.round((lt + alloc) / (it.quantity || 1))
         }
-        // Đồng bộ WarehouseStock theo kho mặc định của chi nhánh phiếu —
-        // POS check tồn theo WarehouseStock nên nhập hàng phải tăng cả kho này
-        const defaultWarehouse = await getOrCreateDefaultWarehouse(prisma as any, receipt.branchId || null)
-        const defaultWarehouseId: string | null = defaultWarehouse?.id || null
-        for (const item of dongs) {
-            // Fetch product BEFORE updating stock
-            const productBefore = await prisma.product.findUnique({ where: { id: item.productId } })
-            const currentStock = productBefore?.stock ?? 0
-            const currentCostPrice = productBefore?.costPrice ?? 0
 
-            const newCostPrice = calculateCostPrice(method, {
-                productId: item.productId,
-                currentStock,
-                currentCostPrice,
-                transactionQty: item.quantity,
-                transactionUnitPrice: landedUnit(item),
-            })
-
-            const _u = await prisma.product.update({
-                where: { id: item.productId },
-                data: {
-                    stock: { increment: item.quantity },
-                    costPrice: newCostPrice,
-                },
-            })
-            // Tăng tồn theo kho (WarehouseStock) — best-effort như luồng inventory
-            if (defaultWarehouseId) {
-                await updateWarehouseStock(prisma as any, defaultWarehouseId, item.productId, item.quantity)
-                    .catch((err: any) => console.error(`[ImportReceipt] WarehouseStock increment failed for product ${item.productId}:`, err))
+        /* XÁC NHẬN = MỘT TRANSACTION (03/12/2026). Bản cũ: giành 'processing' → cộng tồn từng dòng → đặt
+         * 'completed', mỗi bước một lệnh rời. Gãy giữa chừng thì phiếu KẸT 'processing' (giao diện hiện «Nháp»
+         * không nút nào bấm được) với một nửa số mã đã cộng tồn; kho main mirror `.catch(console.error)`.
+         * Nay giành trạng thái NGAY TRONG transaction (khoá dòng: lượt bấm thứ hai đợi rồi thấy 0 dòng ⇒ 409),
+         * hỏng thì mọi thứ quay về như chưa bấm — phiếu vẫn là nháp, bấm lại được. */
+        let updated: any
+        try {
+            updated = await prisma.$transaction(async (tx: any) => {
+                const claimed = await tx.importReceipt.updateMany({
+                    where: { id: receipt.id, status: 'draft' },
+                    data: { status: 'processing' },
+                })
+                if (claimed.count === 0) throw new Error('PHIEU_DA_XU_LY')
+                // Dòng trỏ mã đã gộp ⇒ sửa sang mã đích (thành tiền giữ nguyên)
+                for (const [i, cu] of receipt.items.entries()) {
+                    const moi = dongs[i]
+                    if (moi.productId === cu.productId) continue
+                    await tx.importReceiptItem.update({
+                        where: { id: cu.id },
+                        data: { productId: moi.productId, productSku: moi.productSku, productName: moi.productName, quantity: moi.quantity, costPrice: moi.costPrice, total: moi.total },
+                    })
+                }
+                await nhapKhoCacDong(tx, {
+                    code: receipt.code, branchId: receipt.branchId ?? null,
+                    supplierId: receipt.supplierId, supplierName: receipt.supplierName,
+                    dongs, giaVonDong: landedUnit, method,
+                    userId: user.userId || user.id || null, userName, daDoi: daDoiNhap,
+                })
+                return tx.importReceipt.update({
+                    where: { id: receipt.id },
+                    data: {
+                        status: 'completed',
+                        // Dòng đã quy đổi thì tổng số lượng đổi theo đơn vị mã đích (thành tiền giữ nguyên)
+                        ...(daDoiNhap.length ? { totalItems: dongs.reduce((s: number, it: any) => s + (Number(it.quantity) || 0), 0) } : {}),
+                    },
+                    include: { items: true },
+                })
+            }, { timeout: 60000, maxWait: 15000 })
+        } catch (e: any) {
+            if (e?.message === 'PHIEU_DA_XU_LY') {
+                res.status(409).json({ success: false, error: 'Phiếu vừa được xác nhận ở thao tác khác — tải lại trang.' })
+                return
             }
-            // Webhook đầu ra: stock.changed khi nhập hàng (gated + fire-and-forget)
-            emitStockChanged(prisma as any, { productId: item.productId, sku: (_u as any).sku, name: (_u as any).name, branchId: receipt.branchId ?? null, delta: item.quantity, stock: (_u as any).stock, reason: 'import' }, req.user?.storeSchema).catch(() => { })
-            await prisma.inventoryTransaction.create({
-                data: {
-                    type: 'import',
-                    productId: item.productId,
-                    productName: item.productName,
-                    productSku: item.productSku,
-                    quantity: item.quantity,
-                    reason: `Nhập kho theo phiếu ${receipt.code}${ghiChuQuyDoi(daDoiNhap, item.productSku)}`,
-                    referenceId: receipt.code,
-                    referenceType: 'import_receipt',
-                    unitPrice: item.costPrice || 0,
-                    costPriceAfter: newCostPrice,
-                    supplierId: receipt.supplierId,
-                    supplierName: receipt.supplierName,
-                    userId: user.userId || user.id,
-                    userName,
-                },
-            })
+            throw e
         }
 
-        const updated = await prisma.importReceipt.update({
-            where: { id: String(req.params.id) },
-            data: {
-                status: 'completed',
-                // Dòng đã quy đổi thì tổng số lượng đổi theo đơn vị mã đích (thành tiền giữ nguyên)
-                ...(daDoiNhap.length ? { totalItems: dongs.reduce((s: number, it: any) => s + (Number(it.quantity) || 0), 0) } : {}),
-            },
-            include: { items: true },
-        })
+        /* GHI SỔ khi xác nhận (03/12/2026) — trước đây CHỈ đường «nhập kho ngay» ghi bút toán, phiếu đi qua
+         * nháp thì kho có hàng mà sổ không có (156/331 thiếu), phải chờ ai bấm «Ghi bù». paidAmount lúc này
+         * chính là phần trả lúc lập phiếu: nháp không ghi trả được (rào ở /pay và /tra-nhom). */
+        const canhBaoSo = await ghiSoPhieuNhap(prisma, updated, { branchId: updated.branchId ?? null, userId: user.userId || user.id || null, vatKhauTru: !_vatIntoCost2 })
+        donDemNcc(req)
 
         res.json({
             success: true,
-            data: { ...updated, createdAt: updated.createdAt.toISOString(), updatedAt: updated.updatedAt.toISOString(), quyDoiMaGop: daDoiNhap },
+            data: { ...updated, createdAt: updated.createdAt.toISOString(), updatedAt: updated.updatedAt.toISOString(), quyDoiMaGop: daDoiNhap, canhBaoSo },
         })
     } catch (err) {
         console.error('Complete import receipt error:', err)
-        res.status(500).json({ success: false, error: 'Internal server error' })
+        res.status(500).json({ success: false, error: 'Không xác nhận được phiếu — phiếu vẫn là nháp, thử lại. Nếu lặp lại, chụp màn hình gửi hỗ trợ.' })
     }
 })
 
 // PUT /api/import-receipts/:id/cancel
+/* HUỶ PHIẾU (03/12/2026). Nháp: chỉ đổi trạng thái như trước. Phiếu ĐÃ NHẬP KHO: trước đây trả
+ * «Only drafts can be cancelled» — trong khi màn «phiếu trùng số hoá đơn» bảo người dùng «huỷ phiếu sau,
+ * huỷ sẽ tự trừ lại tồn kho và đảo bút toán». Nay làm đúng lời đó: trừ lại tồn (không kẹp 0), đảo bút
+ * toán, phiếu ở lại với trạng thái 'cancelled' để còn đối chiếu (khác Xoá là mất hẳn). */
 router.put('/:id/cancel', authMiddleware, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
-        const branchId = getBranchId(req)
-        const receipt = await prisma.importReceipt.findUnique({ where: { id: String(req.params.id) } })
-        if (!receipt) { res.status(404).json({ success: false, error: 'Not found' }); return }
-        if (receipt.status !== 'draft') { res.status(400).json({ success: false, error: 'Only drafts can be cancelled' }); return }
+        const receipt = await prisma.importReceipt.findUnique({ where: { id: String(req.params.id) }, include: { items: true } })
+        if (!receipt || !canAccessBranch(req, receipt.branchId)) { res.status(404).json({ success: false, error: 'Không tìm thấy phiếu nhập — có thể đã bị xoá' }); return }
+        if (receipt.status === 'cancelled') { res.status(409).json({ success: false, error: 'Phiếu đã huỷ rồi — tải lại trang.' }); return }
 
-        const updated = await prisma.importReceipt.update({
-            where: { id: String(req.params.id) },
-            data: { status: 'cancelled' },
-            include: { items: true },
-        })
-
+        let canhBaoSo: string | null = null
+        if (receipt.status === 'draft') {
+            const w = await prisma.importReceipt.updateMany({ where: { id: receipt.id, status: 'draft' }, data: { status: 'cancelled' } })
+            if (w.count === 0) { res.status(409).json({ success: false, error: 'Phiếu vừa được xử lý ở thao tác khác — tải lại trang.' }); return }
+        } else {
+            const chan = await chanDaoPhieu(prisma, receipt, 'huỷ')
+            if (chan) { res.status(chan.status).json({ success: false, error: chan.error }); return }
+            const user = (req as any).user
+            const dbUser = await prisma.user.findUnique({ where: { id: user.userId || user.id }, select: { name: true } }).catch(() => null)
+            try {
+                ({ canhBaoSo } = await daoPhieuDaNhapKho(prisma, receipt, 'huy', { userId: user.userId || user.id || null, userName: dbUser?.name || user.email || 'Không rõ' }))
+            } catch (e: any) {
+                if (e?.message === 'PHIEU_DA_DOI') { res.status(409).json({ success: false, error: 'Phiếu vừa được xử lý ở thao tác khác — tải lại trang.' }); return }
+                throw e
+            }
+        }
+        donDemNcc(req)
+        const updated = await prisma.importReceipt.findUnique({ where: { id: receipt.id }, include: { items: true } })
         res.json({
             success: true,
-            data: { ...updated, createdAt: updated.createdAt.toISOString(), updatedAt: updated.updatedAt.toISOString() },
+            data: updated
+                ? { ...updated, createdAt: updated.createdAt.toISOString(), updatedAt: updated.updatedAt.toISOString(), canhBaoSo }
+                : { id: receipt.id, status: 'cancelled', canhBaoSo },
         })
     } catch (err) {
-        console.error('Cancel import receipt error:', err)
-        res.status(500).json({ success: false, error: 'Internal server error' })
+        console.error('Cancel import receipt error:', moTaLoi(err))
+        res.status(500).json({ success: false, error: 'Không huỷ được phiếu — chưa thay đổi gì, thử lại.' })
     }
 })
 
@@ -1197,7 +1406,7 @@ router.put('/:id/vat-invoice', authMiddleware, async (req: AuthRequest, res: Res
         res.json({ success: true, data: { id: updated.id, hasVatInvoice: updated.hasVatInvoice, vatInvoiceNo: updated.vatInvoiceNo } })
     } catch (err) {
         console.error('Set VAT invoice flag error:', err)
-        res.status(500).json({ success: false, error: 'Internal server error' })
+        res.status(500).json({ success: false, error: 'Không lưu được thông tin hoá đơn VAT — thử lại' })
     }
 })
 
@@ -1207,10 +1416,17 @@ router.put('/:id/pay', authMiddleware, async (req: AuthRequest, res: Response) =
     try {
         const prisma = req.storePrisma!
         const receipt = await prisma.importReceipt.findUnique({ where: { id: String(req.params.id) } })
-        if (!receipt) { res.status(404).json({ success: false, error: 'Not found' }); return }
-        if (!canAccessBranch(req, receipt.branchId)) { res.status(404).json({ success: false, error: 'Not found' }); return }
+        if (!receipt) { res.status(404).json({ success: false, error: 'Không tìm thấy phiếu nhập — có thể đã bị xoá' }); return }
+        if (!canAccessBranch(req, receipt.branchId)) { res.status(404).json({ success: false, error: 'Không tìm thấy phiếu nhập — có thể đã bị xoá' }); return }
         if (receipt.status === 'cancelled') {
             res.status(400).json({ success: false, error: 'Phiếu đã hủy — không thể thanh toán' })
+            return
+        }
+        /* NHÁP KHÔNG GHI TRẢ (03/12/2026). Nháp chưa nhập kho thì chưa có nợ trên sổ; trả ở đây sinh phiếu chi
+         * EXP-…, rồi lúc «Xác nhận nhập» bút toán IMPPAY- lại lấy paidAmount (đã gồm khoản này) ⇒ ghi chi HAI lần.
+         * Giao diện chỉ mời trả ở phiếu đã nhập kho; rào này chặn các đường gọi API khác. */
+        if (receipt.status === 'draft' || receipt.status === 'processing') {
+            res.status(400).json({ success: false, error: 'Phiếu còn là nháp — bấm «Xác nhận nhập kho» trước rồi mới ghi trả tiền NCC' })
             return
         }
 
@@ -1327,6 +1543,7 @@ router.put('/:id/pay', authMiddleware, async (req: AuthRequest, res: Response) =
          * Vẫn để NGOÀI transaction thanh toán (khối đó dùng khoá lạc quan riêng), nhưng hỏng thì
          * phải kêu: phiếu nhập đã ghi trả rồi, người ta cần biết mà bù sổ. */
         let phieuChi: any = null
+        let canhBaoSo: string | null = null
         try {
             phieuChi = await (prisma as any).$transaction(async (t: any) => {
                 const pc = await t.expense.create({
@@ -1351,7 +1568,11 @@ router.put('/:id/pay', authMiddleware, async (req: AuthRequest, res: Response) =
             })
         } catch (e: any) {
             console.error(`[tra-ncc] Phiếu nhập ${receipt.code} ĐÃ ghi trả ${payAmount} nhưng KHÔNG tạo được phiếu chi + bút toán — sổ đang thiếu khoản chi này:`, moTaLoi(e))
+            /* Nói ra cho người bấm (03/12/2026): bản cũ chỉ ghi log rồi trả 200, trang Hạn thanh toán báo
+             * «phiếu chi đã vào sổ quỹ» — sai. Cùng khoá canhBaoSo với lệnh trả gộp. */
+            canhBaoSo = `Đã ghi trả ${Math.round(payAmount).toLocaleString('vi-VN')}đ vào phiếu ${receipt.code}, nhưng CHƯA tạo được phiếu chi trong sổ quỹ (${moTaLoi(e)}). Vào Sổ quỹ ghi bù khoản chi này.`
         }
+        donDemNcc(req)
 
         // Audit log (best-effort)
         try {
@@ -1370,11 +1591,11 @@ router.put('/:id/pay', authMiddleware, async (req: AuthRequest, res: Response) =
 
         res.json({
             success: true,
-            data: { ...updated, createdAt: updated.createdAt.toISOString(), updatedAt: updated.updatedAt.toISOString() },
+            data: { ...updated, createdAt: updated.createdAt.toISOString(), updatedAt: updated.updatedAt.toISOString(), phieuChiId: phieuChi?.id || null, canhBaoSo },
         })
     } catch (err) {
         console.error('Pay import receipt error:', err)
-        res.status(500).json({ success: false, error: 'Internal server error' })
+        res.status(500).json({ success: false, error: 'Không ghi được khoản trả — thử lại. Nếu lặp lại, chụp màn hình gửi hỗ trợ.' })
     }
 })
 
@@ -1495,7 +1716,7 @@ router.put('/:id/return', authMiddleware, async (req: AuthRequest, res: Response
         })
     } catch (err: any) {
         console.error('Return import receipt error:', err?.message || err)
-        res.status(500).json({ success: false, error: 'Internal server error', detail: errorDetail(err) })
+        res.status(500).json({ success: false, error: 'Không ghi được lần trả hàng NCC — tải lại trang xem đã ghi chưa rồi mới làm lại', detail: errorDetail(err) })
     }
 })
 
@@ -1548,7 +1769,7 @@ router.get('/:id/return-history', authMiddleware, async (req: AuthRequest, res: 
         })
     } catch (err: any) {
         console.error('Return history error:', err?.message || err)
-        res.status(500).json({ success: false, error: 'Internal server error' })
+        res.status(500).json({ success: false, error: 'Không đọc được lịch sử trả hàng — thử tải lại trang' })
     }
 })
 
@@ -1629,55 +1850,46 @@ router.delete('/:id/return/:batchId', authMiddleware, async (req: AuthRequest, r
         })
     } catch (err: any) {
         console.error('Undo batch return error:', err?.message || err)
-        res.status(500).json({ success: false, error: 'Internal server error', detail: errorDetail(err) })
+        res.status(500).json({ success: false, error: 'Không huỷ được lần trả hàng — tải lại trang xem đã huỷ chưa rồi mới làm lại', detail: errorDetail(err) })
     }
 })
 
-// DELETE /api/import-receipts/:id — delete any receipt, reverse stock if completed
-
+// DELETE /api/import-receipts/:id — nháp/đã huỷ: xoá thẳng; đã nhập kho: đảo tồn + bút toán rồi xoá
+/* Xem daoPhieuDaNhapKho: bản cũ trừ tồn KẸP Ở 0 (mã âm 557 xoá phiếu 10 cái ⇒ +557 cái ma), không đảo
+ * bút toán, không xét phiếu đã trả hàng/đã trả tiền NCC, không xét chi nhánh (03/12/2026). */
 router.delete('/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
-        const branchId = getBranchId(req)
         const receipt = await prisma.importReceipt.findUnique({
             where: { id: String(req.params.id) },
             include: { items: true },
         })
-        if (!receipt) { res.status(404).json({ success: false, error: 'Not found' }); return }
+        // Đã xoá rồi (bấm hai lần / hai tab) ⇒ coi như xong, đừng báo lỗi đáng sợ
+        if (!receipt) { res.json({ success: true, message: 'Deleted', daXoaTruoc: true }); return }
+        if (!canAccessBranch(req, receipt.branchId)) { res.status(404).json({ success: false, error: 'Không tìm thấy phiếu nhập — có thể đã bị xoá' }); return }
 
-        // ATOMIC (#17): đảo tồn + xóa ledger nhập + xóa phiếu cùng 1 transaction —
-        // crash giữa chừng không để tồn/thẻ kho lệch nhau.
-        const method = receipt.status === 'completed' ? await getCostPriceMethod(prisma as any) : null
-        await prisma.$transaction(async (tx: any) => {
-            if (receipt.status === 'completed') {
-                for (const item of receipt.items) {
-                    const product = await tx.product.findUnique({ where: { id: item.productId } })
-                    if (product) {
-                        const newStock = Math.max(0, product.stock - item.quantity)
-                        let newCostPrice = product.costPrice
-                        if (method === 'average' && newStock > 0) {
-                            const totalValue = (product.costPrice * product.stock) - (item.costPrice * item.quantity)
-                            const recalced = Math.round(totalValue / newStock)
-                            newCostPrice = Number.isFinite(recalced) ? Math.max(0, recalced) : product.costPrice
-                        }
-                        // delta = newStock - product.stock (âm khi thật sự trừ; 0 nếu chạm sàn 0)
-                        await adjustSellableStock(tx, item.productId, receipt.branchId, newStock - product.stock)
-                        if (newStock > 0 && newCostPrice !== product.costPrice) {
-                            await tx.product.update({ where: { id: item.productId }, data: { costPrice: newCostPrice } })
-                        }
-                    }
-                }
-                await tx.inventoryTransaction.deleteMany({
-                    where: { referenceId: receipt.code, referenceType: 'import_receipt' },
-                })
+        let canhBaoSo: string | null = null
+        if (receipt.status === 'draft' || receipt.status === 'cancelled') {
+            // Chưa từng (hoặc không còn) tác động tồn kho — xoá thẳng; giành theo trạng thái để không xoá nhầm phiếu vừa được xác nhận
+            const w = await prisma.importReceipt.deleteMany({ where: { id: receipt.id, status: receipt.status } })
+            if (w.count === 0) { res.status(409).json({ success: false, error: 'Phiếu vừa được xử lý ở thao tác khác — tải lại trang.' }); return }
+        } else {
+            const chan = await chanDaoPhieu(prisma, receipt, 'xoá')
+            if (chan) { res.status(chan.status).json({ success: false, error: chan.error }); return }
+            const user = (req as any).user
+            const dbUser = await prisma.user.findUnique({ where: { id: user.userId || user.id }, select: { name: true } }).catch(() => null)
+            try {
+                ({ canhBaoSo } = await daoPhieuDaNhapKho(prisma, receipt, 'xoa', { userId: user.userId || user.id || null, userName: dbUser?.name || user.email || 'Không rõ' }))
+            } catch (e: any) {
+                if (e?.message === 'PHIEU_DA_DOI') { res.status(409).json({ success: false, error: 'Phiếu vừa được xử lý ở thao tác khác — tải lại trang.' }); return }
+                throw e
             }
-            await tx.importReceipt.delete({ where: { id: String(req.params.id) } }) // cascade xóa items
-        }, { timeout: 60000 }) // mặc định 5s không đủ cho phiếu nhiều dòng (hoàn kho từng item) → "Transaction already closed"
-        res.json({ success: true, message: 'Deleted' })
+        }
+        donDemNcc(req)
+        res.json({ success: true, message: 'Deleted', canhBaoSo })
     } catch (err: any) {
-        console.error('Delete import receipt error:', err?.message || err)
-        console.error('Delete import receipt stack:', err?.stack)
-        res.status(500).json({ success: false, error: 'Internal server error', detail: errorDetail(err) })
+        console.error('Delete import receipt error:', moTaLoi(err))
+        res.status(500).json({ success: false, error: 'Không xoá được phiếu — chưa thay đổi gì, thử lại.', detail: errorDetail(err) })
     }
 })
 

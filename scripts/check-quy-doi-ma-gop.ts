@@ -171,9 +171,21 @@ async function main() {
         const thanTao = (/router\.post\('\/', authMiddleware[\s\S]*?\n\}\)/.exec(ir) || [''])[0]
         ok('5a. POST /import-receipts đổi dòng TRƯỚC khi tính tiền', /quyDoiDongMaGop\(prisma, dongGui\)/.test(thanTao) && thanTao.indexOf('quyDoiDongMaGop') < thanTao.indexOf('const totalCost'))
         const thanHoanTat = (/router\.put\('\/:id\/complete'[\s\S]*?\n\}\)/.exec(ir) || [''])[0]
+        /* 03/12/2026: xác nhận nháp gom vào MỘT transaction và cộng tồn qua hàm chung `nhapKhoCacDong` (đường nhận đơn
+         * đặt hàng NCC dùng lại) ⇒ vòng cộng tồn nằm trong hàm đó, không còn trong thân route. Ý của hai phép soát giữ nguyên:
+         * cộng tồn theo DÒNG ĐÃ ĐỔI (không theo receipt.items), và quy đổi hỏng thì phiếu vẫn là nháp. */
+        const thanNhapKho = (/export async function nhapKhoCacDong[\s\S]*?\n\}\r?\n/.exec(ir) || [''])[0]
+        const congTheoDongDaDoi = /for \(const item of dongs\)/.test(thanHoanTat)
+            || (/nhapKhoCacDong\(tx, \{[\s\S]*?\bdongs,/.test(thanHoanTat) && /for \(const item of p\.dongs\)/.test(thanNhapKho))
         ok('5b. Hoàn tất nháp: đổi dòng + SỬA dòng phiếu + cộng tồn theo dòng đã đổi',
-            /quyDoiDongMaGop\(prisma, receipt\.items\)/.test(thanHoanTat) && /importReceiptItem\.update/.test(thanHoanTat) && /for \(const item of dongs\)/.test(thanHoanTat) && !/for \(const item of receipt\.items\)/.test(thanHoanTat))
-        ok('5c. Hoàn tất nháp hỏng quy đổi → trả phiếu về NHÁP (không kẹt "processing")', /status: 'processing' \}, data: \{ status: 'draft' \}/.test(thanHoanTat))
+            /quyDoiDongMaGop\(prisma, receipt\.items\)/.test(thanHoanTat) && /importReceiptItem\.update/.test(thanHoanTat) && congTheoDongDaDoi && !/for \(const item of receipt\.items\)/.test(thanHoanTat))
+        // Quy đổi chạy TRƯỚC transaction (chưa đụng trạng thái); giành 'processing' nằm TRONG transaction ⇒ gãy là quay về nháp
+        const iQuyDoi = thanHoanTat.indexOf('quyDoiDongMaGop(prisma, receipt.items)')
+        const iTx = thanHoanTat.indexOf('prisma.$transaction(')
+        const iGianh = thanHoanTat.indexOf("data: { status: 'processing' }")
+        ok('5c. Hoàn tất nháp hỏng quy đổi → phiếu vẫn là NHÁP (không kẹt "processing")',
+            /status: 'processing' \}, data: \{ status: 'draft' \}/.test(thanHoanTat) || (iQuyDoi >= 0 && iTx > iQuyDoi && iGianh > iTx),
+            { iQuyDoi, iTx, iGianh })
         ok('5d. /inventory/receipts đổi dòng trước khi lập phiếu', /quyDoiDongMaGop\(prisma, dongGui\)/.test(doc('routes/inventory.ts')))
         ok('5e. Nhập phiếu từ Excel đổi dòng trước khi lập phiếu', /quyDoiDongMaGop\(getPrisma\(req\), itemsData\)/.test(doc('routes/importData.ts')))
         const pr = doc('routes/products.ts')
