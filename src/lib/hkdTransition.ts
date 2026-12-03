@@ -25,7 +25,7 @@
 
 import { TY_LE_TT40 } from './taxAssessment'
 import { monBaiHoKinhDoanh } from './taxCalendar'
-import { phiSanKy } from './soHoKinhDoanh'
+import { phiSanKy, theoNgayChungTu, sqlNgayChungTuTrongKy } from './soHoKinhDoanh'
 import {
     nguongChiuThueHKD, canCuNguongHKD, cachTinhTncnHKD, tncnTheoTyLeNam, conThuMonBai,
     CAN_CU_BO_MON_BAI, DIEU_KIEN_CHI_PHI_HIEU_LUC, SAN_KHAU_TRU, type BacTncnHKD,
@@ -128,8 +128,8 @@ export async function tinhChuyenDoiHKD(
     try {
         const r = await prisma.transaction.aggregate({
             /* Đơn ghi nợ ('partial') vẫn là doanh thu chịu thuế — bỏ ra là khai
-             * thiếu, và khai thiếu thì bị truy thu cộng phạt. */
-            where: { createdAt: { gte: ky.tu, lte: ky.den }, status: { in: ['completed', 'partial'] } },
+             * thiếu, và khai thiếu thì bị truy thu cộng phạt. Kỳ theo NGÀY BÁN (theoNgayChungTu), cùng mốc sổ S2c. */
+            where: { ...theoNgayChungTu({ gte: ky.tu, lte: ky.den }), status: { in: ['completed', 'partial'] } },
             _sum: { total: true },
         })
         doanhThuKy = so(r?._sum?.total)
@@ -215,7 +215,7 @@ export async function tinhChuyenDoiHKD(
                  FROM "TransactionItem" ti
                  JOIN "Transaction" t ON t.id = ti."transactionId"
                  LEFT JOIN "Product" p ON p.id = ti."productId"
-                 WHERE t.status IN ('completed','partial') AND t."createdAt" >= $1 AND t."createdAt" <= $2`,
+                 WHERE t.status IN ('completed','partial') AND ${sqlNgayChungTuTrongKy('t')}`,
                 ky.tu, ky.den,
             )
             const cp = await prisma.expense.aggregate({
@@ -253,7 +253,7 @@ export async function tinhChuyenDoiHKD(
     try {
         const r: any[] = await prisma.$queryRawUnsafe(
             `SELECT COALESCE(SUM(t.total), 0)::float8 AS dt FROM "Transaction" t
-             WHERE t.status IN ('completed','partial') AND t."createdAt" >= $1 AND t."createdAt" <= $2
+             WHERE t.status IN ('completed','partial') AND ${sqlNgayChungTuTrongKy('t')}
                AND ${SQL_LA_DON_SAN}`,
             ky.tu, ky.den,
         )

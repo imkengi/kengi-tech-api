@@ -43,9 +43,13 @@ interface Gia {
     loi?: { tx?: boolean; san?: boolean; chiPhi?: boolean; phiSan?: boolean }
 }
 
+/** Câu SQL và `where` doanh thu đã gọi — để soát kỳ cắt theo NGÀY BÁN (lib/soHoKinhDoanh.theoNgayChungTu). */
+const NHAT_KY: { sql: string[]; whereDoanhThu: any[] } = { sql: [], whereDoanhThu: [] }
+
 function fake(g: Gia) {
     return {
         $queryRawUnsafe: async (sql: string) => {
+            NHAT_KY.sql.push(sql)
             if (sql.includes('to_regclass')) return [{ co: true }]
             /* Phí sàn (lib/soHoKinhDoanh.phiSanKy) — đứng TRƯỚC nhánh "OnlineOrder" vì câu này cũng JOIN bảng đó. */
             if (sql.includes('"platformFee"')) {
@@ -68,7 +72,8 @@ function fake(g: Gia) {
             throw new Error('câu SQL lạ trong bộ kiểm: ' + sql.slice(0, 80))
         },
         transaction: {
-            aggregate: async () => {
+            aggregate: async (args: any) => {
+                NHAT_KY.whereDoanhThu.push(args?.where)
                 if (g.loi?.tx) throw new Error('The table `Transaction` does not exist')
                 return { _sum: { total: g.doanhThu } }
             },
@@ -274,6 +279,21 @@ async function main() {
     ok('… và KHÔNG kết luận là chưa tới ngưỡng', /Không đọc được doanh thu/.test(hongTx.chiuThue.lyDo), hongTx.chiuThue.lyDo)
     const hongSan = await tinhChuyenDoiHKD(fake({ doanhThu: 2 * TY, loi: { san: true } }), KY_NAM, { nam: 2026 })
     ok('hỏng bảng đơn sàn → ghi vào mục thiếu, doanh thu phiếu bán vẫn giữ', hongSan.thieu.length > 0 && hongSan.doanhThu.trongKy === 2 * TY, hongSan.thieu)
+
+    console.log('\n▶ Cắt kỳ theo NGÀY BÁN — cùng mốc sổ S2c, không theo ngày nhập phiếu vào máy\n')
+
+    NHAT_KY.sql.length = 0
+    NHAT_KY.whereDoanhThu.length = 0
+    await tinhChuyenDoiHKD(fake({ doanhThu: 5 * TY, giaVon: 3 * TY, chiPhi: 200 * TR, doanhThuSan: 2 * TY, phiSan: 100 * TR, soNgayCoBan: 360 }), KY_NAM, { nam: 2026 })
+    const wDt = NHAT_KY.whereDoanhThu[0]
+    ok('doanh thu kỳ: lọc ngày bán HOẶC (không có ngày bán ⇒ ngày tạo), KHÔNG lọc thẳng createdAt',
+        !!wDt && Array.isArray(wDt.OR) && wDt.createdAt === undefined && JSON.stringify(wDt.OR).includes('transactionDate'), wDt)
+    /* Mọi câu đọc phiếu bán THEO KỲ (giá vốn, phí sàn, đơn sàn sàn đã khấu trừ). Câu đơn sàn CHƯA có phiếu đọc bảng
+     * OnlineOrder (theo ngày tạo đơn), câu đếm ngày bán đã dùng COALESCE — hai câu đó không thuộc diện này. */
+    const cauPhieu = NHAT_KY.sql.filter(s => /(FROM|JOIN) "Transaction" t\b/.test(s) && !s.includes('FROM "OnlineOrder"') && !s.includes('COUNT(DISTINCT'))
+    ok('giá vốn, phí sàn, đơn sàn khấu trừ: cả 3 câu cắt kỳ theo t."transactionDate"',
+        cauPhieu.length === 3 && cauPhieu.every(s => s.includes('t."transactionDate" >= $1') && s.includes('t."transactionDate" IS NULL')),
+        cauPhieu.map(s => s.replace(/\s+/g, ' ').slice(0, 100)))
 
     console.log(`\n${dat}/${dat + hong} ca đạt`)
     if (hong) process.exit(1)

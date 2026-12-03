@@ -19,6 +19,7 @@ import {
     docTheoLo, xepTheoNgayChungTu, tinhSoS2c, nhomChiPhiS2c, soLuongGoc,
     docPhiSanTheoMaDon, maDonCuaPhieu, phiSanRong, TY_LE_THUE_SAN_TRONG_PHI,
     CHON_PHIEU_S2C, CHON_PHIEU_S2D, CHON_PHIEU_TON, CHON_HANG_DONG_NHAP, LO_PHIEU_SO,
+    theoNgayChungTu, sqlNgayChungTuTrongKy,
 } from '../src/lib/soHoKinhDoanh'
 
 const GOC = path.resolve(__dirname, '..')
@@ -376,6 +377,75 @@ function soatRoute() {
     ca('/hkd/s3: dùng tinhSoS2c', /tinhSoS2c\(/.test(than('/hkd/s3')))
     ca('/hkd/s3: đọc phí sàn và truyền vào tinhSoS2c', /docPhiSanTheoMaDon\(/.test(than('/hkd/s3')) && /tinhSoS2c\([^)]*phiSan\)/.test(than('/hkd/s3')))
     ca('chiPhiHkdKy: giá vốn theo đơn vị gốc + phí sàn', /baseQuantity/.test(src.slice(src.indexOf('async function chiPhiHkdKy'), src.indexOf('async function doanhThuSanKy'))) && /phiSanKy\(/.test(src.slice(src.indexOf('async function chiPhiHkdKy'), src.indexOf('async function doanhThuSanKy'))))
+
+    /* Tờ khai, xét ngưỡng, danh sách hoá đơn chọn để khai, sổ quỹ, sổ kho: KHÔNG cắt kỳ chứng từ theo NGÀY TẠO
+     * (lịch sử nhập một lần có createdAt = lúc nhập ⇒ quý nhập dữ liệu phình, quý bán thật teo). */
+    const boChuThich = (t: string) => t.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:'"`])\/\/.*$/gm, '$1')
+    const thanHam = (ten: string) => {
+        const i = src.indexOf(`async function ${ten}(`)
+        if (i < 0) return ''
+        const het = ['\nasync function ', '\nfunction ', '\nrouter.'].map(m => src.indexOf(m, i + 10)).filter(x => x > 0)
+        return boChuThich(src.slice(i, het.length ? Math.min(...het) : undefined))
+    }
+    /** Lọc thẳng theo ngày tạo — trừ nhánh «không có ngày bán ⇒ ngày tạo» của chính mẫu ngày chứng từ. */
+    const locTheoNgayTao = (t: string) => /(?<!transactionDate\s*:\s*null\s*,\s*)createdAt\s*:\s*\{\s*(gte|lte|lt)\b/.test(t) || /t\."createdAt" >= \$1/.test(t)
+    for (const ten of ['doanhThuLuyKeNam', 'chiPhiHkdKy', 'doanhThuSanKy', 'calculate01CNKD', 'calculate01GTGT']) {
+        const t = thanHam(ten)
+        ca(`${ten}: tìm thấy`, t.length > 50)
+        ca(`${ten}: cắt kỳ theo ngày chứng từ, không theo ngày tạo`, !locTheoNgayTao(t) && /theoNgayChungTu\(|sqlNgayChungTuTrongKy\(/.test(t))
+    }
+    for (const duong of ['/revenue-check', '/invoices', '/summary', '/hkd/s2', '/hkd/s2-summary', '/hkd/s6']) {
+        const t = than(duong)
+        ca(`${duong}: tìm thấy route`, t.length > 100)
+        ca(`${duong}: không cắt kỳ theo ngày tạo`, !locTheoNgayTao(t))
+    }
+    ca('/invoices: nhận kỳ quý (bản cũ trả cả năm cho tờ khai quý)', /req\.query\.quarter/.test(than('/invoices')))
+    ca('/hkd/s2-summary: phiếu nhập CHỈ lấy phiếu đã nhập xong (bỏ nháp, huỷ)',
+        (than('/hkd/s2-summary').match(/importReceipt\.findMany\(\{ where: \{ status: 'completed'/g) || []).length === 2)
+    const khai = (() => {
+        const i = src.indexOf("router.post('/declarations'")
+        if (i < 0) return ''
+        const j = src.indexOf('\nrouter.', i + 10)
+        return boChuThich(src.slice(i, j < 0 ? undefined : j))
+    })()
+    ca('POST /declarations: tìm thấy route', khai.length > 100)
+    ca('POST /declarations: không cắt kỳ phiếu bán theo ngày tạo', !locTheoNgayTao(khai))
+    ca('POST /declarations: hoá đơn chọn ngoài kỳ ⇒ dừng 400, không lặng lẽ khai', /ngoaiKy/.test(khai) && /status\(400\)/.test(khai))
+}
+
+/* ── 6. Kỳ theo NGÀY CHỨNG TỪ (theoNgayChungTu / sqlNgayChungTuTrongKy) ──────────────── */
+function soatNgayChungTu() {
+    /** Áp `where` kiểu Prisma lên một bản ghi — đủ cho { OR: [{ truong: { gte, lte, lt } | null }, …] }. */
+    const khop = (r: any, dk: any): boolean => {
+        if (dk.OR) return dk.OR.some((x: any) => khop(r, x))
+        return Object.entries(dk).every(([k, v]: [string, any]) => {
+            const x = r[k]
+            if (v === null) return x === null || x === undefined
+            if (x === null || x === undefined) return false
+            const t = new Date(x).getTime()
+            return (v.gte === undefined || t >= v.gte.getTime()) && (v.lte === undefined || t <= v.lte.getTime())
+                && (v.lt === undefined || t < v.lt.getTime())
+        })
+    }
+    const Q1 = theoNgayChungTu({ gte: new Date('2026-01-01T00:00:00+07:00'), lte: new Date('2026-03-31T23:59:59.999+07:00') })
+    const Q2 = theoNgayChungTu({ gte: new Date('2026-04-01T00:00:00+07:00'), lte: new Date('2026-06-30T23:59:59.999+07:00') })
+    const Q3 = theoNgayChungTu({ gte: new Date('2026-07-01T00:00:00+07:00'), lte: new Date('2026-09-30T23:59:59.999+07:00') })
+    /* Phiếu bán 15/03 nhưng nhập vào máy 10/07 (lịch sử từ phần mềm cũ) */
+    const nhapLichSu = { transactionDate: new Date('2026-03-15T10:00:00+07:00'), createdAt: new Date('2026-07-10T09:00:00+07:00') }
+    const khongNgayBan = { transactionDate: null, createdAt: new Date('2026-07-10T09:00:00+07:00') }
+    const sat = { transactionDate: new Date('2026-06-30T23:30:00+07:00'), createdAt: new Date('2026-07-01T08:00:00+07:00') }
+    ca('phiếu bán 15/03 nhập máy 10/07 ⇒ thuộc quý 1', khop(nhapLichSu, Q1))
+    ca('… và KHÔNG thuộc quý 3 (cắt theo ngày tạo đếm nó vào quý 3)', !khop(nhapLichSu, Q3))
+    ca('phiếu không có ngày bán ⇒ theo ngày tạo (quý 3, không quý 1)', khop(khongNgayBan, Q3) && !khop(khongNgayBan, Q1))
+    ca('bán 23:30 ngày 30/06 (giờ VN) ⇒ quý 2, không quý 3', khop(sat, Q2) && !khop(sat, Q3))
+    const dauKy = theoNgayChungTu({ lt: new Date('2026-07-01T00:00:00+07:00') })
+    ca('tồn đầu kỳ tháng 7 (lt): có phiếu bán tháng 3 nhập tháng 7, không có phiếu chỉ có ngày tạo tháng 7',
+        khop(nhapLichSu, dauKy) && !khop(khongNgayBan, dauKy))
+    const sql = sqlNgayChungTuTrongKy('t')
+    ca('bản SQL: ngày bán trong kỳ, HOẶC không có ngày bán và ngày tạo trong kỳ',
+        sql.includes('t."transactionDate" >= $1') && sql.includes('t."transactionDate" <= $2')
+        && sql.includes('t."transactionDate" IS NULL') && sql.includes('t."createdAt" >= $1') && sql.includes('t."createdAt" <= $2'))
+    ca('bản SQL đổi được bí danh bảng', sqlNgayChungTuTrongKy('x').includes('x."transactionDate"') && !sqlNgayChungTuTrongKy('x').includes('t."'))
 }
 
 async function main() {
@@ -385,6 +455,7 @@ async function main() {
     await soatPhiSan()
     soatCot()
     soatRoute()
+    soatNgayChungTu()
     console.log(`check-so-hkd: ${dat} đạt, ${hong} hỏng`)
     if (hong) process.exit(1)
 }

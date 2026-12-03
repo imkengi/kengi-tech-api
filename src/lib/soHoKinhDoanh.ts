@@ -217,6 +217,23 @@ export async function docPhiSanTheoMaDon(p: any, maDon: string[]): Promise<Map<s
     return phi
 }
 
+/**
+ * KỲ CỦA CHỨNG TỪ = NGÀY CHỨNG TỪ (`transactionDate` — ngày bán của phiếu bán, ngày nhập của phiếu nhập); chứng từ
+ * không có ngày đó thì lấy ngày tạo. Cùng mốc với sổ S2c (/hkd/s3), sổ S2d và Dòng Tiền.
+ *
+ * Tờ khai 01/CNKD, 01/GTGT, phép xét ngưỡng, bảng thuế năm và danh sách hoá đơn chọn để khai PHẢI cắt kỳ bằng mốc
+ * này. Lịch sử nhập một lần từ phần mềm cũ có `createdAt` = lúc nhập (dồn vào vài tuần): cắt theo ngày tạo thì quý
+ * nhập dữ liệu phình ra, quý bán thật teo lại, tờ khai lệch sổ S2c của chính kỳ đó — cả năm vẫn khớp nên khó thấy.
+ * Dùng cho Transaction và ImportReceipt (cả hai có `transactionDate`). ĐỪNG trải vào `where` đã có khoá `OR`.
+ */
+export function theoNgayChungTu(khoang: { gte?: Date; lte?: Date; lt?: Date }): any {
+    return { OR: [{ transactionDate: khoang }, { transactionDate: null, createdAt: khoang }] }
+}
+
+/** Bản SQL của `theoNgayChungTu({ gte: $1, lte: $2 })`; `bi` là bí danh bảng trong câu. */
+export const sqlNgayChungTuTrongKy = (bi = 't') =>
+    `((${bi}."transactionDate" >= $1 AND ${bi}."transactionDate" <= $2) OR (${bi}."transactionDate" IS NULL AND ${bi}."createdAt" >= $1 AND ${bi}."createdAt" <= $2))`
+
 export interface PhiSanCuaKy {
     /** Phí tính vào chi phí (đã trừ thuế sàn, kẹp ≤ tiền phiếu) */
     phiRong: number
@@ -228,8 +245,9 @@ export interface PhiSanCuaKy {
 }
 
 /**
- * TỔNG phí sàn của các phiếu ONLINE- TẠO trong [tu, den] — cùng mốc createdAt với giá vốn của tờ khai — cùng luật với
- * sổ S2c (đơn đã quyết toán, `phiSanRong`), trong MỘT câu SQL: cho tờ khai 01/CNKD và bảng chuyển đổi HKD.
+ * TỔNG phí sàn của các phiếu ONLINE- BÁN trong [tu, den] (ngày chứng từ — sqlNgayChungTuTrongKy, cùng mốc doanh thu
+ * và giá vốn của tờ khai) — cùng luật với sổ S2c (đơn đã quyết toán, `phiSanRong`), trong MỘT câu SQL: cho tờ khai
+ * 01/CNKD và bảng chuyển đổi HKD.
  */
 export async function phiSanKy(p: any, tu: Date, den: Date): Promise<PhiSanCuaKy> {
     const r0: any[] = await p.$queryRawUnsafe(DO_BANG_GIU)
@@ -249,7 +267,7 @@ export async function phiSanKy(p: any, tu: Date, den: Date): Promise<PhiSanCuaKy
          ${coBangGiu ? `LEFT JOIN "PhiSanDon" f ON f."orderNumber" = substring(t."receiptNumber" from 8)` : ''}
          WHERE t.status IN ('completed','partial')
            AND t."receiptNumber" LIKE 'ONLINE-%' AND t."receiptNumber" NOT LIKE 'ONLINE-MII-%'
-           AND t."createdAt" >= $1 AND t."createdAt" <= $2`,
+           AND ${sqlNgayChungTuTrongKy('t')}`,
         tu, den,
     )
     return {

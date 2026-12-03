@@ -6,7 +6,7 @@ import { authMiddleware, getBranchFilter, AuthRequest, getBranchId } from '../mi
 import { requireRole } from '../middleware/roleMiddleware'
 import { requirePermission, coQuyen } from '../middleware/permissionMiddleware'
 import { chayTheoDot } from '../lib/poolGuard'
-import { docTheoLo, xepTheoNgayChungTu, tinhSoS2c, soLuongGoc, docPhiSanTheoMaDon, maDonCuaPhieu, phiSanKy, type PhiSanCuaKy, CHON_PHIEU_S2C, CHON_PHIEU_S2D, CHON_PHIEU_TON, CHON_HANG_DONG_NHAP } from '../lib/soHoKinhDoanh'
+import { docTheoLo, xepTheoNgayChungTu, tinhSoS2c, soLuongGoc, docPhiSanTheoMaDon, maDonCuaPhieu, phiSanKy, type PhiSanCuaKy, theoNgayChungTu, sqlNgayChungTuTrongKy, CHON_PHIEU_S2C, CHON_PHIEU_S2D, CHON_PHIEU_TON, CHON_HANG_DONG_NHAP } from '../lib/soHoKinhDoanh'
 import { createJournalEntriesForTransaction, AUTO_JOURNAL_REF_TYPES, PLATFORM_AR, tienGiamGiaPhieu } from '../lib/autoJournal'
 import { postImportReceiptJournal, postExpenseJournal, postReturnJournal, postReturnCashOut } from '../lib/autoJournalPurchase'
 import { TRANG_THAI_TRA_VAO_SO, canButToanChiTien, cachChiTienCuaPhieuTra } from '../lib/traHangPhieu'
@@ -273,11 +273,13 @@ router.get('/revenue-check', authMiddleware, XEM_THUE, async (req: AuthRequest, 
         const startDate = new Date(year, 0, 1)
         const endDate = new Date(year, 11, 31, 23, 59, 59, 999)
 
-        const transactions = await prisma.transaction.findMany({
-            where: { status: { in: ['completed', 'partial'] }, createdAt: { gte: startDate, lte: endDate } },
-            select: { total: true },
+        /* Năm theo NGÀY BÁN (theoNgayChungTu) — cùng mốc tờ khai 01/CNKD và sổ S2c. Cộng trên CSDL, không kéo
+         * cả năm phiếu về chỉ để cộng một cột. */
+        const tongNam = await prisma.transaction.aggregate({
+            where: { status: { in: ['completed', 'partial'] }, ...theoNgayChungTu({ gte: startDate, lte: endDate }) },
+            _sum: { total: true },
         })
-        const totalRevenue = transactions.reduce((s, t) => s + (t.total || 0), 0)
+        const totalRevenue = Number(tongNam?._sum?.total || 0)
         /* Ngưỡng theo năm ở lib/luatThueHKD: 100 triệu tới 2025, 1 tỷ từ 2026 (NĐ 141/2026).
          * "Từ ngưỡng trở xuống không phải nộp" ⇒ so `>`. */
         const threshold = nguongChiuThueHKD(year)
@@ -303,19 +305,27 @@ router.get('/invoices', authMiddleware, XEM_THUE, async (req: AuthRequest, res: 
         const year = Number(req.query.year) || new Date().getFullYear()
         const month = req.query.month ? Number(req.query.month) : undefined
         const vatOnly = req.query.vatOnly === 'true'
+        const quarter = Number(req.query.quarter) || 0
 
         let startDate: Date, endDate: Date
         if (month) {
             startDate = new Date(year, month - 1, 1)
             endDate = new Date(year, month, 0, 23, 59, 59, 999)
+        } else if (quarter >= 1 && quarter <= 4) {
+            /* Kỳ QUÝ: bản trước không nhận `quarter` nên trả CẢ NĂM — hộp lập tờ khai chọn sẵn hết, tờ khai quý
+             * cộng doanh thu từ đầu năm (rồi xét ngưỡng trên số đã cộng trùng). */
+            const q = getPeriodDateRange('quarter', year, undefined, quarter)
+            startDate = q.startDate
+            endDate = q.endDate
         } else {
             startDate = new Date(year, 0, 1)
             endDate = new Date(year, 11, 31, 23, 59, 59, 999)
         }
 
+        /* Theo NGÀY BÁN (theoNgayChungTu), không theo ngày tạo phiếu — cùng mốc tờ khai và sổ S2c. */
         const where: any = {
             status: { in: ['completed', 'partial'] },
-            createdAt: { gte: startDate, lte: endDate },
+            ...theoNgayChungTu({ gte: startDate, lte: endDate }),
         }
         if (vatOnly) {
             where.vatStatus = 'issued'
@@ -331,6 +341,9 @@ router.get('/invoices', authMiddleware, XEM_THUE, async (req: AuthRequest, res: 
             },
             orderBy: { createdAt: 'desc' },
         })
+        /* Mới bán trước — theo ngày bán, phiếu không có ngày bán thì ngày tạo. */
+        const ngayBan = (t: any) => new Date(t.transactionDate || t.createdAt).getTime()
+        transactions.sort((a, b) => ngayBan(b) - ngayBan(a))
 
         const summary = {
             count: transactions.length,
@@ -370,11 +383,11 @@ async function calculate01GTGT(prisma: any, req: any, periodType: string, year: 
     const { startDate, endDate } = getPeriodDateRange(periodType, year, month, quarter)
 
     const transactions = await prisma.transaction.findMany({
-        where: { status: { in: ['completed', 'partial'] }, createdAt: { gte: startDate, lte: endDate } },
+        where: { status: { in: ['completed', 'partial'] }, ...theoNgayChungTu({ gte: startDate, lte: endDate }) },
         select: { subtotal: true, tax: true, total: true, discount: true, discountType: true },
     })
     const imports = await prisma.importReceipt.findMany({
-        where: { status: 'completed', createdAt: { gte: startDate, lte: endDate } },
+        where: { status: 'completed', ...theoNgayChungTu({ gte: startDate, lte: endDate }) },
         select: { totalCost: true, vatAmount: true, hasVatInvoice: true },
     })
     // Chi phí có hóa đơn cũng phát sinh thuế GTGT đầu vào được khấu trừ
@@ -532,7 +545,7 @@ async function calculate01GTGT(prisma: any, req: any, periodType: string, year: 
 // ── Helper: calculate 01/CNKD data (Household / Individual business) ────────
 /**
  * Doanh thu LŨY KẾ TỪ ĐẦU NĂM tới hết ngày `denNgay` — dùng để xét ngưỡng chịu
- * thuế của hộ kinh doanh.
+ * thuế của hộ kinh doanh. Theo NGÀY BÁN (theoNgayChungTu), cùng mốc sổ S2c.
  *
  * Tách riêng vì hai nơi lập tờ khai 01/CNKD (cả kỳ và theo giao dịch được chọn)
  * đều cần; để mỗi nơi tự tính thì sớm muộn hai bên ra hai kết quả khác nhau —
@@ -542,7 +555,7 @@ async function doanhThuLuyKeNam(prisma: any, year: number, denNgay: Date): Promi
     const agg = await prisma.transaction.aggregate({
         where: {
             status: { in: ['completed', 'partial'] },
-            createdAt: { gte: new Date(year, 0, 1), lte: denNgay },
+            ...theoNgayChungTu({ gte: new Date(year, 0, 1), lte: denNgay }),
         },
         _sum: { total: true },
     })
@@ -566,7 +579,7 @@ async function chiPhiHkdKy(prisma: any, tu: Date, den: Date): Promise<{ giaVon: 
          FROM "TransactionItem" ti
          JOIN "Transaction" t ON t.id = ti."transactionId"
          LEFT JOIN "Product" p ON p.id = ti."productId"
-         WHERE t.status IN ('completed','partial') AND t."createdAt" >= $1 AND t."createdAt" <= $2`,
+         WHERE t.status IN ('completed','partial') AND ${sqlNgayChungTuTrongKy('t')}`,
         tu, den,
     )
     const cp = await prisma.expense.aggregate({
@@ -582,7 +595,7 @@ async function doanhThuSanKy(prisma: any, tu: Date, den: Date): Promise<number> 
     const r: any[] = await prisma.$queryRawUnsafe(
         `SELECT COALESCE(SUM(t.total), 0)::float8 AS dt
          FROM "Transaction" t
-         WHERE t.status IN ('completed','partial') AND t."createdAt" >= $1 AND t."createdAt" <= $2
+         WHERE t.status IN ('completed','partial') AND ${sqlNgayChungTuTrongKy('t')}
            AND (t."receiptNumber" LIKE 'ONLINE-%' OR t."receiptNumber" LIKE 'SPE-%'
                 OR t."receiptNumber" LIKE 'TIK-%' OR t."receiptNumber" LIKE 'LZD-%')`,
         tu, den,
@@ -666,7 +679,7 @@ async function thueCnkdCuaKy(
 async function calculate01CNKD(prisma: any, periodType: string, year: number, month?: number, quarter?: number) {
     const { startDate, endDate } = getPeriodDateRange(periodType, year, month, quarter)
     const agg = await prisma.transaction.aggregate({
-        where: { status: { in: ['completed', 'partial'] }, createdAt: { gte: startDate, lte: endDate } },
+        where: { status: { in: ['completed', 'partial'] }, ...theoNgayChungTu({ gte: startDate, lte: endDate }) },
         _sum: { total: true },
     })
     return thueCnkdCuaKy(prisma, year, startDate, endDate, Number(agg?._sum?.total || 0))
@@ -795,11 +808,11 @@ router.post('/declarations', authMiddleware, KHAI_GTGT, async (req: AuthRequest,
         // Check annual revenue (used as fallback suggestion only)
         const yearStart = new Date(year, 0, 1)
         const yearEnd = new Date(year, 11, 31, 23, 59, 59, 999)
-        const allYearTx = await prisma.transaction.findMany({
-            where: { status: { in: ['completed', 'partial'] }, createdAt: { gte: yearStart, lte: yearEnd } },
-            select: { total: true },
+        const tongNam = await prisma.transaction.aggregate({
+            where: { status: { in: ['completed', 'partial'] }, ...theoNgayChungTu({ gte: yearStart, lte: yearEnd }) },
+            _sum: { total: true },
         })
-        const annualRevenue = allYearTx.reduce((s, t) => s + (t.total || 0), 0)
+        const annualRevenue = Number(tongNam?._sum?.total || 0)
 
         /* Chọn mẫu tờ khai theo LOẠI HÌNH, không phải theo doanh thu.
          *
@@ -835,8 +848,19 @@ router.post('/declarations', authMiddleware, KHAI_GTGT, async (req: AuthRequest,
             // Calculate from selected transactions only
             const selectedTx = await prisma.transaction.findMany({
                 where: { id: { in: transactionIds }, status: { in: ['completed', 'partial'] } },
-                select: { subtotal: true, tax: true, total: true, discount: true, discountType: true },
+                select: { subtotal: true, tax: true, total: true, discount: true, discountType: true, transactionDate: true, createdAt: true },
             })
+            /* CHỈ khai phiếu BÁN TRONG KỲ (ngày chứng từ — theoNgayChungTu). Danh sách chọn từng trả CẢ NĂM cho kỳ quý và
+             * hộp lập tờ khai chọn sẵn hết ⇒ tờ khai quý cộng doanh thu từ đầu năm. Có phiếu ngoài kỳ thì DỪNG và nói
+             * rõ — lặng lẽ bỏ đi là khai một con số khác cái người dùng đã chọn. */
+            const { startDate: dauKyChon, endDate: cuoiKyChon } = getPeriodDateRange(periodType, year, month, quarter)
+            const ngoaiKy = selectedTx.filter((t: any) => {
+                const ms = new Date(t.transactionDate || t.createdAt).getTime()
+                return ms < dauKyChon.getTime() || ms > cuoiKyChon.getTime()
+            }).length
+            if (ngoaiKy > 0) {
+                return res.status(400).json({ success: false, error: `${ngoaiKy} hoá đơn đã chọn có ngày bán ngoài kỳ ${period} — tải lại trang rồi chọn lại danh sách hoá đơn của kỳ này.` })
+            }
 
             if (formType === '01_GTGT') {
                 const taxConfigs = await prisma.taxConfig.findMany({ where: { ...getBranchFilter(req as any), status: 'active' } })
@@ -860,7 +884,7 @@ router.post('/declarations', authMiddleware, KHAI_GTGT, async (req: AuthRequest,
                  * còn cộng thuế trên thuế. */
                 const { startDate, endDate } = getPeriodDateRange(periodType, year, month, quarter)
                 const imports = await prisma.importReceipt.findMany({
-                    where: { status: 'completed', createdAt: { gte: startDate, lte: endDate } },
+                    where: { status: 'completed', ...theoNgayChungTu({ gte: startDate, lte: endDate }) },
                     select: { totalCost: true, vatAmount: true, hasVatInvoice: true },
                 })
                 const chiKy = await prisma.expense.findMany({
@@ -889,7 +913,7 @@ router.post('/declarations', authMiddleware, KHAI_GTGT, async (req: AuthRequest,
                  * lập cả kỳ thì có xét. Dùng CHUNG một hàm cho cả hai nhánh (thueCnkdCuaKy). */
                 const { startDate: dauKy, endDate: cuoiKy } = getPeriodDateRange(periodType, year, month, quarter)
                 const caKy = await prisma.transaction.aggregate({
-                    where: { status: { in: ['completed', 'partial'] }, createdAt: { gte: dauKy, lte: cuoiKy } },
+                    where: { status: { in: ['completed', 'partial'] }, ...theoNgayChungTu({ gte: dauKy, lte: cuoiKy }) },
                     _sum: { total: true },
                 })
                 calculated = await thueCnkdCuaKy(prisma, year, dauKy, cuoiKy, cnkdRevenue,
@@ -1366,12 +1390,14 @@ router.get('/summary', authMiddleware, XEM_THUE, async (req: AuthRequest, res: R
         const prevStart = new Date(year - 1, 0, 1), prevEnd = new Date(year - 1, 11, 31, 23, 59, 59, 999)
 
         // Current year data
+        /* Kỳ theo NGÀY CHỨNG TỪ (theoNgayChungTu) như tờ khai; phiếu nhập CHỈ phiếu đã nhập xong — `not: 'draft'` cũ
+         * đếm cả phiếu đã huỷ vào giá vốn dự phòng. */
         const [txs, expenses, prevTxs, prevExpenses, imports] = await chayTheoDot([
-            () => prisma.transaction.findMany({ where: { status: { in: ['completed', 'partial'] }, createdAt: { gte: start, lte: end } }, select: { total: true, tax: true, subtotal: true, discount: true }, }),
+            () => prisma.transaction.findMany({ where: { status: { in: ['completed', 'partial'] }, ...theoNgayChungTu({ gte: start, lte: end }) }, select: { total: true, tax: true, subtotal: true, discount: true }, }),
             () => prisma.expense.findMany({ where: { date: { gte: start, lte: end } }, select: { amount: true } }),
-            () => prisma.transaction.findMany({ where: { status: { in: ['completed', 'partial'] }, createdAt: { gte: prevStart, lte: prevEnd } }, select: { total: true } }).catch(() => []),
+            () => prisma.transaction.findMany({ where: { status: { in: ['completed', 'partial'] }, ...theoNgayChungTu({ gte: prevStart, lte: prevEnd }) }, select: { total: true } }).catch(() => []),
             () => prisma.expense.findMany({ where: { date: { gte: prevStart, lte: prevEnd } }, select: { amount: true } }).catch(() => []),
-            () => prisma.importReceipt.findMany({ where: { status: { not: 'draft' }, createdAt: { gte: start, lte: end } }, select: { totalCost: true } }).catch(() => []),
+            () => prisma.importReceipt.findMany({ where: { status: 'completed', ...theoNgayChungTu({ gte: start, lte: end }) }, select: { totalCost: true } }).catch(() => []),
         ])
 
         let journalEntries: any[] = []
@@ -4188,9 +4214,9 @@ router.get('/hkd/s2', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Re
          * chủ vì tràn heap (12/11/2026, xem lib/soHoKinhDoanh.ts). */
         // FIX 1: Lọc status completed — phiếu hủy/nháp không vào sổ
         const imports = await p.importReceipt.findMany({
-            where: { status: 'completed', createdAt: { gte: start, lte: end } },
+            where: { status: 'completed', ...orDateFilter() },
             include: { items: { include: { product: CHON_HANG_DONG_NHAP } } },
-            orderBy: { createdAt: 'asc' }
+            orderBy: [{ transactionDate: 'asc' }, { createdAt: 'asc' }]
         })
         const sales = xepTheoNgayChungTu(await docTheoLo(p.transaction, { status: { in: ['completed', 'partial'] }, ...orDateFilter() }, CHON_PHIEU_S2D))
         // Phiếu bán nào ĐÃ XUẤT HOÁ ĐƠN ĐIỆN TỬ → để sổ S2d lọc "chỉ dòng đã có
@@ -4288,9 +4314,11 @@ router.get('/hkd/s2-summary', authMiddleware, XEM_THUE, async (req: AuthRequest,
         /* Bốn truy vấn này đều KÉO CẢ DÒNG HÀNG từ đầu lịch sử tới nay — nặng nhất trong cả
          * file. Phiếu bán đọc THEO LÔ với cột hàng HẸP, tuần tự: `product: true` cho cả lịch sử
          * làm tràn heap và sập máy chủ (12/11/2026, xem lib/soHoKinhDoanh.ts). */
-        const prevImports = await p.importReceipt.findMany({ where: { createdAt: { gte: veryOldStart, lte: dauKyEnd } }, include: { items: true } })
+        /* Phiếu nhập: CHỈ phiếu đã nhập xong (như sổ S2d) — bản trước cộng cả phiếu nháp, phiếu đang nhập và phiếu
+         * đã huỷ vào tồn đầu kỳ / nhập trong kỳ; kỳ theo ngày chứng từ như phiếu bán. */
+        const prevImports = await p.importReceipt.findMany({ where: { status: 'completed', ...orDate(veryOldStart, dauKyEnd) }, include: { items: true } })
         const prevSales = await docTheoLo(p.transaction, { status: { in: ['completed', 'partial'] }, ...orDate(veryOldStart, dauKyEnd) }, CHON_PHIEU_TON)
-        const kyImports = await p.importReceipt.findMany({ where: { createdAt: { gte: kyStart, lte: kyEnd } }, include: { items: true } })
+        const kyImports = await p.importReceipt.findMany({ where: { status: 'completed', ...orDate(kyStart, kyEnd) }, include: { items: true } })
         const kySales = await docTheoLo(p.transaction, { status: { in: ['completed', 'partial'] }, ...orDate(kyStart, kyEnd) }, CHON_PHIEU_TON)
         // ImportReceiptItem key: productSku. TransactionItem key: sku
         const itemKey = (item: any) => item.productSku || item.sku || (item.productId ? item.productId.slice(-8).toUpperCase() : item.productName || '—')
@@ -4666,7 +4694,7 @@ router.get('/hkd/s6', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Re
         let soPhieuKhongRoHinhThuc = 0      // trong kỳ
         let soPhieuKhongRoTruocKy = 0       // trước kỳ ⇒ số dư đầu kỳ có thể thiếu
         // Đầu kỳ tiền mặt
-        const prevTxs = await p.transaction.findMany({ where: { status: { in: ['completed', 'partial'] }, createdAt: { lt: start } }, select: CHON_TX })
+        const prevTxs = await p.transaction.findMany({ where: { status: { in: ['completed', 'partial'] }, ...theoNgayChungTu({ lt: start }) }, select: CHON_TX })
         const prevExps = await p.expense.findMany({ where: { date: { lt: start } } })
         let tienMatDauKy = 0
         for (const t of prevTxs) {
@@ -4679,7 +4707,8 @@ router.get('/hkd/s6', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Re
             tienMatDauKy += e.category === 'hkd_cash_thu' ? (e.amount||0) : -(e.amount||0)
         }
         // Giao dịch tiền mặt trong kỳ
-        const txs = await p.transaction.findMany({ where: { status: { in: ['completed', 'partial'] }, createdAt: { gte: start, lte: end } }, orderBy: { createdAt: 'asc' }, select: CHON_TX })
+        /* Theo NGÀY BÁN (theoNgayChungTu), cùng mốc tồn đầu kỳ ngay trên — bản trước lọc theo ngày tạo mà in ngày bán. */
+        const txs = await p.transaction.findMany({ where: { status: { in: ['completed', 'partial'] }, ...theoNgayChungTu({ gte: start, lte: end }) }, orderBy: [{ transactionDate: 'asc' }, { createdAt: 'asc' }], select: CHON_TX })
         const expenses = await p.expense.findMany({ where: { date: { gte: start, lte: end } }, orderBy: { date: 'asc' } })
         const tmEvents: any[] = []
         for (const t of txs) {
