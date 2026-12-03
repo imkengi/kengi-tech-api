@@ -32,13 +32,14 @@ import { getStorePrisma } from '../lib/prisma'
 import { authMiddleware, AuthRequest } from '../middleware/auth'
 import { requirePermission } from '../middleware/permissionMiddleware'
 import { GIAY_TOI_DA_SHOPEE, laVideoChetViDai } from '../lib/tranVideoSan'
+import { KENH_MEDIA, TRANG_THAI_MEDIA, locDanhSachMedia } from '../lib/locSanMedia'
 
 const router = Router()
 
 /* 'hen_gio' (14/10/2026) = KENGI giữ lịch: máy chủ tự đăng đúng giờ (lib/henGioDangVideo.ts), khác
- * 'da_len_lich' = SÀN đã nhận lịch (Shopee scheduled_post, có mã trên sàn). */
-const TRANG_THAI = ['nhap', 'da_len_lich', 'cho_dang', 'da_dang', 'loi', 'hen_gio'] as const
-const KENH = ['shopee', 'tiktok'] as const
+ * 'da_len_lich' = SÀN đã nhận lịch (Shopee scheduled_post, có mã trên sàn). Danh sách nằm ở lib/locSanMedia.ts. */
+const TRANG_THAI = TRANG_THAI_MEDIA
+const KENH = KENH_MEDIA
 const NGUON = ['drive', 'lien_ket'] as const
 
 /** Giới hạn của từng sàn — lấy từ tài liệu gốc, để kiểm TRƯỚC khi tốn công tải lên. */
@@ -159,17 +160,11 @@ async function ganSku(prisma: any, mediaId: string, channelId: string | null, sk
 router.get('/', authMiddleware, requirePermission('online_orders.view'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
-        const { kenh, trangThai, q } = req.query
-        const where: any = {}
-        if (kenh && KENH.includes(String(kenh) as any)) where.kenh = String(kenh)
-        if (trangThai && TRANG_THAI.includes(String(trangThai) as any)) where.trangThai = String(trangThai)
-        if (q) where.OR = [
-            { ten: { contains: String(q), mode: 'insensitive' } },
-            { caption: { contains: String(q), mode: 'insensitive' } },
-        ]
+        // kenh / trangThai (nhiều giá trị cách dấu phẩy) / sapToi=1 / q — lib/locSanMedia.ts
+        const { where, orderBy } = locDanhSachMedia(req.query as Record<string, unknown>)
 
         const ds = await prisma.sanMedia.findMany({
-            where, orderBy: { createdAt: 'desc' }, take: 500,
+            where, orderBy, take: 500,
             include: { sanPham: { orderBy: { thuTu: 'asc' } } },
         })
 

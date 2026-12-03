@@ -4,6 +4,7 @@
  * cả video đã hẹn/đã đăng), cùng mã cách ≥ Y ngày, ≥20 phút tới, video thiếu điều kiện thì nói lý do. */
 import { lapLich, mocVN, ngayVN, chuanXep, oTrongNgay } from '../src/lib/xepLichVideo'
 import { GIAY_TOI_DA_SHOPEE, laVideoChetViDai, quaTranShopee } from '../src/lib/tranVideoSan'
+import { locDanhSachMedia } from '../src/lib/locSanMedia'
 
 let loi = 0
 const dung = (ten: string, ok: boolean, chiTiet = '') => { if (!ok) loi++; console.log(`${ok ? '✓' : '✗'} ${ten}${chiTiet ? ' — ' + chiTiet : ''}`) }
@@ -140,6 +141,26 @@ const xep = chuanXep({ khung: ['20:00', '11:30'], moiNgay: 2, cachPhut: 120, cun
     dung('phần dư báo hết ô', kh7.boQua.length === 70 - kh7.ke.length && kh7.boQua.every(b => /Hết ô/.test(b.lyDo)), `${kh7.ke.length} xếp, ${kh7.boQua.length} chờ`)
     const theoGio = new Set(kh7.ke.map(k => k.henDangLuc))
     dung('không hai video trùng giờ', theoGio.size === kh7.ke.length)
+
+    // 8. Lọc danh sách kho media (lib/locSanMedia.ts, 03/12/2026): thẻ «Đã lên lịch» bấm vào phải ra ĐÚNG số /thong-ke đếm
+    const l1 = locDanhSachMedia({ trangThai: 'hen_gio,da_len_lich', sapToi: '1' }, nay)
+    dung('nhiều trạng thái ⇒ in', JSON.stringify(l1.where.trangThai) === JSON.stringify({ in: ['hen_gio', 'da_len_lich'] }), JSON.stringify(l1.where))
+    dung('sapToi ⇒ giờ hẹn ≥ bây giờ, gần nhất trước', +l1.where.henDangLuc?.gte === nay && Array.isArray(l1.orderBy) && l1.orderBy[0]?.henDangLuc === 'asc')
+    const l2 = locDanhSachMedia({ trangThai: 'loi', kenh: 'shopee' }, nay)
+    dung('một trạng thái giữ như cũ, xếp mới tạo trước', l2.where.trangThai === 'loi' && l2.where.kenh === 'shopee' && !('henDangLuc' in l2.where) && l2.orderBy?.createdAt === 'desc')
+    const l3 = locDanhSachMedia({ trangThai: 'xau,loi,loi', kenh: 'lazada', sapToi: '0' }, nay)
+    dung('giá trị lạ / trùng bỏ, sapToi≠1 bỏ', l3.where.trangThai === 'loi' && !('kenh' in l3.where) && !('henDangLuc' in l3.where), JSON.stringify(l3.where))
+    const l4 = locDanhSachMedia({ trangThai: 'xau' }, nay)
+    dung('toàn giá trị lạ ⇒ không lọc trạng thái (như bản cũ)', !('trangThai' in l4.where) && !('OR' in l4.where))
+    dung('ô tìm ⇒ tên hoặc lời dẫn', locDanhSachMedia({ q: 'binh' }, nay).where.OR?.length === 2)
+    const mauLich = [
+        nhap('h1', 'L1', { trangThai: 'hen_gio', henDangLuc: new Date(nay + 3600_000) }),
+        nhap('h2', 'L2', { trangThai: 'da_len_lich', henDangLuc: new Date(nay + 7200_000) }),
+        nhap('h3', 'L3', { trangThai: 'da_len_lich', henDangLuc: new Date(nay - 3600_000) }),   // giờ đã qua ⇒ không phải "sắp tới"
+        nhap('h4', 'L4', { trangThai: 'nhap', henDangLuc: new Date(nay + 3600_000) }),
+    ]
+    const raLich = await prismaGia(mauLich, kenh).sanMedia.findMany({ where: l1.where })
+    dung('thẻ lịch sắp tới chỉ ra video hẹn/lên lịch còn tới giờ', raLich.map((m: M) => m.id).sort().join(',') === 'h1,h2', raLich.map((m: M) => m.id).join(','))
 
     console.log(loi ? `\n✗ ${loi} ca sai` : '\n✓ Tự xếp lịch: mọi ca đúng')
     process.exit(loi ? 1 : 0)

@@ -93,6 +93,12 @@ function getDrive(): drive_v3.Drive {
 const folderCaches = new Map<string, { at: number; files: DriveVideoFile[]; capped: boolean }>()
 const folderInFlight = new Map<string, Promise<DriveVideoFile[]>>()
 
+/** Ngày Việt Nam (YYYY-MM-DD, UTC+7) của một mốc ISO; mốc rỗng / hỏng ⇒ null */
+export function ngayVNCua(iso: string | null | undefined): string | null {
+    const t = iso ? Date.parse(iso) : NaN
+    return Number.isFinite(t) ? new Date(t + 7 * 3600_000).toISOString().slice(0, 10) : null
+}
+
 /** Bản liệt kê có bị trần MAX_FILES cắt không, và video cũ nhất còn thấy là ngày nào */
 function thongTinTran(folderId: string): { biCatTran: boolean; videoCuNhatTrongDanhSach: string | null } {
     const c = folderCaches.get(folderId)
@@ -428,11 +434,9 @@ async function matchVideosWithOrders(
             || (matchedOrder ? returnByOrderNumber.get(matchedOrder.orderNumber) || null : null)
         const videoType = (matchedByReturnTracking || isReturnVideo(f.name)) ? 'return' as const : 'packing' as const
 
-        // dateGroup = YYYY-MM-DD from createdTime
-        let dateGroup = 'unknown'
-        if (f.createdTime) {
-            try { dateGroup = new Date(f.createdTime).toISOString().slice(0, 10) } catch { }
-        }
+        // dateGroup = NGÀY VIỆT NAM (YYYY-MM-DD) của giờ quay — bản cũ cắt chuỗi ISO (giờ UTC) nên video quay
+        // trước 7 giờ sáng rơi sang hôm trước, lọc «Hôm nay» trên trang Video Đóng Hàng hụt mất (03/12/2026)
+        const dateGroup = ngayVNCua(f.createdTime) ?? 'unknown'
 
         return {
             videoId: f.id,
@@ -630,8 +634,6 @@ router.get('/videos', authMiddleware, requirePermission('online_orders.view'), a
         if (typeFilter === 'packing') items = items.filter(v => v.videoType === 'packing')
         else if (typeFilter === 'return') items = items.filter(v => v.videoType === 'return')
 
-        if (dateFilter) items = items.filter(v => v.dateGroup === dateFilter)
-
         if (search) {
             items = items.filter(v =>
                 v.videoName.toLowerCase().includes(search) ||
@@ -640,9 +642,11 @@ router.get('/videos', authMiddleware, requirePermission('online_orders.view'), a
             )
         }
 
-        // Collect unique date groups (for date filter dropdown)
-        const dateGroupSet = new Set(items.map(v => v.dateGroup))
-        const dateGroups = [...dateGroupSet].sort().reverse()
+        // Các ngày cho ô chọn ngày — đếm TRƯỚC khi lọc ngày: bản cũ đếm sau nên chọn một ngày xong
+        // ô chỉ còn đúng ngày đó, muốn sang ngày khác phải về «Tất cả ngày» trước (03/12/2026)
+        const dateGroups = [...new Set(items.map(v => v.dateGroup))].sort().reverse()
+
+        if (dateFilter) items = items.filter(v => v.dateGroup === dateFilter)
 
         const total = items.length
         const totalPages = Math.ceil(total / limit) || 1
@@ -768,7 +772,7 @@ router.get('/stats', authMiddleware, requirePermission('online_orders.view'), as
 //  lâu, và với từng mã cho trước: file nào chứa nó, đứng thứ mấy, ghép ra đơn nào.
 // ═══════════════════════════════════════════════════════════════════════════════
 
-const ngayVN = (t: string | null) => (t ? new Date(new Date(t).getTime() + 7 * 3600_000).toISOString().slice(0, 10) : 'khong-ro')
+const ngayVN = (t: string | null) => ngayVNCua(t) ?? 'khong-ro'
 
 export async function doVideoDongHang(
     prisma: NonNullable<AuthRequest['storePrisma']>,
