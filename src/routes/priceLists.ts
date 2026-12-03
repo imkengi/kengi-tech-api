@@ -51,7 +51,8 @@ router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
         if (cached) return res.json(cached)
         const prisma = req.storePrisma!
         const lists = await prisma.priceList.findMany({
-            include: { rules: { orderBy: { priority: 'asc' } } },
+            // _count.items: số mã có giá riêng — cột danh sách bảng giá hiện "N mã" (03/12/2026)
+            include: { rules: { orderBy: { priority: 'asc' } }, _count: { select: { items: true } } },
             orderBy: { createdAt: 'desc' },
         })
         const _response = { success: true, data: lists }
@@ -83,7 +84,7 @@ router.post('/', authMiddleware, requireRole('admin', 'manager'), validate(Creat
     try {
         const prisma = req.storePrisma!
         const { name, description, currency, isDefault, active } = req.body
-        if (!name?.trim()) { res.status(400).json({ success: false, error: 'Name required' }); return }
+        if (!name?.trim()) { res.status(400).json({ success: false, error: 'Chưa nhập tên bảng giá' }); return }
 
         // If setting as default, unset other defaults
         if (isDefault) {
@@ -131,6 +132,8 @@ router.put('/:id', authMiddleware, requireRole('admin', 'manager'), validate(Upd
             data,
             include: { rules: true },
         })
+        // Bản cũ không xoá đệm ⇒ đổi tên / bật-tắt xong, danh sách (và ô chọn bảng giá ở POS) vẫn trạng thái cũ tới 5 phút
+        cacheDel(`${req.user?.storeSchema || 'default'}:priceLists:*`).catch(() => { })
         res.json({ success: true, data: list })
     } catch (err) {
         res.status(500).json({ success: false, error: 'Internal server error' })
@@ -143,7 +146,7 @@ router.delete('/:id', authMiddleware, requireRole('admin', 'manager'), async (re
         const prisma = req.storePrisma!
         const plId = String(req.params.id)
         const list = await prisma.priceList.findUnique({ where: { id: plId } })
-        if (list?.isDefault) { res.status(400).json({ success: false, error: 'Cannot delete default price list' }); return }
+        if (list?.isDefault) { res.status(400).json({ success: false, error: 'Không xoá được bảng giá mặc định.' }); return }
         await prisma.priceList.delete({ where: { id: plId } })
         cacheDel(`${req.user?.storeSchema || 'default'}:priceLists:*`).catch(() => { })
         res.json({ success: true })
@@ -286,22 +289,46 @@ router.put('/:id/items', authMiddleware, requireRole('admin', 'manager'), async 
         const { items } = req.body as { items: { productId: string; price: number }[] }
 
         if (!Array.isArray(items) || items.length === 0) {
-            return res.status(400).json({ success: false, error: 'Items array required' })
+            return res.status(400).json({ success: false, error: 'Chưa có dòng giá nào để lưu' })
         }
 
-        // Upsert each item
-        const results = await Promise.all(
-            items.map(item =>
-                prisma.priceListItem.upsert({
-                    where: { priceListId_productId: { priceListId: plId, productId: item.productId } },
-                    create: { priceListId: plId, productId: item.productId, price: Number(item.price) },
-                    update: { price: Number(item.price) },
-                })
-            )
-        )
+        /* SOÁT TRƯỚC KHI GHI (03/12/2026). Bản cũ ghi thẳng: giá rỗng/chữ ⇒ NaN ⇒ 500 giữa chừng; giá 0 hoặc âm ⇒ POS chọn
+         * bảng giá này bán 0đ; mã không còn tồn tại ⇒ dòng "Sản phẩm đã xóa" mồ côi. Hỏng một dòng thì KHÔNG ghi dòng nào
+         * — người dùng sửa rồi lưu lại, khỏi đoán dòng nào đã vào. */
+        const pl = await prisma.priceList.findUnique({ where: { id: plId }, select: { id: true } })
+        if (!pl) return res.status(404).json({ success: false, error: 'Không tìm thấy bảng giá — có thể vừa bị xoá; tải lại trang.' })
+        const sach = new Map<string, number>()
+        let giaHong = 0
+        for (const it of items) {
+            const productId = String(it?.productId ?? '').trim()
+            const gia = Number(it?.price)
+            if (!productId || !Number.isFinite(gia) || gia <= 0) { giaHong++; continue }
+            sach.set(productId, gia)
+        }
+        if (giaHong > 0) {
+            return res.status(400).json({ success: false, error: `${giaHong} dòng có giá trống, bằng 0 hoặc âm — nhập giá (hoặc bỏ dòng đó) rồi lưu lại. Chưa dòng nào được lưu.` })
+        }
+        const ids = Array.from(sach.keys())
+        const coThat = new Set((await prisma.product.findMany({ where: { id: { in: ids } }, select: { id: true } })).map(p => p.id))
+        const thieu = ids.filter(id => !coThat.has(id))
+        if (thieu.length > 0) {
+            return res.status(400).json({ success: false, error: `${thieu.length} mã hàng không còn tồn tại (có thể vừa bị xoá/gộp) — tải lại trang rồi thử lại. Chưa dòng nào được lưu.` })
+        }
+
+        /* Ghi theo LÔ, mỗi lô một giao dịch. Bản cũ Promise.all hàng nghìn upsert một lúc — prod chỉ có 1 kết nối/bản
+         * ⇒ nhập Excel vài nghìn dòng là hết hạn chờ kết nối giữa chừng: một phần đã ghi, một phần không, trang chỉ thấy
+         * "Internal server error". */
+        const ds = Array.from(sach.entries())
+        for (let i = 0; i < ds.length; i += 200) {
+            await prisma.$transaction(ds.slice(i, i + 200).map(([productId, price]) => prisma.priceListItem.upsert({
+                where: { priceListId_productId: { priceListId: plId, productId } },
+                create: { priceListId: plId, productId, price },
+                update: { price },
+            })))
+        }
 
         cacheDel(`${req.user?.storeSchema || 'default'}:priceLists:*`).catch(() => { })
-        res.json({ success: true, data: { updated: results.length } })
+        res.json({ success: true, data: { updated: ds.length } })
     } catch (err) {
         console.error('Update price list items error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })
@@ -315,9 +342,8 @@ router.delete('/:id/items/:productId', authMiddleware, requireRole('admin', 'man
         const plId = String(req.params.id)
         const productId = String(req.params.productId)
 
-        await prisma.priceListItem.delete({
-            where: { priceListId_productId: { priceListId: plId, productId } },
-        })
+        // deleteMany: dòng đã bị xoá ở tab khác ⇒ coi như xong (delete() ném P2025 ⇒ 500 "Lỗi khi xóa")
+        await prisma.priceListItem.deleteMany({ where: { priceListId: plId, productId } })
         cacheDel(`${req.user?.storeSchema || 'default'}:priceLists:*`).catch(() => { })
         res.json({ success: true })
     } catch (err) {

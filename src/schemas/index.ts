@@ -217,6 +217,8 @@ export const UpdateSupplierSchema = CreateSupplierSchema.partial()
 export const CreateCategorySchema = z.object({
     name: z.string().min(1, 'Tên danh mục không được để trống').max(200),
     description: z.string().max(1000).optional().nullable(),
+    // Màu nhóm (03/12/2026) — thiếu dòng này thì validate() cắt mất `color` ⇒ chọn màu ở trang Danh mục không bao giờ lưu
+    color: z.string().max(30).optional().nullable(),
     parentId: z.string().optional().nullable(),
     image: z.string().url().optional().nullable(),
     displayOrder: z.number().int().min(0).optional(),

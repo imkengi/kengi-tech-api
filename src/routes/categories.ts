@@ -1,5 +1,5 @@
 import { Router, Response } from 'express'
-import { authMiddleware, getBranchFilter, AuthRequest } from '../middleware/auth'
+import { authMiddleware, AuthRequest } from '../middleware/auth'
 import { requirePermission } from '../middleware/permissionMiddleware'
 import { validate } from '../middleware/validate'
 import { CreateCategorySchema, UpdateCategorySchema } from '../schemas'
@@ -46,8 +46,8 @@ router.get('/', authMiddleware, requirePermission('categories.view'), async (req
         if (level) where.level = parseInt(level as string)
 
         if (format === 'tree') {
+            // Category KHÔNG có cột branchId — getBranchFilter ở đây làm người dùng chi nhánh phụ nhận 500 (03/12/2026)
             const allCategories = await prisma.category.findMany({
-                where: { ...getBranchFilter(req as any) },
                 orderBy: [{ level: 'asc' }, { name: 'asc' }],
                 include: { _count: { select: { products: true } } },
             })
@@ -84,17 +84,24 @@ router.get('/', authMiddleware, requirePermission('categories.view'), async (req
                     parent: { select: { id: true, name: true } },
                     _count: { select: { products: true, children: true } },
                     products: {
-                        select: { stock: true, costPrice: true, sellingPrice: true, minStock: true },
+                        select: { stock: true, costPrice: true, sellingPrice: true, minStock: true, productType: true, mergedIntoId: true },
                     },
                 },
             })
             const data = categories.map(c => {
                 const prods = (c as any).products ?? []
-                const totalStock = prods.reduce((s: number, p: any) => s + (p.stock ?? 0), 0)
-                const totalStockValue = prods.reduce((s: number, p: any) => s + ((p.costPrice ?? 0) * (p.stock ?? 0)), 0)
-                const totalRetailValue = prods.reduce((s: number, p: any) => s + ((p.sellingPrice ?? 0) * (p.stock ?? 0)), 0)
+                /* Tồn + giá trị dùng ĐÚNG vị từ của báo cáo tồn kho (lib/tonKho.ts) và thẻ "Vốn nằm trong kho" trang Sản
+                 * phẩm (03/12/2026): chỉ hàng hoá, chỉ tồn DƯƠNG, bỏ mã đã gộp. Bản cũ cộng cả tồn âm (giá trị tụt lặng
+                 * lẽ) và mã gộp (hàng đếm hai lần) ⇒ trang Danh mục và trang Sản phẩm ra hai con số "giá trị kho". */
+                const coTon = prods.filter((p: any) => (p.productType ?? 'goods') === 'goods' && !p.mergedIntoId && (p.stock ?? 0) > 0)
+                const totalStock = coTon.reduce((s: number, p: any) => s + (p.stock ?? 0), 0)
+                const totalStockValue = coTon.reduce((s: number, p: any) => s + ((p.costPrice ?? 0) * (p.stock ?? 0)), 0)
+                const totalRetailValue = coTon.reduce((s: number, p: any) => s + ((p.sellingPrice ?? 0) * (p.stock ?? 0)), 0)
                 const outOfStockCount = prods.filter((p: any) => (p.stock ?? 0) <= 0).length
                 const lowStockCount = prods.filter((p: any) => (p.stock ?? 0) > 0 && (p.stock ?? 0) <= (p.minStock ?? 5)).length
+                // Giá bán TB của nhóm (03/12/2026) — trang Danh mục từng tự tính từ useProducts({pageSize: 9999}) mà
+                // /products kẹp 1000 mã ⇒ nhóm nào nằm ngoài 1000 mã đầu ra "TB 0₫"; tính ở đây trên đủ mã.
+                const avgPrice = prods.length ? Math.round(prods.reduce((s: number, p: any) => s + (p.sellingPrice ?? 0), 0) / prods.length) : 0
                 return {
                     ...mapCategory(c),
                     parentName: (c as any).parent?.name ?? null,
@@ -105,6 +112,7 @@ router.get('/', authMiddleware, requirePermission('categories.view'), async (req
                     totalRetailValue,
                     outOfStockCount,
                     lowStockCount,
+                    avgPrice,
                 }
             })
             const flatResponse = { success: true, data }
@@ -129,7 +137,7 @@ router.get('/:id', authMiddleware, requirePermission('categories.view'), async (
                 _count: { select: { products: true } },
             },
         })
-        if (!category) { res.status(404).json({ success: false, error: 'Category not found' }); return }
+        if (!category) { res.status(404).json({ success: false, error: 'Không tìm thấy nhóm hàng' }); return }
 
         res.json({
             success: true,
@@ -155,13 +163,13 @@ router.post('/', authMiddleware, requirePermission('categories.create'), validat
     try {
         const prisma = req.storePrisma!
         const { name, description, color, parentId } = req.body
-        if (!name) { res.status(400).json({ success: false, error: 'Name is required' }); return }
+        if (!name) { res.status(400).json({ success: false, error: 'Chưa nhập tên nhóm hàng' }); return }
 
         let level = 1
         if (parentId) {
             const parent = await prisma.category.findUnique({ where: { id: parentId }, select: { level: true } })
-            if (!parent) { res.status(400).json({ success: false, error: 'Parent category not found' }); return }
-            if (parent.level >= 3) { res.status(400).json({ success: false, error: 'Maximum 3 levels allowed' }); return }
+            if (!parent) { res.status(400).json({ success: false, error: 'Không tìm thấy nhóm cha — có thể vừa bị xoá; tải lại trang rồi chọn lại.' }); return }
+            if (parent.level >= 3) { res.status(400).json({ success: false, error: 'Danh mục tối đa 3 cấp — nhóm cha đã ở cấp 3, chọn nhóm cha cấp cao hơn.' }); return }
             level = parent.level + 1
         }
 
@@ -182,23 +190,51 @@ router.put('/:id', authMiddleware, requirePermission('categories.edit'), validat
         const catId = String(req.params.id)
 
         const existing = await prisma.category.findFirst({ where: { id: catId } })
-        if (!existing) { res.status(404).json({ success: false, error: 'Category not found' }); return }
+        if (!existing) { res.status(404).json({ success: false, error: 'Không tìm thấy nhóm hàng' }); return }
 
+        /* ĐỔI NHÓM CHA ⇒ CẢ NHÁNH ĐI THEO (03/12/2026). Bản cũ chỉ đổi `level` của chính nhóm này: nhóm con/cháu giữ cấp
+         * cũ (sai), chuyển được nhóm vào CON CHÁU của chính nó (vòng cha–con ⇒ cả nhánh biến khỏi cây), và nhánh nhiều
+         * tầng chuyển xuống dưới nhóm khác thành 4–5 cấp trong khi cây chỉ hiện 3. Trang web đã chặn chọn con cháu làm
+         * cha, nhưng máy chủ là chốt cuối (app/API gọi thẳng). */
         let level = existing.level
-        if (parentId !== undefined && parentId !== existing.parentId) {
-            if (parentId === null) { level = 1 }
-            else {
-                const parent = await prisma.category.findUnique({ where: { id: parentId }, select: { level: true } })
-                if (!parent) { res.status(400).json({ success: false, error: 'Parent category not found' }); return }
-                if (parent.level >= 3) { res.status(400).json({ success: false, error: 'Maximum 3 levels allowed' }); return }
+        let capMoiNhanh: Array<{ id: string; level: number }> = []
+        const moiCha: string | null | undefined = parentId === undefined ? undefined : (parentId || null)
+        if (moiCha !== undefined && moiCha !== (existing.parentId || null)) {
+            if (moiCha === catId) { res.status(400).json({ success: false, error: 'Không chọn chính nhóm này làm nhóm cha được.' }); return }
+            if (moiCha) {
+                const parent = await prisma.category.findUnique({ where: { id: moiCha }, select: { level: true } })
+                if (!parent) { res.status(400).json({ success: false, error: 'Không tìm thấy nhóm cha — có thể vừa bị xoá; tải lại trang rồi chọn lại.' }); return }
                 level = parent.level + 1
+            } else level = 1
+            const tatCa: Array<{ id: string; parentId: string | null }> = await prisma.category.findMany({ select: { id: true, parentId: true } })
+            const conCua = new Map<string, string[]>()
+            for (const n of tatCa) if (n.parentId) conCua.set(n.parentId, [...(conCua.get(n.parentId) ?? []), n.id])
+            // Độ sâu TƯƠNG ĐỐI của từng nhóm trong nhánh (nhóm này = 0) — đo theo cây thật, không tin cột level cũ
+            const sauCua = new Map<string, number>([[catId, 0]])
+            const hang = [catId]
+            while (hang.length) {
+                const x = hang.shift()!
+                for (const c of conCua.get(x) ?? []) if (!sauCua.has(c)) { sauCua.set(c, (sauCua.get(x) ?? 0) + 1); hang.push(c) }
             }
+            if (moiCha && sauCua.has(moiCha)) { res.status(400).json({ success: false, error: 'Không chuyển nhóm vào bên trong nhóm con của chính nó được.' }); return }
+            const sauNhat = Math.max(0, ...Array.from(sauCua.values()))
+            if (level + sauNhat > 3) {
+                res.status(400).json({
+                    success: false,
+                    error: level > 3
+                        ? 'Danh mục tối đa 3 cấp — nhóm cha đã ở cấp 3, chọn nhóm cha cấp cao hơn.'
+                        : `Danh mục tối đa 3 cấp — nhóm này còn ${sauNhat} tầng nhóm con, chuyển vào đây sẽ thành ${level + sauNhat} cấp. Chọn nhóm cha cấp cao hơn.`,
+                })
+                return
+            }
+            capMoiNhanh = Array.from(sauCua.entries()).filter(([id]) => id !== catId).map(([id, d]) => ({ id, level: level + d }))
         }
 
         const category = await prisma.category.update({
-            where: { id: req.params.id as string },
-            data: { ...(name !== undefined && { name }), ...(description !== undefined && { description }), ...(color !== undefined && { color }), ...(parentId !== undefined && { parentId }), level },
+            where: { id: catId },
+            data: { ...(name !== undefined && { name }), ...(description !== undefined && { description }), ...(color !== undefined && { color }), ...(moiCha !== undefined && { parentId: moiCha }), level },
         })
+        for (const n of capMoiNhanh) await prisma.category.update({ where: { id: n.id }, data: { level: n.level } })
         cacheDel(`${req.user?.storeSchema || 'default'}:categories:*`).catch(() => { })
         res.json({ success: true, data: mapCategory(category) })
     } catch (err) {
@@ -211,11 +247,12 @@ router.put('/:id', authMiddleware, requirePermission('categories.edit'), validat
 router.delete('/:id', authMiddleware, requirePermission('categories.delete'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
+        // Lời báo tiếng Việt, nói cách gỡ (03/12/2026) — trang Danh mục trước đây chỉ hiện "Lỗi xóa"
         const childCount = await prisma.category.count({ where: { parentId: req.params.id as string } })
-        if (childCount > 0) { res.status(400).json({ success: false, error: `Cannot delete: has ${childCount} sub-categories` }); return }
+        if (childCount > 0) { res.status(400).json({ success: false, error: `Nhóm này còn ${childCount} nhóm con — xoá hoặc chuyển các nhóm con sang nhóm khác trước.` }); return }
 
         const productCount = await prisma.product.count({ where: { categoryId: req.params.id as string } })
-        if (productCount > 0) { res.status(400).json({ success: false, error: `Cannot delete: has ${productCount} products` }); return }
+        if (productCount > 0) { res.status(400).json({ success: false, error: `Nhóm này còn ${productCount} mã hàng — chuyển các mã sang nhóm khác (sửa sản phẩm hoặc nhập Excel) rồi mới xoá được.` }); return }
 
         await prisma.category.delete({ where: { id: req.params.id as string } })
         cacheDel(`${req.user?.storeSchema || 'default'}:categories:*`).catch(() => { })

@@ -300,8 +300,16 @@ router.post('/products', authMiddleware, upload.single('file'), async (req: Auth
                 let stockDelta = 0 // delta tồn kho THẬT của lần import này (0 = không đổi)
                 if (existing) {
                     // Sản phẩm đã tồn tại (dữ liệu kỳ sau) → KHÔNG ghi đè stock
-                    // Chỉ cập nhật tên, giá, category, brand
-                    const { stock, ...updateData } = productData
+                    /* CHỈ CẬP NHẬT CỘT CÓ TRONG TỆP (03/12/2026). Bản cũ ghi cả productData: tệp thiếu cột giá ⇒ giá vốn
+                     * + giá bán về 0 (lãi/giá vốn hỏng theo), thiếu cột mã vạch ⇒ xoá mã vạch, minStock luôn về 0, ĐVT về
+                     * 'Cái', nhóm hàng về nhóm mặc định — chỉ vì người ta nhập một tệp gọn để sửa vài cột. Ô trống = giữ. */
+                    const updateData: Record<string, any> = { name }
+                    if (col(row, 'Giá vốn', 'Giá nhập', 'cost', 'cost_price', 'gia_von', 'Giá Vốn')) updateData.costPrice = costPrice
+                    if (col(row, 'Giá bán', 'Giá bán lẻ', 'price', 'sale_price', 'gia_ban', 'Giá Bán')) updateData.sellingPrice = sellingPrice
+                    if (col(row, 'Đơn vị', 'ĐVT', 'unit', 'don_vi', 'Đơn Vị')) updateData.baseUnit = baseUnit
+                    if (barcode) updateData.barcode = barcode
+                    if (catLevel1) updateData.categoryId = categoryId
+                    if (brandId) updateData.brandId = brandId
                     product = await getPrisma(req).product.update({ where: { id: existing.id }, data: updateData })
                 } else {
                     // Dòng đầu tiên (kỳ đầu) → tạo mới với stock = tồn đầu kỳ
@@ -332,12 +340,15 @@ router.post('/products', authMiddleware, upload.single('file'), async (req: Auth
                     })
                 }
 
-                // Images
+                // Images — mã ĐÃ có ảnh thì giữ nguyên (03/12/2026): bản cũ xoá hết rồi thay bằng link trong tệp, nên
+                // nhập lại một tệp xuất từ phần mềm cũ là mất sạch ảnh nhân viên đã chụp ở trang Thông tin sản phẩm.
                 if (imageUrls.length > 0) {
-                    await getPrisma(req).productImage.deleteMany({ where: { productId: product.id } })
-                    await getPrisma(req).productImage.createMany({
-                        data: imageUrls.map((url, idx) => ({ productId: product.id, url, isPrimary: idx === 0 }))
-                    })
+                    const daCoAnh = existing ? await getPrisma(req).productImage.count({ where: { productId: product.id } }) : 0
+                    if (!daCoAnh) {
+                        await getPrisma(req).productImage.createMany({
+                            data: imageUrls.map((url, idx) => ({ productId: product.id, url, isPrimary: idx === 0 }))
+                        })
+                    }
                 }
 
                 imported++

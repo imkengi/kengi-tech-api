@@ -1,5 +1,5 @@
 import { Router, Request, Response } from 'express'
-import { authMiddleware, AuthRequest, getBranchFilter, getBranchId } from '../middleware/auth'
+import { authMiddleware, AuthRequest, getBranchId } from '../middleware/auth'
 import { requireRole } from '../middleware/roleMiddleware'
 import { requirePermission } from '../middleware/permissionMiddleware'
 import { cacheDel } from '../lib/cache'
@@ -9,6 +9,7 @@ import { CreateProductSchema, UpdateProductSchema } from '../schemas'
 import { emitProductEvent } from '../lib/webhookDispatch'
 import { adjustSellableStock } from '../lib/warehouseHelper'
 import { apLocTon, lapBaoCaoTonKho } from '../lib/tonKho'
+import { loiGhiSanPham, loiXoaMaConTon } from '../lib/loiSanPham'
 
 const router = Router()
 
@@ -47,7 +48,19 @@ router.get('/', authMiddleware, requirePermission('products.view'), async (req: 
                 { barcode: { contains: search as string, mode: 'insensitive' } },
             ]
         }
-        if (categoryId) where.categoryId = categoryId as string
+        /* LỌC NHÓM GỒM CẢ NHÓM CON (03/12/2026). Bản cũ so khớp đúng một id: chọn nhóm cha "Điện thoại" mà hàng
+         * nằm hết ở nhóm con "iPhone"/"Samsung" ⇒ danh sách TRỐNG — ở bộ lọc trang Sản phẩm, POS, app. Cây tối đa
+         * 3 cấp, bảng Category nhỏ ⇒ đọc một lần rồi gom hậu duệ (có chặn vòng cha–con). */
+        if (categoryId) {
+            const goc = String(categoryId)
+            const dsNhom: Array<{ id: string; parentId: string | null }> = await prisma.category.findMany({ select: { id: true, parentId: true } })
+            const conCua = new Map<string, string[]>()
+            for (const n of dsNhom) if (n.parentId) conCua.set(n.parentId, [...(conCua.get(n.parentId) ?? []), n.id])
+            const ids = new Set<string>([goc])
+            const hang = [goc]
+            while (hang.length) for (const c of conCua.get(hang.pop()!) ?? []) if (!ids.has(c)) { ids.add(c); hang.push(c) }
+            where.categoryId = ids.size === 1 ? goc : { in: Array.from(ids) }
+        }
         if (brandId) where.brandId = brandId as string
         if (productType) where.productType = productType as string
         /* LỌC TỒN PHẢI NẰM TRONG WHERE (15/09/2026). Bản cũ:
@@ -256,7 +269,7 @@ router.get('/stats', authMiddleware, requirePermission('products.view'), async (
             prisma.product.count(),
             prisma.product.count({ where: { stock: { lte: 0 } } }),
             prisma.product.findMany({
-                select: { stock: true, minStock: true, sellingPrice: true, costPrice: true, categoryId: true }
+                select: { stock: true, minStock: true, sellingPrice: true, costPrice: true, categoryId: true, productType: true, mergedIntoId: true }
             })
         ])
 
@@ -264,6 +277,14 @@ router.get('/stats', authMiddleware, requirePermission('products.view'), async (
         let lowStock = 0
         let totalStockValue = 0
         let totalPrice = 0
+        /* GIÁ TRỊ TỒN THEO GIÁ VỐN (03/12/2026) — `totalStockValue` cũ nhân GIÁ BÁN, cộng cả tồn âm lẫn mã đã gộp,
+         * mà trang Sản phẩm ghi "GT tồn kho" ⇒ chủ shop đọc thành vốn đang nằm trong kho (thổi phồng cỡ biên lãi).
+         * Giữ nguyên trường cũ cho app cũ; trường mới tính ĐÚNG vị từ của báo cáo tồn kho (lib/tonKho.ts):
+         * chỉ hàng hoá, chỉ tồn DƯƠNG, bỏ mã đã gộp (hàng nằm ở mã đích). `thieuGiaVon` = mã còn tồn mà giá vốn
+         * <= 0 ⇒ tổng bị hụt, màn hình phải nói ra. */
+        let giaTriVon = 0
+        let giaTriBan = 0
+        let thieuGiaVon = 0
         const categoryCounts = new Map<string, number>()
 
         for (const p of allProducts) {
@@ -271,6 +292,11 @@ router.get('/stats', authMiddleware, requirePermission('products.view'), async (
             if (p.stock > 0 && p.stock <= min) lowStock++
             totalStockValue += p.stock * p.sellingPrice
             totalPrice += p.sellingPrice
+            if (p.productType === 'goods' && !p.mergedIntoId && p.stock > 0) {
+                giaTriVon += p.stock * (p.costPrice || 0)
+                giaTriBan += p.stock * (p.sellingPrice || 0)
+                if (!(p.costPrice > 0)) thieuGiaVon++
+            }
             const catId = p.categoryId || '__none__'
             categoryCounts.set(catId, (categoryCounts.get(catId) || 0) + 1)
         }
@@ -297,7 +323,10 @@ router.get('/stats', authMiddleware, requirePermission('products.view'), async (
 
         const response = {
             success: true,
-            data: { total, inStock, lowStock, outOfStock, totalStockValue, avgPrice, topCategories }
+            data: {
+                total, inStock, lowStock, outOfStock, totalStockValue, avgPrice, topCategories,
+                giaTriVon: Math.round(giaTriVon), giaTriBan: Math.round(giaTriBan), thieuGiaVon,
+            }
         }
         await ghiDemTheoTon(cacheKey, phienBan, response, 120)
         res.json(response)
@@ -587,6 +616,13 @@ router.post('/', authMiddleware, requirePermission('products.create'), validate(
         const { unitConversions, images, ...rawData } = req.body
         const productData = pickProductFields(rawData)
 
+        /* TỒN ĐẦU KHI TẠO MÃ (03/12/2026): trước đây product.create ghi THẲNG `stock` ⇒ Product.stock = N mà
+         * WarehouseStock[kho main] không có dòng nào ⇒ gãy bất biến kho (POS kiểm tồn theo kho), thẻ kho cũng
+         * không có dòng nào giải thích N cái từ đâu ra. Nay tạo mã với tồn 0 rồi cộng qua adjustSellableStock,
+         * kèm một dòng thẻ kho «tồn đầu» — y như đường nhập Excel (importData.ts). */
+        const tonDau = Math.max(0, Math.round(Number(productData.stock) || 0))
+        delete productData.stock
+
         const cleanConversions = Array.isArray(unitConversions) ? sanitizeUnitConversions(unitConversions) : []
         const cleanImages = Array.isArray(images) ? sanitizeImages(images) : []
 
@@ -603,6 +639,19 @@ router.post('/', authMiddleware, requirePermission('products.create'), validate(
             include: { category: true, brand: true, images: true, unitConversions: true }
         })
 
+        if (tonDau > 0) {
+            const branchId = getBranchId(req) ?? null
+            await adjustSellableStock(prisma, product.id, branchId, tonDau, 'initial-stock')
+            await prisma.inventoryTransaction.create({
+                data: {
+                    type: 'stocktaking', productId: product.id, productName: product.name, productSku: product.sku,
+                    quantity: tonDau, reason: 'Tồn đầu khi tạo mã', referenceType: 'adjustment', referenceId: `NEW-${product.sku}`,
+                    branchId, userName: req.user?.email || 'system',
+                },
+            })
+            product.stock = tonDau
+        }
+
         res.status(201).json({
             success: true,
             data: {
@@ -616,6 +665,8 @@ router.post('/', authMiddleware, requirePermission('products.create'), validate(
         cacheDel(`product-stats:${req.user?.storeSchema || 'default'}`).catch(() => { })
         emitProductEvent(prisma, 'product.created', product, req.user?.storeSchema).catch(() => { })
     } catch (err) {
+        const loi = loiGhiSanPham(err, 'tao', { sku: req.body?.sku })
+        if (loi) return res.status(loi.status).json({ success: false, code: loi.code, error: loi.error })
         console.error('Create product error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })
     }
@@ -631,6 +682,16 @@ router.put('/:id', authMiddleware, requirePermission('products.edit'), validate(
 
         const { unitConversions, images, ...rawUpdates } = req.body
         const updates = pickProductFields(rawUpdates)
+
+        /* SKU trùng phải chặn TRƯỚC mọi lần ghi: dưới đây xoá đơn vị quy đổi / ảnh và chỉnh tồn
+         * TRƯỚC product.update — để update nổ P2002 rồi mới báo thì mấy thứ đó đã ghi dở. */
+        if (updates.sku !== undefined && String(updates.sku) !== existing.sku) {
+            const trung = await prisma.product.findFirst({ where: { sku: String(updates.sku), NOT: { id: existing.id } }, select: { id: true } })
+            if (trung) {
+                const loi = loiGhiSanPham({ code: 'P2002', meta: { target: ['sku'] } }, 'sua', { sku: String(updates.sku) })!
+                return res.status(loi.status).json({ success: false, code: loi.code, error: loi.error })
+            }
+        }
 
         // BẤT BIẾN KHO: Product.stock phải đi qua adjustSellableStock để mirror
         // WarehouseStock (POS check tồn theo kho). KHÔNG cho product.update ghi thẳng
@@ -682,6 +743,8 @@ router.put('/:id', authMiddleware, requirePermission('products.edit'), validate(
         cacheDel(`product-stats:${req.user?.storeSchema || 'default'}`).catch(() => { })
         emitProductEvent(prisma, 'product.updated', product, req.user?.storeSchema).catch(() => { })
     } catch (err) {
+        const loi = loiGhiSanPham(err, 'sua', { sku: req.body?.sku })
+        if (loi) return res.status(loi.status).json({ success: false, code: loi.code, error: loi.error })
         console.error('Update product error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })
     }
@@ -689,10 +752,21 @@ router.put('/:id', authMiddleware, requirePermission('products.edit'), validate(
 
 // DELETE /api/products/:id
 router.delete('/:id', authMiddleware, requirePermission('products.delete'), async (req: AuthRequest, res: Response) => {
+    let ten: string | undefined
     try {
         const prisma = req.storePrisma!
         const existing = await prisma.product.findFirst({ where: { id: String(req.params.id) } })
         if (!existing) return res.status(404).json({ success: false, error: 'Product not found' })
+        ten = existing.name
+
+        const dongTon: any[] = await prisma.warehouseStock.findMany({
+            where: { productId: existing.id, quantity: { not: 0 } },
+            select: { quantity: true, warehouse: { select: { name: true } } },
+        }).catch(() => [])
+        const ton = dongTon.map(d => ({ kho: d.warehouse?.name || 'kho', soLuong: Number(d.quantity) || 0 }))
+        if (existing.stock !== 0 && !ton.length) ton.push({ kho: 'tồn bán được', soLuong: existing.stock })
+        const loiTon = loiXoaMaConTon(existing.name, ton)
+        if (loiTon) return res.status(loiTon.status).json({ success: false, code: loiTon.code, error: loiTon.error })
 
         await prisma.product.delete({ where: { id: String(req.params.id) } })
         res.json({ success: true })
@@ -700,6 +774,8 @@ router.delete('/:id', authMiddleware, requirePermission('products.delete'), asyn
         cacheDel(`product-stats:${req.user?.storeSchema || 'default'}`).catch(() => { })
         emitProductEvent(prisma, 'product.deleted', existing, req.user?.storeSchema).catch(() => { })
     } catch (err) {
+        const loi = loiGhiSanPham(err, 'xoa', { ten })
+        if (loi) return res.status(loi.status).json({ success: false, code: loi.code, error: loi.error })
         console.error('Delete product error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })
     }
@@ -805,12 +881,22 @@ router.post('/merge', authMiddleware, requireRole('admin', 'manager'), async (re
 router.post('/bulk-import', authMiddleware, requireRole('admin', 'manager'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
-        const { rows } = req.body
+        /* 03/12/2026 — ĐƯỜNG API (trang web nhập Excel qua /import-data/products, không qua đây):
+         *  - nhận `rows` hoặc `products`, giá bán `sellingPrice` hoặc `price`;
+         *  - mã ĐÃ CÓ: chỉ sửa trường có gửi (bản cũ ghi giá vốn/giá bán/tồn về 0 khi dòng thiếu cột);
+         *    tồn chỉ đổi khi `options.updateStock` = true, và đi qua adjustSellableStock (bản cũ ghi thẳng
+         *    Product.stock ⇒ gãy bất biến kho main);
+         *  - mã MỚI: tồn đầu cũng qua adjustSellableStock;
+         *  - bỏ getBranchFilter: Product / Category KHÔNG có cột branchId ⇒ người ở chi nhánh phụ gọi là 500. */
+        const rows = Array.isArray(req.body?.rows) ? req.body.rows : req.body?.products
+        const capNhatTon = req.body?.options?.updateStock === true
         if (!Array.isArray(rows) || rows.length === 0) {
             return res.status(400).json({ success: false, error: 'No rows provided' })
         }
+        const coGui = (v: any) => v !== undefined && v !== null && String(v).trim() !== ''
+        const branchIdNhap = getBranchId(req) ?? null
 
-        const allCategories = await prisma.category.findMany({ where: { ...getBranchFilter(req as any) } })
+        const allCategories = await prisma.category.findMany()
         const catByName = new Map<string, string>()
         for (const c of allCategories) catByName.set(c.name.toLowerCase(), c.id)
 
@@ -829,7 +915,6 @@ router.post('/bulk-import', authMiddleware, requireRole('admin', 'manager'), asy
         }
 
         const existingProducts = await prisma.product.findMany({
-            where: { ...getBranchFilter(req as any) },
             select: { id: true, sku: true, stock: true }
         })
         const productBySku = new Map<string, { id: string; stock: number }>()
@@ -844,35 +929,56 @@ router.post('/bulk-import', authMiddleware, requireRole('admin', 'manager'), asy
 
                 let categoryId: string | undefined
                 if (row.category) {
-                    const names = row.category.split('>').map((s: string) => s.trim())
+                    const names = String(row.category).split('>').map((s: string) => s.trim()).filter(Boolean)
                     let parentId: string | undefined
                     for (let i = 0; i < names.length; i++) {
                         parentId = await findOrCreateCategory(names[i], i + 1, parentId)
                     }
                     categoryId = parentId
                 }
-                if (!categoryId) {
-                    categoryId = await findOrCreateCategory('Chung', 1)
-                }
-
-                const productData: any = {
-                    name: row.name,
-                    sku: row.sku,
-                    barcode: row.barcode || null,
-                    description: row.description || null,
-                    categoryId,
-                    costPrice: parseFloat(row.costPrice) || 0,
-                    sellingPrice: parseFloat(row.sellingPrice) || 0,
-                    stock: parseInt(row.stock) || 0,
-                    minStock: parseInt(row.minStock) || 0,
-                    baseUnit: row.unit || 'Cái'
-                }
+                const giaBan = coGui(row.sellingPrice) ? row.sellingPrice : row.price
 
                 if (existing) {
-                    await prisma.product.update({ where: { id: existing.id }, data: productData })
+                    const data: any = { name: row.name }
+                    if (categoryId) data.categoryId = categoryId
+                    if (coGui(row.barcode)) data.barcode = String(row.barcode)
+                    if (coGui(row.description)) data.description = String(row.description)
+                    if (coGui(row.costPrice)) data.costPrice = parseFloat(row.costPrice) || 0
+                    if (coGui(giaBan)) data.sellingPrice = parseFloat(giaBan) || 0
+                    if (coGui(row.minStock)) data.minStock = parseInt(row.minStock) || 0
+                    if (coGui(row.unit)) data.baseUnit = String(row.unit)
+                    await prisma.product.update({ where: { id: existing.id }, data })
+                    if (capNhatTon && coGui(row.stock)) {
+                        const delta = Math.round(Number(row.stock) || 0) - existing.stock
+                        if (delta) await adjustSellableStock(prisma, existing.id, branchIdNhap, delta, 'bulk-import')
+                    }
                     updated++
                 } else {
-                    await prisma.product.create({ data: productData })
+                    const tonDau = Math.max(0, Math.round(Number(row.stock) || 0))
+                    const moi = await prisma.product.create({
+                        data: {
+                            name: row.name,
+                            sku: row.sku,
+                            barcode: coGui(row.barcode) ? String(row.barcode) : null,
+                            description: coGui(row.description) ? String(row.description) : null,
+                            categoryId: categoryId || await findOrCreateCategory('Chung', 1),
+                            costPrice: parseFloat(row.costPrice) || 0,
+                            sellingPrice: parseFloat(giaBan) || 0,
+                            minStock: parseInt(row.minStock) || 0,
+                            baseUnit: coGui(row.unit) ? String(row.unit) : 'Cái',
+                        },
+                    })
+                    if (tonDau > 0) {
+                        await adjustSellableStock(prisma, moi.id, branchIdNhap, tonDau, 'initial-stock')
+                        await prisma.inventoryTransaction.create({
+                            data: {
+                                type: 'stocktaking', productId: moi.id, productName: moi.name, productSku: moi.sku,
+                                quantity: tonDau, reason: 'Tồn đầu kỳ - Import', referenceType: 'adjustment', referenceId: `IMP-${moi.sku}`,
+                                branchId: branchIdNhap, userName: req.user?.email || 'system',
+                            },
+                        })
+                    }
+                    productBySku.set(moi.sku, { id: moi.id, stock: tonDau })
                     created++
                 }
             } catch (err: any) {

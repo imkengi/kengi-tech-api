@@ -457,6 +457,16 @@ router.put(
                     error: 'Không thể đổi loại của kho mặc định',
                 })
             }
+            /* Kho MẶC ĐỊNH gắn cứng với chi nhánh của nó (03/12/2026): kho chính mặc định của chi nhánh là bản soi
+             * của Product.stock (lib/warehouseHelper.ts — adjustSellableStock tìm theo type+isDefault+branchId).
+             * Chuyển nó sang chi nhánh khác thì chi nhánh cũ mất kho bán, chi nhánh mới có HAI kho chính mặc định
+             * ⇒ tồn bán được lệch. Form sửa kho trước đây cho chọn chi nhánh tự do với mọi kho. */
+            if (existing.isDefault && data.branchId !== undefined && (data.branchId || null) !== (existing.branchId || null)) {
+                return res.status(400).json({
+                    success: false,
+                    error: 'Kho mặc định gắn cố định với chi nhánh của nó — không chuyển sang chi nhánh khác được. Muốn có kho ở chi nhánh kia thì tạo kho mới.',
+                })
+            }
 
             if (data.code && data.code !== existing.code) {
                 const dup = await prisma.warehouse.findFirst({ where: { code: data.code } })
