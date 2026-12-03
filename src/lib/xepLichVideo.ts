@@ -14,6 +14,7 @@
  *  Mặc định CHẠY THỬ (trả kế hoạch); áp dụng mới hẹn thật, từng video qua datHenGio (cùng lõi với nút Hẹn giờ).
  * ═══════════════════════════════════════════════════════════════════════════════ */
 import { datHenGio } from './henGioDangVideo'
+import { GIAY_TOI_DA_SHOPEE, quaTranShopee } from './tranVideoSan'
 
 export type CauHinhXep = {
     /** khung giờ đăng trong ngày, 'HH:MM' giờ VN */
@@ -92,7 +93,7 @@ function lyDoChuaDu(m: any, gian: Map<string, any>): string | null {
     if (!g) return 'Gian Shopee của video không còn'
     if (!g.videoUserId) return `Gian "${g.name}" chưa uỷ quyền Shopee Video`
     if (m.coNoiDungAI !== true && m.coNoiDungAI !== false) return 'Chưa khai video có dùng AI hay không (Shopee bắt buộc) — chọn "Có AI"/"Không AI" dưới tên video'
-    if (Number(m.thoiLuongS) > 180) return 'Dài quá 180 giây — Shopee Video không nhận'
+    if (quaTranShopee(m.thoiLuongS)) return `Dài quá ${GIAY_TOI_DA_SHOPEE} giây — Shopee Video không nhận (dựng lại bản ngắn hơn)`
     return null
 }
 

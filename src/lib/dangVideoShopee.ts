@@ -27,6 +27,7 @@ import crypto from 'crypto'
 import { layTokenVideoShopee } from './shopeeVideoAuth'
 import { getStoreDriveWriter } from './driveOAuth'
 import { docKhoiDrive } from './khoiVideo'
+import { GIAY_TOI_DA_SHOPEE } from './tranVideoSan'
 
 export type GiaiDoan = 'init' | 'parts' | 'complete' | 'processing' | 'cover' | 'edit' | 'post' | 'xong'
 
@@ -140,7 +141,9 @@ export async function buocDangShopee(prisma: any, mediaId: string, nganSachMs = 
             if (!fileSize) throw new Error('Drive không trả dung lượng file')
             if (fileSize > MOT_GB) throw new Error(`File ${(fileSize / 1048576).toFixed(0)}MB lớn hơn 1GB — Shopee Video tối đa 1GB`)
             if (!duration) throw new Error('Không đọc được thời lượng video từ Drive — Drive có thể chưa xử lý xong file, thử lại sau vài phút')
-            if (duration < 1 || duration > 180) throw new Error(`Video dài ${duration} giây — Shopee Video chỉ nhận 1–180 giây`)
+            // Shopee từ chối > 60 giây ("Video duration cannot exceed 60 seconds", đo 03/12/2026) — báo sớm bằng tiếng Việt;
+            // câu có "Shopee Video chỉ nhận" ⇒ henGioDangVideo coi là lỗi vĩnh viễn, không thử lại vô ích
+            if (duration < 1 || duration > GIAY_TOI_DA_SHOPEE) throw new Error(`Video dài ${duration} giây — Shopee Video chỉ nhận video 1–${GIAY_TOI_DA_SHOPEE} giây. Dựng lại bản ngắn hơn (máy dựng tự động từ bản 11 dựng tối đa 59,5 giây).`)
 
             const r = await svc.goiCong('/api/v2/media/init_video_upload', 'POST', undefined, {
                 business: 3, scene: 1,

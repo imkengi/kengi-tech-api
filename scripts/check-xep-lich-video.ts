@@ -3,6 +3,7 @@
  * Mỗi luật có ca "phải xếp" lẫn ca "phải chừa": không hai video một giờ trên cùng gian, tối đa N/gian/ngày (tính
  * cả video đã hẹn/đã đăng), cùng mã cách ≥ Y ngày, ≥20 phút tới, video thiếu điều kiện thì nói lý do. */
 import { lapLich, mocVN, ngayVN, chuanXep, oTrongNgay } from '../src/lib/xepLichVideo'
+import { GIAY_TOI_DA_SHOPEE, laVideoChetViDai, quaTranShopee } from '../src/lib/tranVideoSan'
 
 let loi = 0
 const dung = (ten: string, ok: boolean, chiTiet = '') => { if (!ok) loi++; console.log(`${ok ? '✓' : '✗'} ${ten}${chiTiet ? ' — ' + chiTiet : ''}`) }
@@ -105,7 +106,7 @@ const xep = chuanXep({ khung: ['20:00', '11:30'], moiNgay: 2, cachPhut: 120, cun
     // 6. Thiếu điều kiện ⇒ nói lý do, KHÔNG xếp
     const media6 = [
         nhap('chuaKhai', 'C1', { coNoiDungAI: null }), nhap('gianB', 'C2', { channelId: 'B' }), nhap('tiktok', 'C3', { kenh: 'tiktok' }),
-        nhap('lienKet', 'C4', { nguon: 'lien_ket', nguonId: null }), nhap('khongGian', 'C5', { channelId: null }), nhap('dai', 'C6', { thoiLuongS: 200 }),
+        nhap('lienKet', 'C4', { nguon: 'lien_ket', nguonId: null }), nhap('khongGian', 'C5', { channelId: null }), nhap('dai', 'C6', { thoiLuongS: 60.6 }),
     ]
     const kh6 = await lapLich(prismaGia(media6, kenh), { xep, now: nay })
     const ly = (id: string) => kh6.boQua.find(b => b.id === id)?.lyDo || ''
@@ -115,7 +116,21 @@ const xep = chuanXep({ khung: ['20:00', '11:30'], moiNgay: 2, cachPhut: 120, cun
     dung('TikTok', /TikTok/.test(ly('tiktok')), ly('tiktok'))
     dung('không ở Drive', /Drive/.test(ly('lienKet')), ly('lienKet'))
     dung('chưa chọn gian', /gian/.test(ly('khongGian')), ly('khongGian'))
-    dung('quá 180 giây', /180/.test(ly('dai')), ly('dai'))
+    // Shopee từ chối > 60 giây (đo 03/12/2026, tài liệu ghi 180): 60,6 giây gửi 61 ⇒ chừa, nói rõ 60 giây
+    dung('quá 60 giây (Shopee từ chối)', /60 giây/.test(ly('dai')) && !/180/.test(ly('dai')), ly('dai'))
+
+    // 6b. Ranh giới trần 60 giây: số giây gửi Shopee = làm tròn ⇒ 60,4 giây vẫn đăng được, phải xếp
+    const kh6b = await lapLich(prismaGia([nhap('vua60', 'D1', { thoiLuongS: 60.4 }), nhap('qua60', 'D2', { thoiLuongS: 61 })], kenh), { xep, now: nay })
+    dung('60,4 giây vẫn xếp (Shopee nhận 60)', kh6b.ke.some(k => k.id === 'vua60'), kh6b.ke.map(k => k.id).join(','))
+    dung('61 giây chừa', kh6b.boQua.some(b => b.id === 'qua60' && /60 giây/.test(b.lyDo)), kh6b.boQua.map(b => `${b.id}: ${b.lyDo}`).join(' | '))
+    dung('trần Shopee = 60, làm tròn như bước init', GIAY_TOI_DA_SHOPEE === 60 && !quaTranShopee(60.4) && quaTranShopee(60.5) && quaTranShopee(72.9) && !quaTranShopee(null))
+
+    // 6c. Video HỎNG vì dài quá trần không chặn dựng lại nội dung đó (vân tay / danh sách video của mã — lib/tranVideoSan.ts)
+    dung('video Shopee lỗi 60,6 giây = hỏng vì dài', laVideoChetViDai({ kenh: 'shopee', trangThai: 'loi', thoiLuongS: 60.6 }))
+    dung('lỗi nhưng 60,4 giây ⇒ không (Shopee nhận 60, lỗi khác)', !laVideoChetViDai({ kenh: 'shopee', trangThai: 'loi', thoiLuongS: 60.4 }))
+    dung('đã đăng / đã hẹn 72 giây ⇒ không (chỉ video lỗi)', !laVideoChetViDai({ kenh: 'shopee', trangThai: 'da_dang', thoiLuongS: 72 }) && !laVideoChetViDai({ kenh: 'shopee', trangThai: 'hen_gio', thoiLuongS: 72 }))
+    dung('TikTok lỗi 90 giây ⇒ không', !laVideoChetViDai({ kenh: 'tiktok', trangThai: 'loi', thoiLuongS: 90 }))
+    dung('thiếu thời lượng / không có video ⇒ không', !laVideoChetViDai({ kenh: 'shopee', trangThai: 'loi', thoiLuongS: null }) && !laVideoChetViDai(null))
 
     // 7. Hết chỗ 30 ngày ⇒ báo, không xếp quá 30 ngày
     const nhieu = Array.from({ length: 70 }, (_, i) => nhap('n' + i, 'N' + i))

@@ -15,6 +15,7 @@
 import { Router, Response } from 'express'
 import { authMiddleware, AuthRequest } from '../middleware/auth'
 import { requirePermission } from '../middleware/permissionMiddleware'
+import { laVideoChetViDai } from '../lib/tranVideoSan'
 import { chuanTuDong, chiTieuHomNay, docTuDong, luuTuDong, nhanViec, traCho, xongViec, type MayDung } from '../lib/videoTuDong'
 import { apDungLich, chuanXep, lapLich, mocVN, ngayVN } from '../lib/xepLichVideo'
 
@@ -147,16 +148,20 @@ router.get('/thong-ke', authMiddleware, XEM, async (req: AuthRequest, res: Respo
     } catch (e) { traLoi(res, e, 'GET /san-media/thong-ke') }
 })
 
-/** Kiểm vân tay TRƯỚC khi tải video lên Drive: trùng thì POST /san-media sẽ từ chối, file đã lên Drive thành mồ côi. */
+/** Kiểm vân tay TRƯỚC khi tải video lên Drive: trùng thì POST /san-media sẽ từ chối, file đã lên Drive thành mồ côi.
+ *  Cùng luật với POST: video Shopee hỏng vì dài quá 60 giây không tính là trùng (lib/tranVideoSan.ts). */
 router.get('/kiem-van-tay', authMiddleware, XEM, async (req: AuthRequest, res: Response) => {
     try {
         const vanTay = String(req.query.vanTay || '')
         const skus = String(req.query.skus || '').split(',').map(s => s.trim()).filter(Boolean).slice(0, 50)
         if (!/^[0-9a-f]{16}$/.test(vanTay) || !skus.length) { res.json({ success: true, data: { trung: null } }); return }
-        const trung = await (req.storePrisma as any).sanMedia.findFirst({
-            where: { vanTay, sanPham: { some: { sku: { in: skus } } } }, select: { id: true, ten: true, createdAt: true },
+        const cungVanTay: any[] = await (req.storePrisma as any).sanMedia.findMany({
+            where: { vanTay, sanPham: { some: { sku: { in: skus } } } },
+            select: { id: true, ten: true, createdAt: true, kenh: true, trangThai: true, thoiLuongS: true },
+            orderBy: { createdAt: 'desc' }, take: 20,
         })
-        res.json({ success: true, data: { trung: trung || null } })
+        const t = cungVanTay.find(m => !laVideoChetViDai(m))
+        res.json({ success: true, data: { trung: t ? { id: t.id, ten: t.ten, createdAt: t.createdAt } : null } })
     } catch (e) { traLoi(res, e, 'GET /san-media/kiem-van-tay') }
 })
 

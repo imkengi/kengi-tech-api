@@ -11,7 +11,7 @@
 //  cả hai sàn ĐỀU có API đăng video, nhưng ĐỀU đòi một luồng uỷ quyền KHÁC với
 //  token bán hàng đang có (tra tài liệu gốc 06/09/2026):
 //    · Shopee — v2.media.init_video_upload (business=3 Video, scene=1 Shopee Video,
-//      1–180 giây, ≤1GB, chia khối theo part_size sàn trả) → upload_video_part →
+//      1–60 giây — tài liệu ghi 180 là SAI, đo 03/12/2026; ≤1GB, chia khối theo part_size sàn trả) → upload_video_part →
 //      complete_video_upload → v2.video.get_cover_list → v2.video.edit_video_info
 //      → v2.video.post_video. Là API kiểu USER: ký bằng `user_id`, KHÔNG phải
 //      `shop_id`; app phải đăng ký loại "Shopee Video Management"; và cửa hàng
@@ -31,6 +31,7 @@ import { duongXem, kiemXem } from '../lib/linkXemVideo'
 import { getStorePrisma } from '../lib/prisma'
 import { authMiddleware, AuthRequest } from '../middleware/auth'
 import { requirePermission } from '../middleware/permissionMiddleware'
+import { GIAY_TOI_DA_SHOPEE, laVideoChetViDai } from '../lib/tranVideoSan'
 
 const router = Router()
 
@@ -42,7 +43,8 @@ const NGUON = ['drive', 'lien_ket'] as const
 
 /** Giới hạn của từng sàn — lấy từ tài liệu gốc, để kiểm TRƯỚC khi tốn công tải lên. */
 const GIOI_HAN = {
-    shopee: { giayToiThieu: 1, giayToiDa: 180, byteToiDa: 1024 * 1024 * 1024, ghiChu: 'Shopee Video: 1–180 giây, tối đa 1GB.' },
+    // 60 giây: Shopee từ chối video dài hơn ở init_video_upload (đo 03/12/2026, tài liệu ghi 180) — lib/tranVideoSan.ts
+    shopee: { giayToiThieu: 1, giayToiDa: GIAY_TOI_DA_SHOPEE, byteToiDa: 1024 * 1024 * 1024, ghiChu: 'Shopee Video: 1–60 giây (Shopee từ chối video dài hơn), tối đa 1GB.' },
     tiktok: { giayToiThieu: 1, giayToiDa: 600, byteToiDa: 4 * 1024 * 1024 * 1024, ghiChu: 'TikTok Content Posting API: tối đa 4GB, tải theo khối 10MB. Tỉ lệ 9:16 đến 16:9, khuyến nghị 720p.' },
 } as const
 
@@ -580,14 +582,18 @@ router.post('/', authMiddleware, requirePermission('online_orders.edit', 'online
         }
         /* KHÔNG TRÙNG NỘI DUNG TRÊN MỘT MÃ (14/10/2026, chủ shop: "nội dung các video không được trùng nhau trên 1 mã
          * hàng"): video dựng từ sản phẩm mang vân tay nội dung (máy dựng băm kịch bản + ảnh, bỏ qua màu/giá/nhạc/độ
-         * dài). Cùng SKU đã có video cùng vân tay ⇒ từ chối, trang Media dựng biến thể khác. */
+         * dài). Cùng SKU đã có video cùng vân tay ⇒ từ chối, trang Media dựng biến thể khác. Video Shopee HỎNG vì dài
+         * quá 60 giây (chưa từng lên sàn) không tính — dựng lại đúng nội dung đó bản ngắn hơn được (03/12/2026). */
         const vanTay = /^[0-9a-f]{16}$/.test(String(b.vanTay || '')) ? String(b.vanTay) : null
         const skuGan: string[] = (Array.isArray(b.skus) ? b.skus : []).map((x: any) => String(x || '').trim()).filter(Boolean)
         if (vanTay && skuGan.length) {
-            const trung = await prisma.sanMedia.findFirst({
+            const cungVanTay: any[] = await prisma.sanMedia.findMany({
                 where: { vanTay, sanPham: { some: { sku: { in: skuGan } } } },
-                select: { id: true, ten: true, createdAt: true },
+                select: { id: true, ten: true, createdAt: true, kenh: true, trangThai: true, thoiLuongS: true },
+                orderBy: { createdAt: 'desc' }, take: 20,
             })
+            const t = cungVanTay.find(m => !laVideoChetViDai(m))
+            const trung = t ? { id: t.id, ten: t.ten, createdAt: t.createdAt } : null
             if (trung) {
                 res.status(409).json({
                     success: false, trungNoiDung: trung,

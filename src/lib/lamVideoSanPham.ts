@@ -18,6 +18,7 @@
  * ═══════════════════════════════════════════════════════════════════════════════ */
 import { nhanDangAnh } from './anhSanPham'
 import { ShopeeService } from '../services/platforms/shopee'
+import { laVideoChetViDai } from './tranVideoSan'
 
 export type LocChon = {
     soLuong?: number
@@ -147,10 +148,11 @@ export async function chiTietLamVideo(prisma: any, id: string) {
     }) : []
     /* Video ĐÃ CÓ của mã (≤40, mới trước) kèm biến thể + vân tay — trang Media chọn biến thể khác xa nhất các video
      * này (14/10/2026: "nội dung các video không được trùng nhau trên 1 mã hàng"). Đọc hỏng ⇒ ném, không trả rỗng:
-     * rỗng là trang tưởng mã chưa có video nào và dựng lại đúng nội dung cũ. */
+     * rỗng là trang tưởng mã chưa có video nào và dựng lại đúng nội dung cũ. Video Shopee HỎNG vì dài quá 60 giây (chưa
+     * từng lên sàn) không tính — máy dựng được dựng lại nội dung đó bản ngắn hơn (03/12/2026, lib/tranVideoSan.ts). */
     const video: any[] = p.sku ? await prisma.sanMediaSanPham.findMany({
         where: { sku: p.sku }, orderBy: { id: 'desc' }, take: 40,
-        select: { media: { select: { id: true, ten: true, trangThai: true, kenh: true, channelId: true, createdAt: true, bienThe: true, vanTay: true, tuDong: true } } },
+        select: { media: { select: { id: true, ten: true, trangThai: true, kenh: true, channelId: true, createdAt: true, bienThe: true, vanTay: true, tuDong: true, thoiLuongS: true } } },
     }) : []
     return {
         id: p.id, sku: p.sku, ten: p.name, giaBan: Number(p.sellingPrice) || 0, ton: Number(p.stock) || 0,
@@ -163,7 +165,7 @@ export async function chiTietLamVideo(prisma: any, id: string) {
             maTrenSan: l.platformProductId, tenTrenSan: l.name, trangThai: l.status, giaTrenSan: Number(l.price) || 0,
             tonTrenSan: Number(l.stock) || 0,
         })),
-        video: video.map(v => v.media).filter(Boolean).map((m: any) => {
+        video: video.map(v => v.media).filter((m: any) => m && !laVideoChetViDai(m)).map((m: any) => {
             let bt: any = null
             try { bt = m.bienThe ? JSON.parse(m.bienThe) : null } catch { bt = null }
             return { ...m, bienThe: bt }

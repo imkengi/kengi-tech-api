@@ -24,8 +24,9 @@ const THU_LAI_TOI_DA = 3
 const CACH_THU_LAI_MS = 5 * 60_000
 const BA_MUOI_NGAY_MS = 30 * 86400_000
 
-/** Lỗi mà thử lại cũng vô ích — chủ shop phải làm gì đó trước. */
-const LOI_VINH_VIEN = /copyright_not_agree|unauthorized|chưa khai|chưa uỷ quyền|chưa ủy quyền|chưa kết nối|chưa cấp quyền|chưa chọn|chưa gắn gian|chỉ đăng được video|lớn hơn 1GB|vượt trần|Shopee Video chỉ nhận|TikTok từ chối|không có video này|không tìm thấy video/i
+/** Lỗi mà thử lại cũng vô ích — chủ shop phải làm gì đó trước. «cannot exceed»: Shopee từ chối video quá trần thời lượng
+ *  ("Video duration cannot exceed 60 seconds", 03/12/2026) — trước đây máy hẹn giờ thử lại 3 lần cho lỗi chắc chắn này. */
+const LOI_VINH_VIEN = /copyright_not_agree|unauthorized|chưa khai|chưa uỷ quyền|chưa ủy quyền|chưa kết nối|chưa cấp quyền|chưa chọn|chưa gắn gian|chỉ đăng được video|lớn hơn 1GB|vượt trần|Shopee Video chỉ nhận|cannot exceed|TikTok từ chối|không có video này|không tìm thấy video/i
 
 const gioVN = (d: Date | string | number) => new Date(d).toLocaleString('vi-VN', {
     timeZone: 'Asia/Ho_Chi_Minh', hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit',
