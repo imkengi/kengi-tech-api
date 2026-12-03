@@ -24,7 +24,7 @@
  */
 
 /** Bỏ dấu + thường hoá để so khớp; `đ` không nằm trong dải dấu nên phải thay tay. */
-function khongDau(s: string): string {
+export function khongDau(s: string): string {
     return s
         .normalize('NFD')
         .replace(/[̀-ͯ]/g, '')
@@ -37,6 +37,8 @@ function khongDau(s: string): string {
 /** Bảng nhận diện — thứ tự CÓ nghĩa, khớp cái đầu tiên thì dừng. */
 const BANG: { key: string; ten: string; dau: string[] }[] = [
     { key: 'ghn', ten: 'GHN (Giao Hàng Nhanh)', dau: ['ghn', 'giao hang nhanh'] },
+    // 03/12/2026: chưa thấy nhãn GHTK nào trên prod — thêm để người gõ «ghtk» ở nhóm Zalo (lib/donGoiChoDvvc) có nhóm mà khớp
+    { key: 'ghtk', ten: 'GHTK (Giao Hàng Tiết Kiệm)', dau: ['ghtk', 'giao hang tiet kiem'] },
     { key: 'spx', ten: 'SPX Express (Shopee)', dau: ['spx', 'shopee express'] },
     { key: 'vtp', ten: 'Viettel Post', dau: ['vtp', 'viettel'] },
     { key: 'vnpost', ten: 'VNPost (Bưu điện)', dau: ['vnp', 'vnpost', 'buu dien'] },

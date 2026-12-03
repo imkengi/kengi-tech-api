@@ -23,7 +23,7 @@ import { Router, Response } from 'express'
 import { authMiddleware, AuthRequest, getBranchId } from '../middleware/auth'
 import { requirePermission } from '../middleware/permissionMiddleware'
 import { guiLoi } from '../lib/errorResponse'
-import { kiemTinNhan } from '../lib/kiemGoiVanDon'
+import { kiemTin } from '../lib/donGoiChoDvvc'
 import { docDonSapTre } from '../lib/nhacDonSapTre'
 
 const router = Router()
@@ -181,6 +181,8 @@ router.get('/kiem-trung', authMiddleware, requirePermission('packing.view', 'onl
  *   GET  ?noiDung=… hoặc ?ma=A,B — handler như nhau. Khoá API CHỈ ĐỌC gọi được cả POST (lối riêng trong lyDoChanGhi)
  *   ⇒ handler này KHÔNG ĐƯỢC ghi gì (check-kiem-goi-van-don soát).
  *   ?cheDo=check ⇒ chỉ trả lời tin hỏi chuyện gói («check …», «… gói chưa»). Mặc định: mọi tin có mã vận đơn.
+ *   Tin CHỈ là tên một ĐVVC («spx», «ghn», «j&t»… — 03/12/2026) ⇒ danh sách đơn của ĐVVC đó đã gói mà ĐVVC chưa lấy
+ *   (lib/donGoiChoDvvc), ở cả hai chế độ. `data.dvvc` có số đếm + từng đơn.
  * CHỈ ĐỌC: không ghi gì, không tự gửi Zalo.
  */
 async function kiemGoi(req: AuthRequest, res: Response): Promise<void> {
@@ -189,11 +191,14 @@ async function kiemGoi(req: AuthRequest, res: Response): Promise<void> {
         const than = req.method === 'GET' ? { noiDung: req.query?.noiDung ?? req.query?.ma } : req.body
         const cheDo = String(req.query?.cheDo ?? req.body?.cheDo ?? '') === 'check' ? 'check' : 'tatCa'
         const t0 = Date.now()
-        const kq = await kiemTinNhan(prisma, than, { cheDo })
+        const kq = await kiemTin(prisma, than, { cheDo })
+        const dv = kq.dvvc
         // KHÔNG in mã vận đơn / nội dung tin ra log — chỉ số đếm, đủ để soát n8n có gọi tới và kết quả ra sao
-        console.log(`[kiem-goi] ${kq.kiem
-            ? `${kq.soMa} mã: ${kq.tong.daGoi} đã gói, ${kq.tong.chuaGoi} chưa, ${kq.tong.daLayKhongNhatKy} ĐVVC lấy không nhật ký, ${kq.tong.donHuy} huỷ, ${kq.tong.khongThay} không thấy`
-            : `bỏ qua — ${kq.lyDo}`} · ${Date.now() - t0}ms`)
+        console.log(`[kiem-goi] ${dv
+            ? `ĐVVC ${dv.khoa}: ${dv.daGoi} đã gói chờ lấy, ${dv.huyDaGoi} huỷ mà đã gói, ${dv.chuaGoi} chưa gói${dv.chamTran ? ' · CHẠM TRẦN' : ''}`
+            : kq.kiem
+                ? `${kq.soMa} mã: ${kq.tong.daGoi} đã gói, ${kq.tong.chuaGoi} chưa, ${kq.tong.daLayKhongNhatKy} ĐVVC lấy không nhật ký, ${kq.tong.donHuy} huỷ, ${kq.tong.khongThay} không thấy`
+                : `bỏ qua — ${kq.lyDo}`} · ${Date.now() - t0}ms`)
         res.json({ success: true, data: kq })
     } catch (err: any) {
         guiLoi(res, err, 'kiem-goi lỗi:')
