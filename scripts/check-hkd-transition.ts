@@ -37,12 +37,24 @@ interface Gia {
     chiPhi?: number
     dtThieuGiaVon?: number
     soNgayCoBan?: number
-    loi?: { tx?: boolean; san?: boolean; chiPhi?: boolean }
+    /** Phí sàn ròng (đã trừ thuế sàn) của đơn đã quyết toán; số đơn sàn chưa có số phí */
+    phiSan?: number
+    donChuaCoPhi?: number
+    loi?: { tx?: boolean; san?: boolean; chiPhi?: boolean; phiSan?: boolean }
 }
 
 function fake(g: Gia) {
     return {
         $queryRawUnsafe: async (sql: string) => {
+            if (sql.includes('to_regclass')) return [{ co: true }]
+            /* Phí sàn (lib/soHoKinhDoanh.phiSanKy) — đứng TRƯỚC nhánh "OnlineOrder" vì câu này cũng JOIN bảng đó. */
+            if (sql.includes('"platformFee"')) {
+                if (g.loi?.phiSan) throw new Error('canceling statement due to statement timeout')
+                if (!sql.includes("NOT LIKE 'ONLINE-MII-%'") || !sql.includes('"netRevenue" <> 0')) {
+                    throw new Error('phí sàn phải bỏ đơn MII và CHỈ lấy đơn đã quyết toán')
+                }
+                return [{ so: 10, thieu: g.donChuaCoPhi ?? 0, gop: (g.phiSan ?? 0) * 1.1, rong: g.phiSan ?? 0 }]
+            }
             if (sql.includes('COUNT(DISTINCT')) return [{ n: g.soNgayCoBan ?? 400 }]
             if (sql.includes('"OnlineOrder"')) {
                 if (g.loi?.san) throw new Error('The table `OnlineOrder` does not exist')
@@ -159,6 +171,16 @@ async function main() {
     ok('có việc quyết toán TNCN năm, hạn 31/3', lon.viecPhaiLam.some(v => v.ma === 'quyet-toan-tncn' && /31\/3/.test(v.hanChot)))
     ok('có việc giữ chứng từ chi phí (Điều 6 NĐ 68/2026, chi ≥ 5 triệu không dùng tiền mặt)',
         lon.viecPhaiLam.some(v => v.ma === 'chung-tu-chi-phi' && /68\/2026/.test(v.canCu) && /5 triệu/.test(v.vaSao)))
+
+    const coPhiSan = await tinhChuyenDoiHKD(fake({ doanhThu: 4 * TY, giaVon: 3 * TY, chiPhi: 200 * TR, phiSan: 500 * TR }), KY_NAM, { nam: 2026 })
+    ok('phí sàn là chi phí: thu nhập = 4 tỷ − 3 tỷ − 200tr − 500tr = 300tr', coPhiSan.cachTinhTncn.thuNhapQuyNam === 300 * TR, coPhiSan.cachTinhTncn)
+    ok('… TNCN 17% × 300tr = 51tr (bỏ quên phí sàn ⇒ 136tr)', coPhiSan.phaiNop.tncn === 51 * TR, coPhiSan.phaiNop.tncn)
+    ok('… nói rõ chi phí đã gồm phí sàn + nhắc lấy hoá đơn phí sàn', coPhiSan.ghiChu.some(g => /phí sàn TMĐT/.test(g) && /hoá đơn phí sàn/.test(g)), coPhiSan.ghiChu)
+    ok('… phải im về phí sàn khi không bán sàn', !lon.ghiChu.some(g => /phí sàn/.test(g)), lon.ghiChu)
+    const chuaQt = await tinhChuyenDoiHKD(fake({ doanhThu: 4 * TY, giaVon: 3 * TY, phiSan: 100 * TR, donChuaCoPhi: 12 }), KY_NAM, { nam: 2026 })
+    ok('đơn sàn chưa quyết toán: KHÔNG ước tính phí, nói ra TNCN có thể cao hơn', chuaQt.ghiChu.some(g => /12 đơn sàn chưa có số phí/.test(g)), chuaQt.ghiChu)
+    const hongPhi = await tinhChuyenDoiHKD(fake({ doanhThu: 4 * TY, giaVon: 3 * TY, loi: { phiSan: true } }), KY_NAM, { nam: 2026 })
+    ok('đọc hỏng phí sàn → TNCN để TRỐNG (không coi phí = 0)', hongPhi.phaiNop.tncn === null, hongPhi.phaiNop.tncn)
 
     const caoHon50 = await tinhChuyenDoiHKD(fake({ doanhThu: 60 * TY, giaVon: 50 * TY }), KY_NAM, { nam: 2026 })
     ok('trên 50 tỷ → 20% × 10 tỷ = 2 tỷ', caoHon50.phaiNop.tncn === 2 * TY, caoHon50.phaiNop.tncn)

@@ -6,7 +6,7 @@ import { authMiddleware, getBranchFilter, AuthRequest, getBranchId } from '../mi
 import { requireRole } from '../middleware/roleMiddleware'
 import { requirePermission, coQuyen } from '../middleware/permissionMiddleware'
 import { chayTheoDot } from '../lib/poolGuard'
-import { docTheoLo, xepTheoNgayChungTu, tinhSoS2c, soLuongGoc, CHON_PHIEU_S2C, CHON_PHIEU_S2D, CHON_PHIEU_TON, CHON_HANG_DONG_NHAP } from '../lib/soHoKinhDoanh'
+import { docTheoLo, xepTheoNgayChungTu, tinhSoS2c, soLuongGoc, docPhiSanTheoMaDon, maDonCuaPhieu, phiSanKy, type PhiSanCuaKy, CHON_PHIEU_S2C, CHON_PHIEU_S2D, CHON_PHIEU_TON, CHON_HANG_DONG_NHAP } from '../lib/soHoKinhDoanh'
 import { createJournalEntriesForTransaction, AUTO_JOURNAL_REF_TYPES, PLATFORM_AR, tienGiamGiaPhieu } from '../lib/autoJournal'
 import { postImportReceiptJournal, postExpenseJournal, postReturnJournal, postReturnCashOut } from '../lib/autoJournalPurchase'
 import { TRANG_THAI_TRA_VAO_SO, canButToanChiTien, cachChiTienCuaPhieuTra } from '../lib/traHangPhieu'
@@ -554,12 +554,15 @@ async function doanhThuLuyKeNam(prisma: any, year: number, denNgay: Date): Promi
 }
 
 /**
- * Giá vốn (theo giá vốn hiện tại của hàng — cùng cách sổ S2c) và chi phí HIỆU LỰC trong kỳ
- * (bỏ phiếu chờ duyệt, phiếu huỷ, phiếu trả nợ nhà cung cấp). Dùng cho TNCN tính trên thu nhập.
+ * Giá vốn (theo giá vốn hiện tại của hàng, số lượng theo ĐƠN VỊ GỐC — cùng cách sổ S2c), chi phí HIỆU LỰC trong kỳ
+ * (bỏ phiếu chờ duyệt, phiếu huỷ, phiếu trả nợ nhà cung cấp) và phí sàn TMĐT của đơn sàn đã quyết toán (đã trừ thuế
+ * sàn khấu trừ — lib/soHoKinhDoanh.phiSanKy). Dùng cho TNCN tính trên thu nhập.
+ * Bản trước nhân `quantity` (đơn vị BÁN): bán 1 thùng 24 lon thì giá vốn chỉ tính 1 lon ⇒ thu nhập phình.
  */
-async function chiPhiHkdKy(prisma: any, tu: Date, den: Date): Promise<{ giaVon: number; chiPhi: number }> {
+async function chiPhiHkdKy(prisma: any, tu: Date, den: Date): Promise<{ giaVon: number; chiPhi: number; phiSan: PhiSanCuaKy }> {
     const r: any[] = await prisma.$queryRawUnsafe(
-        `SELECT COALESCE(SUM(ti.quantity * COALESCE(p."costPrice", 0)), 0)::float8 AS gv
+        `SELECT COALESCE(SUM(CASE WHEN ti."baseQuantity" > 0 THEN ti."baseQuantity" ELSE ti.quantity END
+                             * COALESCE(p."costPrice", 0)), 0)::float8 AS gv
          FROM "TransactionItem" ti
          JOIN "Transaction" t ON t.id = ti."transactionId"
          LEFT JOIN "Product" p ON p.id = ti."productId"
@@ -570,7 +573,8 @@ async function chiPhiHkdKy(prisma: any, tu: Date, den: Date): Promise<{ giaVon: 
         where: { date: { gte: tu, lte: den }, ...DIEU_KIEN_CHI_PHI_HIEU_LUC },
         _sum: { amount: true },
     })
-    return { giaVon: Number(r?.[0]?.gv) || 0, chiPhi: Number(cp?._sum?.amount) || 0 }
+    const phiSan = await phiSanKy(prisma, tu, den)
+    return { giaVon: Number(r?.[0]?.gv) || 0, chiPhi: Number(cp?._sum?.amount) || 0, phiSan }
 }
 
 /** Doanh thu đơn sàn trong kỳ — cùng tiền tố phiếu với Dòng Tiền (lib/dongTien.TIEN_TO_DON_SAN). */
@@ -610,7 +614,7 @@ async function thueCnkdCuaKy(
     const cp = bac === 'thu-nhap' ? await chiPhiHkdKy(prisma, startDate, endDate) : null
     const kq = thueKyHKD({
         nam: year, luyKeDauKy: luyKeDau, doanhThuCaKy: caKy, doanhThuKhai,
-        chiPhiKy: cp ? cp.giaVon + cp.chiPhi : 0,
+        chiPhiKy: cp ? cp.giaVon + cp.chiPhi + cp.phiSan.phiRong : 0,
         tyLeGtgtPct: opts.tyLeGtgtPct, tyLeTncnPct: opts.tyLeTncnPct,
     })
     const vnd = (v: number) => Math.round(v).toLocaleString('vi-VN')
@@ -634,8 +638,11 @@ async function thueCnkdCuaKy(
               + (vuotTrongKy ? `; kỳ này vượt ngưỡng nên GTGT tính cả ${vnd(luyKeDau)}đ doanh thu các kỳ trước` : '')
             : `Doanh thu lũy kế từ đầu năm ${vnd(kq.luyKeCuoiKy)}đ, chưa vượt ngưỡng ${vnd(kq.nguong)}đ/năm — kỳ này chưa phát sinh thuế, nhưng vượt ngưỡng vào kỳ nào thì từ đó phải khai`,
         kq.bac === 'thu-nhap' && cp
-            ? `TNCN TẠM TÍNH ${kq.tyLeTncnPct}% × thu nhập ${vnd(kq.thuNhapKy || 0)}đ (doanh thu − giá vốn ${vnd(cp.giaVon * tyTrong)}đ − chi phí ${vnd(cp.chiPhi * tyTrong)}đ theo sổ)`
+            ? `TNCN TẠM TÍNH ${kq.tyLeTncnPct}% × thu nhập ${vnd(kq.thuNhapKy || 0)}đ (doanh thu − giá vốn ${vnd(cp.giaVon * tyTrong)}đ − chi phí ${vnd(cp.chiPhi * tyTrong)}đ`
+              + (cp.phiSan.phiRong > 0 ? ` − phí sàn TMĐT ${vnd(cp.phiSan.phiRong * tyTrong)}đ (đã trừ thuế sàn khấu trừ)` : '') + ' theo sổ)'
               + ' — doanh thu năm trên 3 tỷ tính TNCN trên thu nhập và quyết toán năm; chi phí thiếu hoá đơn, chứng từ thì không được trừ'
+              + (cp.phiSan.phiRong > 0 ? ', nên lấy hoá đơn phí sàn hằng tháng trên trang người bán' : '')
+              + (cp.phiSan.soDonChuaCoPhi > 0 ? `. ${cp.phiSan.soDonChuaCoPhi} đơn sàn chưa có số phí (sàn chưa quyết toán) nên chưa trừ phí của các đơn đó` : '')
             : (year >= 2026 && vuot ? `TNCN = ${kq.tyLeTncnPct}% × phần doanh thu năm vượt ${vnd(kq.nguong)}đ` : ''),
         thueSanKhauTru
             ? `Trong đó ${vnd(thueSanKhauTru.doanhThuSan)}đ là đơn sàn — sàn đã khấu trừ, nộp thay khoảng ${vnd(thueSanKhauTru.gtgt)}đ GTGT và ${vnd(thueSanKhauTru.tncn)}đ TNCN (ước tính 1% + 0,5%)`
@@ -4336,7 +4343,14 @@ router.get('/hkd/s3', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Re
          * tab Quyết toán bị kéo xuống — TNCN 17% trên thu nhập khai thiếu. */
         const expenses = await p.expense.findMany({ where: { date: { gte: start, lte: end }, ...DIEU_KIEN_CHI_PHI_HIEU_LUC }, orderBy: { date: 'asc' } })
         // Mỗi phiếu bán: 1 dòng doanh thu + 1 dòng giá vốn; phiếu chi phân nhóm (a)…(e) theo TT152/2025
-        const { rows, summary } = tinhSoS2c(txs, expenses, fmtDate)
+        /* Phí sàn TMĐT của đơn sàn đã quyết toán — chi phí dịch vụ mua ngoài (nhóm d), sàn trừ thẳng vào tiền trả
+         * nên không có phiếu chi. Đọc hỏng thì sổ vẫn ra nhưng summary.phiSan = null để giao diện NÓI là chi phí
+         * đang thiếu phí sàn — không coi như phí 0. */
+        let phiSan: Map<string, number> | null = null
+        try {
+            phiSan = await docPhiSanTheoMaDon(p, txs.map((t: any) => maDonCuaPhieu(t.receiptNumber)).filter(Boolean) as string[])
+        } catch (e: any) { console.error('GET /hkd/s3 phí sàn:', e?.message || e) }
+        const { rows, summary } = tinhSoS2c(txs, expenses, fmtDate, phiSan)
         res.json({ success: true, data: { rows, summary, year, month } })
     } catch (err) { console.error('GET /hkd/s3:', err); res.status(500).json({ success: false, error: 'Internal server error' }) }
 })

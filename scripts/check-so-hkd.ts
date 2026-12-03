@@ -17,6 +17,7 @@ import fs from 'fs'
 import path from 'path'
 import {
     docTheoLo, xepTheoNgayChungTu, tinhSoS2c, nhomChiPhiS2c, soLuongGoc,
+    docPhiSanTheoMaDon, maDonCuaPhieu, phiSanRong, TY_LE_THUE_SAN_TRONG_PHI,
     CHON_PHIEU_S2C, CHON_PHIEU_S2D, CHON_PHIEU_TON, CHON_HANG_DONG_NHAP, LO_PHIEU_SO,
 } from '../src/lib/soHoKinhDoanh'
 
@@ -243,6 +244,72 @@ function soatS2c() {
     ca('S2c giảm theo tiền: giữ nguyên 1000 − 10,5', tien.summary.tongDoanhThu === 989.5, tien.summary.tongDoanhThu)
 }
 
+/* ── 3b. Phí sàn TMĐT là chi phí (nhóm d) — 03/12/2026 ─────────────────────────────────────
+ * Phiếu ONLINE- ghi doanh thu theo giá khách trả; phí sàn bị trừ lúc sàn trả tiền nên không có phiếu chi ⇒ sổ cũ
+ * bỏ quên, thu nhập phình đúng bằng phí. Phải kêu: dòng phí sàn ròng (trừ 1,5% thuế sàn). Phải im: đơn chưa quyết
+ * toán (KHÔNG ước tính — chốt 06/09/2026), đơn MII, phiếu quầy. */
+async function soatPhiSan() {
+    const ngay = new Date('2026-05-02T03:00:00Z')
+    const p = (so: string, total: number, them: any = {}) => ({ id: so, receiptNumber: so, transactionDate: ngay, subtotal: total, discount: 0, total, items: [], ...them })
+    const txs = [
+        p('ONLINE-SPE-A1', 200_000),                    // phí 30.000 ⇒ ròng 30.000 − 3.000 = 27.000
+        p('ONLINE-TIK-B2', 100_000),                    // phí 20.000 ⇒ ròng 18.500
+        p('ONLINE-SPE-C3', 150_000),                    // chưa quyết toán ⇒ không có trong Map
+        p('ONLINE-MII-D4', 500_000),                    // Shopee MII: không có phí sàn, không phải "thiếu phí"
+        p('HD0001', 300_000),                           // bán quầy
+        p('ONLINE-SPE-E5', 200_000),                    // hoàn tiền: phí 350.000 > tiền phiếu ⇒ kẹp 200.000
+        p('ONLINE-SPE-F6', 80_000),                     // đã quyết toán, phí thật = 0 ⇒ không dòng, KHÔNG phải thiếu
+    ]
+    const phi = new Map<string, number>([['SPE-A1', 30_000], ['TIK-B2', 20_000], ['SPE-E5', 350_000], ['SPE-F6', 0], ['MII-D4', 99_999]])
+    const kq = tinhSoS2c(txs, [{ id: 'x1', category: 'd', description: 'Nạp ví quảng cáo Shopee', amount: 1000, date: ngay }], fmtDate, phi)
+    const dongPhi = kq.rows.filter((r: any) => r.soChungTu === 'PHI-SAN')
+    ca('phí sàn: MỘT dòng cho cả ngày, nhóm (d)', dongPhi.length === 1 && dongPhi[0].nhom === 'd', JSON.stringify(dongPhi))
+    ca('… tiền = 27.000 + 18.500 + 200.000 (kẹp)', dongPhi[0]?.chiPhi === 245_500, String(dongPhi[0]?.chiPhi))
+    ca('… diễn giải nói số đơn và đã trừ thuế sàn', /3 đơn/.test(dongPhi[0]?.dienGiai || '') && /thuế sàn/.test(dongPhi[0]?.dienGiai || ''))
+    const s = kq.summary.phiSan
+    ca('summary.phiSan: 5 đơn sàn (MII, phiếu quầy không tính), 1 chưa có phí', s?.soDonSan === 5 && s?.soDonChuaCoPhi === 1, JSON.stringify(s))
+    ca('summary.phiSan: chi phí = dòng phí, nằm trong nhóm (d)', s?.chiPhi === 245_500 && kq.summary.chiPhiTheoNhom.d.soTien === 245_500 + 1000)
+    ca('summary.phiSan: thuế trong phí = 3.000 + 1.500 + 3.000', Math.abs((s?.thueTrongPhi ?? 0) - 7_500) < 1e-6, String(s?.thueTrongPhi))
+    ca('summary.phiSan: đếm phiếu chi mang tên sàn để nhắc soát trùng', s?.phieuChiMangTenSan === 1)
+    ca('tổng chi phí cộng đủ phí sàn', kq.summary.tongChiPhi === 245_500 + 1000)
+    const khongSan = tinhSoS2c([p('HD9', 100_000)], [], fmtDate, new Map())
+    ca('phải im: không bán sàn ⇒ không dòng phí, phiSan báo 0 đơn', !khongSan.rows.some((r: any) => r.soChungTu === 'PHI-SAN') && khongSan.summary.phiSan?.soDonSan === 0)
+    const hong = tinhSoS2c(txs, [], fmtDate, null)
+    ca('đọc hỏng phí (null): không dòng phí, summary.phiSan = null để giao diện cảnh báo', !hong.rows.some((r: any) => r.soChungTu === 'PHI-SAN') && hong.summary.phiSan === null)
+    ca('không truyền phí: không có khoá phiSan (khớp bản cũ)', !('phiSan' in tinhSoS2c(txs, [], fmtDate).summary))
+    ca('maDonCuaPhieu: ONLINE-SPE-1 ⇒ SPE-1; MII, phiếu quầy, rỗng ⇒ null',
+        maDonCuaPhieu('ONLINE-SPE-1') === 'SPE-1' && maDonCuaPhieu('ONLINE-MII-9') === null && maDonCuaPhieu('HD1') === null && maDonCuaPhieu('ONLINE-') === null && maDonCuaPhieu(null) === null)
+    ca('phiSanRong: âm/0 ⇒ 0; trừ 1,5%; kẹp ≤ tiền phiếu', phiSanRong(-5, 100) === 0 && phiSanRong(30_000, 200_000) === 27_000 && phiSanRong(500, 100) === 100 && TY_LE_THUE_SAN_TRONG_PHI === 0.015)
+
+    /* docPhiSanTheoMaDon: CHỈ đơn đã quyết toán, theo lô 1000, PhiSanDon chỉ cho mã còn thiếu. */
+    const cau: string[] = []
+    const gia = (coBang: boolean) => ({
+        $queryRawUnsafe: async (sql: string, ds?: string[]) => {
+            cau.push(sql)
+            if (sql.includes('to_regclass')) return [{ co: coBang }]
+            if (sql.includes('FROM "OnlineOrder"')) {
+                if (!sql.includes('"netRevenue" <> 0') || !sql.includes('"platformFeeRate"')) throw new Error('đọc phí KHÔNG lọc đơn đã quyết toán')
+                return (ds || []).filter(m => m.endsWith('1')).map(m => ({ ma: m, phi: 1000 }))
+            }
+            if (sql.includes('FROM "PhiSanDon"')) {
+                if (!sql.includes('"netRevenue" <> 0')) throw new Error('PhiSanDon phải bỏ dòng netRevenue = 0 (chưa lấy được)')
+                if ((ds || []).some(m => m.endsWith('1'))) throw new Error('hỏi PhiSanDon cả mã đã có phí')
+                return (ds || []).filter(m => m.endsWith('2')).map(m => ({ ma: m, phi: 2000 }))
+            }
+            throw new Error('câu SQL lạ: ' + sql.slice(0, 60))
+        },
+    })
+    const ma = Array.from({ length: 2500 }, (_, i) => `SPE-${i}`)
+    const m1 = await docPhiSanTheoMaDon(gia(true), [...ma, 'SPE-1', ''])
+    ca('docPhiSanTheoMaDon: OnlineOrder đọc 3 lô (2500 mã, bỏ trùng/rỗng)', cau.filter(c => c.includes('FROM "OnlineOrder"')).length === 3, String(cau.length))
+    ca('… mã đuôi 1 lấy từ OnlineOrder, đuôi 2 từ PhiSanDon, còn lại KHÔNG có', m1.get('SPE-1') === 1000 && m1.get('SPE-2') === 2000 && !m1.has('SPE-3'))
+    cau.length = 0
+    const m2 = await docPhiSanTheoMaDon(gia(false), ['SPE-2', 'SPE-11'])
+    ca('… cửa hàng chưa có bảng PhiSanDon: không hỏi bảng đó', !cau.some(c => c.includes('FROM "PhiSanDon"')) && m2.get('SPE-11') === 1000 && !m2.has('SPE-2'))
+    cau.length = 0
+    ca('… danh sách rỗng: không chạy câu nào', (await docPhiSanTheoMaDon(gia(true), [])).size === 0 && cau.length === 0)
+}
+
 /* ── 4. Cột trong CHON_* có thật trong schema-store.prisma, không quan hệ nào xin nguyên hàng ── */
 function docSchema(): Record<string, Record<string, string>> {
     const src = fs.readFileSync(path.join(GOC, 'prisma/schema-store.prisma'), 'utf8')
@@ -307,12 +374,15 @@ function soatRoute() {
         ca(`${duong}: không Promise.all (pool 1 kết nối)`, !/Promise\.all\(/.test(t))
     }
     ca('/hkd/s3: dùng tinhSoS2c', /tinhSoS2c\(/.test(than('/hkd/s3')))
+    ca('/hkd/s3: đọc phí sàn và truyền vào tinhSoS2c', /docPhiSanTheoMaDon\(/.test(than('/hkd/s3')) && /tinhSoS2c\([^)]*phiSan\)/.test(than('/hkd/s3')))
+    ca('chiPhiHkdKy: giá vốn theo đơn vị gốc + phí sàn', /baseQuantity/.test(src.slice(src.indexOf('async function chiPhiHkdKy'), src.indexOf('async function doanhThuSanKy'))) && /phiSanKy\(/.test(src.slice(src.indexOf('async function chiPhiHkdKy'), src.indexOf('async function doanhThuSanKy'))))
 }
 
 async function main() {
     await soatDocTheoLo()
     soatXep()
     soatS2c()
+    await soatPhiSan()
     soatCot()
     soatRoute()
     console.log(`check-so-hkd: ${dat} đạt, ${hong} hỏng`)

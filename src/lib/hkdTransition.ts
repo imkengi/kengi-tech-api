@@ -25,6 +25,7 @@
 
 import { TY_LE_TT40 } from './taxAssessment'
 import { monBaiHoKinhDoanh } from './taxCalendar'
+import { phiSanKy } from './soHoKinhDoanh'
 import {
     nguongChiuThueHKD, canCuNguongHKD, cachTinhTncnHKD, tncnTheoTyLeNam, conThuMonBai,
     CAN_CU_BO_MON_BAI, DIEU_KIEN_CHI_PHI_HIEU_LUC, SAN_KHAU_TRU, type BacTncnHKD,
@@ -221,12 +222,21 @@ export async function tinhChuyenDoiHKD(
                 where: { date: { gte: ky.tu, lte: ky.den }, ...DIEU_KIEN_CHI_PHI_HIEU_LUC },
                 _sum: { amount: true },
             })
-            chiPhiQuyNam = (so(gv?.[0]?.gv) + so(cp?._sum?.amount)) * heSoNam
+            /* Phí sàn TMĐT (đơn đã quyết toán, đã trừ thuế sàn khấu trừ — lib/soHoKinhDoanh.phiSanKy): sàn trừ thẳng
+             * vào tiền trả nên không có phiếu chi; thiếu nó thì thu nhập phình đúng bằng phí sàn. */
+            const ps = await phiSanKy(prisma, ky.tu, ky.den)
+            chiPhiQuyNam = (so(gv?.[0]?.gv) + so(cp?._sum?.amount) + ps.phiRong) * heSoNam
             thuNhapQuyNam = Math.max(0, quyNam - chiPhiQuyNam)
             tncn = thuNhapQuyNam * (cach.thueSuatThuNhap || 0)
             const dtThieuGiaVon = so(gv?.[0]?.thieu)
             if (dtThieuGiaVon > 0) {
                 ghiChu.push(`Có ${tien(dtThieuGiaVon)} doanh thu bán những mặt hàng CHƯA có giá vốn — phần đó tính như lãi trọn, nên TNCN ở đây có thể CAO hơn thực tế. Nhập giá vốn cho các mặt hàng này để số sát hơn.`)
+            }
+            if (ps.phiRong > 0) {
+                ghiChu.push(`Chi phí đã gồm ${tien(ps.phiRong * heSoNam)} phí sàn TMĐT (đã trừ phần thuế sàn khấu trừ). Lấy hoá đơn phí sàn hằng tháng trên trang người bán để khoản này được trừ khi quyết toán.`)
+            }
+            if (ps.soDonChuaCoPhi > 0) {
+                ghiChu.push(`${ps.soDonChuaCoPhi} đơn sàn chưa có số phí (sàn chưa quyết toán) nên chưa trừ phí của các đơn đó — TNCN ở đây có thể CAO hơn thực tế.`)
             }
         } catch (e: any) {
             tncn = null
