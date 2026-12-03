@@ -16,6 +16,8 @@
  * thuộc cơ sở dữ liệu ngành của cơ quan thuế mà bên ngoài không truy cập được.
  */
 
+import { laHoKinhDoanh } from './luatThueHKD'
+
 export type MucCanCu = 'ro-rang' | 'co-dau-hieu'
 
 export interface CanCuAnDinh {
@@ -133,7 +135,7 @@ export async function moPhongAnDinh(
         select: { totalCost: true, hasVatInvoice: true },
     }), [])
 
-    const laHkd = cauHinh?.businessType === 'household'
+    const laHkd = laHoKinhDoanh(cauHinh?.businessType)   // 'individual' cũng là HKD
 
     const ps = (list: any[], tienTo: string) => {
         let no = 0, co = 0

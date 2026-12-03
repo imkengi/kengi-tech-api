@@ -43,7 +43,25 @@ export type TxWithRelations = {
     payments: Array<{ type: string; amount: number }>
 }
 
-const fmtDate = (d: Date) => d.toISOString().slice(0, 10)
+/* NGÀY VIỆT NAM của mốc thời gian (03/12/2026). Bản cũ lấy ngày UTC: đơn bán 00:00–06:59 sáng ghi
+ * sang hôm TRƯỚC — ngày mùng 1 rơi về kỳ tháng trước, 01/01 rơi về năm trước. */
+const fmtDate = (d: Date) => new Date(new Date(d).getTime() + 7 * 3600_000).toISOString().slice(0, 10)
+
+/**
+ * Tài khoản tiền theo loại thanh toán — cùng cách phân loại với Dòng Tiền (lib/dongTien.phuongThucThanhToan).
+ * Payment.type đo prod 02/12/2026: cash, bank_transfer, transfer, bank, VIETQR, card, MIXEDCARD, ewallet, MOMO_WALLET, COD.
+ * Bản cũ chỉ nhận 'bank' | 'transfer' ⇒ thẻ, ví, VietQR, 'bank_transfer' (đồng bộ KiotViet) đều vào 111 Tiền mặt:
+ * quỹ tiền mặt trên sổ phình, tiền gửi ngân hàng hụt đúng chừng ấy.
+ */
+export function tkTienBan(type?: string | null): { code: '111' | '112'; name: string } {
+    const t = String(type || '').trim().toLowerCase()
+    return /transfer|bank|qr|card|wallet|momo|zalo|vnpay|chuy/.test(t)
+        ? { code: '112', name: 'Tiền gửi ngân hàng' }
+        : { code: '111', name: 'Tiền mặt' }
+}
+
+/** Dòng 'credit' là phần GHI NỢ (bán chịu) máy bán hàng gửi kèm — không phải tiền đã thu. */
+const laDongGhiNo = (p: { type?: string | null } | null | undefined) => String(p?.type || '').trim().toLowerCase() === 'credit'
 
 /**
  * SỐ TIỀN giảm giá CẢ PHIẾU — dùng chung cho sổ, tờ khai, tiền hoàn, đẩy MISA.
@@ -112,7 +130,7 @@ export async function postDebtCollectionJournal(client: any, opts: {
 }): Promise<void> {
     const amount = Math.round(opts.amount || 0)
     if (amount <= 0) return
-    const isBank = opts.paymentType === 'bank' || opts.paymentType === 'transfer'
+    const isBank = tkTienBan(opts.paymentType).code === '112'
 
     // Khoá sổ chặn cả đường thu nợ — trước đây đường này ghi tự do vào kỳ đã khoá
     const khoa = await khoaSoChan(client, opts.branchId ?? null, opts.date)
@@ -285,17 +303,25 @@ export async function createJournalEntriesForTransaction(
     //   otherwise                → 131 (Phải thu khách hàng)
     const onlinePlatform = opts.san ?? detectOnlinePlatform(tx.receiptNumber)
     const platformAr = onlinePlatform ? PLATFORM_AR[onlinePlatform] : null
-    const totalPaid = tx.payments?.reduce((s, p) => s + (p.amount || 0), 0) || tx.amountReceived || 0
+    /* Tiền THẬT đã thu = các dòng thanh toán trừ dòng 'credit' (ghi nợ). Bản cũ cộng cả dòng ghi nợ ⇒
+     * đơn bán chịu bị coi là đã thu đủ, ghi Nợ 111 phần khách còn nợ, sổ 131 hụt so với công nợ khách.
+     * Đơn không có dòng thanh toán nào thì vẫn dựa `amountReceived` như cũ. */
+    const dongThat = (tx.payments || []).filter(p => !laDongGhiNo(p) && (Number(p?.amount) || 0) > 0)
+    const coDongGhiNo = (tx.payments || []).some(laDongGhiNo)
+    const totalPaid = dongThat.reduce((s, p) => s + (Number(p.amount) || 0), 0)
+        || (coDongGhiNo ? 0 : (tx.amountReceived || 0))
     const isPaid = totalPaid >= tx.total
+    /* Tài khoản tiền theo khoản thu LỚN NHẤT (bản cũ lấy dòng đầu — có khi chính là dòng ghi nợ). */
+    const dongChinh = dongThat.slice().sort((a, b) => (Number(b.amount) || 0) - (Number(a.amount) || 0))[0]
+    const tkThu = tkTienBan(dongChinh?.type || 'cash')
     let debitAccount: string
     let debitName: string
     if (platformAr) {
         debitAccount = platformAr.account
         debitName = platformAr.name
     } else if (isPaid) {
-        const payType = tx.payments?.[0]?.type || 'cash'
-        debitAccount = payType === 'bank' || payType === 'transfer' ? '112' : '111'
-        debitName = debitAccount === '112' ? 'Tiền gửi ngân hàng' : 'Tiền mặt'
+        debitAccount = tkThu.code
+        debitName = tkThu.name
     } else {
         debitAccount = '131'
         debitName = 'Phải thu khách hàng'
@@ -369,8 +395,7 @@ export async function createJournalEntriesForTransaction(
     // để 131 chỉ còn đúng số khách thực nợ (= Customer.debt). Chỉ áp dụng đơn
     // bán chịu thường (debitAccount==='131'), KHÔNG áp dụng đơn sàn (131-<SÀN>).
     if (debitAccount === '131' && totalPaid > 0 && !existing.has(collectRef)) {
-        const payType = tx.payments?.[0]?.type || 'cash'
-        const isBank = payType === 'bank' || payType === 'transfer'
+        const isBank = tkThu.code === '112'
         await ghiBut(prisma, {
             date,
             description: `Thu tiền bán hàng ${tx.receiptNumber}${tx.customerName ? ' - KH: ' + tx.customerName : ''}`,

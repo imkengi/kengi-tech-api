@@ -46,8 +46,11 @@ interface PlanItem {
 }
 
 // P&L accounts that close to TK911 (kept inline so this module is self-contained).
+// 03/12/2026: thêm 622/623/627 (nhân công, máy thi công, sản xuất chung — tax.ts ghi 622/627) — bản cũ không kết
+// chuyển nên chi phí đó không vào 911, lãi bị thổi lên. TK 521 (giảm trừ doanh thu) kết chuyển riêng sang 511 trước.
 const PL_CLOSING: { code: string; type: 'revenue' | 'expense' }[] = [
     { code: '511', type: 'revenue' }, { code: '515', type: 'revenue' }, { code: '711', type: 'revenue' },
+    { code: '622', type: 'expense' }, { code: '623', type: 'expense' }, { code: '627', type: 'expense' },
     { code: '632', type: 'expense' }, { code: '635', type: 'expense' }, { code: '641', type: 'expense' },
     { code: '642', type: 'expense' }, { code: '811', type: 'expense' }, { code: '821', type: 'expense' },
 ]
@@ -58,12 +61,29 @@ function buildClosingPlan(entries: { debitAccount: string; creditAccount: string
     let totalRevenue = 0
     let totalExpense = 0
 
+    /* Giảm trừ doanh thu (521: chiết khấu, giảm giá, HÀNG BÁN BỊ TRẢ LẠI 5212) — TT200 kết chuyển sang 511 TRƯỚC,
+     * rồi mới kết chuyển doanh thu THUẦN sang 911. Bản cũ bỏ quên 521: 911 nhận doanh thu GỘP, lãi bị thổi lên
+     * đúng bằng tiền giảm giá + hàng trả, và 521 còn treo số dư sau khoá sổ. */
+    let giamTru = 0
+    for (const e of entries) {
+        if (e.debitAccount?.startsWith('521')) giamTru += e.amount
+        if (e.creditAccount?.startsWith('521')) giamTru -= e.amount
+    }
+    if (giamTru > 0) {
+        plan.push({
+            description: `Kết chuyển các khoản giảm trừ doanh thu ${label}`,
+            debitAccount: '511', debitAccountName: accountName('511'),
+            creditAccount: '521', creditAccountName: accountName('521'), amount: giamTru,
+        })
+    }
+
     for (const acc of PL_CLOSING) {
         let debitSum = 0, creditSum = 0
         for (const e of entries) {
             if (e.debitAccount === acc.code || e.debitAccount?.startsWith(acc.code)) debitSum += e.amount
             if (e.creditAccount === acc.code || e.creditAccount?.startsWith(acc.code)) creditSum += e.amount
         }
+        if (acc.code === '511' && giamTru > 0) debitSum += giamTru // bút 511/521 ngay trên chưa nằm trong `entries`
         const balance = acc.type === 'revenue' ? creditSum - debitSum : debitSum - creditSum
         if (balance <= 0) continue
         if (acc.type === 'revenue') {
@@ -370,6 +390,20 @@ router.post('/carry-forward', authMiddleware, requireRole('admin', 'manager', 's
         const toYear = fromYear + 1
         const openingDate = `${toYear}-01-01`
         const openingRef = `OPENING-${toYear}`
+
+        /* SỔ KENGI LÀ SỔ LIÊN TỤC (03/12/2026): mọi báo cáo (bảng cân đối, sổ cái, cân đối phát sinh) tính số dư
+         * bằng cách cộng MỌI bút toán từ đầu tới ngày xem — số dư cuối năm nay TỰ LÀ số dư đầu năm sau. Ghi thêm
+         * bút toán OPENING-<năm> (Nợ TK / Có 4211 theo số dư luỹ kế) là cộng số dư đó LẦN HAI: tiền, hàng, công nợ
+         * trên bảng cân đối nhân đôi, 4211 lệch theo, và năm sau chuyển tiếp lại nhân tiếp. Chặn ở máy chủ; xem số
+         * dư chuyển sang năm mới ở GET /carry-forward/preview (chỉ đọc). Số dư đầu kỳ khi MỚI bắt đầu dùng sổ thì
+         * nhập qua phần số dư ban đầu, không qua nút này. Sổ đã bị cắt phần đầu (thật sự không liên tục) mới gửi
+         * `xacNhanSoKhongLienTuc: true` — không màn hình nào gửi cờ này. */
+        if (req.body?.xacNhanSoKhongLienTuc !== true) {
+            return res.status(409).json({
+                success: false, code: 'SO_LIEN_TUC',
+                error: `Không cần chuyển số dư sang năm ${toYear}: sổ trên Kengi chạy liên tục, số dư cuối năm ${fromYear} tự động là số dư đầu năm ${toYear} trong mọi báo cáo. Ghi bút toán chuyển số dư sẽ làm số dư bị tính hai lần.`,
+            })
+        }
 
         // Idempotency: refuse if opening entries for the new year already exist.
         const existing = await prisma.journalEntry.findFirst({

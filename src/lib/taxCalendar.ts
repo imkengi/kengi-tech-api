@@ -18,6 +18,8 @@
  * Vì vậy lịch phải sinh theo LOẠI HÌNH và KỲ KÊ KHAI thật của cửa hàng.
  */
 
+import { conThuMonBai } from './luatThueHKD'
+
 export type LoaiHinh = 'company' | 'household'
 export type KyKeKhai = 'month' | 'quarter'
 
@@ -79,8 +81,11 @@ export function lichNghiaVuThue(
         return ngay(y, mm, cuoiThang(y, mm))
     }
 
-    // ── Lệ phí môn bài: cả hai loại hình ─────────────────────────────────────
-    out.push({
+    // ── Lệ phí môn bài: cả hai loại hình — CHỈ tới năm 2025 ────────────────────
+    /* Nghị quyết 198/2025/QH15 chấm dứt thu lệ phí môn bài từ 01/01/2026 cho cả doanh nghiệp
+     * lẫn hộ kinh doanh. Sinh mốc MB-2026 trở đi là bắt người dùng nộp khoản đã bỏ, và cron nhắc
+     * hạn báo "quá hạn" một nghĩa vụ không còn tồn tại. */
+    if (conThuMonBai(year)) out.push({
         taxType: 'MON_BAI',
         period: `MB-${year}`,
         dueDate: ngay(year, 1, 30),
@@ -101,8 +106,12 @@ export function lichNghiaVuThue(
                 taxType: '01_CNKD',
                 period: kyKeKhai === 'month' ? `T${p2(i)}/${year}` : `Q${i}/${year}`,
                 dueDate: kyKeKhai === 'month' ? hanThang(i) : hanQuy(i),
-                description: `Tờ khai thuế hộ kinh doanh 01/CNKD ${kyKeKhai === 'month' ? `tháng ${i}` : `quý ${i}`}/${year}`,
-                canCu: 'Thông tư 40/2021/TT-BTC; Điều 44 Luật Quản lý thuế 38/2019',
+                description: year >= 2026
+                    ? `Tờ khai thuế hộ kinh doanh 01/CNKD ${kyKeKhai === 'month' ? `tháng ${i}` : `quý ${i}`}/${year} — khai khi doanh thu năm vượt 1 tỷ (từ kỳ vượt ngưỡng); dưới ngưỡng chỉ thông báo doanh thu năm`
+                    : `Tờ khai thuế hộ kinh doanh 01/CNKD ${kyKeKhai === 'month' ? `tháng ${i}` : `quý ${i}`}/${year}`,
+                canCu: year >= 2026
+                    ? 'Thông tư 18/2026/TT-BTC (mẫu 01/CNKD thay bởi Thông tư 50/2026/TT-BTC); NĐ 68/2026/NĐ-CP sửa bởi NĐ 141/2026/NĐ-CP; Điều 44 Luật Quản lý thuế 38/2019'
+                    : 'Thông tư 40/2021/TT-BTC; Điều 44 Luật Quản lý thuế 38/2019',
                 loaiViec: 'to-khai',
             })
         }

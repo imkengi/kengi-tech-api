@@ -10,6 +10,8 @@
  * ⇒ Đọc THEO LÔ (khoá id tăng dần) và CHỈ chọn đúng các cột sổ dùng.
  */
 
+import { tienGiamGiaPhieu } from './autoJournal'
+
 /** Số phiếu mỗi lô. Mỗi lô là 3 câu (phiếu, dòng hàng, hàng): đủ nhỏ để không ôm heap,
  *  đủ to để sổ cả năm chỉ hơn chục lô. */
 export const LO_PHIEU_SO = 2000
@@ -76,24 +78,43 @@ export function xepTheoNgayChungTu<T extends { id: string; transactionDate?: unk
 /* ── Cột từng sổ dùng ───────────────────────────────────────────────────────────────────────
  * TransactionItem KHÔNG có cột giá vốn / đơn vị / productSku ⇒ giá vốn của dòng bán xưa nay là
  * giá vốn HIỆN TẠI của hàng (`product.costPrice`), đơn vị là `product.baseUnit`. Giữ nguyên cách
- * tính đó — bản vá 12/11 chỉ đổi CÁCH ĐỌC, không đổi con số. */
+ * tính đó — bản vá 12/11 chỉ đổi CÁCH ĐỌC, không đổi con số.
+ *
+ * 03/12/2026: giá vốn tính theo ĐƠN VỊ GỐC thì số lượng cũng phải là số lượng GỐC (`baseQuantity` —
+ * số đã trừ kho), như bút toán giá vốn ở lib/autoJournal. Bản cũ nhân `quantity` (đơn vị BÁN): bán
+ * 1 thùng 24 lon chỉ ghi giá vốn 1 lon ⇒ chi phí sổ S2c hụt, "thu nhập" phình, TNCN 17% bị tính
+ * trên phần lãi không có thật. Dòng cũ chưa có `baseQuantity` (= 0) thì vẫn dùng `quantity`. */
+
+/** Số lượng theo đơn vị gốc của một dòng bán (khớp `product.costPrice` và `product.baseUnit`). */
+export function soLuongGoc(item: { quantity?: number | null; baseQuantity?: number | null } | null | undefined): number {
+    const goc = Number(item?.baseQuantity) || 0
+    return goc > 0 ? goc : (Number(item?.quantity) || 0)
+}
+
+/**
+ * Tiền giảm giá của phiếu. `discount` là PHẦN TRĂM khi `discountType = 'percent'` — trừ thẳng như
+ * tiền thì phiếu giảm 10% chỉ bị trừ 10đ. Phiếu giảm theo tiền giữ nguyên số như cũ.
+ */
+export function giamGiaS2c(t: { subtotal?: number | null; discount?: number | null; discountType?: string | null; tax?: number | null; total?: number | null }): number {
+    return String(t.discountType || '') === 'percent' ? tienGiamGiaPhieu(t) : (t.discount || 0)
+}
 
 /** Sổ S2c (chi tiết doanh thu, chi phí): doanh thu từng phiếu + giá vốn. */
 export const CHON_PHIEU_S2C = {
     receiptNumber: true, customerName: true, transactionDate: true, createdAt: true,
-    subtotal: true, discount: true,
-    items: { select: { quantity: true, product: { select: { costPrice: true } } } },
+    subtotal: true, discount: true, discountType: true, tax: true, total: true,
+    items: { select: { quantity: true, baseQuantity: true, product: { select: { costPrice: true } } } },
 }
 
 /** Sổ S2d dạng nhật ký (từng dòng nhập/xuất). */
 export const CHON_PHIEU_S2D = {
     receiptNumber: true, customerName: true, transactionDate: true, createdAt: true, vatInvoiceNumber: true,
-    items: { select: { sku: true, productId: true, productName: true, quantity: true, product: { select: { costPrice: true, name: true, baseUnit: true } } } },
+    items: { select: { sku: true, productId: true, productName: true, quantity: true, baseQuantity: true, product: { select: { costPrice: true, name: true, baseUnit: true } } } },
 }
 
 /** Sổ S2d tổng hợp theo mã hàng (đầu kỳ / nhập / xuất / cuối kỳ): chỉ cần dòng hàng. */
 export const CHON_PHIEU_TON = {
-    items: { select: { sku: true, productId: true, productName: true, quantity: true, product: { select: { costPrice: true, baseUnit: true } } } },
+    items: { select: { sku: true, productId: true, productName: true, quantity: true, baseQuantity: true, product: { select: { costPrice: true, baseUnit: true } } } },
 }
 
 /** Cột hàng đi kèm dòng PHIẾU NHẬP ở sổ S2d (thay `product: true`). */
@@ -132,10 +153,10 @@ export function tinhSoS2c(txs: any[], expenses: any[], fmtDate: (d: any) => stri
         const ngay = fmtDate(t.transactionDate || t.createdAt)
         const soChungTu = t.receiptNumber || ''
         const tenKH = t.customerName ? ' - ' + t.customerName : ''
-        const dtBan = (t.subtotal || 0) - (t.discount || 0)
+        const dtBan = (t.subtotal || 0) - giamGiaS2c(t)
         rows.push({ ngay, soChungTu, dienGiai: `Bán hàng${tenKH}`, doanhThu: dtBan, chiPhi: 0, loiNhuan: dtBan, nhom: '', loaiChiPhi: 'Doanh thu' })
         let cogs = 0
-        for (const item of (t.items || [])) cogs += (item.quantity || 0) * (item.product?.costPrice || 0)
+        for (const item of (t.items || [])) cogs += soLuongGoc(item) * (item.product?.costPrice || 0)
         if (cogs > 0) {
             rows.push({ ngay, soChungTu, dienGiai: `Giá vốn hàng bán${tenKH}`, doanhThu: 0, chiPhi: cogs, loiNhuan: -cogs, nhom: 'a', loaiChiPhi: '(a) Nguyên liệu, vật liệu, hàng hóa (COGS)' })
         }

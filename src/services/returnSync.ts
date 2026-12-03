@@ -405,8 +405,13 @@ export async function syncChannelReturns(prisma: any, channel: any, since: Date,
              * hụt sổ quỹ tiền mặt một khoản không có thật.
              *
              * KHÔNG ghi vế nhập lại kho (Nợ 156 / Có 632): hàng trả từ sàn thường
-             * chưa về tới kho lúc này, và sàn không cho biết giá vốn. */
-            if (ret.status === 'refunded') {
+             * chưa về tới kho lúc này, và sàn không cho biết giá vốn.
+             *
+             * CHỈ ghi khi KHÔNG còn đường đảo phiếu bán (03/12/2026). Còn đơn gốc thì ngay dưới đây
+             * reverseOnlineOrderEffects đảo cả SALE-/VAT-/COGS- (Nợ 511 / Có 131-<SÀN>); đơn TikTok đã
+             * bị dọn thì daoPhieuTikTokDaHoan đảo. Ghi thêm RET- (Nợ 5212 / Có 131-<SÀN>) là giảm doanh
+             * thu HAI lần cho cùng một vụ hoàn tiền và kéo 131-<SÀN> âm. */
+            if (ret.status === 'refunded' && !order && !isTikTok) {
                 const tkSan = PLATFORM_AR[sanCuaDon(platformLabel)]!
                 await thuGhiSo(`Trả hàng sàn ${returnCode}`, () => postReturnJournal(prisma, {
                     code: returnCode,

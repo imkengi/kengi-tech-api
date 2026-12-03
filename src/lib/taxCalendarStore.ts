@@ -8,6 +8,7 @@
  */
 
 import { lichNghiaVuThue, suyKyKeKhai, mocCanDon, type KyKeKhai, type LoaiHinh, type MocNghiaVu } from './taxCalendar'
+import { laHoKinhDoanh } from './luatThueHKD'
 
 export interface HoSoThueCuaHang {
     loaiHinh: LoaiHinh
@@ -40,7 +41,10 @@ export async function suyHoSoThue(
     const cauHinh = await prisma.storeSettings.findFirst({
         select: { businessType: true },
     }).catch(rongNeuChuaCoBang)
-    const loaiHinh: LoaiHinh = cauHinh?.businessType === 'household' ? 'household' : 'company'
+    /* 'individual' (cá nhân kinh doanh) cùng chế độ thuế với hộ. So mỗi 'household' từng xếp
+     * cá nhân kinh doanh vào DOANH NGHIỆP ⇒ lịch sinh tờ khai GTGT khấu trừ, tạm nộp TNDN, báo cáo
+     * tài chính và cron nhắc đúng những việc hộ không phải làm. */
+    const loaiHinh: LoaiHinh = laHoKinhDoanh(cauHinh?.businessType) ? 'household' : 'company'
 
     let kyKeKhai: KyKeKhai
     if (epKyKeKhai === 'month' || epKyKeKhai === 'quarter') {

@@ -16,6 +16,7 @@
  */
 
 import { giamTruThangToiDa } from './giamTruGiaCanh'
+import { laHoKinhDoanh } from './luatThueHKD'
 
 export type MucSanSang = 'an-toan' | 'can-chuan-bi' | 'nguy-hiem' | 'khong-du-lieu'
 
@@ -133,7 +134,7 @@ export async function moPhongThanhTra(
         select: { businessType: true, taxCode: true },
     }), null)
 
-    const laHkd = cauHinh?.businessType === 'household'
+    const laHkd = laHoKinhDoanh(cauHinh?.businessType)   // 'individual' cũng là HKD
 
     // ══ NHÓM 1 — DOANH THU ═══════════════════════════════════════════════════
     const NHOM_DT = 'Doanh thu'

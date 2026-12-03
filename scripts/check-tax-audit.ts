@@ -694,28 +694,48 @@ async function main() {
 
     /* ── 22d. Ngưỡng chịu thuế của hộ kinh doanh theo đúng năm ───────────────
      *
-     * 100 triệu/năm (TT 40/2021), nâng lên 200 triệu/năm từ 01/01/2026 (Luật
-     * Thuế GTGT 48/2024). Trong mã từng có bốn chỗ ghi 500 triệu và gọi đó là
-     * "ngưỡng chịu thuế" — 500 triệu là mốc bậc lệ phí môn bài cao nhất, không
-     * phải ngưỡng chịu thuế. Hộ kinh doanh đọc nhầm là tưởng dưới 500 triệu
-     * không phát sinh nghĩa vụ gì.
+     * 100 triệu/năm (TT 40/2021) tới hết 2025. Từ 01/01/2026 là 1 TỶ/năm: Luật 48/2024 ghi
+     * 200 triệu, Luật 149/2025 và NĐ 68/2026 nâng lên 500 triệu, rồi NĐ 141/2026 (29/4/2026)
+     * đặt 1 tỷ và áp từ đầu năm 2026. Mã từng dừng ở 200 triệu ⇒ hộ doanh thu 300 triệu bị báo
+     * "phải nộp GTGT, TNCN" trong khi luật đã miễn.
      */
     kiemTra('Ngưỡng chịu thuế HKD năm 2025 là 100 triệu',
         nguongChiuThueHKD(2025) === 100_000_000, String(nguongChiuThueHKD(2025)))
-    kiemTra('Ngưỡng chịu thuế HKD năm 2026 là 200 triệu',
-        nguongChiuThueHKD(2026) === 200_000_000, String(nguongChiuThueHKD(2026)))
-    kiemTra('Không nơi nào còn dùng 500 triệu làm ngưỡng chịu thuế',
-        nguongChiuThueHKD(2026) !== 500_000_000 && nguongChiuThueHKD(2030) === 200_000_000)
+    kiemTra('Ngưỡng chịu thuế HKD năm 2026 là 1 tỷ (NĐ 141/2026)',
+        nguongChiuThueHKD(2026) === 1_000_000_000, String(nguongChiuThueHKD(2026)))
+    kiemTra('Các năm sau giữ 1 tỷ cho tới khi luật đổi',
+        nguongChiuThueHKD(2030) === 1_000_000_000, String(nguongChiuThueHKD(2030)))
     {
-        // Hộ kinh doanh doanh thu 250 triệu năm 2026: đã vượt ngưỡng 200 triệu
+        // Hộ kinh doanh doanh thu 250 triệu năm 2026: DƯỚI ngưỡng 1 tỷ ⇒ phải im
         const k = khoSach()
         k.settings = { businessType: 'household' }
         k.hkdRevenue = [{ doanhThuThuan: 250_000_000 }]
         const h = await kiemTraThue(fakePrisma(k), KY)
-        kiemTra('HKD 250 triệu năm 2026 → vượt ngưỡng chịu thuế',
-            co(h, 'hkd-vuot-nguong-chiu-thue'))
-        kiemTra('Nhưng chưa tới ngưỡng máy tính tiền 1 tỷ',
-            !co(h, 'hkd-phai-ket-noi-pos'))
+        kiemTra('HKD 250 triệu năm 2026 → chưa tới ngưỡng 1 tỷ, KHÔNG kêu',
+            !co(h, 'hkd-vuot-nguong-chiu-thue') && !co(h, 'hkd-phai-ket-noi-pos'))
+    }
+    {
+        // Đúng bằng 1 tỷ: "từ 1 tỷ trở xuống không phải nộp" ⇒ vẫn im về thuế; máy tính tiền thì
+        // NĐ 70/2025 tính "từ 1 tỷ trở lên" ⇒ phải kêu.
+        const k = khoSach()
+        k.settings = { businessType: 'household' }
+        k.hkdRevenue = [{ doanhThuThuan: 1_000_000_000 }]
+        const h = await kiemTraThue(fakePrisma(k), KY)
+        kiemTra('HKD đúng 1 tỷ → chưa chịu GTGT/TNCN', !co(h, 'hkd-vuot-nguong-chiu-thue'))
+        kiemTra('… nhưng đã tới mốc máy tính tiền 1 tỷ', co(h, 'hkd-phai-ket-noi-pos'))
+    }
+    {
+        // Cá nhân kinh doanh ('individual') cùng chế độ thuế với hộ ⇒ phải được soát như hộ
+        const k = khoSach()
+        k.settings = { businessType: 'individual' }
+        k.hkdRevenue = [{ doanhThuThuan: 4_000_000_000 }]
+        const h = await kiemTraThue(fakePrisma(k), KY)
+        kiemTra("Cá nhân kinh doanh ('individual') 4 tỷ → được soát như hộ kinh doanh",
+            co(h, 'hkd-vuot-nguong-chiu-thue') && co(h, 'hkd-phai-ket-noi-pos'))
+        const cb = h.canhBao.find((c: any) => c.code === 'hkd-vuot-nguong-chiu-thue')
+        kiemTra('Trên 3 tỷ → nói rõ TNCN 17% trên thu nhập, không theo tỷ lệ doanh thu',
+            !!cb && cb.chiTiet.includes('17% trên thu nhập'), cb?.chiTiet)
+        kiemTra('Căn cứ dẫn đúng NĐ 141/2026', !!cb && cb.canCu.includes('141/2026'), cb?.canCu)
     }
 
     // ── 23. Doanh nghiệp thì KHÔNG áp luật hộ kinh doanh ───────────────────

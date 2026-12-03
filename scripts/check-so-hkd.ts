@@ -16,7 +16,7 @@
 import fs from 'fs'
 import path from 'path'
 import {
-    docTheoLo, xepTheoNgayChungTu, tinhSoS2c, nhomChiPhiS2c,
+    docTheoLo, xepTheoNgayChungTu, tinhSoS2c, nhomChiPhiS2c, soLuongGoc,
     CHON_PHIEU_S2C, CHON_PHIEU_S2D, CHON_PHIEU_TON, CHON_HANG_DONG_NHAP, LO_PHIEU_SO,
 } from '../src/lib/soHoKinhDoanh'
 
@@ -228,6 +228,19 @@ function soatS2c() {
     ca('S2c ca tay: 3 dòng, stt 1..3', mot.rows.length === 3 && mot.rows.map((r: any) => r.stt).join() === '1,2,3')
     ca('S2c ca tay: phiếu chi không số HĐ ⇒ CP-<6 ký tự cuối id>', mot.rows[2].soChungTu === 'CP-123456')
     ca('S2c ca tay: lương vào nhóm (b)', mot.summary.chiPhiTheoNhom.b.soTien === 50 && nhomChiPhiS2c('luong').nhom === 'b')
+
+    /* 03/12/2026 — bán theo ĐƠN VỊ ĐÓNG GÓI: giá vốn theo đơn vị gốc ⇒ nhân số lượng GỐC. Phải kêu: 1 thùng
+     * 24 lon giá vốn 10đ/lon = 240đ (bản cũ ghi 10đ). Phải im: dòng cũ baseQuantity = 0 vẫn nhân quantity. */
+    const thung = tinhSoS2c([{ id: 't2', receiptNumber: 'HD2', transactionDate: new Date('2026-05-02T03:00:00Z'), subtotal: 500, discount: 0, items: [{ quantity: 1, baseQuantity: 24, product: { costPrice: 10 } }, { quantity: 3, baseQuantity: 0, product: { costPrice: 5 } }] }], [], fmtDate)
+    ca('S2c đơn vị đóng gói: giá vốn 24×10 + 3×5 = 255', thung.summary.tongChiPhi === 255, thung.summary.tongChiPhi)
+    ca('soLuongGoc: baseQuantity > 0 thì lấy nó, = 0 thì lấy quantity', soLuongGoc({ quantity: 1, baseQuantity: 24 }) === 24 && soLuongGoc({ quantity: 3, baseQuantity: 0 }) === 3 && soLuongGoc(null) === 0)
+
+    /* Giảm giá PHẦN TRĂM: phiếu 1.000đ giảm 10% (tổng 900) ⇒ doanh thu 900, không phải 990.
+     * Phải im: giảm theo tiền (không có discountType) giữ nguyên số như cũ. */
+    const pt = tinhSoS2c([{ id: 't3', receiptNumber: 'HD3', transactionDate: new Date('2026-05-02T03:00:00Z'), subtotal: 1000, discount: 10, discountType: 'percent', tax: 0, total: 900, items: [] }], [], fmtDate)
+    ca('S2c giảm 10%: doanh thu 900', pt.summary.tongDoanhThu === 900, pt.summary.tongDoanhThu)
+    const tien = tinhSoS2c([{ id: 't4', receiptNumber: 'HD4', transactionDate: new Date('2026-05-02T03:00:00Z'), subtotal: 1000, discount: 10.5, items: [] }], [], fmtDate)
+    ca('S2c giảm theo tiền: giữ nguyên 1000 − 10,5', tien.summary.tongDoanhThu === 989.5, tien.summary.tongDoanhThu)
 }
 
 /* ── 4. Cột trong CHON_* có thật trong schema-store.prisma, không quan hệ nào xin nguyên hàng ── */

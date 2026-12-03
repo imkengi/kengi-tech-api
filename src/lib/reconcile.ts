@@ -10,12 +10,16 @@
  */
 import { conLaiPhieu } from './congNoNcc'
 import { TRANG_THAI_TRA_VAO_SO, canButToanChiTien } from './traHangPhieu'
+import { laHoKinhDoanh as laHoKinhDoanhLoaiHinh } from './luatThueHKD'
 
 /** Dòng thẻ kho 'adjustment' mà giá trị kho ĐÃ nằm trong bút toán khác ⇒ KHÔNG đòi ADJ-<id> (03/12/2026):
  *  huỷ phiếu ('void') và sửa phiếu ('revision') hoàn kho kèm đảo COGS- bằng VOID- (autoJournal.reverseJournalEntriesForTransaction);
  *  chuyển phiếu sang bán trên xe ('convert_van') chỉ dời hàng giữa kho chính và kho xe — tổng giá trị kho không đổi.
- *  Ghi bù ADJ- cho chúng là ghi HAI lần giá trị kho. */
-export const LOAI_KHO_DA_CO_BUT_TOAN = ['void', 'revision', 'convert_van']
+ *  Ghi bù ADJ- cho chúng là ghi HAI lần giá trị kho.
+ *  Thêm 03/12/2026: 'kiotviet' = đồng bộ KiotViet GHI ĐÈ tồn cho khớp KV — phần chênh đó chính là hàng đã bán/nhập
+ *  bên KV, mà hoá đơn và phiếu nhập KV đã vào sổ qua COGS-/IMP- (services/kiotvietSync); 'misa_opening' = dòng dựng
+ *  cho khớp tồn ĐẦU KỲ MISA — số dư đầu kỳ không được ghi thành điều chỉnh kho (sẽ đi vào lãi/lỗ). */
+export const LOAI_KHO_DA_CO_BUT_TOAN = ['void', 'revision', 'convert_van', 'kiotviet', 'misa_opening']
 
 export type Muc = 'cao' | 'vua' | 'thap'
 
@@ -89,7 +93,7 @@ export async function soatSoSach(
     let laHoKinhDoanh = false
     try {
         const cd = await prisma.storeSettings.findFirst({ select: { businessType: true } })
-        laHoKinhDoanh = String(cd?.businessType || '') === 'household'
+        laHoKinhDoanh = laHoKinhDoanhLoaiHinh(cd?.businessType)   // 'individual' cũng là HKD
     } catch { /* không đọc được thì coi như doanh nghiệp — không nới lỏng vì thiếu tin */ }
     /* `soTrong` hạ mức cho MỌI phép kiểm bắt nguồn từ việc chưa ghi sổ — kể cả
      * ba phép so số dư 131/331/156, vì số dư sổ bằng 0 so với công nợ và tồn

@@ -303,6 +303,59 @@ async function main() {
         } else console.log('✓ Giảm giá dạng số tiền không bị quy đổi nhầm')
     }
 
+    /* 03/12/2026 — dòng 'credit' (ghi nợ) KHÔNG phải tiền đã thu. Phải kêu: đơn 1tr, khách trả 300k tiền
+     * mặt + ghi nợ 700k ⇒ doanh thu Nợ 131, thu 300k Nợ 111 / Có 131 — 131 còn đúng 700k. */
+    {
+        const { createJournalEntriesForTransaction } = await import('../src/lib/autoJournal')
+        const c = fakeClient()
+        await createJournalEntriesForTransaction(c as any, {
+            id: 'tx-no', receiptNumber: 'HD600', subtotal: 1_000_000, discount: 0, tax: 0, total: 1_000_000,
+            amountReceived: 300_000, createdAt: new Date('2026-08-10T03:00:00Z'), items: [],
+            payments: [{ type: 'credit', amount: 700_000 }, { type: 'cash', amount: 300_000 }],
+        } as any, { skipDupCheck: true })
+        const no131 = c.rows.reduce((s, r) => s + (r.debitAccount === '131' ? r.amount : 0) - (r.creditAccount === '131' ? r.amount : 0), 0)
+        const no111 = c.rows.reduce((s, r) => s + (r.debitAccount === '111' ? r.amount : 0) - (r.creditAccount === '111' ? r.amount : 0), 0)
+        soCa++
+        if (no131 !== 700_000 || no111 !== 300_000) {
+            soLoi++
+            console.log(`✗ Bán chịu 700k + tiền mặt 300k: 131 phải còn 700k, 111 = 300k (đang 131=${no131}, 111=${no111})`)
+        } else console.log('✓ Dòng ghi nợ không bị tính là tiền đã thu — 131 giữ đúng phần khách nợ')
+    }
+    /* Phải kêu: trả bằng THẺ / VietQR / bank_transfer ⇒ 112, không phải 111. Phải im: tiền mặt vẫn 111. */
+    {
+        const { createJournalEntriesForTransaction, tkTienBan } = await import('../src/lib/autoJournal')
+        const c = fakeClient()
+        await createJournalEntriesForTransaction(c as any, {
+            id: 'tx-the', receiptNumber: 'HD601', subtotal: 500_000, discount: 0, tax: 0, total: 500_000,
+            amountReceived: 500_000, createdAt: new Date('2026-08-10T03:00:00Z'), items: [],
+            payments: [{ type: 'card', amount: 500_000 }],
+        } as any, { skipDupCheck: true })
+        const sale = c.rows.find(r => r.reference === 'SALE-HD601')
+        soCa++
+        const loai = ['card', 'VIETQR', 'bank_transfer', 'MOMO_WALLET', 'ewallet', 'MIXEDCARD'].every(t => tkTienBan(t).code === '112')
+            && ['cash', 'COD', '', null].every(t => tkTienBan(t as any).code === '111')
+        if (sale?.debitAccount !== '112' || !loai) {
+            soLoi++
+            console.log(`✗ Trả thẻ phải ghi Nợ 112 (đang ${sale?.debitAccount}); bảng loại: ${loai}`)
+        } else console.log('✓ Thẻ / ví / VietQR / chuyển khoản vào 112, tiền mặt vào 111')
+    }
+    /* Phải kêu: đơn lúc 00:30 sáng 01/09 giờ VN (17:30 UTC 31/08) ghi ngày 2026-09-01, không phải tháng trước. */
+    {
+        const { createJournalEntriesForTransaction } = await import('../src/lib/autoJournal')
+        const c = fakeClient()
+        await createJournalEntriesForTransaction(c as any, {
+            id: 'tx-dem', receiptNumber: 'HD602', subtotal: 100_000, discount: 0, tax: 0, total: 100_000,
+            amountReceived: 100_000, createdAt: new Date('2026-08-31T17:30:00Z'), items: [],
+            payments: [{ type: 'cash', amount: 100_000 }],
+        } as any, { skipDupCheck: true })
+        const sale = c.rows.find(r => r.reference === 'SALE-HD602')
+        soCa++
+        if (sale?.date !== '2026-09-01') {
+            soLoi++
+            console.log(`✗ Đơn 00:30 sáng 01/09 giờ VN phải ghi ngày 2026-09-01 (đang ${sale?.date})`)
+        } else console.log('✓ Bút toán bán ghi theo NGÀY VIỆT NAM — đơn sau nửa đêm không rơi về kỳ trước')
+    }
+
     console.log(`\n${soCa - soLoi}/${soCa} ca đạt`)
     process.exit(soLoi > 0 ? 1 : 0)
 }

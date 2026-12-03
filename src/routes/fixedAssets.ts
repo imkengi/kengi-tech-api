@@ -495,25 +495,32 @@ router.post('/:id/dispose', authMiddleware, requireRole('admin', 'manager', 'sup
             return
         }
 
-        const mkJournal = async (debit: string, credit: string, amount: number, desc: string) => {
+        /* MỖI CHÂN MỘT MÃ THAM CHIẾU (03/12/2026). Cột `reference` là @unique — bản cũ dùng chung
+         * `DISPOSE-<mã>` cho cả ba chân và NUỐT lỗi ⇒ chỉ chân hao mòn vào sổ; giá trị còn lại (Nợ 811) và
+         * tiền thu thanh lý (Nợ 112 / Có 711) mất trắng mà tài sản vẫn báo «đã thanh lý». Không nuốt lỗi
+         * nữa — hỏng thì trả lỗi, tài sản chưa đổi trạng thái; chân đã có (lần trước hỏng giữa chừng) thì
+         * dùng lại. Chân hao mòn giữ mã cũ `DISPOSE-<mã>` cho khớp bút toán đã ghi trước đây. */
+        const mkJournal = async (debit: string, credit: string, amount: number, desc: string, hauTo = '') => {
             if (amount <= 0) return
-            const j = await prisma.journalEntry.create({
+            const reference = ref + hauTo
+            const daCo = await prisma.journalEntry.findUnique({ where: { reference } })
+            const j = daCo ?? await prisma.journalEntry.create({
                 data: {
                     date: disposalDate, description: desc,
                     debitAccount: debit, debitAccountName: accName(debit),
                     creditAccount: credit, creditAccountName: accName(credit),
-                    amount, reference: ref, referenceType: 'asset_disposal', branchId, createdBy: userId,
+                    amount, reference, referenceType: 'asset_disposal', branchId, createdBy: userId,
                 },
-            }).catch((e: any) => { console.error('disposal journal error:', e?.message); return null })
-            if (j) journals.push(j)
+            })
+            journals.push(j)
         }
 
         // 1) Xóa giá trị hao mòn lũy kế: Nợ 214 / Có 211 (213).
         await mkJournal(depAcc, assetAcc, accumulated, `Thanh lý TSCĐ ${asset.code} - kết chuyển hao mòn`)
         // 2) Kết chuyển giá trị còn lại vào chi phí khác: Nợ 811 / Có 211 (213).
-        await mkJournal('811', assetAcc, remainingNbv, `Thanh lý TSCĐ ${asset.code} - giá trị còn lại`)
+        await mkJournal('811', assetAcc, remainingNbv, `Thanh lý TSCĐ ${asset.code} - giá trị còn lại`, '-GTCL')
         // 3) Thu từ thanh lý (nếu có): Nợ 112 / Có 711.
-        await mkJournal('112', '711', disposalAmount, `Thu thanh lý TSCĐ ${asset.code}`)
+        await mkJournal('112', '711', disposalAmount, `Thu thanh lý TSCĐ ${asset.code}`, '-THU')
 
         const updated = await prisma.fixedAsset.update({
             where: { id },

@@ -13,6 +13,7 @@ import {
     ganTienChoMoc, monBaiHoKinhDoanh,
     mocDaXong, mocChuaXong, TRANG_THAI_MOC_DA_XONG, TRANG_THAI_MOC_CHUA_XONG,
 } from '../src/lib/taxCalendar'
+import { suyHoSoThue } from '../src/lib/taxCalendarStore'
 
 let dat = 0, hong = 0
 function ok(ten: string, dk: boolean, thucTe?: any) {
@@ -37,7 +38,10 @@ async function main() {
         !dnQuy.some(m => /tạm tính/i.test(m.description)))
     ok('có quyết toán TNDN năm', loai(dnQuy, '03_TNDN').length === 1)
     ok('có báo cáo tài chính', loai(dnQuy, 'BCTC').length === 1)
-    ok('có lệ phí môn bài', loai(dnQuy, 'MON_BAI').length === 1)
+    /* Nghị quyết 198/2025/QH15: chấm dứt thu lệ phí môn bài từ 01/01/2026 — cả DN lẫn hộ. */
+    ok('KHÔNG còn lệ phí môn bài từ 2026 (NQ 198/2025)', loai(dnQuy, 'MON_BAI').length === 0, loai(dnQuy, 'MON_BAI').length)
+    const dn2025 = lichNghiaVuThue(2025, { loaiHinh: 'company', kyKeKhai: 'quarter', coNhanVien: true })
+    ok('năm 2025 vẫn còn lệ phí môn bài', loai(dn2025, 'MON_BAI').length === 1)
     ok('khai TNCN theo QUÝ cho khớp kỳ GTGT', loai(dnQuy, '05_KK_TNCN').length === 4)
     ok('có quyết toán TNCN năm', loai(dnQuy, '05_QTT_TNCN').length === 1)
 
@@ -51,7 +55,7 @@ async function main() {
     const tn4 = loai(dnQuy, 'TNDN_TAM_NOP').find(m => m.period === 'TN-Q4/2026')!
     ok('tạm nộp TNDN quý 4 hạn 30/01 năm sau', tn4.dueDate === '2027-01-30', tn4.dueDate)
     ok('quyết toán TNDN hạn 31/03 năm sau', loai(dnQuy, '03_TNDN')[0].dueDate === '2027-03-31')
-    ok('môn bài hạn 30/01', loai(dnQuy, 'MON_BAI')[0].dueDate === '2026-01-30')
+    ok('môn bài 2025 hạn 30/01/2025', loai(dn2025, 'MON_BAI')[0]?.dueDate === '2025-01-30')
     ok('nhắc quy tắc tạm nộp đủ 80%',
         loai(dnQuy, '03_TNDN')[0].description.includes('80%'))
 
@@ -75,10 +79,27 @@ async function main() {
     ok('KHÔNG có quyết toán TNDN', loai(hkd, '03_TNDN').length === 0)
     ok('KHÔNG có báo cáo tài chính', loai(hkd, 'BCTC').length === 0)
     ok('KHÔNG có tạm nộp TNDN', loai(hkd, 'TNDN_TAM_NOP').length === 0)
-    ok('vẫn có lệ phí môn bài', loai(hkd, 'MON_BAI').length === 1)
-    ok('mô tả môn bài nêu mức của hộ kinh doanh',
-        loai(hkd, 'MON_BAI')[0].description.includes('300k'))
-    ok('dẫn Thông tư 40/2021', loai(hkd, '01_CNKD')[0].canCu.includes('40/2021'))
+    ok('KHÔNG còn lệ phí môn bài từ 2026', loai(hkd, 'MON_BAI').length === 0)
+    ok('2026 dẫn Thông tư 18/2026 (thay TT 40/2021)', loai(hkd, '01_CNKD')[0].canCu.includes('18/2026'), loai(hkd, '01_CNKD')[0].canCu)
+    ok('… và nói rõ chỉ khai khi doanh thu năm vượt 1 tỷ', loai(hkd, '01_CNKD')[0].description.includes('vượt 1 tỷ'))
+    const hkd2025 = lichNghiaVuThue(2025, { loaiHinh: 'household', kyKeKhai: 'quarter', coNhanVien: false })
+    ok('2025: còn lệ phí môn bài của hộ', loai(hkd2025, 'MON_BAI').length === 1)
+    ok('2025: mô tả môn bài nêu mức của hộ kinh doanh',
+        loai(hkd2025, 'MON_BAI')[0]?.description.includes('300k'))
+    ok('2025: dẫn Thông tư 40/2021', loai(hkd2025, '01_CNKD')[0].canCu.includes('40/2021'))
+
+    console.log('\n▸ Cá nhân kinh doanh (individual) là hộ kinh doanh, không phải doanh nghiệp')
+    {
+        const gia = (bt: string) => ({
+            storeSettings: { findFirst: async () => ({ businessType: bt }) },
+            taxDeclaration: { findMany: async () => [] },
+            journalEntry: { findMany: async () => [] },
+            payrollEntry: { count: async () => 0 },
+        })
+        ok("'individual' → lịch của hộ kinh doanh", (await suyHoSoThue(gia('individual'), 2026)).loaiHinh === 'household')
+        ok("'household' → lịch của hộ kinh doanh", (await suyHoSoThue(gia('household'), 2026)).loaiHinh === 'household')
+        ok("'company' → lịch doanh nghiệp", (await suyHoSoThue(gia('company'), 2026)).loaiHinh === 'company')
+    }
 
     console.log('\n▸ Không có nhân viên thì không sinh nghĩa vụ TNCN')
     const khongNv = lichNghiaVuThue(2026, { loaiHinh: 'company', kyKeKhai: 'quarter', coNhanVien: false })
@@ -154,7 +175,7 @@ async function main() {
     const tnQ3 = ganTienChoMoc(loai(dnQuy, 'TNDN_TAM_NOP').find(m => m.period === 'TN-Q3/2026')!, nguon)
     ok('quý chưa có số liệu thì để trống', tnQ3.soTien === null, tnQ3)
 
-    const mbDn = ganTienChoMoc(loai(dnQuy, 'MON_BAI')[0], nguon)
+    const mbDn = ganTienChoMoc(loai(dn2025, 'MON_BAI')[0], nguon)
     ok('môn bài doanh nghiệp: không tự xác định được vì thiếu vốn điều lệ',
         mbDn.soTien === null && /vốn điều lệ/.test(mbDn.dienGiai), mbDn)
 
@@ -166,7 +187,7 @@ async function main() {
     ok('trên 500 triệu → 1 triệu', monBaiHoKinhDoanh(800_000_000).soTien === 1_000_000)
     ok('không biết doanh thu thì để trống, không đoán bậc',
         monBaiHoKinhDoanh(null).soTien === null)
-    const mbHkd = ganTienChoMoc(loai(hkd, 'MON_BAI')[0],
+    const mbHkd = ganTienChoMoc(loai(hkd2025, 'MON_BAI')[0],
         { ...nguon, loaiHinh: 'household' as const, doanhThuNamTruoc: 700_000_000 })
     ok('mốc môn bài của hộ lấy đúng bậc theo doanh thu', mbHkd.soTien === 1_000_000, mbHkd)
 

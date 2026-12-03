@@ -16,6 +16,7 @@
 
 import { mocChuaXong } from './taxCalendar'
 import { giamTruThangToiDa } from './giamTruGiaCanh'
+import { nguongChiuThueHKD, canCuNguongHKD, cachTinhTncnHKD, laHoKinhDoanh as laHoKinhDoanhLoaiHinh } from './luatThueHKD'
 
 export type MucRuiRo = 'cao' | 'vua' | 'thap'
 
@@ -188,18 +189,10 @@ export const NGUONG_CHI_CAN_HOA_DON = 2_000_000
 
 /**
  * Ngưỡng doanh thu năm KHÔNG phải nộp thuế GTGT và TNCN của hộ/cá nhân kinh doanh.
- *
- * 100 triệu/năm theo Thông tư 40/2021/TT-BTC; nâng lên 200 triệu/năm từ
- * 01/01/2026 theo Luật Thuế GTGT 48/2024/QH15.
- *
- * Trước đây trong mã có bốn chỗ ghi 500.000.000 và gọi đó là "ngưỡng chịu thuế".
- * Con số 500 triệu KHÔNG phải ngưỡng chịu thuế — nó là mốc bậc lệ phí môn bài
- * cao nhất. Hộ kinh doanh nhìn thấy "ngưỡng 500tr" rồi yên tâm là dưới mức đó
- * không phải nộp gì, trong khi nghĩa vụ đã phát sinh từ 200 triệu.
+ * Định nghĩa ở lib/luatThueHKD (100 triệu tới 2025; 1 tỷ từ 2026 theo NĐ 141/2026) —
+ * xuất lại ở đây cho các nơi đang import từ file này.
  */
-export function nguongChiuThueHKD(nam: number): number {
-    return nam >= 2026 ? 200_000_000 : 100_000_000
-}
+export { nguongChiuThueHKD }
 /** Phạt khai sai dẫn đến thiếu thuế — Điều 16 NĐ 125/2020 */
 export const TY_LE_PHAT_KHAI_SAI = 0.2
 /** Tiền chậm nộp mỗi ngày — Điều 59 Luật Quản lý thuế 38/2019 */
@@ -464,7 +457,7 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
     let laHoKinhDoanh = false
     try {
         const cd = await layCauHinh()
-        laHoKinhDoanh = cd?.businessType === 'household' || cd?.businessType === 'individual'
+        laHoKinhDoanh = laHoKinhDoanhLoaiHinh(cd?.businessType)
     } catch { /* không đọc được thì coi như doanh nghiệp — không nới lỏng vì thiếu tin */ }
 
     let dtThucTe: number | null = null
@@ -1260,7 +1253,7 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
      * doanh thu thực — nên phần sổ sách và hóa đơn của HKD bị soi kỹ hơn trước. */
     try {
         const cauHinh = await layCauHinh()
-        const laHkd = cauHinh?.businessType === 'household' || cauHinh?.businessType === 'individual'
+        const laHkd = laHoKinhDoanhLoaiHinh(cauHinh?.businessType)
         if (laHkd) {
             const nam = Number(maKy.slice(0, 4))
             const dsHkd = await prisma.hkdRevenueEntry.findMany({
@@ -1293,14 +1286,23 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
             }
             const NGUONG_HKD_CHIU_THUE = nguongChiuThueHKD(nam)
             const NGUONG_HKD_POS = 1_000_000_000
-            if (dtNam >= NGUONG_HKD_CHIU_THUE) canhBao.push({
-                code: 'hkd-vuot-nguong-chiu-thue', muc: 'vua',
-                tieuDe: `Doanh thu năm ${nam} đã vượt ngưỡng chịu thuế của hộ kinh doanh`,
-                chiTiet: `Doanh thu năm ${nam} là ${vnd(dtNam)} ₫ (nguồn: ${nguonDt}), vượt mức ${vnd(NGUONG_HKD_CHIU_THUE)} ₫/năm — phát sinh nghĩa vụ nộp thuế GTGT và TNCN theo tỷ lệ trên doanh thu.`,
-                canCu: 'Luật Thuế GTGT 48/2024 — ngưỡng doanh thu không chịu thuế của hộ, cá nhân kinh doanh (200 triệu/năm từ 2026).',
-                canLam: 'Kê khai và nộp thuế theo doanh thu thực; giữ đủ hóa đơn đầu vào để chứng minh nguồn hàng.',
-                tienRuiRo: null, soLuong: 0, viDu: [],
-            })
+            /* "Từ 1 tỷ trở xuống không phải nộp" ⇒ đúng bằng ngưỡng vẫn được miễn: so `>`, không `>=`. */
+            if (dtNam > NGUONG_HKD_CHIU_THUE) {
+                const cach = cachTinhTncnHKD(dtNam, nam)
+                const tncn = cach.bac === 'thu-nhap'
+                    ? `TNCN ${Math.round((cach.thueSuatThuNhap || 0) * 100)}% trên thu nhập (doanh thu − chi phí hợp lý), tạm nộp theo kỳ và quyết toán năm`
+                    : nam >= 2026
+                        ? `TNCN theo tỷ lệ trên phần doanh thu vượt ${vnd(NGUONG_HKD_CHIU_THUE)} ₫ (hoặc chọn 15% trên thu nhập)`
+                        : 'TNCN theo tỷ lệ trên doanh thu'
+                canhBao.push({
+                    code: 'hkd-vuot-nguong-chiu-thue', muc: 'vua',
+                    tieuDe: `Doanh thu năm ${nam} đã vượt ngưỡng chịu thuế của hộ kinh doanh`,
+                    chiTiet: `Doanh thu năm ${nam} là ${vnd(dtNam)} ₫ (nguồn: ${nguonDt}), vượt mức ${vnd(NGUONG_HKD_CHIU_THUE)} ₫/năm — phát sinh nghĩa vụ GTGT theo tỷ lệ trên toàn bộ doanh thu và ${tncn}.`,
+                    canCu: `${canCuNguongHKD(nam)}. ${cach.canCu}.`,
+                    canLam: 'Kê khai và nộp thuế theo doanh thu thực; giữ đủ hóa đơn đầu vào và chứng từ chi phí — thiếu chứng từ thì cơ quan thuế được ấn định.',
+                    tienRuiRo: null, soLuong: 0, viDu: [],
+                })
+            }
             if (dtNam >= NGUONG_HKD_POS) canhBao.push({
                 code: 'hkd-phai-ket-noi-pos', muc: 'cao',
                 tieuDe: 'Doanh thu vượt 1 tỷ — bắt buộc dùng hóa đơn điện tử khởi tạo từ máy tính tiền',

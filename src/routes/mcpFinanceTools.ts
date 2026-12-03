@@ -685,13 +685,16 @@ export const FINANCE_TOOLS: Tool[] = [
             'BỎ THUẾ KHOÁN TỪ 2026 — hộ kinh doanh sang kê khai phải nộp bao nhiêu. ' +
             'Dùng khi được hỏi "sang năm đóng thuế bao nhiêu", "bỏ thuế khoán ảnh hưởng gì", ' +
             '"có phải dùng hoá đơn máy tính tiền không". ' +
-            'Lấy doanh thu THẬT (gồm cả đơn sàn đã giao) rồi tính GTGT + TNCN theo tỷ lệ ngành (TT 40/2021), ' +
-            'lệ phí môn bài theo bậc, so với mức khoán đang đóng nếu người dùng cho biết, ' +
+            'Lấy doanh thu THẬT (phiếu bán, đã gồm đơn sàn; cộng thêm đơn sàn đã giao CHƯA có phiếu) rồi tính theo luật của năm: ' +
+            'từ 2026 ngưỡng 1 tỷ/năm (NĐ 141/2026), GTGT = tỷ lệ ngành × TOÀN BỘ doanh thu, TNCN theo bậc (cachTinhTncn: ' +
+            'tới 3 tỷ = (doanh thu − 1 tỷ) × tỷ lệ ngành; trên 3 tỷ = 17% × (doanh thu − giá vốn − chi phí), trên 50 tỷ 20%), ' +
+            'không còn lệ phí môn bài từ 2026; ước tính phần sàn đã khấu trừ, nộp thay (sanKhauTru); so với mức khoán đang đóng nếu người dùng cho biết, ' +
             'và liệt kê việc phải làm kèm căn cứ và hạn chót.\n' +
             'BA ĐIỀU KHI DIỄN GIẢI: (1) NGÀNH quyết định số tiền — dịch vụ chịu gấp hơn bốn lần phân phối, ' +
             'nếu người dùng chưa nói ngành thì HỎI, đừng để mặc định. ' +
             '(2) Không biết mức khoán thì soVoiKhoan.coSoSanh = false — KHÔNG được coi mức khoán bằng 0. ' +
-            '(3) doanhThu.daQuyNam = true nghĩa là số đã QUY RA NĂM từ một kỳ ngắn, phải nói rõ khi trích dẫn.',
+            '(3) doanhThu.daQuyNam = true nghĩa là số đã QUY RA NĂM từ một kỳ ngắn, phải nói rõ khi trích dẫn. ' +
+            '(4) phaiNop.tncn = null nghĩa là KHÔNG đọc được chi phí để tính TNCN trên thu nhập — nói là chưa tính được, KHÔNG được nói TNCN bằng 0.',
         inputSchema: {
             type: 'object',
             properties: {
@@ -699,7 +702,7 @@ export const FINANCE_TOOLS: Tool[] = [
                 nganh: {
                     type: 'string',
                     enum: ['phan-phoi', 'dich-vu', 'san-xuat', 'khac'],
-                    description: 'Ngành theo TT 40/2021. phan-phoi = bán lẻ hàng hoá (1%+0,5%); dich-vu (5%+2%); san-xuat (3%+1,5%); khac (2%+1%).',
+                    description: 'Ngành (tỷ lệ % trên doanh thu). phan-phoi = bán lẻ hàng hoá (GTGT 1% + TNCN 0,5%); dich-vu (5%+2%); san-xuat (3%+1,5%); khac (2%+1%). Trên 3 tỷ/năm TNCN tính trên thu nhập, không theo tỷ lệ này.',
                 },
                 khoanMoiThang: { type: 'number', description: 'Mức thuế khoán đang đóng mỗi tháng, nếu người dùng cho biết. Bỏ trống thì không so sánh.' },
                 from: { type: 'string', description: 'Từ ngày 2026-01-01 — bỏ trống thì lấy trọn năm.' },

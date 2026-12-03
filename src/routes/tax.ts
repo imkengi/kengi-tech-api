@@ -6,7 +6,7 @@ import { authMiddleware, getBranchFilter, AuthRequest, getBranchId } from '../mi
 import { requireRole } from '../middleware/roleMiddleware'
 import { requirePermission, coQuyen } from '../middleware/permissionMiddleware'
 import { chayTheoDot } from '../lib/poolGuard'
-import { docTheoLo, xepTheoNgayChungTu, tinhSoS2c, CHON_PHIEU_S2C, CHON_PHIEU_S2D, CHON_PHIEU_TON, CHON_HANG_DONG_NHAP } from '../lib/soHoKinhDoanh'
+import { docTheoLo, xepTheoNgayChungTu, tinhSoS2c, soLuongGoc, CHON_PHIEU_S2C, CHON_PHIEU_S2D, CHON_PHIEU_TON, CHON_HANG_DONG_NHAP } from '../lib/soHoKinhDoanh'
 import { createJournalEntriesForTransaction, AUTO_JOURNAL_REF_TYPES, PLATFORM_AR, tienGiamGiaPhieu } from '../lib/autoJournal'
 import { postImportReceiptJournal, postExpenseJournal, postReturnJournal, postReturnCashOut } from '../lib/autoJournalPurchase'
 import { TRANG_THAI_TRA_VAO_SO, canButToanChiTien, cachChiTienCuaPhieuTra } from '../lib/traHangPhieu'
@@ -16,6 +16,10 @@ import { tinhB01, tinhB02, tinhB03 } from '../lib/baoCaoTaiChinh'
 import { giaiTrinhKhaiBoSung } from '../lib/amendmentExplain'
 import { ganTienChoMoc, type MocNghiaVu } from '../lib/taxCalendar'
 import { nguongChiuThueHKD } from '../lib/taxAudit'
+import {
+    canCuNguongHKD, cachTinhTncnHKD, thueKyHKD, laHoKinhDoanh, SAN_KHAU_TRU,
+    DIEU_KIEN_CHI_PHI_HIEU_LUC,
+} from '../lib/luatThueHKD'
 import { suyHoSoThue, gieoLichNghiaVu } from '../lib/taxCalendarStore'
 
 /* Bảng CHƯA MIGRATE (P2021) thì coi như rỗng — cửa hàng chưa bật tính năng đó, đúng là không có
@@ -274,19 +278,16 @@ router.get('/revenue-check', authMiddleware, XEM_THUE, async (req: AuthRequest, 
             select: { total: true },
         })
         const totalRevenue = transactions.reduce((s, t) => s + (t.total || 0), 0)
-        /* 500.000.000 KHONG phai nguong chiu thue cua ho kinh doanh — do la moc
-         * bac le phi mon bai cao nhat. Nguong that: 100 trieu/nam (TT 40/2021),
-         * nang len 200 trieu/nam tu 01/01/2026 (Luat Thue GTGT 48/2024). */
+        /* Ngưỡng theo năm ở lib/luatThueHKD: 100 triệu tới 2025, 1 tỷ từ 2026 (NĐ 141/2026).
+         * "Từ ngưỡng trở xuống không phải nộp" ⇒ so `>`. */
         const threshold = nguongChiuThueHKD(year)
         res.json({
             success: true,
             data: {
                 totalRevenue, threshold,
-                isAboveThreshold: totalRevenue >= threshold,
+                isAboveThreshold: totalRevenue > threshold,
                 year,
-                canCu: year >= 2026
-                    ? 'Luat Thue GTGT 48/2024/QH15 — 200 trieu/nam tu 01/01/2026'
-                    : 'Thong tu 40/2021/TT-BTC — 100 trieu/nam',
+                canCu: canCuNguongHKD(year),
             },
         })
     } catch (err) {
@@ -552,47 +553,116 @@ async function doanhThuLuyKeNam(prisma: any, year: number, denNgay: Date): Promi
     return Number(agg?._sum?.total || 0)
 }
 
-async function calculate01CNKD(prisma: any, periodType: string, year: number, month?: number, quarter?: number) {
-    const { startDate, endDate } = getPeriodDateRange(periodType, year, month, quarter)
-
-    // Total revenue from completed transactions
-    const transactions = await prisma.transaction.findMany({
-        where: { status: { in: ['completed', 'partial'] }, createdAt: { gte: startDate, lte: endDate } },
-        select: { total: true },
+/**
+ * Giá vốn (theo giá vốn hiện tại của hàng — cùng cách sổ S2c) và chi phí HIỆU LỰC trong kỳ
+ * (bỏ phiếu chờ duyệt, phiếu huỷ, phiếu trả nợ nhà cung cấp). Dùng cho TNCN tính trên thu nhập.
+ */
+async function chiPhiHkdKy(prisma: any, tu: Date, den: Date): Promise<{ giaVon: number; chiPhi: number }> {
+    const r: any[] = await prisma.$queryRawUnsafe(
+        `SELECT COALESCE(SUM(ti.quantity * COALESCE(p."costPrice", 0)), 0)::float8 AS gv
+         FROM "TransactionItem" ti
+         JOIN "Transaction" t ON t.id = ti."transactionId"
+         LEFT JOIN "Product" p ON p.id = ti."productId"
+         WHERE t.status IN ('completed','partial') AND t."createdAt" >= $1 AND t."createdAt" <= $2`,
+        tu, den,
+    )
+    const cp = await prisma.expense.aggregate({
+        where: { date: { gte: tu, lte: den }, ...DIEU_KIEN_CHI_PHI_HIEU_LUC },
+        _sum: { amount: true },
     })
-    const cnkdRevenue = transactions.reduce((s: number, t: any) => s + (t.total || 0), 0)
+    return { giaVon: Number(r?.[0]?.gv) || 0, chiPhi: Number(cp?._sum?.amount) || 0 }
+}
 
-    // VAT rate for retail/trade: 1% (Thông tư 40/2021)
-    const cnkdVatRate = 1
-    // PIT rate for retail/trade: 0.5%
-    const cnkdPitRate = 0.5
-    const cnkdThreshold = nguongChiuThueHKD(year)
+/** Doanh thu đơn sàn trong kỳ — cùng tiền tố phiếu với Dòng Tiền (lib/dongTien.TIEN_TO_DON_SAN). */
+async function doanhThuSanKy(prisma: any, tu: Date, den: Date): Promise<number> {
+    const r: any[] = await prisma.$queryRawUnsafe(
+        `SELECT COALESCE(SUM(t.total), 0)::float8 AS dt
+         FROM "Transaction" t
+         WHERE t.status IN ('completed','partial') AND t."createdAt" >= $1 AND t."createdAt" <= $2
+           AND (t."receiptNumber" LIKE 'ONLINE-%' OR t."receiptNumber" LIKE 'SPE-%'
+                OR t."receiptNumber" LIKE 'TIK-%' OR t."receiptNumber" LIKE 'LZD-%')`,
+        tu, den,
+    )
+    return Number(r?.[0]?.dt) || 0
+}
 
-    /* NGƯỠNG CHỊU THUẾ XÉT THEO DOANH THU THẬT CỦA NĂM, KHÔNG SUY RA TỪ MỘT KỲ.
-     *
-     * Bản trước lấy doanh thu kỳ nhân 12 (hoặc nhân 4 với quý) rồi so ngưỡng.
-     * Cách đó quyết định SAI ở cả hai hướng và hướng nào cũng tốn tiền thật:
-     *   - tháng Tết bán gấp ba ngày thường bị quy đổi thành cả năm vượt ngưỡng →
-     *     tính thuế cho hộ đáng lẽ được miễn;
-     *   - tháng ế bị quy đổi thành dưới ngưỡng → bỏ thuế của hộ đã vượt, tới cuối
-     *     năm bị truy thu kèm tiền chậm nộp.
-     *
-     * Luật xét theo doanh thu của NĂM DƯƠNG LỊCH (Thông tư 40/2021; ngưỡng nâng
-     * lên 200 triệu từ 01/01/2026 theo Luật Thuế GTGT 48/2024). Nên cộng doanh
-     * thu thật từ đầu năm tới hết kỳ đang khai — số đã biết chắc, không dự báo. */
-    const doanhThuNam = (await doanhThuLuyKeNam(prisma, year, endDate)) || cnkdRevenue
+/**
+ * GTGT + TNCN của hộ kinh doanh cho MỘT kỳ khai 01/CNKD, theo luật của NĂM đó (lib/luatThueHKD.thueKyHKD).
+ *
+ * Ngưỡng xét theo doanh thu LUỸ KẾ CỦA NĂM, không quy đổi từ một kỳ: bản cũ nhân doanh thu kỳ
+ * lên cả năm thì tháng Tết bị coi là vượt ngưỡng, tháng ế bị coi là dưới ngưỡng — sai cả hai chiều.
+ *  - GTGT: tỷ lệ × toàn bộ doanh thu năm ⇒ kỳ vượt ngưỡng gánh cả phần doanh thu các kỳ trước.
+ *  - TNCN tới 3 tỷ: (luỹ kế − ngưỡng) × tỷ lệ, lấy hiệu luỹ kế ⇒ ngưỡng chỉ trừ một lần trong năm.
+ *  - TNCN trên 3 tỷ (từ 2026): thuế suất × (doanh thu kỳ − giá vốn − chi phí hiệu lực) — TẠM TÍNH
+ *    theo sổ, quyết toán năm mới chốt.
+ * Tỷ lệ lưu vào tờ khai là tỷ lệ DANH NGHĨA (1%, 0,5% hoặc 17%/20% trên thu nhập); số tiền luôn do
+ * hàm này tính, kể cả khi sửa tờ khai — nhân thẳng doanh thu × tỷ lệ là bỏ qua ngưỡng.
+ */
+async function thueCnkdCuaKy(
+    prisma: any, year: number, startDate: Date, endDate: Date, doanhThuKhai: number,
+    opts: { doanhThuCaKy?: number; tyLeGtgtPct?: number; tyLeTncnPct?: number; giaoDichChon?: boolean } = {},
+) {
+    const dauNam = startDate.getMonth() === 0 && startDate.getDate() === 1
+    /* KHÔNG nuốt lỗi: đọc hỏng luỹ kế mà coi là 0 thì kết luận "chưa vượt ngưỡng, thuế = 0". */
+    const luyKeDau = dauNam ? 0 : await doanhThuLuyKeNam(prisma, year, new Date(startDate.getTime() - 1))
+    const caKy = Math.max(Number(opts.doanhThuCaKy ?? doanhThuKhai) || 0, doanhThuKhai)
+    const bac = cachTinhTncnHKD(luyKeDau + caKy, year).bac
+    const cp = bac === 'thu-nhap' ? await chiPhiHkdKy(prisma, startDate, endDate) : null
+    const kq = thueKyHKD({
+        nam: year, luyKeDauKy: luyKeDau, doanhThuCaKy: caKy, doanhThuKhai,
+        chiPhiKy: cp ? cp.giaVon + cp.chiPhi : 0,
+        tyLeGtgtPct: opts.tyLeGtgtPct, tyLeTncnPct: opts.tyLeTncnPct,
+    })
+    const vnd = (v: number) => Math.round(v).toLocaleString('vi-VN')
+    const vuot = kq.luyKeCuoiKy > kq.nguong
+    const vuotTrongKy = vuot && luyKeDau > 0 && luyKeDau <= kq.nguong
 
-    const isAboveThreshold = doanhThuNam > cnkdThreshold
-    const cnkdVatAmount = isAboveThreshold ? cnkdRevenue * (cnkdVatRate / 100) : 0
-    const cnkdPitAmount = isAboveThreshold ? cnkdRevenue * (cnkdPitRate / 100) : 0
-    const cnkdTotalTax = cnkdVatAmount + cnkdPitAmount
+    /* Sàn TMĐT đã khấu trừ, nộp thay 1% GTGT + 0,5% TNCN trên đơn sàn (NĐ 117/2025). Không có cột lưu
+     * nên chỉ báo kèm; số trên tờ khai vẫn là thuế TÍNH trên toàn bộ doanh thu. */
+    const dtSan = kq.gtgt + kq.tncn > 0 ? Math.min(await doanhThuSanKy(prisma, startDate, endDate), caKy) : 0
+    const tyTrong = caKy > 0 ? doanhThuKhai / caKy : 1
+    const thueSanKhauTru = dtSan > 0 ? {
+        doanhThuSan: dtSan * tyTrong,
+        gtgt: dtSan * tyTrong * SAN_KHAU_TRU.gtgt,
+        tncn: dtSan * tyTrong * SAN_KHAU_TRU.tncn,
+    } : null
+
+    const nguonDoanhThu = [
+        opts.giaoDichChon ? 'Giao dịch được chọn' : '',
+        vuot
+            ? `Doanh thu lũy kế từ đầu năm ${vnd(kq.luyKeCuoiKy)}đ đã vượt ngưỡng ${vnd(kq.nguong)}đ/năm — kỳ này phải nộp thuế`
+              + (vuotTrongKy ? `; kỳ này vượt ngưỡng nên GTGT tính cả ${vnd(luyKeDau)}đ doanh thu các kỳ trước` : '')
+            : `Doanh thu lũy kế từ đầu năm ${vnd(kq.luyKeCuoiKy)}đ, chưa vượt ngưỡng ${vnd(kq.nguong)}đ/năm — kỳ này chưa phát sinh thuế, nhưng vượt ngưỡng vào kỳ nào thì từ đó phải khai`,
+        kq.bac === 'thu-nhap' && cp
+            ? `TNCN TẠM TÍNH ${kq.tyLeTncnPct}% × thu nhập ${vnd(kq.thuNhapKy || 0)}đ (doanh thu − giá vốn ${vnd(cp.giaVon * tyTrong)}đ − chi phí ${vnd(cp.chiPhi * tyTrong)}đ theo sổ)`
+              + ' — doanh thu năm trên 3 tỷ tính TNCN trên thu nhập và quyết toán năm; chi phí thiếu hoá đơn, chứng từ thì không được trừ'
+            : (year >= 2026 && vuot ? `TNCN = ${kq.tyLeTncnPct}% × phần doanh thu năm vượt ${vnd(kq.nguong)}đ` : ''),
+        thueSanKhauTru
+            ? `Trong đó ${vnd(thueSanKhauTru.doanhThuSan)}đ là đơn sàn — sàn đã khấu trừ, nộp thay khoảng ${vnd(thueSanKhauTru.gtgt)}đ GTGT và ${vnd(thueSanKhauTru.tncn)}đ TNCN (ước tính 1% + 0,5%)`
+              + '; đối chiếu chứng từ khấu trừ thuế sàn cấp rồi trừ phần đã nộp, không nộp hai lần cho cùng doanh thu'
+            : '',
+    ].filter(Boolean).join('. ')
 
     return {
-        cnkdRevenue, cnkdVatRate, cnkdVatAmount, cnkdPitRate, cnkdPitAmount, cnkdTotalTax, cnkdThreshold,
-        nguonDoanhThu: isAboveThreshold
-            ? `Doanh thu lũy kế từ đầu năm ${Math.round(doanhThuNam).toLocaleString('vi-VN')}đ đã vượt ngưỡng ${Math.round(cnkdThreshold).toLocaleString('vi-VN')}đ/năm — kỳ này phải nộp thuế`
-            : `Doanh thu lũy kế từ đầu năm ${Math.round(doanhThuNam).toLocaleString('vi-VN')}đ, chưa vượt ngưỡng ${Math.round(cnkdThreshold).toLocaleString('vi-VN')}đ/năm — kỳ này chưa phát sinh thuế, nhưng vượt ngưỡng vào tháng nào thì từ đó phải nộp`,
+        cnkdRevenue: doanhThuKhai,
+        cnkdVatRate: kq.tyLeGtgtPct,
+        cnkdVatAmount: kq.gtgt,
+        cnkdPitRate: kq.tyLeTncnPct,
+        cnkdPitAmount: kq.tncn,
+        cnkdTotalTax: kq.gtgt + kq.tncn,
+        cnkdThreshold: kq.nguong,
+        nguonDoanhThu,
+        thueSanKhauTru,
     }
+}
+
+async function calculate01CNKD(prisma: any, periodType: string, year: number, month?: number, quarter?: number) {
+    const { startDate, endDate } = getPeriodDateRange(periodType, year, month, quarter)
+    const agg = await prisma.transaction.aggregate({
+        where: { status: { in: ['completed', 'partial'] }, createdAt: { gte: startDate, lte: endDate } },
+        _sum: { total: true },
+    })
+    return thueCnkdCuaKy(prisma, year, startDate, endDate, Number(agg?._sum?.total || 0))
 }
 
 // ── XML builder helpers ─────────────────────────────────────────────────────
@@ -735,11 +805,15 @@ router.post('/declarations', authMiddleware, KHAI_GTGT, async (req: AuthRequest,
         const cauHinhCh = await prisma.storeSettings.findFirst({
             select: { businessType: true },
         }).catch(() => null)
+        /* 'individual' (cá nhân kinh doanh) cùng chế độ thuế với hộ ⇒ tờ khai 01/CNKD. Bản cũ chỉ
+         * nhận 'household' nên cá nhân kinh doanh rơi xuống phép đoán theo doanh thu và bị lập tờ
+         * khai GTGT khấu trừ của doanh nghiệp. */
         const businessType = (reqBusinessType === 'company' || reqBusinessType === 'household')
             ? reqBusinessType
-            : (cauHinhCh?.businessType === 'household' || cauHinhCh?.businessType === 'company')
-                ? cauHinhCh.businessType
-                : (annualRevenue >= 500000000 ? 'company' : 'household')
+            : laHoKinhDoanh(reqBusinessType) ? 'household'
+            : laHoKinhDoanh(cauHinhCh?.businessType) ? 'household'
+            : cauHinhCh?.businessType === 'company' ? 'company'
+            : (annualRevenue >= 500000000 ? 'company' : 'household')
         const formType = businessType === 'company' ? '01_GTGT' : '01_CNKD'
 
         const period = periodType === 'quarter'
@@ -804,25 +878,15 @@ router.post('/declarations', authMiddleware, KHAI_GTGT, async (req: AuthRequest,
                 calculated = { ct21, ct22, ct23, ct24, ct25, ct26, ct27, ct28, ct29, ct30, ct31, ct32, ct33, ct34, ct35, ct36, ct37, ct38, ct39, ct40a, ct40b }
             } else {
                 const cnkdRevenue = selectedTx.reduce((s, t) => s + (t.total || 0), 0)
-                const cnkdVatRate = 1, cnkdPitRate = 0.5
-                const nguong = nguongChiuThueHKD(year)
-
-                /* Nhánh này TRƯỚC ĐÂY tính thuế vô điều kiện, không xét ngưỡng —
-                 * trong khi nhánh lập cả kỳ thì có xét. Hộ kinh doanh chưa tới
-                 * ngưỡng mà chọn vài giao dịch để lập tờ khai là bị tính thuế
-                 * không phải nộp. Dùng chung một phép xét cho cả hai nhánh. */
-                const { endDate: cuoiKy } = getPeriodDateRange(periodType, year, month, quarter)
-                const dtNam = (await doanhThuLuyKeNam(prisma, year, cuoiKy)) || cnkdRevenue
-                const vuotNguong = dtNam > nguong
-
-                const cnkdVatAmount = vuotNguong ? cnkdRevenue * (cnkdVatRate / 100) : 0
-                const cnkdPitAmount = vuotNguong ? cnkdRevenue * (cnkdPitRate / 100) : 0
-                const cnkdTotalTax = cnkdVatAmount + cnkdPitAmount
-                calculated = {
-                    cnkdRevenue, cnkdVatRate, cnkdVatAmount, cnkdPitRate, cnkdPitAmount,
-                    cnkdTotalTax, cnkdThreshold: nguong,
-                    nguonDoanhThu: `Giao dịch được chọn; ngưỡng xét theo doanh thu lũy kế từ đầu năm ${Math.round(dtNam).toLocaleString('vi-VN')}đ`,
-                }
+                /* Nhánh này TRƯỚC ĐÂY tính thuế vô điều kiện, không xét ngưỡng — trong khi nhánh
+                 * lập cả kỳ thì có xét. Dùng CHUNG một hàm cho cả hai nhánh (thueCnkdCuaKy). */
+                const { startDate: dauKy, endDate: cuoiKy } = getPeriodDateRange(periodType, year, month, quarter)
+                const caKy = await prisma.transaction.aggregate({
+                    where: { status: { in: ['completed', 'partial'] }, createdAt: { gte: dauKy, lte: cuoiKy } },
+                    _sum: { total: true },
+                })
+                calculated = await thueCnkdCuaKy(prisma, year, dauKy, cuoiKy, cnkdRevenue,
+                    { doanhThuCaKy: Number(caKy?._sum?.total || 0), giaoDichChon: true })
             }
         } else {
             // Fallback: calculate from all transactions in period
@@ -838,7 +902,7 @@ router.post('/declarations', authMiddleware, KHAI_GTGT, async (req: AuthRequest,
         /* `nguonDoanhThu` là thông tin cho người đọc, KHÔNG phải cột của bảng —
          * để lẫn trong `...calculated` là Prisma báo "Unknown argument" và việc
          * lập tờ khai hỏng hẳn. Tách ra trước khi ghi, trả kèm ở response. */
-        const { nguonDoanhThu, ...chiTieu } = calculated as any
+        const { nguonDoanhThu, thueSanKhauTru, ...chiTieu } = calculated as any
 
         const data = await prisma.taxDeclaration.create({
             data: {
@@ -852,7 +916,7 @@ router.post('/declarations', authMiddleware, KHAI_GTGT, async (req: AuthRequest,
             },
         })
 
-        res.status(201).json({ success: true, data: { ...data, nguonDoanhThu: nguonDoanhThu ?? null } })
+        res.status(201).json({ success: true, data: { ...data, nguonDoanhThu: nguonDoanhThu ?? null, thueSanKhauTru: thueSanKhauTru ?? null } })
     } catch (err: any) {
         console.error('POST /declarations error:', err)
         res.status(500).json({ success: false, error: errMsg(err) })
@@ -897,17 +961,25 @@ router.put('/declarations/:id', authMiddleware, KHAI_GTGT, async (req: AuthReque
                 updateData.ct40b = merged.ct40b
             }
         }
-        // Auto-recalculate CNKD if relevant fields changed
+        /* Sửa doanh thu/tỷ lệ của 01/CNKD ⇒ tính lại THEO LUẬT của năm (ngưỡng, bậc, chi phí) bằng
+         * cùng hàm lúc lập. Bản cũ nhân thẳng doanh thu × tỷ lệ: kỳ chưa vượt ngưỡng (thuế 0) chỉ cần
+         * bấm lưu là hiện thuế 1,5%, còn hộ trên 3 tỷ bị tính 0,5% doanh thu thay cho 17% thu nhập. */
         if (Object.keys(updateData).some(k => k.startsWith('cnkd'))) {
             const existing = await prisma.taxDeclaration.findUnique({ where: { id } })
-            if (existing) {
-                const merged = { ...existing, ...updateData }
-                merged.cnkdVatAmount = merged.cnkdRevenue * (merged.cnkdVatRate / 100)
-                merged.cnkdPitAmount = merged.cnkdRevenue * (merged.cnkdPitRate / 100)
-                merged.cnkdTotalTax = merged.cnkdVatAmount + merged.cnkdPitAmount
-                updateData.cnkdVatAmount = merged.cnkdVatAmount
-                updateData.cnkdPitAmount = merged.cnkdPitAmount
-                updateData.cnkdTotalTax = merged.cnkdTotalTax
+            if (existing && existing.formType === '01_CNKD') {
+                const { startDate, endDate } = getPeriodDateRange(existing.periodType, existing.year,
+                    existing.month ?? undefined, existing.quarter ?? undefined)
+                const kq = await thueCnkdCuaKy(prisma, existing.year, startDate, endDate,
+                    Number(updateData.cnkdRevenue ?? existing.cnkdRevenue) || 0, {
+                        tyLeGtgtPct: updateData.cnkdVatRate ?? existing.cnkdVatRate,
+                        tyLeTncnPct: updateData.cnkdPitRate ?? existing.cnkdPitRate,
+                    })
+                updateData.cnkdVatRate = kq.cnkdVatRate
+                updateData.cnkdVatAmount = kq.cnkdVatAmount
+                updateData.cnkdPitRate = kq.cnkdPitRate
+                updateData.cnkdPitAmount = kq.cnkdPitAmount
+                updateData.cnkdTotalTax = kq.cnkdTotalTax
+                updateData.cnkdThreshold = kq.cnkdThreshold
             }
         }
 
@@ -4164,7 +4236,8 @@ router.get('/hkd/s2', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Re
         for (const sale of sales) {
             for (const item of (sale.items || [])) {
                 const maHang = item.sku || item.productSku || (item.productId ? item.productId.slice(-8).toUpperCase() : '—')
-                const qty = item.quantity || 0
+                /* Đơn vị tính của dòng xuất là đơn vị GỐC (baseUnit) ⇒ số lượng gốc (lib/soHoKinhDoanh.soLuongGoc). */
+                const qty = soLuongGoc(item)
                 // FIX 3: Ưu tiên costPrice trực tiếp trên item, fallback product.costPrice
                 const gv = item.costPrice || item.product?.costPrice || 0
                 rows.push({
@@ -4223,11 +4296,11 @@ router.get('/hkd/s2-summary', authMiddleware, XEM_THUE, async (req: AuthRequest,
         // ImportReceipt: total = costPrice * quantity (already stored), costPrice per item
         for (const imp of prevImports) for (const item of (imp.items || [])) { const r = ensure(dauKyMap, item); r.sl += item.quantity || 0; r.tt += item.total || ((item.quantity || 0) * (item.costPrice || 0)) }
         // TransactionItem: no costPrice field → use item.product.costPrice
-        for (const sale of prevSales) for (const item of (sale.items || [])) { const r = ensure(dauKyMap, item); r.sl -= item.quantity || 0; r.tt -= (item.quantity || 0) * (item.product?.costPrice || 0) }
+        for (const sale of prevSales) for (const item of (sale.items || [])) { const r = ensure(dauKyMap, item); r.sl -= soLuongGoc(item); r.tt -= soLuongGoc(item) * (item.product?.costPrice || 0) }
         const nhapMap: Record<string, any> = {}
         const xuatMap: Record<string, any> = {}
         for (const imp of kyImports) for (const item of (imp.items || [])) { const r = ensure(nhapMap, item); r.sl += item.quantity || 0; r.tt += item.total || ((item.quantity || 0) * (item.costPrice || 0)) }
-        for (const sale of kySales) for (const item of (sale.items || [])) { const r = ensure(xuatMap, item); r.sl += item.quantity || 0; r.tt += (item.quantity || 0) * (item.product?.costPrice || 0) }
+        for (const sale of kySales) for (const item of (sale.items || [])) { const r = ensure(xuatMap, item); r.sl += soLuongGoc(item); r.tt += soLuongGoc(item) * (item.product?.costPrice || 0) }
         const allKeys = new Set([...Object.keys(dauKyMap), ...Object.keys(nhapMap), ...Object.keys(xuatMap)])
         const rowsRaw = Array.from(allKeys).sort().map((key) => {
             const dk = dauKyMap[key] || { maHang: key, tenHang: '', dvt: 'cái', sl: 0, tt: 0 }
@@ -4257,7 +4330,11 @@ router.get('/hkd/s3', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Re
          * dòng hàng ⇒ chọn "Cả năm" (và tab Quyết toán thuế) làm sập máy chủ vì tràn heap
          * (12/11/2026, KENGISTORE ~25 nghìn phiếu). Xem lib/soHoKinhDoanh.ts. */
         const txs = xepTheoNgayChungTu(await docTheoLo(p.transaction, { status: { in: ['completed', 'partial'] }, ...txOrDate }, CHON_PHIEU_S2C))
-        const expenses = await p.expense.findMany({ where: { date: { gte: start, lte: end } }, orderBy: { date: 'asc' } })
+        /* CHỈ chi phí hiệu lực (lib/luatThueHKD.laChiPhiHieuLuc): bản cũ đọc MỌI phiếu chi trong kỳ —
+         * kể cả phiếu TRẢ NỢ nhà cung cấp (tiền hàng đã vào giá vốn lúc bán ⇒ tính hai lần), hoá đơn
+         * đầu vào CHỜ DUYỆT và phiếu đã huỷ. Chi phí phình ra thì "thu nhập chịu thuế" ở dòng (3) và
+         * tab Quyết toán bị kéo xuống — TNCN 17% trên thu nhập khai thiếu. */
+        const expenses = await p.expense.findMany({ where: { date: { gte: start, lte: end }, ...DIEU_KIEN_CHI_PHI_HIEU_LUC }, orderBy: { date: 'asc' } })
         // Mỗi phiếu bán: 1 dòng doanh thu + 1 dòng giá vốn; phiếu chi phân nhóm (a)…(e) theo TT152/2025
         const { rows, summary } = tinhSoS2c(txs, expenses, fmtDate)
         res.json({ success: true, data: { rows, summary, year, month } })
@@ -4302,8 +4379,8 @@ router.get('/hkd/s4', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Re
             const vatPhaiNop = isCnkd ? (d.cnkdVatAmount || 0) : (d.ct38 > 0 ? d.ct38 : 0)
             const tncnPhaiNop = isCnkd ? (d.cnkdPitAmount || 0) : 0
             const tongPhaiNop = vatPhaiNop + tncnPhaiNop
-            // Tỷ lệ thuế = GTGT 1.5% + TNCN 0.5% nếu là HKD, hoặc 10% VAT nếu là DN
-            const tyLeThue = isCnkd ? 2.0 : (doanhThu > 0 ? Math.round(vatPhaiNop / doanhThu * 1000) / 10 : 0)
+            // Tỷ lệ thuế THỰC TẾ của kỳ = số thuế / doanh thu (bản cũ ghi cứng 2,0% cho mọi hộ)
+            const tyLeThue = doanhThu > 0 ? Math.round(tongPhaiNop / doanhThu * 1000) / 10 : 0
             return {
                 stt: i + 1,
                 ky: d.period,
@@ -6191,78 +6268,56 @@ router.post('/adjustment-invoices/:id/approve', authMiddleware, SUA_THUE, async 
         const userId = req.user?.userId || null
         const journalDate = inv.adjustmentDate
         const ref = `HDDC-${inv.code}`
-        const entries: any[] = []
-
-        if (inv.type === 'increase') {
-            if (inv.subtotal !== 0) {
-                const e = await prisma.journalEntry.create({
-                    data: {
-                        date: journalDate,
-                        description: `Điều chỉnh tăng doanh thu - HĐ gốc ${inv.originalInvoiceNumber}: ${inv.reason}`,
-                        debitAccount: '131', debitAccountName: 'Phải thu khách hàng',
-                        creditAccount: '511', creditAccountName: 'Doanh thu bán hàng và cung cấp dịch vụ',
-                        amount: Math.abs(Number(inv.subtotal) || 0),
-                        reference: ref, referenceType: 'adjustment-invoice',
-                        branchId, createdBy: userId,
-                    },
-                })
-                entries.push(e)
-            }
-            if (inv.vatAmount !== 0) {
-                const e = await prisma.journalEntry.create({
-                    data: {
-                        date: journalDate,
-                        description: `Điều chỉnh tăng VAT đầu ra - HĐ gốc ${inv.originalInvoiceNumber}`,
-                        debitAccount: '131', debitAccountName: 'Phải thu khách hàng',
-                        creditAccount: '3331', creditAccountName: 'Thuế GTGT đầu ra phải nộp',
-                        amount: Math.abs(Number(inv.vatAmount) || 0),
-                        reference: ref, referenceType: 'adjustment-invoice',
-                        branchId, createdBy: userId,
-                    },
-                })
-                entries.push(e)
-            }
-        } else if (inv.type === 'decrease') {
-            if (inv.subtotal !== 0) {
-                const e = await prisma.journalEntry.create({
-                    data: {
-                        date: journalDate,
-                        description: `Điều chỉnh giảm doanh thu - HĐ gốc ${inv.originalInvoiceNumber}: ${inv.reason}`,
-                        debitAccount: '511', debitAccountName: 'Doanh thu bán hàng và cung cấp dịch vụ',
-                        creditAccount: '131', creditAccountName: 'Phải thu khách hàng',
-                        amount: Math.abs(Number(inv.subtotal) || 0),
-                        reference: ref, referenceType: 'adjustment-invoice',
-                        branchId, createdBy: userId,
-                    },
-                })
-                entries.push(e)
-            }
-            if (inv.vatAmount !== 0) {
-                const e = await prisma.journalEntry.create({
-                    data: {
-                        date: journalDate,
-                        description: `Điều chỉnh giảm VAT đầu ra - HĐ gốc ${inv.originalInvoiceNumber}`,
-                        debitAccount: '3331', debitAccountName: 'Thuế GTGT đầu ra phải nộp',
-                        creditAccount: '131', creditAccountName: 'Phải thu khách hàng',
-                        amount: Math.abs(Number(inv.vatAmount) || 0),
-                        reference: ref, referenceType: 'adjustment-invoice',
-                        branchId, createdBy: userId,
-                    },
-                })
-                entries.push(e)
-            }
+        const amt = (v: any) => Math.abs(Number(v) || 0)
+        const TK_131 = { ma: '131', ten: 'Phải thu khách hàng' }
+        const TK_511 = { ma: '511', ten: 'Doanh thu bán hàng và cung cấp dịch vụ' }
+        const TK_3331 = { ma: '3331', ten: 'Thuế GTGT đầu ra phải nộp' }
+        /* MỖI CHÂN MỘT MÃ THAM CHIẾU (03/12/2026). Cột `reference` là @unique — bản cũ dùng CÙNG `HDDC-<mã>`
+         * cho chân doanh thu và chân thuế ⇒ chân thứ hai ném lỗi trùng khoá (P2002): phiếu kẹt ở 'draft'
+         * với một bút toán doanh thu mồ côi, bấm duyệt lại thì hỏng ngay chân đầu — không bao giờ duyệt
+         * được, và thuế GTGT đầu ra điều chỉnh không bao giờ vào sổ. Chân thuế nay là `HDDC-<mã>-VAT`.
+         * Ghi trong MỘT giao dịch cùng việc đổi trạng thái; chân đã có (từ lần hỏng trước) thì dùng lại. */
+        const chan: Array<{ description: string; no: { ma: string; ten: string }; co: { ma: string; ten: string }; amount: number; reference: string }> = []
+        if (inv.type === 'increase' || inv.type === 'decrease') {
+            const tang = inv.type === 'increase'
+            if (inv.subtotal !== 0) chan.push({
+                description: `Điều chỉnh ${tang ? 'tăng' : 'giảm'} doanh thu - HĐ gốc ${inv.originalInvoiceNumber}: ${inv.reason}`,
+                no: tang ? TK_131 : TK_511, co: tang ? TK_511 : TK_131,
+                amount: amt(inv.subtotal), reference: ref,
+            })
+            if (inv.vatAmount !== 0) chan.push({
+                description: `Điều chỉnh ${tang ? 'tăng' : 'giảm'} VAT đầu ra - HĐ gốc ${inv.originalInvoiceNumber}`,
+                no: tang ? TK_131 : TK_3331, co: tang ? TK_3331 : TK_131,
+                amount: amt(inv.vatAmount), reference: `${ref}-VAT`,
+            })
         }
         // info_correction: không có bút toán — chỉ duyệt và lưu correctionData.
 
-        const approved = await prisma.adjustmentInvoice.update({
-            where: { id },
-            data: {
-                status: 'approved',
-                approvedAt: new Date(),
-                approvedBy: userId,
-                journalEntryIds: JSON.stringify(entries.map(e => e.id)),
-            },
-            include: { items: true },
+        const { approved, entries } = await prisma.$transaction(async (db: any) => {
+            const entries: any[] = []
+            for (const c of chan) {
+                const daCo = await db.journalEntry.findUnique({ where: { reference: c.reference } })
+                entries.push(daCo ?? await db.journalEntry.create({
+                    data: {
+                        date: journalDate, description: c.description,
+                        debitAccount: c.no.ma, debitAccountName: c.no.ten,
+                        creditAccount: c.co.ma, creditAccountName: c.co.ten,
+                        amount: c.amount, reference: c.reference, referenceType: 'adjustment-invoice',
+                        branchId, createdBy: userId,
+                    },
+                }))
+            }
+            const approved = await db.adjustmentInvoice.update({
+                where: { id },
+                data: {
+                    status: 'approved',
+                    approvedAt: new Date(),
+                    approvedBy: userId,
+                    journalEntryIds: JSON.stringify(entries.map(e => e.id)),
+                },
+                include: { items: true },
+            })
+            return { approved, entries }
         })
 
         res.json({
