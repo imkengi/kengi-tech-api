@@ -247,6 +247,26 @@ async function goi(router: any, method: string, duong: string, prisma: any, opts
 
 const iso = (d: any) => (d instanceof Date ? d.toISOString() : d)
 
+/** Chạy `fn` với đồng hồ ĐỨNG YÊN ở `moc`: `Date.now()`, `new Date()`, `Date()` — của route lẫn CSDL giả — đều ra mốc này
+ *  (`new Date(x)` có tham số vẫn như thường, đối tượng tạo ra vẫn là Date thật). Dùng cho ca tính lùi từ "bây giờ" hoặc
+ *  theo "hôm nay" giờ VN khi route đọc đồng hồ thật, không nhận tiêm ngày — để giờ thật thì kết quả đổi theo LÚC CHẠY.
+ *  Ra khỏi `fn` (kể cả khi ném lỗi) trả lại đồng hồ cũ. */
+async function voiDongHoGhim<T>(moc: string, fn: () => Promise<T>): Promise<T> {
+    const DateCu = globalThis.Date
+    const ms = DateCu.parse(moc)
+    if (Number.isNaN(ms)) throw new Error(`mốc đồng hồ ghim hỏng: ${moc}`)
+    globalThis.Date = new Proxy(DateCu, {
+        construct: (D, thamSo, newTarget) => Reflect.construct(D, thamSo.length ? thamSo : [ms], newTarget),
+        apply: () => new DateCu(ms).toString(),
+        get: (D, k, nhan) => (k === 'now' ? () => ms : Reflect.get(D, k, nhan)),
+    })
+    try {
+        return await fn()
+    } finally {
+        globalThis.Date = DateCu
+    }
+}
+
 async function main() {
     // ══ LỊCH CA — hàm thuần ═══════════════════════════════════════════════════════════════════════════════
     nhom('Lịch ca — hàm thuần')
@@ -458,7 +478,12 @@ async function main() {
 
     // ══ GIÁM SÁT SALES ════════════════════════════════════════════════════════════════════════════════════
     nhom('Giám sát sales')
-    {
+    /* Cả nhóm chạy với đồng hồ GHIM 06:30 giờ VN 03/12/2026: mọi mốc dưới đây tính lùi từ "bây giờ", còn /stats và bảng
+     * xếp hạng lấy "hôm nay" theo giờ VN. Để giờ thật thì chạy lúc 00:00–00:45 giờ VN, check-in "45 phút trước" rơi sang
+     * HÔM QUA ⇒ /stats đỏ oan (05/12/2026). Chọn 06:30 vì: lùi 45' (05:45) vẫn trong hôm nay; 'dem' lùi 10 giờ = 20:30
+     * TỐI QUA ⇒ ca "đang hoạt động" lần nào cũng thử phiên qua nửa đêm; ngày UTC (02/12) khác ngày VN (03/12) ⇒ route
+     * lỡ lấy ngày UTC thì /stats và bảng xếp hạng đỏ. */
+    await voiDongHoGhim('2026-12-03T06:30:00+07:00', async () => {
         const { prisma, goiTho } = taoPrisma()
         const lan = prisma.salesCheckin.rows as Dong[]
         const gps = { latitude: 10.77, longitude: 106.7 }
@@ -507,14 +532,15 @@ async function main() {
         const b2 = await goi(salesRouter, 'get', '/leaderboard', prisma, { ai: 'tn' })
         dung('bảng xếp hạng: thu ngân ⇒ 403', b2.ma === 403, b2)
 
-        // "Đang hoạt động" = phiên mở theo luật 16 giờ, không cắt nửa đêm (đặt SAU /stats: các lượt này có thể rơi vào hôm nay)
+        // "Đang hoạt động" = phiên mở theo luật 16 giờ, không cắt nửa đêm: 'dem' = 20:30 TỐI QUA, 'quen' = 10:30 tối qua
+        // (đồng hồ ghim 06:30). Vẫn đặt SAU /stats: đổi mốc ghim muộn hơn thì các lượt này có thể rơi vào hôm nay.
         lan.push({ id: 'dem', userId: 'binh1', type: 'checkin', latitude: 1, longitude: 1, createdAt: new Date(Date.now() - 10 * 3600_000) })
         lan.push({ id: 'quen', userId: 'cu', type: 'checkin', latitude: 1, longitude: 1, createdAt: new Date(Date.now() - 20 * 3600_000) })
         const q7 = await goi(salesRouter, 'get', '/active', prisma)
         const dangLam = new Set((q7.than?.data || []).map((x: any) => x.id))
         dung('quản lý: "đang hoạt động" gồm người check-in 10 giờ trước chưa check-out (có thể là tối qua) + người vừa check-in; KHÔNG gồm người đã check-out / quên check-out quá 16 giờ',
             q7.ma === 200 && dangLam.has('binh1') && dangLam.has('an') && !dangLam.has('tn') && !dangLam.has('cu'), [...dangLam])
-    }
+    })
 
     // ══ NHÂN VIÊN ═════════════════════════════════════════════════════════════════════════════════════════
     nhom('Nhân viên')
