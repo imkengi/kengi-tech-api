@@ -14,7 +14,7 @@
 //      hàng chứ không nhanh hơn, mà lỗi thì khó lần.
 // ─────────────────────────────────────────────────────────────────────────────
 
-import { phanLoaiVuTra, kienHoanTuDonHuy, kienChuaNhan, hangHuTuDonHuy, type DongViec, type KienHoan } from './viecVuTra'
+import { phanLoaiVuTra, kienHoanTuDonHuy, kienChuaNhan, hangHuTuDonHuy, chiTietHangHoanChuaNhan, type DongViec, type KienHoan } from './viecVuTra'
 import { tenVideoHoanTu } from '../routes/driveVideos'
 import { TRANG_THAI_TINH } from './tinhLaiTongMuaKhach'
 
@@ -259,9 +259,13 @@ export async function tinhViecCanLam(prisma: any, opts?: { branchFilter?: any })
     // ─── 6c. Hàng hoàn chưa nhận ─────────────────────────────────────────────
     // Kiện đang về shop: hàng khách trả (phải gửi lại, đã có mã vận đơn) + đơn huỷ SAU khi
     // ĐVVC đã lấy (giao thất bại). "Đã nhận" = có video mở hàng HOAN_<mã> trên Drive — đúng
-    // quy trình quay video mở hàng của shop. Tồn kho đã được CỘNG LẠI lúc sàn hoàn tiền /
-    // huỷ đơn, nên kiện chưa về là kho đang ghi dư. Drive không đọc được thì ghi "không
-    // đọc được", KHÔNG coi mọi kiện là chưa nhận.
+    // quy trình quay video mở hàng của shop. Kiện chưa về có làm kho ghi dư không là TUỲ đường
+    // đảo và công tắc DAO_PHIEU_HOAN_TIEN: giao thất bại thì kho đã cộng lúc huỷ đơn; vụ TikTok
+    // hoàn tiền lúc đơn còn trong bảng thì returnSync cộng kho ngay (không theo công tắc) — hai
+    // loại này chưa về là kho ghi dư. Ở chế độ 'khi-hang-ve' (prod bật 02/12/2026) vụ hoàn tiền
+    // khác chỉ huỷ phiếu, trạm quay ghi hàng về nguyên vẹn mới cộng. Lời theo từng chế độ ở
+    // viecVuTra.chiTietHangHoanChuaNhan, đọc công tắc lúc gọi. Drive không đọc được thì ghi
+    // "không đọc được", KHÔNG coi mọi kiện là chưa nhận.
     const hoan = await doAn('Hàng hoàn chưa nhận', async () => {
         const donHuy = await prisma.onlineOrder.findMany({
             where: {
@@ -286,7 +290,7 @@ export async function tinhViecCanLam(prisma: any, opts?: { branchFilter?: any })
             tieuDe: quaHan > 0
                 ? `${ds.length} kiện hàng hoàn chưa thấy video mở hàng — ${quaHan} kiện quá 14 ngày`
                 : `${ds.length} kiện hàng hoàn đang về`,
-            chiTiet: 'Kho đã được cộng lại lúc sàn hoàn tiền / huỷ đơn — kiện chưa về là kho đang ghi dư. Kiện đã về thì quay video mở hàng (HOAN_<mã vận đơn>) là tự hết khỏi danh sách; quá lâu chưa về thì hỏi ĐVVC / khiếu nại sàn. Kiện TikTok / GHN / J&T có khi quét mã ngắn trên tem (GYY…, JNTMP…) nên không khớp — mở phiếu kiểm tay.',
+            chiTiet: chiTietHangHoanChuaNhan(process.env.DAO_PHIEU_HOAN_TIEN),
             soLuong: ds.length, soTien: ds.reduce((s, k) => s + k.soTien, 0),
             duongDan: '/dashboard-online-orders?tab=returns', nhanNut: 'Xem hàng hoàn',
             danhSach: vd(ds.map(k => k.dong)),

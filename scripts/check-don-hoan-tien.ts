@@ -7,6 +7,7 @@
  *   - chế độ 'cong-kho': cộng đúng phần còn âm của thẻ kho, lý do thẻ kho TRÙNG chuỗi lib/hangHoanHu đọc;
  *   - chạy lại không cộng / không đảo thêm; phiếu huỷ bởi đường khác thì không đụng; đơn còn trong bảng thì giành cờ;
  *   - công tắc DAO_PHIEU_HOAN_TIEN tắt ⇒ lượt tự động KHÔNG ghi gì;
+ *   - lời việc «Hàng hoàn chưa nhận» (Việc cần làm) nói đúng kho đã / chưa cộng theo công tắc (mục [14]);
  *   - không câu nào ghi vào EInvoice.
  * Số liệu đều là số giả.
  */
@@ -19,6 +20,7 @@ import {
 import { daoMotPhieu, congKhoKhiHangVeNguyenVen, soatTienHoanShopeeTheoLich, daoPhieuTikTokDaHoan } from '../src/services/daoPhieuDonHoanTien'
 import { DAU_NHAN_HOAN, DAU_VAO_KHO_HU } from '../src/lib/nhanHangHoan'
 import { isReversalStatus, laTrangThaiHuyHoan } from '../src/services/onlineOrderReversal'
+import { chiTietHangHoanChuaNhan } from '../src/lib/viecVuTra'
 
 let dat = 0, hong = 0
 function ok(ten: string, dk: boolean, thucTe?: any) {
@@ -454,6 +456,53 @@ async function main() {
         const soBt = s.db.bt.length, soKho = s.ghi.chinhKho.length
         await soatTienHoanShopeeTheoLich(s.sp, { id: 'g8', name: 'Gian 8' }, escrowHoan, { cheDo: null, bayGio: bayGio + 60_000, guiTin: tinGia, chinhKho: s.chinhKho })
         ok('công tắc tắt sau đó ⇒ không làm nốt (không ghi)', s.db.bt.length === soBt && s.ghi.chinhKho.length === soKho)
+    }
+
+    console.log('\n[14] Lời việc «Hàng hoàn chưa nhận» (lib/viecCanLam mục 6c) theo công tắc — chỉ LỜI, không đổi luật đếm')
+    {
+        // Câu cũ một chế độ: đúng khi công tắc tắt / cong-kho, SAI với hàng khách trả từ khi prod bật khi-hang-ve (02/12/2026)
+        const CAU_CU = 'Kho đã được cộng lại lúc sàn hoàn tiền / huỷ đơn'
+        const KHV = chiTietHangHoanChuaNhan('khi-hang-ve')
+        const CK = chiTietHangHoanChuaNhan('cong-kho')
+        const TAT = chiTietHangHoanChuaNhan(null)
+        ok('khi-hang-ve: KHÔNG còn câu cũ «kho đã cộng lúc sàn hoàn tiền» cho mọi kiện', !KHV.includes(CAU_CU), KHV)
+        ok('khi-hang-ve: giao thất bại + TikTok hoàn tiền lúc đơn còn trong bảng — kho đã cộng ⇒ kiện chưa về là ghi dư',
+            KHV.includes('Đơn giao thất bại và vụ TikTok sàn đã hoàn tiền lúc đơn còn trong danh sách đơn online: kho đã cộng lại lúc huỷ / hoàn tiền — kiện chưa về là kho đang ghi dư'), KHV)
+        ok('khi-hang-ve: vụ hoàn tiền khác chỉ huỷ phiếu — trạm quay ghi hàng về nguyên vẹn mới cộng kho',
+            KHV.includes('Vụ hoàn tiền khác (Shopee, TikTok đơn đã dọn) chỉ huỷ phiếu bán: kho chỉ cộng khi trạm quay ghi hàng về nguyên vẹn'), KHV)
+        ok('khi-hang-ve: vụ sàn chưa hoàn tiền — phiếu bán còn nguyên, kho chưa cộng',
+            KHV.includes('Vụ sàn chưa hoàn tiền: phiếu bán còn nguyên, kho chưa cộng'), KHV)
+        // Lời khi-hang-ve tả ĐÚNG hai đường mã đang chạy — đổi đường nào thì ca dưới đỏ, nhớ sửa lời theo
+        ok('lời khớp mã: đơn CANCELLED vẫn đảo + cộng kho khi bật khi-hang-ve (giao thất bại)', isReversalStatus('CANCELLED', 'khi-hang-ve') === true)
+        ok('lời khớp mã: returnSync vẫn cộng kho NGAY cho vụ refunded còn đơn trong bảng (2 chỗ gọi «Hoàn tiền …», không xét công tắc)',
+            (docNguon('src/services/returnSync.ts').match(/reverseOnlineOrderEffects\(prisma, order, \{ reason: `Hoàn tiền \$\{platformLabel\}/g) || []).length === 2)
+        ok('cong-kho: kho đã cộng lúc sàn hoàn tiền / huỷ đơn ⇒ ghi dư; vụ sàn chưa hoàn thì chưa cộng',
+            CK.startsWith(CAU_CU) && CK.includes('kiện chưa về là kho đang ghi dư') && CK.includes('sàn chưa hoàn tiền thì kho chưa cộng'), CK)
+        ok('tắt: kho đã cộng từ lúc khách yêu cầu trả (TO_RETURN vẫn đảo + cộng kho)',
+            TAT.startsWith('Kho đã được cộng lại lúc khách yêu cầu trả / sàn hoàn tiền / huỷ đơn') && !TAT.includes('CHƯA cộng'), TAT)
+        ok('giá trị rỗng / lạ ⇒ lời chế độ TẮT; có khoảng trắng hai đầu vẫn nhận (cùng luật cheDoKhoTuBien)',
+            chiTietHangHoanChuaNhan('') === TAT && chiTietHangHoanChuaNhan('khi_hang_ve') === TAT && chiTietHangHoanChuaNhan(' khi-hang-ve ') === KHV)
+        ok('mọi chế độ giữ phần việc phải làm (trạm quay + chọn tình trạng, HOAN_<mã>, ĐVVC, mã ngắn trên tem)',
+            [KHV, CK, TAT].every(s => s.includes('quét ở trạm quay, quay video mở hàng (HOAN_<mã vận đơn>) và chọn tình trạng hàng là tự hết khỏi danh sách')
+                && s.includes('hỏi ĐVVC / khiếu nại sàn') && s.includes('(GYY…, JNTMP…)')))
+        const cu = process.env.DAO_PHIEU_HOAN_TIEN
+        try {
+            process.env.DAO_PHIEU_HOAN_TIEN = 'khi-hang-ve'
+            const bat = chiTietHangHoanChuaNhan()
+            delete process.env.DAO_PHIEU_HOAN_TIEN
+            const tat = chiTietHangHoanChuaNhan()
+            ok('không truyền công tắc ⇒ đọc process.env LÚC GỌI', bat === KHV && tat === TAT)
+        } finally {
+            if (cu === undefined) delete process.env.DAO_PHIEU_HOAN_TIEN
+            else process.env.DAO_PHIEU_HOAN_TIEN = cu
+        }
+        // viecCanLam phải lấy lời từ ĐÚNG hàm này và đọc ĐÚNG công tắc — chép cứng lại một câu là đỏ
+        const nguonViec = docNguon('src/lib/viecCanLam.ts')
+        const dau = nguonViec.indexOf("ma: 'hang-hoan-chua-nhan'")
+        const khoi = dau < 0 ? '' : nguonViec.slice(dau, nguonViec.indexOf('danhSach:', dau))
+        ok('viecCanLam mục hang-hoan-chua-nhan: chiTiet = chiTietHangHoanChuaNhan(process.env.DAO_PHIEU_HOAN_TIEN)',
+            /chiTiet: chiTietHangHoanChuaNhan\(process\.env\.DAO_PHIEU_HOAN_TIEN\),/.test(khoi), khoi.slice(0, 300))
+        ok('viecCanLam không còn chép cứng câu cũ', !nguonViec.includes(CAU_CU))
     }
 
     console.log(`\n${dat}/${dat + hong} ca đạt`)

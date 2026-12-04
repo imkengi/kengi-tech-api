@@ -12,6 +12,7 @@
 import { dichLyDoTraHang } from './lyDoTraHang'
 import { choKhieuNaiThang } from './nhanHangHoan'
 import { canNhacXacNhan, gioVN, conGioChu } from './bangChungTikTok'
+import { cheDoKhoTuBien } from './donHoanTienSan'
 
 export interface DongViec {
     /** mã hiển thị: mã phiếu trả / mã đơn / mã vận đơn */
@@ -292,4 +293,31 @@ export function kienChuaNhan(cho: KienHoan[], tenVideo: string[]): KienHoan[] {
         if (!tenVideo.some(t => t.includes(ma))) ra.push(k)
     }
     return ra.sort((a, b) => b.dong.tuoiNgay - a.dong.tuoiNgay)
+}
+
+/* ─── LỜI CỦA VIỆC «HÀNG HOÀN CHƯA NHẬN» THEO CÔNG TẮC DAO_PHIEU_HOAN_TIEN (05/12/2026) ───
+ * Kiện chưa về có làm kho ghi dư hay không là tuỳ đường đảo nào đã chạy, mà đường đảo tuỳ công tắc. Câu cũ một chế độ
+ * ("Kho đã được cộng lại lúc sàn hoàn tiền / huỷ đơn") SAI với hàng khách trả từ khi prod bật 'khi-hang-ve' (02/12/2026).
+ * Đọc công tắc LÚC GỌI qua cheDoKhoTuBien — cùng cách services/onlineOrderReversal.isReversalStatus.
+ *   · tắt: đơn sang TO_RETURN (khách yêu cầu trả) là đảo + cộng kho ngay; vụ 'refunded' / đơn huỷ cũng cộng.
+ *   · 'cong-kho': TO_RETURN thôi đảo; sàn hoàn tiền TOÀN BỘ ⇒ đảo + cộng kho ngay (services/daoPhieuDonHoanTien).
+ *   · 'khi-hang-ve': sàn hoàn tiền ⇒ huỷ phiếu, GIỮ COGS-, CHƯA cộng kho; trạm quay ghi hàng về NGUYÊN VẸN
+ *     (POST /online-orders/returns/nhan-hang-hoan) mới cộng kho + đảo COGS-. Vẫn cộng ngay, không theo công tắc:
+ *       – đơn huỷ SAU khi ĐVVC đã lấy (CANCELLED ⇒ reverseOnlineOrderEffects) = kiện "giao thất bại";
+ *       – vụ sàn báo 'refunded' lúc đơn gốc CÒN trong bảng (returnSync ⇒ reverseOnlineOrderEffects). Thực tế là TikTok
+ *         (Shopee không tới REFUND_PAID); đơn đã bị cron dọn thì đi daoPhieuTikTokDaHoan, theo công tắc;
+ *       – vụ trả đã đảo lúc TO_RETURN khi công tắc còn tắt (cách cũ — chỉ Shopee, xem dưới).
+ * Đo prod 05/12/2026 (chỉ đọc): kiện hàng khách trả trong danh sách đều là TikTok, gần hết là vụ 'refunded' đã cộng kho
+ * lúc hoàn (thẻ kho "Hoàn tiền TikTok - phiếu …"); đơn giao thất bại đều đã cộng lúc huỷ. Vụ Shopee KHÔNG vào danh sách
+ * này vì ghi chú luôn "Need return: Không" ⇒ sửa cờ đó thì soát lại lời này (vụ Shopee đảo lúc TO_RETURN trước 02/12 đã
+ * cộng kho). Đổi đường returnSync cộng kho ngay ⇒ mục [14] đỏ, sửa lời theo.
+ * Chỉ đổi LỜI — luật đếm / mức gấp / danh sách ở lib/viecCanLam mục 6c giữ nguyên. Bộ kiểm: mục [14] check-don-hoan-tien. */
+export function chiTietHangHoanChuaNhan(env: string | null | undefined = process.env.DAO_PHIEU_HOAN_TIEN): string {
+    const cheDo = cheDoKhoTuBien(env)
+    const kho = cheDo === 'khi-hang-ve'
+        ? 'Đơn giao thất bại và vụ TikTok sàn đã hoàn tiền lúc đơn còn trong danh sách đơn online: kho đã cộng lại lúc huỷ / hoàn tiền — kiện chưa về là kho đang ghi dư. Vụ hoàn tiền khác (Shopee, TikTok đơn đã dọn) chỉ huỷ phiếu bán: kho chỉ cộng khi trạm quay ghi hàng về nguyên vẹn. Vụ sàn chưa hoàn tiền: phiếu bán còn nguyên, kho chưa cộng.'
+        : cheDo === 'cong-kho'
+            ? 'Kho đã được cộng lại lúc sàn hoàn tiền / huỷ đơn — kiện chưa về là kho đang ghi dư (vụ khách trả mà sàn chưa hoàn tiền thì kho chưa cộng).'
+            : 'Kho đã được cộng lại lúc khách yêu cầu trả / sàn hoàn tiền / huỷ đơn — kiện chưa về là kho đang ghi dư.'
+    return `${kho} Kiện đã về thì quét ở trạm quay, quay video mở hàng (HOAN_<mã vận đơn>) và chọn tình trạng hàng là tự hết khỏi danh sách; quá lâu chưa về thì hỏi ĐVVC / khiếu nại sàn. Kiện TikTok / GHN / J&T có khi quét mã ngắn trên tem (GYY…, JNTMP…) nên không khớp — mở phiếu kiểm tay.`
 }
