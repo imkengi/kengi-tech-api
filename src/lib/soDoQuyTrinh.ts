@@ -26,6 +26,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { TRANG_THAI_TINH } from './tinhLaiTongMuaKhach'
+import { demPhieuXuatHoaDonLoi, NGAY_SOI_LOI_HD, TRAN_LOI_HD } from './demHoaDonDienTu'
 import type { KetQuaViecCanLam, ViecCanLam } from './viecCanLam'
 
 export type MauKhau = 'do' | 'vang' | 'chay' | 'xanh' | 'trong' | 'xam'
@@ -116,7 +117,12 @@ export const PHEP_DO_CUA_VIEC = {
 type MaViec = keyof typeof PHEP_DO_CUA_VIEC
 /** Việc đã có chỗ trên sơ đồ nhưng KHÔNG đi qua bảng trên: đơn sàn chờ xử lý nằm ở làn đơn online của web, phiếu sửa chữa đang mở
  *  được vẽ thành từng khâu của quy trình sửa chữa. Việc nào không thuộc hai nhóm này và cũng không khâu nào dùng ⇒ `viecKhac`. */
-const VIEC_DA_CO_CHO = new Set(['don-san-cho', 'sua-chua-mo'])
+export const VIEC_DA_CO_CHO = new Set(['don-san-cho', 'sua-chua-mo'])
+/** Hai việc hoá đơn điện tử bên lib/viecCanLam đếm bằng CHÍNH hai phép đếm mà quy trình «Hoá đơn điện tử» dưới đây vẽ
+ *  (lib/demHoaDonDienTu) ⇒ khâu nào đã vẽ thì việc của khâu đó đã có chỗ, không lặp lại ở «Việc khác đang chờ».
+ *  Đánh dấu LÚC VẼ chứ không cho vào VIEC_DA_CO_CHO: cửa hàng có cấu hình HĐĐT nhưng chưa có tờ hoá đơn nào thì quy trình
+ *  không vẽ khâu nào ⇒ việc phải rơi sang `viecKhac`, không được mất im lặng. */
+export const VIEC_CUA_KHAU_HOA_DON = { 'hd-cho-xuat': 'hddt-cho-xuat', 'hd-loi': 'hddt-loi' } as const
 
 /* ─── Mã trạng thái — đúng những giá trị code đang ghi ──────────────────────── */
 
@@ -138,15 +144,11 @@ const GIAO_DANG_DI = ['picked_up', 'in_transit', 'out_for_delivery', 'shipping']
 /** Sửa chữa (routes/repairs): received → repairing / warranty / sent_to_supplier → done / replaced → returned */
 const SUA_DANG_LAM = ['repairing', 'warranty', 'diagnosing', 'waiting_part', 'processing']
 const SUA_CHO_TRA_KHACH = ['done', 'replaced']
-/** Hoá đơn điện tử: mỗi LẦN xuất là một dòng EInvoice riêng (SENT hoặc ERROR) — lần lỗi không tự biến mất khi xuất lại được */
-const HD_DA_PHAT_HANH = ['SENT', 'SIGNED', 'REPLACED']
+/** Hoá đơn điện tử lập dở. «Chờ xuất» và «xuất lỗi» đếm ở lib/demHoaDonDienTu — dùng chung với «Việc cần làm». */
 const HD_LAP_DO = ['DRAFT', 'SIGNED']
 /** Danh mục mà đồng bộ KiotViet gắn cho dòng sổ quỹ kéo về (services/kiotvietSync) — bộ kiểm dò chuỗi này trong tệp đó */
 export const DANH_MUC_SO_QUY_KV = 'Sổ quỹ KiotViet'
 const MOT_NGAY = 86_400_000
-/** Lỗi xuất hoá đơn cũ hơn ngần này ngày không còn soi (phiếu đã qua kỳ kê khai, xử lý ở trang HĐĐT) */
-const NGAY_SOI_LOI_HD = 30
-const TRAN_LOI_HD = 2000
 
 const TEN_KENH: Record<string, string> = { direct: 'Tại quầy', van: 'Bán lưu động', delivery: 'Giao hàng', online: 'Online' }
 const NANG: Record<MauKhau, number> = { do: 5, vang: 4, xam: 3, chay: 2, xanh: 1, trong: 0 }
@@ -434,6 +436,7 @@ export async function tinhSoDoQuyTrinh(prisma: any, ts: ThamSoSoDo): Promise<Ket
                     khoa: 'hd-cho-xuat', ten: 'Chờ xuất hoá đơn', so: cho, mau: cho ? 'vang' : 'trong',
                     donVi: 'phiếu đã giao chưa có hoá đơn', theoKy: false, duongDan: '/dashboard-einvoice',
                 }))
+                viecDaVe.add(VIEC_CUA_KHAU_HOA_DON['hd-cho-xuat'])
             }
             const lapDo = await b.doc('Hoá đơn điện tử', () => prisma.eInvoice.count({ where: { status: { in: HD_LAP_DO }, ...bo } }))
             ds.push(khau({
@@ -446,6 +449,7 @@ export async function tinhSoDoQuyTrinh(prisma: any, ts: ThamSoSoDo): Promise<Ket
                 donVi: `phiếu · ${NGAY_SOI_LOI_HD} ngày gần đây`, theoKy: false, duongDan: '/dashboard-einvoice',
                 ...(loi?.chamTran ? { ghiChu: [`Mới soi ${so(TRAN_LOI_HD)} lần xuất lỗi gần nhất — số thật có thể nhiều hơn`] } : {}),
             }))
+            viecDaVe.add(VIEC_CUA_KHAU_HOA_DON['hd-loi'])
             const daGui = await b.doc('Hoá đơn điện tử', () => prisma.eInvoice.count({ where: { status: 'SENT', createdAt: trongKy, ...bo } }))
             ds.push(khau({
                 khoa: 'hd-da-gui', ten: 'Đã phát hành', so: daGui, mau: daGui ? 'xanh' : 'trong',
@@ -638,35 +642,4 @@ export function kySoDo(q: { tu?: unknown; den?: unknown }, bayGio: Date = new Da
     if (tuNgay > denNgay) tuNgay = denNgay
     if (tuNgay < lui(denNgay, KY_TOI_DA_NGAY - 1)) tuNgay = lui(denNgay, KY_TOI_DA_NGAY - 1)
     return { tuNgay, denNgay, tu: new Date(`${tuNgay}T00:00:00+07:00`), den: new Date(`${denNgay}T23:59:59.999+07:00`) }
-}
-
-/**
- * Số PHIẾU BÁN có lần xuất hoá đơn LỖI trong 30 ngày mà tới giờ vẫn chưa có tờ nào phát hành được.
- *
- * Vì sao không đếm thẳng dòng `ERROR`: mỗi LẦN xuất tạo một dòng EInvoice mới (SENT hoặc ERROR). Xuất lỗi rồi xuất lại
- * được thì dòng ERROR cũ vẫn nằm đó — đếm dòng là báo "lỗi" cho những phiếu đã có hoá đơn đàng hoàng. Phiếu đã huỷ / trả
- * hết thì không còn cần hoá đơn nên cũng không tính.
- */
-export async function demPhieuXuatHoaDonLoi(prisma: any, bayGio: Date, bo: any = {}): Promise<{ so: number; chamTran: boolean }> {
-    const tu = new Date(bayGio.getTime() - NGAY_SOI_LOI_HD * MOT_NGAY)
-    const loi: { transactionId: string | null }[] = await prisma.eInvoice.findMany({
-        where: { status: 'ERROR', transactionId: { not: null }, createdAt: { gte: tu }, ...bo },
-        select: { transactionId: true },
-        orderBy: { createdAt: 'desc' },
-        take: TRAN_LOI_HD,
-    })
-    const ma = [...new Set(loi.map(e => e.transactionId).filter((x): x is string => !!x))]
-    if (!ma.length) return { so: 0, chamTran: false }
-    const daCo: { transactionId: string | null }[] = await prisma.eInvoice.findMany({
-        where: { transactionId: { in: ma }, status: { in: HD_DA_PHAT_HANH } },
-        select: { transactionId: true },
-    })
-    const coHoaDon = new Set(daCo.map(e => e.transactionId))
-    const conLai = ma.filter(id => !coHoaDon.has(id))
-    if (!conLai.length) return { so: 0, chamTran: loi.length >= TRAN_LOI_HD }
-    const conBan: { id: string }[] = await prisma.transaction.findMany({
-        where: { id: { in: conLai }, status: { in: [...TRANG_THAI_TINH] } },
-        select: { id: true },
-    })
-    return { so: conBan.length, chamTran: loi.length >= TRAN_LOI_HD }
 }

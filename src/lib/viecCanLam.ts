@@ -17,6 +17,8 @@
 import { phanLoaiVuTra, kienHoanTuDonHuy, kienChuaNhan, hangHuTuDonHuy, chiTietHangHoanChuaNhan, type DongViec, type KienHoan } from './viecVuTra'
 import { tenVideoHoanTu } from '../routes/driveVideos'
 import { TRANG_THAI_TINH } from './tinhLaiTongMuaKhach'
+import { demHangDoiHoaDon, demPhieuXuatHoaDonLoi, coBangCuaHang, NGAY_SOI_LOI_HD, TRAN_LOI_HD } from './demHoaDonDienTu'
+import { ngayVN } from './vnTime'
 
 export type MucDo = 'khan' | 'canhBao' | 'nhac'
 
@@ -297,27 +299,36 @@ export async function tinhViecCanLam(prisma: any, opts?: { branchFilter?: any })
         })
     }
 
-    // ─── 7. Hoá đơn điện tử: đơn chờ phát hành / phát hành lỗi ───────────────
-    const hddChoXuat = await doAn('Hàng đợi hoá đơn điện tử', () => prisma.transaction.count({
-        where: { vatStatus: { in: ['pending', 'queued', 'processing'] } },
-    }), hong)
-    if (hddChoXuat && hddChoXuat > 0) {
+    // ─── 7. Hoá đơn điện tử: phiếu đã giao chưa có hoá đơn / xuất lỗi chưa xuất lại ───
+    /* Hai phép đếm DÙNG CHUNG với sơ đồ quy trình (lib/demHoaDonDienTu) — trang này và /workflow không thể nói khác nhau.
+     * Bản trước 04/12/2026 đếm Transaction.vatStatus 'pending'/'queued'/'processing'/'error'/'failed': giá trị code chưa
+     * từng ghi (chỉ none / issued) ⇒ hai việc này không bao giờ hiện, dù sơ đồ cùng lúc thấy hàng trăm phiếu chờ xuất. */
+    // null = cửa hàng chưa cấu hình nhà cung cấp HĐĐT ⇒ không có hàng đợi: không phải việc, cũng không phải đọc hỏng
+    const hddChoXuat = await doAn('Hàng đợi hoá đơn điện tử', () => demHangDoiHoaDon(prisma), hong)
+    if (hddChoXuat && hddChoXuat.n > 0) {
+        const tuNgay = ngayVN(hddChoXuat.tu).split('-').reverse().join('/')
         items.push({
             ma: 'hddt-cho-xuat', nhom: 'thue', mucDo: 'canhBao',
-            tieuDe: `${hddChoXuat} đơn đang chờ xuất hoá đơn điện tử`,
-            chiTiet: 'Đơn nằm trong hàng đợi — nếu quá lâu thường là thiếu tồn kho thuế hoặc lỗi kết nối nhà cung cấp HĐĐT.',
-            soLuong: hddChoXuat, duongDan: '/dashboard-einvoice', nhanNut: 'Mở hàng đợi',
+            tieuDe: `${hddChoXuat.n} phiếu đã giao chưa có hoá đơn điện tử`,
+            chiTiet: `Khách đã nhận hàng (giao từ ${tuNgay}) mà phiếu chưa có hoá đơn. `
+                + (hddChoXuat.tuXuatBat
+                    ? 'Lượt tự xuất 20:30 sẽ xuất phiếu đủ chứng từ; phiếu nằm lại qua đêm thường do thiếu chứng từ đầu vào (xem «Mã đang chặn hoá đơn» ở tab Hàng đợi xuất HĐ) hoặc lỗi kết nối nhà cung cấp HĐĐT.'
+                    : 'Tự xuất khi giao đang TẮT — đêm chỉ xuất phiếu khách đã yêu cầu hoá đơn, còn lại phải bấm xuất ở tab Hàng đợi xuất HĐ.')
+                + (hddChoXuat.coTraHang > 0 ? ` Trong đó ${hddChoXuat.coTraHang} phiếu đang có trả hàng — không tự xuất.` : ''),
+            soLuong: hddChoXuat.n, soTien: hddChoXuat.soTien,
+            duongDan: '/dashboard-einvoice', nhanNut: 'Mở hàng đợi',
         })
     }
-    const hddLoi = await doAn('Hoá đơn điện tử lỗi', () => prisma.transaction.count({
-        where: { vatStatus: { in: ['error', 'failed'] } },
-    }), hong)
-    if (hddLoi && hddLoi > 0) {
+    // Chưa có bảng hoá đơn = cửa hàng chưa từng dùng HĐĐT ⇒ không có lần xuất lỗi nào (dò trước: đọc thẳng bảng thiếu thì mỗi lần tải trang Prisma lại in lỗi)
+    const hddLoi = await doAn('Hoá đơn điện tử lỗi', async () =>
+        (await coBangCuaHang(prisma, 'EInvoice')) ? demPhieuXuatHoaDonLoi(prisma, new Date(), bo) : null, hong)
+    if (hddLoi && hddLoi.so > 0) {
         items.push({
             ma: 'hddt-loi', nhom: 'thue', mucDo: 'khan',
-            tieuDe: `${hddLoi} đơn phát hành hoá đơn LỖI`,
-            chiTiet: 'Đã bán mà chưa có hoá đơn hợp lệ giao khách — để lâu là rơi khỏi kỳ kê khai.',
-            soLuong: hddLoi, duongDan: '/dashboard-einvoice', nhanNut: 'Xem lỗi',
+            tieuDe: `${hddLoi.so} phiếu xuất hoá đơn LỖI chưa xuất lại được`,
+            chiTiet: `Có lần xuất hoá đơn lỗi trong ${NGAY_SOI_LOI_HD} ngày qua mà tới giờ phiếu vẫn chưa có hoá đơn hợp lệ — đã bán mà chưa có hoá đơn giao khách, để lâu là rơi khỏi kỳ kê khai. Xem lý do ở tab Hàng đợi xuất HĐ › Lịch sử xuất rồi bấm Thử lại.`
+                + (hddLoi.chamTran ? ` Mới soi ${TRAN_LOI_HD.toLocaleString('vi-VN')} lần xuất lỗi gần nhất — số thật có thể nhiều hơn.` : ''),
+            soLuong: hddLoi.so, duongDan: '/dashboard-einvoice', nhanNut: 'Xem lỗi',
         })
     }
 

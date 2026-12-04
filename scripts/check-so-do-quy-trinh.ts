@@ -15,9 +15,10 @@
 import * as fs from 'fs'
 import * as path from 'path'
 import {
-    tinhSoDoQuyTrinh, mauCuaQuyTrinh, kySoDo, demPhieuXuatHoaDonLoi, PHEP_DO_CUA_VIEC, KY_TOI_DA_NGAY, DANH_MUC_SO_QUY_KV,
+    tinhSoDoQuyTrinh, mauCuaQuyTrinh, kySoDo, PHEP_DO_CUA_VIEC, KY_TOI_DA_NGAY, DANH_MUC_SO_QUY_KV, VIEC_DA_CO_CHO, VIEC_CUA_KHAU_HOA_DON,
     type KetQuaSoDoQuyTrinh, type QuyTrinh, type KhauQuyTrinh,
 } from '../src/lib/soDoQuyTrinh'
+import { demPhieuXuatHoaDonLoi } from '../src/lib/demHoaDonDienTu'
 import type { KetQuaViecCanLam, ViecCanLam } from '../src/lib/viecCanLam'
 
 let dat = 0, hong = 0
@@ -382,6 +383,28 @@ async function main() {
         ok('10d. Loại việc mới chưa có khâu ⇒ nằm trong viecKhac (kèm tiêu đề, mức, đường dẫn); việc đã có chỗ thì không lặp lại',
             kq.viecKhac.length === 1 && kq.viecKhac[0].ma === 'viec-moi-toanh' && kq.viecKhac[0].duongDan === '/dashboard-moi' && kq.viecKhac[0].mucDo === 'canhBao', kq.viecKhac)
         ok('10e. Bộ việc không đọc được ⇒ viecKhac rỗng (không bịa), còn các khâu thì xám', (await chay({}, { viec: null })).kq.viecKhac.length === 0)
+    }
+
+    /* 10f — hai việc hoá đơn điện tử (04/12/2026): có khâu thì không lặp, KHÔNG có khâu thì phải lộ ra ở viecKhac */
+    {
+        const viec = boViec([
+            viecMau({ ma: 'hddt-cho-xuat', nhom: 'thue', mucDo: 'canhBao', soLuong: 9 }),
+            viecMau({ ma: 'hddt-loi', nhom: 'thue', mucDo: 'khan', soLuong: 1 }),
+        ])
+        const coHoaDon = { transaction: [{ id: 't1', status: 'completed', channel: 'online', createdAt: TRONG, transactionDate: null }],
+            eInvoice: [{ id: 'e1', status: 'SENT', transactionId: 't1', createdAt: TRONG }] }
+        const du = await chay(coHoaDon, { viec, hangDoiHoaDon: async () => 9 })
+        ok('10f. Quy trình hoá đơn vẽ đủ khâu «Chờ xuất» + «Xuất lỗi» ⇒ hai việc hddt-* KHÔNG lặp lại ở viecKhac',
+            !!kh(du.kq, 'hoaDon', 'hd-cho-xuat') && !!kh(du.kq, 'hoaDon', 'hd-loi') && !du.kq.viecKhac.some(v => v.ma.startsWith('hddt-')), du.kq.viecKhac)
+        const chuaCoTo = await chay({ transaction: coHoaDon.transaction }, { viec, hangDoiHoaDon: async () => 9 })
+        ok('10g. Có cấu hình + phiếu chờ xuất nhưng CHƯA có tờ hoá đơn nào (quy trình không vẽ khâu) ⇒ cả hai việc nằm ở viecKhac, không mất im lặng',
+            qt(chuaCoTo.kq, 'hoaDon').khau.length === 0 && ['hddt-cho-xuat', 'hddt-loi'].every(ma => chuaCoTo.kq.viecKhac.some(v => v.ma === ma)), chuaCoTo.kq.viecKhac)
+        const khongHangDoi = await chay(coHoaDon, { viec })
+        ok('10h. Có tờ hoá đơn nhưng route không bơm hàng đợi (khâu «Chờ xuất» không vẽ) ⇒ chỉ hddt-cho-xuat rơi sang viecKhac, hddt-loi đã có khâu',
+            khongHangDoi.kq.viecKhac.map(v => v.ma).join() === 'hddt-cho-xuat', khongHangDoi.kq.viecKhac)
+        const nguon = fs.readFileSync(path.resolve(__dirname, '../src/lib/viecCanLam.ts'), 'utf8')
+        const thieu = [...VIEC_DA_CO_CHO, ...Object.values(VIEC_CUA_KHAU_HOA_DON)].filter(ma => !nguon.includes(`ma: '${ma}'`))
+        ok('10i. Mã việc mà sơ đồ coi là "đã có chỗ" đều còn trong lib/viecCanLam.ts (đổi mã bên đó mà quên bên này là việc bị lặp)', thieu.length === 0, thieu)
     }
 
     /* 11 — hình dạng trả về mà web dựa vào */

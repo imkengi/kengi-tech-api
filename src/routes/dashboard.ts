@@ -5,7 +5,7 @@ import { getDashboardStats, getRevenueByDays, getTopProducts, getRecentActivity,
 import { laKyHopLe } from '../lib/kyTongQuan'
 import { tinhViecCanLam, type KetQuaViecCanLam } from '../lib/viecCanLam'
 import { tinhSoDoQuyTrinh, kySoDo } from '../lib/soDoQuyTrinh'
-import { getActiveConfig, parseConfigExtra, invoiceQueueStats } from './einvoice'
+import { phepDemHangDoiHoaDon } from '../lib/demHoaDonDienTu'
 
 const router = Router()
 
@@ -31,24 +31,6 @@ router.get('/viec-can-lam', authMiddleware, async (req: AuthRequest, res: Respon
         res.status(500).json({ success: false, error: 'Internal server error' })
     }
 })
-
-/**
- * Phép đếm «phiếu đã giao chưa có hoá đơn» để bơm vào lib/soDoQuyTrinh — cùng cửa sổ với trang HĐĐT › Hàng đợi
- * (từ mốc bật tự xuất; không có mốc thì 30 ngày gần nhất). Cửa hàng chưa cấu hình nhà cung cấp HĐĐT thì không có hàng đợi
- * ⇒ trả undefined, sơ đồ không vẽ khâu đó. Dùng chung cho route dưới đây và bộ đo /admin/do-so-do-quy-trinh.
- */
-export async function phepDemHangDoiHoaDon(prisma: any): Promise<(() => Promise<number>) | undefined> {
-    const cauHinh = await getActiveConfig(prisma)
-    if (!cauHinh) return undefined
-    return async () => {
-        const moc = parseConfigExtra(cauHinh).autoIssueSince
-        const tu = moc ? new Date(moc) : new Date(Date.now() - 30 * 86400_000)
-        const tk: any = await invoiceQueueStats(prisma, tu, new Date())
-        const n = Number(tk?.totals?.n)
-        if (!Number.isFinite(n)) throw new Error('hàng đợi không trả số')
-        return n
-    }
-}
 
 // ─── GET /api/dashboard/so-do-quy-trinh?tu=YYYY-MM-DD&den=YYYY-MM-DD ─────────
 // Sơ đồ quy trình của CẢ cửa hàng (trang /workflow): mỗi quy trình vài khâu, mỗi khâu một con số + một màu.

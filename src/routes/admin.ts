@@ -7427,7 +7427,7 @@ router.get('/do-so-do-quy-trinh', async (req: Request, res: Response) => {
         const sp = getStorePrisma(store.schema)
         const { tinhViecCanLam } = await import('../lib/viecCanLam')
         const { tinhSoDoQuyTrinh, kySoDo } = await import('../lib/soDoQuyTrinh')
-        const { phepDemHangDoiHoaDon } = await import('./dashboard')
+        const { phepDemHangDoiHoaDon } = await import('../lib/demHoaDonDienTu')
         const ky = kySoDo({ tu: req.query.tu, den: req.query.den })
         const t0 = Date.now()
         const viec = await tinhViecCanLam(sp).catch(() => null)
