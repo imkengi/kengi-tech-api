@@ -2,7 +2,8 @@ import { Router, Response, NextFunction } from 'express'
 import { authMiddleware, AuthRequest } from '../middleware/auth'
 import { registryPrisma, getStorePrisma } from '../lib/prisma'
 import { decrementSellableStock, adjustSellableStock } from '../lib/warehouseHelper'
-import { createJournalEntriesForTransaction, postDebtCollectionJournal } from '../lib/autoJournal'
+import { createJournalEntriesForTransaction } from '../lib/autoJournal'
+import { thuNoKhach, loiThuNoChoHttp } from '../lib/thuNoKhach'
 import { Tool, ToolCtx, ToolError, canhBaoCat } from '../lib/mcpTypes'
 import { FANPAGE_TOOLS } from './mcpFanpageTools'
 import { MKT_TOOLS } from './mcpMktTools'
@@ -755,7 +756,7 @@ export const TOOLS: Tool[] = [
     },
     {
         name: 'record_debt_payment',
-        description: 'THU NỢ KHÁCH — ghi nhận khách trả tiền nợ: giảm dư nợ, ghi sổ công nợ và bút toán Nợ 111/112 / Có 131. Bỏ trống amount = thu HẾT nợ hiện tại; trả thừa sẽ tự cắt bằng đúng số còn nợ. customer_query phải khớp DUY NHẤT 1 khách (dùng mã KH hoặc SĐT cho chắc — search_customers để tra trước). CẦN scope write.',
+        description: 'THU NỢ KHÁCH — lập phiếu thu «Thu nợ» trong Sổ quỹ: giảm dư nợ, ghi sổ công nợ và bút toán Nợ 111/112 / Có 131 (tiền hiện ở Sổ quỹ và Dòng tiền). Khách lấy nợ từ KiotViet thì bị từ chối — thu bên KiotViet. Bỏ trống amount = thu HẾT nợ hiện tại; trả thừa sẽ tự cắt bằng đúng số còn nợ. customer_query phải khớp DUY NHẤT 1 khách (dùng mã KH hoặc SĐT cho chắc — search_customers để tra trước). CẦN scope write.',
         write: true,
         inputSchema: {
             type: 'object',
@@ -800,49 +801,29 @@ export const TOOLS: Tool[] = [
 
             const asked = a.amount !== undefined ? Math.round(num(a.amount, 0)) : currentBalance
             if (asked <= 0) return errContentThrow('Số tiền trả phải lớn hơn 0')
-            // Trả thừa → chỉ ghi bằng đúng dư nợ (giống POST /api/debts), không tạo dư âm.
+            // Trả thừa → chỉ thu đúng số còn nợ và BÁO LẠI phần thừa (traThua) để AI nói với người dùng — không tạo dư âm.
             const paid = Math.min(asked, currentBalance)
-            const newBalance = currentBalance - paid
 
             const paymentType = String(a.payment_type || 'cash')
-            const entry = await prisma.$transaction(async (tx: any) => {
-                /* Trừ nợ NGUYÊN TỬ rồi mới ghi sổ (20/08/2026): `debt: newBalance` tính từ lần đọc
-                 * trước transaction là "lost update" — AI gọi tool này trong khi nhân viên thu tiền
-                 * trên POS thì một trong hai lần trả biến mất. */
-                const sau = await tx.customer.update({
-                    where: { id: customer.id },
-                    data: { debt: { decrement: paid } },
-                    select: { debt: true },
-                })
-                let soDu = Number(sau?.debt) || 0
-                if (soDu < 0) {
-                    await tx.customer.update({ where: { id: customer.id }, data: { debt: 0 } })
-                    soDu = 0
-                }
-                // "Trả nợ" là prefix mà debt-history dò để phân loại — giữ nguyên,
-                // ghi chú người dùng nối phía sau.
-                const created = await tx.debtEntry.create({
-                    data: {
-                        customerId: customer.id,
-                        customerName: customer.name || 'Khách hàng',
-                        phone: customer.phone || null,
-                        type: 'payment',
-                        amount: paid,
-                        description: a.note ? `Trả nợ - ${String(a.note)}` : 'Trả nợ',
-                        balance: soDu,
-                    },
-                })
-                await postDebtCollectionJournal(tx, {
-                    amount: paid,
-                    refKey: `COLLECT-DEBT-${created.id}`,
-                    date: new Date().toISOString().slice(0, 10),
-                    paymentType,
-                    customerName: customer.name,
+            /* THU NỢ = PHIẾU THU «Thu nợ» TRONG SỔ QUỸ (04/12/2026, lib/thuNoKhach) — cùng một hàm với trang Khách hàng, Công Nợ,
+             * máy bán hàng và app Android. Bản cũ chỉ trừ nợ + ghi sổ nợ + bút toán COLLECT-DEBT: Sổ quỹ / Dòng tiền không thấy.
+             * Trừ nợ có điều kiện trong giao dịch: nhân viên vừa thu ở máy khác thì lệnh này dừng, không trừ hai lần. */
+            let kq: Awaited<ReturnType<typeof thuNoKhach>>
+            try {
+                kq = await thuNoKhach(prisma, {
+                    customerId: customer.id,
+                    soTien: paid,
+                    hinhThuc: paymentType,
+                    ghiChu: a.note ? String(a.note) : null,
                     branchId: ctx.branchId ?? null,
                     userId: ctx.userId ?? null,
                 })
-                return created
-            }, { timeout: 30000 })
+            } catch (e) {
+                const loi = loiThuNoChoHttp(e)
+                if (loi) return errContentThrow(loi.error)
+                throw e
+            }
+            const entry = kq.dongSo
 
             return {
                 daThuNo: true,
@@ -850,9 +831,10 @@ export const TOOLS: Tool[] = [
                 daThu: paid,
                 traThua: asked > paid ? asked - paid : 0,
                 noTruoc: currentBalance,
-                noConLai: newBalance,
+                noConLai: kq.noConLai,
                 hinhThuc: paymentType,
                 maButToan: entry.id,
+                maPhieuThu: kq.phieuThu.id,
             }
         },
     },

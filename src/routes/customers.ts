@@ -8,9 +8,8 @@ import { validate } from '../middleware/validate'
 import { CreateCustomerSchema, UpdateCustomerSchema } from '../schemas'
 import { cacheDel } from '../lib/cache'
 import { nextCode } from '../lib/codeGenerator'
-import { postDebtCollectionJournal, reverseJournalByReference } from '../lib/autoJournal'
-import { khachNoTheoKiotViet, noTheoKiotViet, LOI_THU_NO_KIOTVIET } from '../lib/noKhachKiotViet'
-import { huyPhieuThu } from './cashReceipts'
+import { khachNoTheoKiotViet, noTheoKiotViet } from '../lib/noKhachKiotViet'
+import { thuNoKhach, huyDongThuNo, loiThuNoChoHttp } from '../lib/thuNoKhach'
 import { emitEntityEvent } from '../lib/webhookDispatch'
 import { tinhTronBo } from '../lib/diemSucKhoeKhach'
 import { COT_HOA_DON_KHACH } from '../lib/hoaDonKhach'
@@ -18,9 +17,6 @@ import { traMst, LoiTraMst, boSungTuMst } from '../lib/traMst'
 import { docNgayPhieuThu, MA_PHIEU_THU_KV, maTuDongTraNoKV } from '../lib/phieuThuKiotViet'
 
 const router = Router()
-
-/** Hai lệnh thu nợ cùng lúc: lệnh sau thấy nợ đã đổi ⇒ huỷ cả giao dịch (không sổ, không bút toán) */
-class NoVuaDoi extends Error {}
 
 // Payload gọn cho webhook khách hàng
 const customerPayload = (c: any) => ({
@@ -1282,35 +1278,21 @@ router.post('/:id/cancel-receipt', authMiddleware, requireRole('admin', 'manager
             }
             cancelledAmount = entry.amount
 
-            /* Dòng sổ do PHIẾU THU Sổ quỹ sinh ra («Thu nợ - phiếu thu <id>», trang Đối tác thu nợ theo đường này
-             * từ 04/12/2026) ⇒ huỷ CHÍNH phiếu thu: phiếu thành «đã huỷ» trong Sổ quỹ/Dòng tiền, nợ về lại, bút toán
-             * COLLECT-CR đảo, giao dịch ngân hàng đảo. Chỉ xoá dòng sổ như nhánh dưới thì tiền vẫn nằm trong Sổ quỹ. */
-            const maPhieuThu = /^Thu nợ - phiếu thu (\S+)$/.exec(String(entry.description || ''))?.[1]
-            const phieuThu = maPhieuThu ? await (prisma as any).cashReceipt.findUnique({ where: { id: maPhieuThu } }) : null
-            if (phieuThu) {
-                if (phieuThu.status === 'cancelled') {
-                    res.status(400).json({ success: false, error: 'Phiếu thu này đã huỷ trước đó — tải lại sổ nợ' })
+            /* lib/thuNoKhach.huyDongThuNo — chung với xoá dòng ở trang Công Nợ / app (DELETE /debts/:id): dòng do PHIẾU THU
+             * Sổ quỹ sinh ra («Thu nợ - phiếu thu <id>») ⇒ huỷ CHÍNH phiếu (Sổ quỹ/Dòng tiền thấy «đã huỷ», nợ về lại, bút toán
+             * COLLECT-CR đảo, giao dịch ngân hàng đảo); dòng thu nợ theo hoá đơn ⇒ từ chối; dòng thủ công cũ ⇒ xoá dòng,
+             * cộng lại nợ, đảo bút toán COLLECT-CUST / COLLECT-DEBT của chính dòng đó. */
+            try {
+                const cach = await huyDongThuNo(prisma, entry, { lyDo: 'Huỷ từ sổ nợ của khách', userId: req.user?.userId ?? null })
+                cancelledCode = cach === 'phieu-thu' ? 'Phiếu thu Sổ quỹ' : 'PT (thủ công)'
+                scope = cach === 'phieu-thu' ? 'cash-receipt' : 'manual'
+            } catch (e) {
+                const loi = loiThuNoChoHttp(e)
+                if (loi) {
+                    res.status(loi.status).json({ success: false, error: loi.error })
                     return
                 }
-                await huyPhieuThu(prisma, phieuThu, 'Huỷ từ sổ nợ của khách')
-                cancelledCode = 'Phiếu thu Sổ quỹ'
-                scope = 'cash-receipt'
-            } else {
-                await prisma.$transaction(async (tx2) => {
-                    await tx2.debtEntry.delete({ where: { id: entry.id } })
-                    await tx2.customer.update({
-                        where: { id: customerId },
-                        data: { debt: { increment: cancelledAmount } },
-                    })
-                    /* Đảo bút toán thu nợ của chính dòng này (04/12/2026) — bản cũ để nguyên: nợ đã về lại mà sổ cái
-                     * vẫn ghi «đã thu tiền, đã giảm phải thu». Khoá của hai đường thu nợ không qua phiếu thu:
-                     * /customers/:id/pay-debt ⇒ COLLECT-CUST-<khách>-<dòng sổ>; POST /debts ⇒ COLLECT-DEBT-<dòng sổ>.
-                     * Không có bút toán (dòng nhập tay cũ) thì không đảo gì. */
-                    await reverseJournalByReference(tx2, `COLLECT-CUST-${customerId}-${entry.id}`, { userId: req.user?.userId ?? null })
-                    await reverseJournalByReference(tx2, `COLLECT-DEBT-${entry.id}`, { userId: req.user?.userId ?? null })
-                })
-                cancelledCode = 'PT (thủ công)'
-                scope = 'manual'
+                throw e
             }
         }
 
@@ -1551,94 +1533,42 @@ router.patch('/:id/geocode', authMiddleware, requirePermission('customers.view')
 router.post('/:id/pay-debt', authMiddleware, requireRole('admin', 'manager', 'superadmin', 'owner'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
-        const { method, reference, note } = req.body
-        const amount = Math.round(Number(req.body.amount))
+        const { method, reference, note, bankAccountId, date } = req.body
 
-        if (!Number.isFinite(amount) || amount <= 0) {
-            res.status(400).json({ success: false, error: 'Nhập số tiền thu lớn hơn 0' })
-            return
-        }
-
-        const customer = await prisma.customer.findFirst({
-            where: { id: String(req.params.id) },
+        /* THU NỢ = PHIẾU THU «Thu nợ» TRONG SỔ QUỸ (04/12/2026, lib/thuNoKhach) — hộp «Thu Công Nợ» ở máy bán hàng gọi đường
+         * này. Bản cũ trừ nợ + ghi sổ nợ + bút toán COLLECT-CUST: Sổ quỹ / Dòng tiền không thấy đồng nào; thu quá nợ bị cắt
+         * âm thầm về số nợ. Nay: một phiếu thu thật (tiền mặt / chuyển khoản vào tài khoản đã chọn), chặn khách nợ theo
+         * KiotViet (409) và thu quá nợ (400). Dạng trả giữ như cũ (khách sau khi thu + paidAmount / remainingDebt) kèm `phieuThu`. */
+        const kq = await thuNoKhach(prisma, {
+            customerId: String(req.params.id),
+            soTien: Number(req.body.amount),
+            ngay: date ? new Date(date) : null,
+            hinhThuc: method ?? null,
+            bankAccountId: bankAccountId ?? null,
+            ghiChu: typeof note === 'string' ? note : null,
+            reference: typeof reference === 'string' ? reference : null,
+            branchId: getBranchId(req) ?? null,
+            userId: req.user?.userId ?? null,
+            storeSchema: req.user?.storeSchema ?? null,
         })
-
-        if (!customer) {
-            res.status(404).json({ success: false, error: 'Không tìm thấy khách — có thể đã bị xoá' })
-            return
-        }
-        if (await noTheoKiotViet(prisma, customer.id)) {
-            res.status(409).json({ success: false, error: LOI_THU_NO_KIOTVIET, code: 'NO_THEO_KIOTVIET' })
-            return
-        }
-
-        // Không cho thu quá số nợ hiện có (clamp về Customer.debt — nguồn sự thật)
-        const payAmount = Math.min(amount, customer.debt)
-        if (payAmount <= 0) {
-            res.status(400).json({ success: false, error: 'Khách hàng không còn công nợ' })
-            return
-        }
-
-        // Số dư sau thu lấy từ Customer.debt NGAY SAU lệnh trừ trong giao dịch (nguồn sự thật) — KHÔNG lấy
-        // từ lastEntry.balance vì sổ chi tiết có thể lệch (entry cũ/xóa tay).
-
-        // Sổ chi tiết + số dư + bút toán phải đi cùng nhau trong một transaction
-        const updated = await prisma.$transaction(async (tx) => {
-            /* TRỪ CÓ ĐIỀU KIỆN, làm TRƯỚC (04/12/2026). Phép soát «không thu quá nợ» ở trên đọc nợ NGOÀI giao dịch:
-             * bấm đúp hoặc hai máy cùng thu thì cả hai lệnh cùng lọt ⇒ nợ xuống âm, hai dòng sổ, hai bút toán.
-             * UPDATE … WHERE debt >= số thu: lệnh thứ hai chờ khoá dòng, thấy nợ đã giảm thì trừ 0 dòng ⇒ dừng. */
-            const tru = await tx.customer.updateMany({
-                where: { id: customer.id, debt: { gte: payAmount - 0.5 } },
-                data: { debt: { decrement: payAmount } },
-            })
-            if (tru.count !== 1) throw new NoVuaDoi()
-            const updatedCustomer = await tx.customer.findUniqueOrThrow({ where: { id: customer.id }, include: { group: true } })
-
-            const debtEntry = await tx.debtEntry.create({
-                data: {
-                    customerId: customer.id,
-                    customerName: customer.name,
-                    phone: customer.phone || '',
-                    type: 'payment',
-                    amount: payAmount,
-                    description: note || reference || `Thanh toán nợ (${method || 'cash'})`,
-                    balance: Math.max(0, updatedCustomer.debt),
-                },
-            })
-
-            // Bút toán giảm phải thu: Nợ 111/112 / Có 131.
-            // refKey xác định theo DebtEntry vừa tạo (không dùng Date.now()) —
-            // idempotent khi retry nhờ JournalEntry.reference @unique.
-            await postDebtCollectionJournal(tx, {
-                amount: payAmount,
-                refKey: `COLLECT-CUST-${customer.id}-${debtEntry.id}`,
-                date: new Date().toISOString().slice(0, 10),
-                paymentType: method,
-                customerName: customer.name,
-                branchId: (customer as any).branchId ?? null,
-                userId: req.user?.userId ?? null,
-            })
-
-            return updatedCustomer
-        })
-
-        console.log(`💰 Customer ${customer.name} paid debt: ${payAmount} (remaining: ${updated.debt})`)
+        const updated = await prisma.customer.findUniqueOrThrow({ where: { id: kq.khach.id }, include: { group: true } })
+        console.log(`💰 Customer ${kq.khach.name} paid debt: ${kq.phieuThu.amount} (remaining: ${updated.debt})`)
 
         res.json({
             success: true,
             data: {
                 ...updated,
-                paidAmount: payAmount,
+                paidAmount: kq.phieuThu.amount,
                 remainingDebt: updated.debt,
                 lastPurchaseDate: updated.lastPurchaseDate?.toISOString(),
                 createdAt: updated.createdAt.toISOString(),
                 updatedAt: updated.updatedAt.toISOString(),
             },
+            phieuThu: kq.phieuThu,
         })
     } catch (err) {
-        if (err instanceof NoVuaDoi) {
-            return res.status(409).json({ success: false, error: 'Nợ của khách vừa thay đổi (có thể vừa thu ở máy khác) — tải lại để xem số nợ mới, chưa thu thêm đồng nào' })
-        }
+        const loi = loiThuNoChoHttp(err)
+        if (loi) return res.status(loi.status).json({ success: false, error: loi.error, ...(loi.code ? { code: loi.code } : {}) })
         console.error('Pay customer debt error:', err)
         res.status(500).json({ success: false, error: 'Không ghi được phiếu thu nợ — thử lại sau ít phút' })
     }
