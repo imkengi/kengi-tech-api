@@ -41,6 +41,7 @@ import { TRANG_THAI_BAN } from './sucKhoeTaiChinhKhach'
 import { FacebookService, isRateLimitError, loaiLoiFb, quyenThieuFb, type SchedulePostInput } from '../services/platforms/facebook'
 import { baoChuShop, ketQuaDeBao, NHOM_PILOT, duongPilotCuaTieuDe } from './pilotBaoChuShop'
 import { ghiDoiCauHinh, NHAN_FACEBOOK } from './pilotDoiCauHinh'
+import { docChanMayCuaHang, khoDoiCua, type KhoDoi } from './pilotDoi'
 
 // ─── Tiện ích nhỏ ───────────────────────────────────────────────────────────────
 
@@ -536,6 +537,8 @@ export interface NgCanhFb {
     bayGio?: () => number
     /** AI giả cho bộ kiểm (FB-14); bỏ trống ⇒ Gemini bằng key AI của cửa hàng */
     goiAi?: GoiAi
+    /** Trung tâm Pilot giả cho bộ kiểm (dừng khẩn cấp); bỏ trống ⇒ SQL trên schema cửa hàng */
+    doi?: KhoDoi
 }
 
 const luc = (ctx: NgCanhFb) => (ctx.bayGio ? ctx.bayGio() : Date.now())
@@ -1157,6 +1160,11 @@ export async function thucThiFb(ctx: NgCanhFb, planId: string, tuyChon: { tuDong
         throw new ToolError(`Kế hoạch lập cho fanpage khác (${plan.data.pageName || plan.data.pageId}) — huỷ rồi lập lại cho fanpage đang chọn.`)
     }
     if (cfg.executionMode !== 'auto') return { executed: false, plan }
+    // máy / AI tự ghi: DỪNG KHẨN CẤP ở Trung tâm Pilot ⇒ không ghi (đọc hỏng cũng không); người bấm duyệt tay vẫn được
+    if (tuyChon.tuDong === true) {
+        const chan = await docChanMayCuaHang(khoDoiCua(ctx))
+        if (chan) throw new ToolError(chan)
+    }
     await conLuotGhi(ctx, cfg.policy)
     if (!(await ctx.kho.gianhKeHoach(plan.id))) return (await ctx.kho.layKeHoach(plan.id)) || plan
 
@@ -1915,10 +1923,14 @@ export async function chayChuKyFb(ctx: NgCanhFb): Promise<any> {
     const now = luc(ctx)
     const { cfg, page } = await canPage(ctx)
     const pol = cfg.policy
-    const tuDong = cfg.executionMode === 'auto'
+    /* Trung tâm Pilot (05/12/2026): DỪNG KHẨN CẤP cả cửa hàng ⇒ lượt này như Xem trước — đọc và lập nháp, không ghi gì lên fanpage
+     * (đọc trạng thái hỏng cũng vậy). Riêng việc RÚT bài hẹn sai giá / hết hàng (soatBaiHenSapLen) vẫn chạy: chỉ gỡ, không đăng. */
+    const chanMay = cfg.executionMode === 'auto' ? await docChanMayCuaHang(khoDoiCua(ctx)) : null
+    const tuDong = cfg.executionMode === 'auto' && !chanMay
     // khoá riêng cho lượt Xem trước — sang Tự động, nháp xem trước bị huỷ mà khoá không chặn lập lại (09/11/2026)
     const tienTo = tuDong ? 'cycle' : 'cycle:xem'
     const results: any[] = []
+    if (chanMay) results.push({ action: 'cycle', status: 'skipped', message: `${chanMay} Lượt này chạy như Xem trước — chỉ lập nháp, không ghi lên Facebook.` })
 
     if (page.tokenExpiresAt) {
         const con = Math.floor((new Date(page.tokenExpiresAt).getTime() - now) / 86400_000)
@@ -2062,7 +2074,8 @@ export async function chayChuKyFb(ctx: NgCanhFb): Promise<any> {
     // 'skipped' (không phải 'failed'): hạn mức tự hồi, fanpage vẫn bình thường — khỏi báo chủ shop như hỏng (09/11/2026)
     if (tamDung) results.push({ action: 'cycle', status: 'skipped', message: `${tamDung} — lượt này dừng ghi; nháp giữ nguyên, lượt sau làm tiếp.`.slice(0, 400) })
     if (!results.length) results.push({ action: 'cycle', status: 'unchanged', message: 'Chính sách đang tắt cả lên bài lẫn xử lý bình luận.' })
-    return { executionMode: cfg.executionMode, results }
+    // dừng khẩn cấp: lượt chạy như Xem trước ⇒ báo như Xem trước (không ghi gì lên fanpage)
+    return { executionMode: tuDong ? 'auto' : 'preview', results }
 }
 
 // ─── Kiểm tra kết nối (chỉ đọc) ─────────────────────────────────────────────────

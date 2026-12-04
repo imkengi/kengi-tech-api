@@ -35,6 +35,7 @@ import { xoaDemPhiTheoNganh } from '../src/lib/shopeeTuQuan'
 import { viecCanNguoi, ketQuaDeBao } from '../src/lib/pilotBaoChuShop'
 import { dauNgayVN } from '../src/lib/shopeePilot'
 import { ToolError } from '../src/lib/mcpTypes'
+import { khoDoiBoNho, datKhanCap, suaGianDoi } from '../src/lib/pilotDoi'
 import { lyDoChanPilot, datDemTienIch, giuTienIchQuanTri, TIEN_ICH_LAZADA_PILOT } from '../src/lib/tienIchCuaHang'
 
 let loi = 0, dat = 0
@@ -698,6 +699,38 @@ async function main() {
         goi.length = 0
         const kq2 = await chayChuKyLazada(ngCanh(ctx.kho))
         dung('6O. vừa đồng bộ ⇒ lượt sau không đồng bộ lại', !kq2.results.some((r: any) => r.action === 'catalog') && !goi.some(g => g[0] === 'fetch'))
+    }
+
+    // ─── 6'. Trung tâm Pilot: DỪNG KHẨN CẤP + gian TẠM DỪNG (05/12/2026) ─────────
+    {
+        datLai(); datLazada(); goi.length = 0; daySo.length = 0; bayGio = NOW
+        const doi = khoDoiBoNho()
+        const ctx = { ...ngCanh(), doi }
+        await luuCauHinhLazada(ctx, { executionMode: 'auto' })
+        await datKhanCap(doi, { bat: true, lyDo: 'Thử dừng', nguoi: 'chu@shop' })
+        const kq = await chayChuKyLazada(ctx)
+        const nhap = ctx.kho._keHoach.find(k => k.kind === 'price' && k.status === 'draft')
+        dung("6P. DỪNG KHẨN CẤP: chu kỳ Tự động KHÔNG ghi Lazada, vẫn lập nháp, báo như Xem trước + nói rõ đang dừng",
+            ghiLz().length === 0 && !!nhap && kq.executionMode === 'preview'
+            && kq.results.some((r: any) => r.action === 'cycle' && r.status === 'skipped' && /DỪNG KHẨN CẤP/.test(r.message || '')), json(kq.results))
+        dung("6Q. máy tự thực thi nháp khi đang dừng ⇒ chặn, không gọi Lazada", !!nhap && /DỪNG KHẨN CẤP/.test((await nem(() => thucThiLazada(ctx, nhap!.id, { tuDong: true })))?.message || '') && ghiLz().length === 0)
+        const tay: any = nhap ? await thucThiLazada(ctx, nhap.id) : null
+        dung("6R. người bấm duyệt tay TỪNG nháp vẫn ghi được khi đang dừng", tay?.status === 'succeeded' && ghiLz().length === 1, json(tay?.result || tay))
+        await datKhanCap(doi, { bat: false, nguoi: 'chu@shop' })
+        await suaGianDoi(doi, { platform: 'lazada', channelId: 'lz1', tamDung: true, lyDo: 'Đang sửa giá tay', nguoi: 'chu@shop' })
+        goi.length = 0
+        const kq2 = await chayChuKyLazada(ctx)
+        dung("6S. gian TẠM DỪNG: chu kỳ bấm tay không ghi gì, nói rõ gian đang tạm dừng", ghiLz().length === 0 && kq2.executionMode === 'preview' && kq2.results.some((r: any) => /TẠM DỪNG/.test(r.message || '')), json(kq2.results))
+        const kq3 = await chayChuKyLazada({ ...ctx, nguoi: 'lich' })
+        dung("6T. gian TẠM DỪNG: lịch bỏ hẳn lượt (một dòng skipped)", kq3.results.length === 1 && kq3.results[0].status === 'skipped' && /Lịch bỏ lượt này/.test(kq3.results[0].message) && ghiLz().length === 0, json(kq3.results))
+        await suaGianDoi(doi, { platform: 'lazada', channelId: 'lz1', tamDung: false, nguoi: 'chu@shop' })
+        const kq4 = await chayChuKyLazada(ctx)
+        dung("6U. chạy lại gian ⇒ Tự động như thường (không còn dòng dừng)", kq4.executionMode === 'auto' && !kq4.results.some((r: any) => /TẠM DỪNG|DỪNG KHẨN CẤP/.test(r.message || '')), json(kq4.results))
+        const doiHong: any = { ...khoDoiBoNho(), docKhanCap: async () => { throw new Error('mất kết nối CSDL') } }
+        goi.length = 0
+        const kq5 = await chayChuKyLazada({ ...ngCanh(ctx.kho), doi: doiHong })
+        dung("6V. đọc Trung tâm Pilot HỎNG ⇒ lượt đó máy không tự ghi + nói thật là đọc hỏng", ghiLz().length === 0 && kq5.executionMode === 'preview' && kq5.results.some((r: any) => /Không đọc được trạng thái Trung tâm Pilot/.test(r.message || '')), json(kq5.results))
+        bayGio = NOW
     }
 
     // ─── 7. Chạy theo lịch ──────────────────────────────────────────────────────

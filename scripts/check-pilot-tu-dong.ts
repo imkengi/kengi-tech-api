@@ -73,6 +73,7 @@ import { chayChuKyTikTok, chayTheoLichTikTok, khoBoNhoTikTok, luuCauHinhTikTok, 
 import { chayTheoLichFb, khoBoNhoFb, luuCauHinhFb } from '../src/lib/facebookPilot'
 import { khoBoNhoAds, luuCauHinhAds } from '../src/lib/facebookAdsPilot'
 import { soCauHinh, tomTatDoiCauHinh, NHAN_SHOPEE, NHAN_ADS } from '../src/lib/pilotDoiCauHinh'
+import { khoDoiBoNho } from '../src/lib/pilotDoi'
 import { dayTonLenSan } from '../src/lib/dayTonLenSan'
 import { dayGiaLenSan } from '../src/lib/dayGiaLenSan'
 import { lyDoKhongXemPilot, chanXemPilot } from '../src/lib/quyenXemPilot'
@@ -698,7 +699,10 @@ async function main() {
         const c2 = await luuCauHinh(ctx, { schedule: { allChannels: true } })
         dung('G2. bật "tất cả gian" giữ trong lịch', c2.schedule.allChannels === true && c2.schedule.enabled === true)
         await kho.luuCauHinh({ ...c2, nextRunAt: Date.now() - 1000 })
-        await chayTheoLich(prisma, kho)
+        // "tất cả gian" = chế độ ĐỘI (lib/pilotDoi, 05/12/2026): mỗi gian một hẹn riêng — cho cả hai gian tới hẹn
+        const doiG = khoDoiBoNho()
+        await doiG.damBaoGian('shopee', [{ channelId: 'chA', nextRunAt: Date.now() - 2000 }, { channelId: 'chB', nextRunAt: Date.now() - 1000 }])
+        await chayTheoLich(prisma, kho, doiG)
         const kq = (await kho.docCauHinh())!.lastResult
         dung('G3. "tất cả gian": chu kỳ chạy CẢ gian B, kết quả ghi tên gian, cùng SKU không đụng khoá', goi.some(g => g.startsWith('gia:2:6001:')) && kq?.results?.some((r: any) => r.channel === 'Gian B' && /^\[Gian B\]/.test(r.message)), JSON.stringify({ goi, kq }))
         // kế hoạch của gian B, thực thi khi gian đang chọn là A ⇒ vẫn ghi lên gian B
@@ -745,7 +749,9 @@ async function main() {
             await kho.luuCauHinh({ ...(await kho.docCauHinh())!, nextRunAt: Date.now() - 1000 })
             const tb0 = thongBao.length
             gianHong = 'chB'
-            const kqH4 = await chayTheoLich(prisma, kho)
+            const doiH = khoDoiBoNho()
+            await doiH.damBaoGian('shopee', [{ channelId: 'chA', nextRunAt: Date.now() - 2000 }, { channelId: 'chB', nextRunAt: Date.now() - 1000 }])
+            const kqH4 = await chayTheoLich(prisma, kho, doiH)
             gianHong = null
             const lr4 = (await kho.docCauHinh())!.lastResult
             const tin = thongBao.slice(tb0)

@@ -66,6 +66,7 @@ import {
 } from '../src/lib/facebookPilot'
 import { locLoiAi, vietLoiCoRao, MO_TA_TOI_THIEU, THAN_TOI_DA, SO_LAN_VIET, HUONG_DAN_VIET_LOI } from '../src/lib/facebookVietLoi'
 import { NHAN_FACEBOOK } from '../src/lib/pilotDoiCauHinh'
+import { khoDoiBoNho, datKhanCap } from '../src/lib/pilotDoi'
 import { ToolError } from '../src/lib/mcpTypes'
 import { lyDoChanPilot, datDemTienIch, giuTienIchQuanTri, TIEN_ICH_FACEBOOK_PILOT, LOI_CHUA_BAT_PILOT } from '../src/lib/tienIchCuaHang'
 import { canNguoi } from '../src/lib/pilotBaoChuShop'
@@ -297,7 +298,7 @@ const graphOn = (method: string, duong: string): DapGraph => {
 }
 
 function ngCanh(kho = khoBoNhoFb()): NgCanhFb & { kho: ReturnType<typeof khoBoNhoFb> } {
-    return { prisma, kho, nguoi: 'chu@shop', taoFb: fbGia, bayGio: () => bayGio } as any
+    return { prisma, kho, nguoi: 'chu@shop', taoFb: fbGia, bayGio: () => bayGio, doi: khoDoiBoNho() } as any
 }
 
 async function main() {
@@ -495,17 +496,44 @@ async function main() {
         dung('7i. hàng tồn 0 ⇒ không tự trả lời, để nháp', !ghiFb().some(g => g[0] === 'reply') && ctx2.kho._keHoach.some(k => k.kind === 'reply' && k.data.commentId === 'C8' && k.status === 'draft'))
     }
 
+    // ─── 7b. DỪNG KHẨN CẤP ở Trung tâm Pilot (05/12/2026) ───────────────────────
+    {
+        datLai(); goiFb.length = 0; bayGio = NOW
+        const doi = khoDoiBoNho()
+        const ctx = { ...ngCanh(), doi }
+        await luuCauHinhFb(ctx, { executionMode: 'auto', policy: { automation: { posts: true } } })
+        await datKhanCap(doi, { bat: true, lyDo: 'Thử dừng', nguoi: 'chu@shop' })
+        const kq = await chayChuKyFb(ctx)
+        dung('7j. DỪNG KHẨN CẤP: chu kỳ Tự động KHÔNG ghi gì lên Facebook, vẫn lập nháp, báo như Xem trước + nói rõ đang dừng',
+            ghiFb().length === 0 && kq.executionMode === 'preview' && ctx.kho._keHoach.some(k => k.kind === 'post' && k.status === 'draft')
+            && kq.results.some((r: any) => r.action === 'cycle' && r.status === 'skipped' && /DỪNG KHẨN CẤP/.test(r.message || '')), JSON.stringify(kq.results).slice(0, 400))
+        const nhap = ctx.kho._keHoach.find(k => k.kind === 'post' && k.status === 'draft')!
+        dung('7k. máy tự thực thi nháp khi đang dừng ⇒ chặn, không gọi Facebook', /DỪNG KHẨN CẤP/.test((await nem(() => thucThiFb(ctx, nhap.id, { tuDong: true })))?.message || '') && ghiFb().length === 0)
+        const tay = await thucThiFb(ctx, nhap.id)
+        dung('7l. người bấm duyệt tay TỪNG nháp vẫn đăng được khi đang dừng', tay.status === 'succeeded' && ghiFb().filter(g => g[0] === 'post').length === 1, String(tay.status))
+        await datKhanCap(doi, { bat: false, nguoi: 'chu@shop' })
+        const kq2 = await chayChuKyFb(ctx)
+        dung('7m. bỏ dừng ⇒ chu kỳ chạy Tự động lại như thường', kq2.executionMode === 'auto' && !kq2.results.some((r: any) => /DỪNG KHẨN CẤP/.test(r.message || '')), JSON.stringify(kq2.results).slice(0, 400))
+        const doiHong: any = { ...khoDoiBoNho(), docKhanCap: async () => { throw new Error('mất kết nối CSDL') } }
+        const ctxHong = { ...ngCanh(), doi: doiHong }
+        await luuCauHinhFb(ctxHong, { executionMode: 'auto', policy: { automation: { posts: true } } })
+        goiFb.length = 0
+        const kq3 = await chayChuKyFb(ctxHong)
+        dung('7n. đọc trạng thái Trung tâm Pilot HỎNG ⇒ lượt đó máy không tự ghi (an toàn trước) và nói thật là đọc hỏng',
+            ghiFb().length === 0 && kq3.executionMode === 'preview' && kq3.results.some((r: any) => /Không đọc được trạng thái Trung tâm Pilot/.test(r.message || '')), JSON.stringify(kq3.results).slice(0, 400))
+    }
+
     // ─── 8. Chạy theo lịch ──────────────────────────────────────────────────────
     {
         datLai(); goiFb.length = 0; bayGio = NOW
         const kho = khoBoNhoFb()
         const ctx = ngCanh(kho)
-        dung('8a. chưa có cấu hình ⇒ không dùng', (await chayTheoLichFb(prisma, kho, { taoFb: fbGia, bayGio: () => bayGio })) === 'khong-dung')
+        dung('8a. chưa có cấu hình ⇒ không dùng', (await chayTheoLichFb(prisma, kho, { taoFb: fbGia, bayGio: () => bayGio, doi: khoDoiBoNho() })) === 'khong-dung')
         await luuCauHinhFb(ctx, { schedule: { enabled: true, intervalMinutes: 120 } })
         dung('8b. bật lịch ⇒ hẹn lượt kế = bây giờ + nhịp', (await kho.docCauHinh())?.nextRunAt === NOW + 120 * 60_000)
-        dung('8c. chưa tới hẹn ⇒ chưa chạy', (await chayTheoLichFb(prisma, kho, { taoFb: fbGia, bayGio: () => bayGio })) === 'chua-toi')
+        dung('8c. chưa tới hẹn ⇒ chưa chạy', (await chayTheoLichFb(prisma, kho, { taoFb: fbGia, bayGio: () => bayGio, doi: khoDoiBoNho() })) === 'chua-toi')
         bayGio = NOW + 121 * 60_000
-        const r = await chayTheoLichFb(prisma, kho, { taoFb: fbGia, bayGio: () => bayGio })
+        const r = await chayTheoLichFb(prisma, kho, { taoFb: fbGia, bayGio: () => bayGio, doi: khoDoiBoNho() })
         const c = await kho.docCauHinh()
         dung('8d. tới hẹn ⇒ chạy, ghi kết quả, hẹn lượt kế', r === 'da-chay' && c?.lastRunAt === bayGio && c?.nextRunAt === bayGio + 120 * 60_000 && c?.lastResult?.ok === true, `${r} ${JSON.stringify(c?.lastResult).slice(0, 200)}`)
         dung('8e. lịch chạy ở chế độ Xem trước ⇒ không gọi ghi Facebook', ghiFb().length === 0)
@@ -561,7 +589,7 @@ async function main() {
         batGraphGia()
         try {
             // KHÔNG taoFb ⇒ dichVu() dựng FacebookService thật bằng page token; mọi lời gọi rơi vào fetch giả ở trên
-            const ctx: NgCanhFb = { prisma, kho: khoBoNhoFb(), nguoi: 'chu@shop', bayGio: () => bayGio }
+            const ctx: NgCanhFb = { prisma, kho: khoBoNhoFb(), nguoi: 'chu@shop', bayGio: () => bayGio, doi: khoDoiBoNho() }
             await luuCauHinhFb(ctx, { executionMode: 'auto' })
             const thuc = async (sku: string) => thucThiFb(ctx, (await taoKeHoachBai(ctx, { sku, publishNow: true })).id)
             const daGoi = (m: string, re: RegExp) => goiGraph.some(g => g.method === m && re.test(g.duong))
@@ -616,7 +644,7 @@ async function main() {
 
             // chu kỳ Tự động: hạn mức ⇒ dừng ghi ngay lượt đó, giữ nháp; lượt sau thực thi lại ĐÚNG nháp đó
             datLai(); bayGio = NOW
-            const c2: NgCanhFb = { prisma, kho: khoBoNhoFb(), nguoi: 'lich', bayGio: () => bayGio }
+            const c2: NgCanhFb = { prisma, kho: khoBoNhoFb(), nguoi: 'lich', bayGio: () => bayGio, doi: khoDoiBoNho() }
             const kho2 = c2.kho as ReturnType<typeof khoBoNhoFb>
             await luuCauHinhFb(c2, { executionMode: 'auto', policy: { automation: { posts: true, replyPriceQuestions: false, hidePhoneComments: false } } })
             dapGraph = (m, d) => (m === 'POST' && /\/photos$/.test(d) ? loiGraph(400, 17, '(#17) User request limit reached', { is_transient: true }) : graphOn(m, d))
@@ -633,7 +661,7 @@ async function main() {
                 (await kho2.layKeHoach(nhap1[0].id))?.status === 'succeeded' && kho2._keHoach.filter(k => k.kind === 'post').length === 2
                 && kho2._keHoach.every(k => k.status === 'succeeded') && k2.results.some((x: any) => /Thực thi lại nháp máy/.test(x.message || '')), JSON.stringify(k2.results))
 
-            const c3: NgCanhFb = { prisma, kho: khoBoNhoFb(), nguoi: 'lich', bayGio: () => bayGio }
+            const c3: NgCanhFb = { prisma, kho: khoBoNhoFb(), nguoi: 'lich', bayGio: () => bayGio, doi: khoDoiBoNho() }
             await luuCauHinhFb(c3, { executionMode: 'auto', policy: { automation: { posts: false, replyPriceQuestions: true, hidePhoneComments: true } } })
             dapGraph = (m, d) => (m === 'GET' && /\/posts$/.test(d) ? loiGraph(400, 613, 'Calls to this api have exceeded the rate limit.') : graphOn(m, d))
             const k3 = await chayChuKyFb(c3)
@@ -763,7 +791,7 @@ async function main() {
         const ctx = ngCanh(kho)
         const lay = (id: string) => kho._keHoach.find(k => k.id === id)!
         const guongCua = (k: any) => baiDaHen.find(b => b.id === k.result?.scheduledPostId)
-        const soat = () => soatBaiHenSapLen(prisma, kho, { taoFb: fbGia, bayGio: () => bayGio })
+        const soat = () => soatBaiHenSapLen(prisma, kho, { taoFb: fbGia, bayGio: () => bayGio, doi: khoDoiBoNho() })
         await luuCauHinhFb(ctx, { executionMode: 'auto', policy: { maxWritesPerDay: 200 } })
         const hen = async (sku: string, gio: number, message?: string, khoa = `web:soat-${sku}`) =>
             thucThiFb(ctx, (await taoKeHoachBai(ctx, { sku, scheduledAt: gio, idempotencyKey: khoa, ...(message ? { message } : {}) })).id)
@@ -853,7 +881,7 @@ async function main() {
             await luuCauHinhFb(cXem, { policy: { maxWritesPerDay: 200 } }) // chế độ mặc định: Xem trước
             await chayChuKyFb(cXem)
             goiFb.length = 0
-            const kq = await soatBaiHenSapLen(prisma, khoXem, { taoFb: fbGia, bayGio: () => bayGio })
+            const kq = await soatBaiHenSapLen(prisma, khoXem, { taoFb: fbGia, bayGio: () => bayGio, doi: khoDoiBoNho() })
             dung('13s. Xem trước: chu kỳ chỉ lập nháp, không giao gì cho Facebook ⇒ không có bài nào để soát, không gọi Facebook',
                 khoXem._keHoach.some(k => k.status === 'draft') && !khoXem._keHoach.some(k => k.status === 'succeeded') && kq.trangThai === 'khong-co' && goiFb.length === 0,
                 `${kq.trangThai} ${goiFb.length}`)
@@ -1197,7 +1225,7 @@ async function main() {
         {
             const kho = khoBoNhoFb(); const ctx = ngCanh(kho)
             await luuCauHinhFb(ctx, { executionMode: 'auto', policy: { maxWritesPerDay: 100 } })
-            const soat = () => soatBaiHenSapLen(prisma, kho, { taoFb: fbGia, bayGio: () => bayGio })
+            const soat = () => soatBaiHenSapLen(prisma, kho, { taoFb: fbGia, bayGio: () => bayGio, doi: khoDoiBoNho() })
             const A = await thucThiFb(ctx, (await taoKeHoachBai(ctx, { sku: 'KHOAN10', scheduledAt: NOW + 40 * 60_000, idempotencyKey: 'web:kiem-A' })).id)
             hang.find(h => h.id === 'p1')!.sellingPrice = 30000
             loiXoa = Object.assign(new Error('(#200) Requires pages_manage_posts permission'), { code: 200 })
@@ -2057,7 +2085,7 @@ async function main() {
         dung('19ac. bình luận tới dồn ⇒ đã sắp chạy, không dời thêm', (await kich()) === 'sap-chay' && (await kho.docCauHinh())!.nextRunAt === bayGio + TRE_KICH_BL_MS)
         const henKich = bayGio + TRE_KICH_BL_MS
         bayGio = henKich + 1000
-        const rLich = await chayTheoLichFb(prisma, kho, { taoFb: fbGia, bayGio: () => bayGio })
+        const rLich = await chayTheoLichFb(prisma, kho, { taoFb: fbGia, bayGio: () => bayGio, doi: khoDoiBoNho() })
         const sauChay = (await kho.docCauHinh())!
         dung('19ad. tới hẹn đã kích ⇒ lịch chạy thật, hẹn lượt kế theo nhịp cũ (240 phút)', rLich === 'da-chay' && sauChay.lastRunAt === bayGio && sauChay.nextRunAt === bayGio + 240 * 60_000, `${rLich} ${sauChay.nextRunAt}`)
         bayGio += 5 * 60_000

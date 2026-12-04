@@ -43,6 +43,7 @@ import { tinhGiaDeXuat, lyDoPhiChuaDuTin, chanGiaDuoiSan, uocLuongPhi, type MauP
 import { viecCanNguoi } from '../src/lib/pilotBaoChuShop'
 import { dauNgayVN } from '../src/lib/shopeePilot'
 import { ToolError } from '../src/lib/mcpTypes'
+import { khoDoiBoNho, datKhanCap, suaGianDoi } from '../src/lib/pilotDoi'
 import { lyDoChanPilot, datDemTienIch, giuTienIchQuanTri, TIEN_ICH_TIKTOK_PILOT } from '../src/lib/tienIchCuaHang'
 import { buHoaHongAffiliate } from '../src/cron/autoSync'
 import { mapWithConcurrency } from '../src/lib/prisma'
@@ -532,6 +533,38 @@ async function main() {
         const r = await chayTheoLichTikTok(prisma, kho, ngoai)
         const c = await kho.docCauHinh()
         dung('7c. tới hẹn ⇒ chạy, ghi kết quả, hẹn lượt kế; Xem trước ⇒ không ghi giá', r === 'da-chay' && c?.lastRunAt === bayGio && c?.nextRunAt === bayGio + 60 * 60_000 && ghiTT().length === 0, `${r} ${JSON.stringify(c?.lastResult).slice(0, 200)}`)
+        bayGio = NOW
+    }
+
+    // ─── 7'. Trung tâm Pilot: DỪNG KHẨN CẤP + gian TẠM DỪNG (05/12/2026) ─────────
+    {
+        datLai(); datTikTok(); goi.length = 0; daySo.length = 0; bayGio = NOW
+        const doi = khoDoiBoNho()
+        const ctx = { ...ngCanh(), doi }
+        await luuCauHinhTikTok(ctx, { executionMode: 'auto', policy: { automation: { reprice: true, syncStock: true } } })
+        await datKhanCap(doi, { bat: true, lyDo: 'Thử dừng', nguoi: 'chu@shop' })
+        const kq = await chayChuKyTikTok(ctx)
+        dung("7d. DỪNG KHẨN CẤP: chu kỳ Tự động KHÔNG ghi giá, đẩy tồn chỉ chạy thử, báo như Xem trước + nói rõ đang dừng",
+            ghiTT().length === 0 && daySo.every(d => d.dryRun === true) && kq.executionMode === 'preview'
+            && kq.results.some((r: any) => r.action === 'cycle' && r.status === 'skipped' && /DỪNG KHẨN CẤP/.test(r.message || '')), JSON.stringify(kq.results).slice(0, 500))
+        const nhap = ctx.kho._keHoach.find(k => k.kind === 'price' && k.status === 'draft' && String(k.data?.itemId) === '111')
+        dung("7e. máy tự thực thi nháp khi đang dừng ⇒ chặn, không gọi TikTok", !!nhap && /DỪNG KHẨN CẤP/.test((await nem(() => thucThiTikTok(ctx, nhap!.id, { tuDong: true })))?.message || '') && ghiTT().length === 0)
+        const tay: any = nhap ? await thucThiTikTok(ctx, nhap.id) : null
+        dung("7f. người bấm duyệt tay TỪNG nháp vẫn ghi được khi đang dừng", tay?.status === 'succeeded' && ghiTT().length === 1, JSON.stringify(tay?.result || tay).slice(0, 300))
+        await datKhanCap(doi, { bat: false, nguoi: 'chu@shop' })
+        await suaGianDoi(doi, { platform: 'tiktok', channelId: 'tt1', tamDung: true, lyDo: 'Đang sửa giá tay', nguoi: 'chu@shop' })
+        goi.length = 0; daySo.length = 0
+        const kq2 = await chayChuKyTikTok(ctx)
+        dung("7g. gian TẠM DỪNG: chu kỳ bấm tay không ghi gì, nói rõ gian đang tạm dừng", ghiTT().length === 0 && kq2.executionMode === 'preview' && kq2.results.some((r: any) => /TẠM DỪNG/.test(r.message || '')), JSON.stringify(kq2.results).slice(0, 400))
+        const kq3 = await chayChuKyTikTok({ ...ctx, nguoi: 'lich' })
+        dung("7h. gian TẠM DỪNG: lịch bỏ hẳn lượt (một dòng skipped)", kq3.results.length === 1 && kq3.results[0].status === 'skipped' && /Lịch bỏ lượt này/.test(kq3.results[0].message) && ghiTT().length === 0, JSON.stringify(kq3.results).slice(0, 300))
+        await suaGianDoi(doi, { platform: 'tiktok', channelId: 'tt1', tamDung: false, nguoi: 'chu@shop' })
+        const kq4 = await chayChuKyTikTok(ctx)
+        dung("7i. chạy lại gian ⇒ Tự động như thường (không còn dòng dừng)", kq4.executionMode === 'auto' && !kq4.results.some((r: any) => /TẠM DỪNG|DỪNG KHẨN CẤP/.test(r.message || '')), JSON.stringify(kq4.results).slice(0, 400))
+        const doiHong: any = { ...khoDoiBoNho(), docKhanCap: async () => { throw new Error('mất kết nối CSDL') } }
+        goi.length = 0; daySo.length = 0
+        const kq5 = await chayChuKyTikTok({ ...ngCanh(ctx.kho), doi: doiHong })
+        dung("7j. đọc Trung tâm Pilot HỎNG ⇒ lượt đó máy không tự ghi + nói thật là đọc hỏng", ghiTT().length === 0 && kq5.executionMode === 'preview' && kq5.results.some((r: any) => /Không đọc được trạng thái Trung tâm Pilot/.test(r.message || '')), JSON.stringify(kq5.results).slice(0, 400))
         bayGio = NOW
     }
 

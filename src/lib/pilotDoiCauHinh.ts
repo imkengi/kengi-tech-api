@@ -131,6 +131,10 @@ export const NHAN_SHOPEE: NhanCauHinh = {
     'policy.maxCampaignDays': ['Chương trình dài tối đa (ngày)', 'so'],
     'policy.promotionCooldownHoursAfterIncrease': ['Chờ sau khi tăng giá (giờ)', 'so'],
     'policy.maxPublishPerCycle': ['Tự đăng tối đa mỗi chu kỳ', 'so'],
+    // Combo & Quà tặng (05/12/2026, lib/comboPilot)
+    'policy.automation.combo.enabled': ['Theo dõi combo / quà tặng Pilot', 'bat'],
+    'policy.automation.combo.tuLap': ['Tự lập combo / quà tặng từ gợi ý', 'bat'],
+    'policy.maxComboDays': ['Combo / quà tặng dài tối đa (ngày)', 'so'],
 }
 
 export const NHAN_TIKTOK: NhanCauHinh = {

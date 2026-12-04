@@ -43,6 +43,7 @@ import {
     chuanHoaDsLaiRieng, chuanHoaLaiRieng, polCua, khoaListing, khoaPhanLoai, khoaHangKho, moTaLaiRieng, TRAN_LAI_RIENG, type LaiRieng,
 } from './laiRiengPilot'
 import { goiYAnh, tomTatAnh, type GoiYAnh } from './goiYAnhSanPham'
+import { khoDoiCua, khoDoiSql, docTrangThaiMay, chayDoi, cauTamDung, NHIP_GAC_DOI_MS, type KhoDoi, type TrangThaiMay } from './pilotDoi'
 
 // ─── Chính sách ─────────────────────────────────────────────────────────────────
 
@@ -63,7 +64,12 @@ export interface ChinhSachPilot {
     promotionCooldownHoursAfterIncrease: number
     /** chu kỳ tự đăng tối đa bao nhiêu mặt hàng (chỉ hàng có hồ sơ đăng) */
     maxPublishPerCycle: number
-    automation: { publishNewProducts: boolean; reprice: boolean; campaign: { enabled: boolean }; syncStock: boolean }
+    /** Combo & quà tặng (05/12/2026, lib/comboPilot): chương trình dài tối đa bao nhiêu ngày */
+    maxComboDays: number
+    /** combo.enabled = mỗi chu kỳ soát combo / mua kèm / quà tặng do Pilot tạo (món nào xuống dưới giá sàn ⇒ gỡ — Tự động gỡ luôn,
+     *  Xem trước để nháp); combo.tuLap = mỗi chu kỳ lập kế hoạch từ gợi ý tốt nhất — Tự động + phí đủ tin + gian còn dưới 5 chương
+     *  trình Pilot thì TẠO LUÔN trên Shopee (qua rào lỗ từng món), còn lại để nháp chờ người. Cả hai mặc định TẮT. */
+    automation: { publishNewProducts: boolean; reprice: boolean; campaign: { enabled: boolean }; syncStock: boolean; combo: { enabled: boolean; tuLap: boolean } }
     /** Lãi riêng theo nhóm hàng / mã hàng (12/11/2026, lib/laiRiengPilot) — vắng = mọi mặt hàng theo hai biên lãi chung ở trên.
      *  Tính giá cho MỘT mặt hàng thì lấy chính sách qua polCua(pol, khoa), đừng đọc thẳng targetMarginRate / minMarginRate. */
     marginRules?: LaiRieng[]
@@ -83,7 +89,8 @@ export const CHINH_SACH_MAC_DINH: ChinhSachPilot = {
     vatRate: 0,
     promotionCooldownHoursAfterIncrease: 24,
     maxPublishPerCycle: 3,
-    automation: { publishNewProducts: true, reprice: true, campaign: { enabled: false }, syncStock: false },
+    maxComboDays: 30,
+    automation: { publishNewProducts: true, reprice: true, campaign: { enabled: false }, syncStock: false, combo: { enabled: false, tuLap: false } },
 }
 
 const kep = (v: any, d: number, min: number, max: number) => Math.min(Math.max(num(v, d), min), max)
@@ -110,11 +117,16 @@ export function chuanHoaChinhSach(x: any): ChinhSachPilot {
         vatRate: kep(x?.vatRate, m.vatRate, 0, 0.1),
         promotionCooldownHoursAfterIncrease: kep(x?.promotionCooldownHoursAfterIncrease, m.promotionCooldownHoursAfterIncrease, 0, 24 * 30),
         maxPublishPerCycle: Math.floor(kep(x?.maxPublishPerCycle, m.maxPublishPerCycle, 0, 20)),
+        maxComboDays: Math.floor(kep(x?.maxComboDays, m.maxComboDays, 1, 180)),
         automation: {
             publishNewProducts: typeof tu.publishNewProducts === 'boolean' ? tu.publishNewProducts : m.automation.publishNewProducts,
             reprice: typeof tu.reprice === 'boolean' ? tu.reprice : m.automation.reprice,
             campaign: { enabled: typeof tu?.campaign?.enabled === 'boolean' ? tu.campaign.enabled : m.automation.campaign.enabled },
             syncStock: typeof tu.syncStock === 'boolean' ? tu.syncStock : m.automation.syncStock,
+            combo: {
+                enabled: typeof tu?.combo?.enabled === 'boolean' ? tu.combo.enabled : m.automation.combo.enabled,
+                tuLap: typeof tu?.combo?.tuLap === 'boolean' ? tu.combo.tuLap : m.automation.combo.tuLap,
+            },
         },
     }
 }
@@ -293,7 +305,8 @@ function cauHinhMacDinh(): CauHinhPilot {
 
 export interface KeHoach {
     id: string
-    kind: 'publish' | 'price' | 'campaign'
+    /** combo = Bundle Deal, addon = Mua kèm deal sốc / Quà tặng kèm, combo-sua = kết thúc / xoá / gỡ món (lib/comboPilot, 05/12/2026) */
+    kind: 'publish' | 'price' | 'campaign' | 'combo' | 'addon' | 'combo-sua'
     status: string
     idempotencyKey: string | null
     data: any
@@ -319,9 +332,14 @@ export interface KhoPilot {
     dsKeHoachMo(huyTuLuc: number): Promise<KeHoach[]>
     /** draft → cancelled (kèm result), nguyên tử. false = không còn là nháp. */
     huyKeHoach(id: string, result: any): Promise<boolean>
+    /** Kế hoạch các loại `kinds` lập từ mốc `tuLuc`, mới nhất trước (≤ 1000) — Combo & Quà tặng tìm deal Pilot đã tạo
+     *  (05/12/2026; dsKeHoach chỉ có N kế hoạch MỚI NHẤT mọi loại — gian đổi giá nhiều thì deal 3 tuần trước đã trôi khỏi đó). */
+    dsKeHoachTheoLoai(kinds: string[], tuLuc: number): Promise<KeHoach[]>
     ghiNhatKy(w: Omit<NhatKy, 'id' | 'createdAt'>): Promise<void>
     dsNhatKy(lim: number): Promise<NhatKy[]>
-    demGhiTuLuc(ms: number): Promise<number>
+    /** Số lệnh ghi lên sàn từ mốc `ms` (không tính dòng 'config'). `channelId` = chỉ đếm lệnh của MỘT gian (payload.channelId) —
+     *  chế độ đội (chạy nhiều gian, 05/12/2026) tính trần ghi / ngày RIÊNG từng gian. */
+    demGhiTuLuc(ms: number, channelId?: string | null): Promise<number>
     /** Lần gần nhất (ms) đổi giá TĂNG thành công cho SKU này qua Pilot, null nếu chưa có. */
     lanTangGiaCuoi(sku: string): Promise<number | null>
     /** Lần gần nhất (ms, từ mốc `tuLuc`) MỘT mã Shopee được đổi giá qua Pilot — người, chu kỳ hay tool AI; tính cả lần KHÔNG RÕ đã
@@ -481,6 +499,10 @@ export function khoSql(prisma: any): KhoPilot {
             return (await x(`UPDATE "ShopeePilotPlan" SET status = 'cancelled', result = $2, "updatedAt" = $3 WHERE id = $1 AND status = 'draft'`,
                 id, result == null ? null : JSON.stringify(result), Date.now())) === 1
         },
+        async dsKeHoachTheoLoai(kinds, tuLuc) {
+            return (await q(`SELECT ${COT_KH} FROM "ShopeePilotPlan" WHERE kind = ANY($1::text[]) AND "createdAt" >= $2 ORDER BY "createdAt" DESC LIMIT 1000`,
+                kinds, tuLuc)).map(hangKeHoach)
+        },
         async ghiNhatKy(w) {
             await x(`INSERT INTO "ShopeePilotWrite" (id, action, status, "planId", payload, response, "createdAt") VALUES ($1, $2, $3, $4, $5, $6, $7)`,
                 crypto.randomUUID(), w.action, w.status, w.planId, JSON.stringify(w.payload ?? {}), w.response == null ? null : JSON.stringify(w.response).slice(0, 20000), Date.now())
@@ -489,9 +511,11 @@ export function khoSql(prisma: any): KhoPilot {
             const rs = await q(`SELECT id, action, status, "planId", payload, response, "createdAt"::float8 AS "createdAt" FROM "ShopeePilotWrite" ORDER BY "createdAt" DESC LIMIT $1`, lim)
             return rs.map(r => ({ id: r.id, action: r.action, status: r.status, planId: r.planId ?? null, payload: docJson(r.payload, {}), response: docJson(r.response, null), createdAt: Number(r.createdAt) }))
         },
-        async demGhiTuLuc(ms) {
+        async demGhiTuLuc(ms, channelId) {
             // dòng 'config' (ai đổi cấu hình, X-14) không phải lệnh ghi lên Shopee — không tính trần ghi / ngày
-            const [r] = await q(`SELECT COUNT(*)::int AS n FROM "ShopeePilotWrite" WHERE "createdAt" >= $1 AND action <> 'config'`, ms)
+            const [r] = channelId
+                ? await q(`SELECT COUNT(*)::int AS n FROM "ShopeePilotWrite" WHERE "createdAt" >= $1 AND action <> 'config' AND payload::jsonb->>'channelId' = $2`, ms, String(channelId))
+                : await q(`SELECT COUNT(*)::int AS n FROM "ShopeePilotWrite" WHERE "createdAt" >= $1 AND action <> 'config'`, ms)
             return Number(r?.n) || 0
         },
         async lanTangGiaCuoi(sku) {
@@ -547,9 +571,12 @@ export function khoBoNho(): KhoPilot & { _keHoach: KeHoach[]; _nhatKy: NhatKy[] 
             if (!k || k.status !== 'draft') return false
             k.status = 'cancelled'; k.result = result == null ? null : sao(result); k.updatedAt = Date.now(); return true
         },
+        async dsKeHoachTheoLoai(kinds, tuLuc) {
+            return sao(keHoach.filter(k => kinds.includes(k.kind) && k.createdAt >= tuLuc).sort((a, b) => b.createdAt - a.createdAt).slice(0, 1000))
+        },
         async ghiNhatKy(w) { nhatKy.push({ ...sao(w), id: crypto.randomUUID(), createdAt: Date.now() }) },
         async dsNhatKy(lim) { return sao([...nhatKy].sort((a, b) => b.createdAt - a.createdAt).slice(0, lim)) },
-        async demGhiTuLuc(ms) { return nhatKy.filter(w => w.createdAt >= ms && w.action !== 'config').length },
+        async demGhiTuLuc(ms, channelId) { return nhatKy.filter(w => w.createdAt >= ms && w.action !== 'config' && (!channelId || w.payload?.channelId === channelId)).length },
         async lanTangGiaCuoi(sku) {
             const ds = keHoach.filter(k => k.kind === 'price' && k.status === 'succeeded' && String(k.data?.sku).toLowerCase() === sku.toLowerCase() && k.data.price > k.data?.snapshot?.price)
             return ds.length ? Math.max(...ds.map(k => k.updatedAt)) : null
@@ -572,6 +599,8 @@ export interface NgCanh {
     kenhId?: string | null
     /** đẩy tồn giả cho bộ kiểm; bỏ trống ⇒ lib/dayTonLenSan */
     dayTon?: (prisma: any, channelId: string, o: { dryRun?: boolean; docSanTruoc?: any }) => Promise<any>
+    /** kho Đội Pilot giả cho bộ kiểm (lib/pilotDoi); bỏ trống ⇒ bảng PilotGian / PilotDoi của cửa hàng */
+    doi?: KhoDoi
 }
 
 /** 0h hôm nay giờ VN, epoch ms. */
@@ -583,15 +612,29 @@ const ngayVN = (now = Date.now()) => new Date(now + 7 * 3600_000).toISOString().
 const vnd = (n: number) => `${Math.round(n).toLocaleString('vi-VN')}đ`
 const pct = (r: number) => `${(Math.round(r * 1000) / 10).toLocaleString('vi-VN')}%`
 
-export async function docCauHinh(ctx: NgCanh): Promise<{ cfg: CauHinhPilot; kenh: any[]; ch: any | null }> {
+/**
+ * Cấu hình + gian làm việc. Thêm (05/12/2026, Đội Pilot — lib/pilotDoi):
+ *  - `may`   = dừng khẩn cấp / gian tạm dừng ở Trung tâm Pilot (đọc MỚI mỗi lần — bấm dừng giữa chu kỳ là lần thực thi kế đã thấy);
+ *  - `cheDo` = chế độ HIỆU LỰC của gian: ghi đè theo gian (Trung tâm Pilot) thắng chế độ chung. `cfg.executionMode` giữ nguyên là
+ *    chế độ CHUNG — luuCauHinh lưu lại cfg, đè chế độ chung bằng chế độ riêng của một gian là sai.
+ */
+export async function docCauHinh(ctx: NgCanh): Promise<{ cfg: CauHinhPilot; kenh: any[]; ch: any | null; may: TrangThaiMay; cheDo: 'preview' | 'auto' }> {
     const cfg = (await ctx.kho.docCauHinh()) || cauHinhMacDinh()
     const kenh: any[] = await ctx.prisma.onlineChannel.findMany({ where: { platform: 'shopee' }, orderBy: { createdAt: 'asc' } })
     const id = ctx.kenhId || cfg.channelId
     const ch = (id && kenh.find(c => c.id === id)) || (!ctx.kenhId && kenh.length === 1 ? kenh[0] : null)
-    return { cfg, kenh, ch }
+    const may = await docTrangThaiMay(khoDoiCua(ctx), 'shopee', ch?.id || null, ch?.name)
+    const cheDo = may.gian?.rieng.cheDo || cfg.executionMode
+    return { cfg, kenh, ch, may, cheDo }
 }
 
-async function canGian(ctx: NgCanh) {
+/** Trần ghi / ngày áp cho gian: chế độ đội (lịch «cả các gian») ⇒ đếm RIÊNG gian, trần = ghi đè của gian hoặc trần chung;
+ *  một gian ⇒ đếm cả cửa hàng như trước. */
+function tranGhiCua(cfg: CauHinhPilot, ch: any, may?: TrangThaiMay | null): { theoGian: boolean; tran: number } {
+    return { theoGian: cfg.schedule.allChannels === true && !!ch, tran: may?.gian?.rieng.tranGhiNgay ?? cfg.policy.maxWritesPerDay }
+}
+
+export async function canGian(ctx: NgCanh) {
     const r = await docCauHinh(ctx)
     if (!r.ch) {
         if (ctx.kenhId) throw new ToolError('Gian Shopee của kế hoạch này không còn trong cửa hàng (đã ngắt kết nối?).')
@@ -600,7 +643,7 @@ async function canGian(ctx: NgCanh) {
             : 'Cửa hàng chưa kết nối gian Shopee nào — kết nối ở Kênh bán online trên kengi.vn trước.')
     }
     if (!r.ch.accessToken || !r.ch.shopId) throw new ToolError(`Gian "${r.ch.name}" chưa uỷ quyền API Shopee.`)
-    return r as { cfg: CauHinhPilot; kenh: any[]; ch: any }
+    return r as { cfg: CauHinhPilot; kenh: any[]; ch: any; may: TrangThaiMay; cheDo: 'preview' | 'auto' }
 }
 
 /** canGian cho tool AI ghi: đọc cấu hình HỎNG ⇒ từ chối bằng câu rõ ràng — không rơi về mặc định (có thể lỏng hơn mức chủ shop
@@ -721,14 +764,22 @@ const chuTim = (s: any) => String(s ?? '').normalize('NFD').replace(/[\u0300-\u0
  * cũ (+ `tong`). `q` khớp mã (SKU) / tên / item_id; `offset` / `lim` đếm trên listing (hàng kho chưa đăng chỉ ở trang đầu).
  */
 export async function xayTrangThai(ctx: NgCanh, o: { q?: any; offset?: any; lim?: any } = {}): Promise<any> {
-    const { cfg, kenh, ch } = await docCauHinh(ctx)
+    const { cfg, kenh, ch, may, cheDo } = await docCauHinh(ctx)
     const pol = cfg.policy
-    const [plans, audit, todayWrites] = await Promise.all([ctx.kho.dsKeHoach(60), ctx.kho.dsNhatKy(100), ctx.kho.demGhiTuLuc(dauNgayVN())])
+    // chế độ đội: "đã ghi hôm nay" + trần là của RIÊNG gian đang xem (lib/pilotDoi)
+    const tranG = tranGhiCua(cfg, ch, may)
+    const [plans, audit, todayWrites] = await Promise.all([ctx.kho.dsKeHoach(60), ctx.kho.dsNhatKy(100), ctx.kho.demGhiTuLuc(dauNgayVN(), tranG.theoGian ? ch.id : null)])
     const nhap = await dsNhapChoDuyet(ctx.kho)
     const channels = kenh.map(c => ({ id: c.id, name: c.name, shopId: c.shopId, authorized: !!(c.accessToken && c.shopId) }))
     const [nhomKho, thue] = await Promise.all([nhomHangKho(ctx.prisma), nhacThue(ctx.prisma, pol)])
     const status: any = {
         mode: 'live', environment: 'production', executionMode: cfg.executionMode, policy: pol,
+        /* Đội Pilot (05/12/2026): chế độ HIỆU LỰC của gian đang xem (ghi đè ở Trung tâm Pilot), trần ghi đang áp + phạm vi đếm,
+         * và lý do máy đang KHÔNG được tự ghi (dừng khẩn cấp / gian tạm dừng / đọc trạng thái hỏng) — trang Pilot hiện băng cảnh báo */
+        fleet: {
+            effectiveMode: cheDo, channelOverride: may.gian?.rieng || null, writeCap: tranG.tran, writeScope: tranG.theoGian ? 'channel' : 'store',
+            machineBlocked: may.chanMay, emergencyStop: may.khanCap, channelPaused: may.gian?.tamDung === true,
+        },
         channels, shop: ch ? { id: ch.id, name: ch.name, shopId: ch.shopId, authorized: !!(ch.accessToken && ch.shopId) } : null,
         profiles: cfg.profiles,
         schedule: { ...cfg.schedule, nextRunAt: cfg.nextRunAt, lastRunAt: cfg.lastRunAt, lastResult: cfg.lastResult },
@@ -873,7 +924,7 @@ export async function xayTrangThai(ctx: NgCanh, o: { q?: any; offset?: any; lim?
 
 // ─── Kế hoạch ───────────────────────────────────────────────────────────────────
 
-function keHoachMoi(kind: KeHoach['kind'], data: any, khoa: string | null, nguoi?: string | null): KeHoach {
+export function keHoachMoi(kind: KeHoach['kind'], data: any, khoa: string | null, nguoi?: string | null): KeHoach {
     const t = Date.now()
     return { id: crypto.randomUUID(), kind, status: 'draft', idempotencyKey: khoa ? String(khoa).slice(0, 200) : null, data, result: null, createdBy: nguoi ?? null, createdAt: t, updatedAt: t }
 }
@@ -889,7 +940,7 @@ export function vuotBienDong(giaCu: number, giaMoi: number, maxRate: number, gia
 }
 
 /** ShopeeService của gian, mở MỘT lần mỗi lượt (chu kỳ / thực thi) — mỗi lần mở có thể làm mới token. */
-async function dichVuCuaLuot(ctx: NgCanh, ch: any): Promise<any> {
+export async function dichVuCuaLuot(ctx: NgCanh, ch: any): Promise<any> {
     const bo: Map<string, Promise<any>> = ((ctx as any)._dichVu ||= new Map())
     if (!bo.has(ch.id)) bo.set(ch.id, moDichVuShopee(ctx.prisma, ch))
     return bo.get(ch.id)
@@ -1321,9 +1372,15 @@ export async function taoKeHoachKhuyenMai(ctx: NgCanh, b: DauVaoKhuyenMai): Prom
 
 // ─── Thực thi ───────────────────────────────────────────────────────────────────
 
-async function conLuotGhi(ctx: NgCanh, pol: ChinhSachPilot): Promise<void> {
-    const dem = await ctx.kho.demGhiTuLuc(dauNgayVN())
-    if (dem >= pol.maxWritesPerDay) throw new ToolError(`Đã đạt giới hạn ${pol.maxWritesPerDay} thao tác ghi hôm nay theo chính sách — để mai hoặc nâng giới hạn.`)
+/** Kế hoạch Combo & Quà tặng (lib/comboPilot): Bundle Deal, Mua kèm / Quà tặng kèm, sửa (kết thúc / xoá / gỡ món) deal của Pilot. */
+export const LOAI_COMBO: ReadonlySet<string> = new Set(['combo', 'addon', 'combo-sua'])
+
+/** `o.theoGian` (chế độ đội, 05/12/2026): đếm lệnh ghi của RIÊNG gian `o.ch`, trần `o.tran` (ghi đè theo gian hoặc trần chung). */
+async function conLuotGhi(ctx: NgCanh, pol: ChinhSachPilot, o: { ch?: any; theoGian?: boolean; tran?: number } = {}): Promise<void> {
+    const theoGian = !!(o.theoGian && o.ch)
+    const tran = o.tran ?? pol.maxWritesPerDay
+    const dem = await ctx.kho.demGhiTuLuc(dauNgayVN(), theoGian ? String(o.ch.id) : null)
+    if (dem >= tran) throw new ToolError(`Đã đạt giới hạn ${tran} thao tác ghi hôm nay${theoGian ? ` của gian "${o.ch.name}"` : ''} theo chính sách — để mai hoặc nâng giới hạn.`)
 }
 
 /** Người huỷ một kế hoạch còn nháp (03/11/2026) — chu kỳ nhớ 14 ngày, không đề xuất lại mã đó (huỷ = "đừng làm"). */
@@ -1341,15 +1398,22 @@ export async function thucThi(ctx: NgCanh, planId: string, tuyChon: { tuDong?: b
     if (!plan) throw new ToolError('Không thấy kế hoạch — tải lại trang.')
     if (plan.status !== 'draft') return plan
     // kế hoạch ghi lên ĐÚNG gian nó được lập (lịch chạy mọi gian) — kế hoạch cũ chưa mang gian thì theo gian đang chọn
-    const { cfg, ch } = await canGian(plan.data?.channelId ? { ...ctx, kenhId: String(plan.data.channelId) } : ctx)
-    if (cfg.executionMode !== 'auto') return { executed: false, plan }
-    await conLuotGhi(ctx, cfg.policy)
+    const { cfg, ch, may, cheDo } = await canGian(plan.data?.channelId ? { ...ctx, kenhId: String(plan.data.channelId) } : ctx)
+    // chế độ HIỆU LỰC của gian (ghi đè ở Trung tâm Pilot thắng chế độ chung)
+    if (cheDo !== 'auto') return { executed: false, plan }
+    /* Đội Pilot (05/12/2026): dừng khẩn cấp / gian tạm dừng ⇒ MÁY (chu kỳ, tool AI) không ghi; người bấm tay vẫn duyệt được — kế
+     * hoạch đã qua mắt người. Ném TRƯỚC khi giành kế hoạch ⇒ kế hoạch còn nháp, bỏ dừng là chạy được. */
+    if (tuyChon.tuDong === true && may.chanMay) throw new ToolError(may.chanMay)
+    // gỡ món / kết thúc chương trình Pilot (combo-sua) là RÀO BẢO VỆ — hết lượt ghi trong ngày vẫn phải chạy được, không thì combo
+    // dưới giá sàn chạy tiếp tới mai
+    if (plan.kind !== 'combo-sua') await conLuotGhi(ctx, cfg.policy, { ch, ...tranGhiCua(cfg, ch, may) })
     if (!(await ctx.kho.gianhKeHoach(plan.id))) return (await ctx.kho.layKeHoach(plan.id)) || plan
 
     const d = plan.data || {}
     const tuDong = tuyChon.tuDong === true
-    // ai làm (người bấm / 'lich' / 'ai:<nguồn>') + ai lập kế hoạch — sổ ghi tách được AI khỏi chủ shop (09/11/2026)
-    const dau = { actor: ctx.nguoi ?? null, ...(plan.createdBy && plan.createdBy !== ctx.nguoi ? { plan_by: plan.createdBy } : {}) }
+    /* ai làm (người bấm / 'lich' / 'ai:<nguồn>') + ai lập kế hoạch — sổ ghi tách được AI khỏi chủ shop (09/11/2026); gian của lệnh
+     * (05/12/2026) — chế độ đội đếm trần ghi / ngày theo gian bằng payload.channelId */
+    const dau = { actor: ctx.nguoi ?? null, channelId: ch.id, ...(plan.createdBy && plan.createdBy !== ctx.nguoi ? { plan_by: plan.createdBy } : {}) }
     let status = 'succeeded', result: any = null
     try {
         // làm mới token hỏng lúc mở dịch vụ ⇒ không ghi (10/11/2026, SP-13) — kể cả người bấm tay: đường uỷ quyền lại nằm ngay trong câu
@@ -1383,6 +1447,12 @@ export async function thucThi(ctx: NgCanh, planId: string, tuyChon: { tuDong?: b
             const kq = tinhGiaDeXuat(thamSoTinh(pol, v?.giaVon || 0, await docMauPhiSanPham(ctx.prisma, ch, song?.nganh || l.categoryId)))
             const loiBien = vuotBienDong(song?.giaGoc || Number(l.price) || 0, d.price, pol.maxPriceChangeRate, kq.giaSan)
             if (loiBien) throw new ToolError(`Giá trên sàn đã đổi từ lúc lập kế hoạch. ${loiBien}`)
+            // HẠ giá một mã đang nằm trong combo / quà tặng Pilot còn hiệu lực (05/12/2026): combo giảm % / giảm tiền tính trên giá
+            // mới có thể xuống dưới sàn, món chính của quà tặng lãi mỏng đi có thể không gánh nổi quà ⇒ chặn, nói đường gỡ
+            if (d.price < (song?.giaGoc || Number(l.price) || 0)) {
+                const vuongCombo = await (await import('./comboPilot')).soatGiaMoiVoiCombo(ctx, ch, cfg.policy, String(d.itemId), d.price, kq.giaSan)
+                if (vuongCombo) throw new ToolError(vuongCombo)
+            }
             let canhBaoMay: string | undefined
             if (tuDong && song) {
                 const may = await lyDoMayKhongDoiGia(ctx, { svc, itemId: String(d.itemId), song, gia: d.price, giaSan: kq.giaSan, soatKhuyenMai: !tuyChon.daSoatKhuyenMai })
@@ -1397,6 +1467,10 @@ export async function thucThi(ctx: NgCanh, planId: string, tuyChon: { tuDong?: b
         } else if (plan.kind === 'campaign') {
             const r = await thucThiKhuyenMai(ctx, plan, ch, cfg.policy, dau)
             status = r.status; result = r.result
+        } else if (LOAI_COMBO.has(plan.kind)) {
+            // Combo (Bundle Deal) / Mua kèm / Quà tặng (05/12/2026) — lib/comboPilot tự ghi sổ từng lệnh lên Shopee như khuyến mãi
+            const r = await (await import('./comboPilot')).thucThiCombo(ctx, plan, ch, cfg.policy, dau, { tuDong })
+            status = r.status; result = r.result
         } else {
             throw new ToolError(`Loại kế hoạch lạ: ${plan.kind}`)
         }
@@ -1405,7 +1479,8 @@ export async function thucThi(ctx: NgCanh, planId: string, tuyChon: { tuDong?: b
         result = { message: String(e?.message || e).slice(0, 800) }
         // token hỏng (SP-13): chu kỳ đọc cờ này ⇒ MỘT dòng 'token' rồi dừng ghi cả lượt
         if (laLoiTokenShopee(e)) { result.loiToken = true; result.lyDoToken = e instanceof LoiTokenShopee ? e.lyDo : result.message.slice(0, 300) }
-        if (plan.kind !== 'campaign') {
+        // khuyến mãi / combo tự ghi sổ từng lệnh đã gửi; lỗi trước lệnh đầu tiên = chưa gửi gì lên Shopee
+        if (plan.kind !== 'campaign' && !LOAI_COMBO.has(plan.kind)) {
             await ctx.kho.ghiNhatKy({ action: plan.kind, status, planId: plan.id, payload: { item_sku: d.sku, item_id: d.itemId, ...dau }, response: result }).catch(() => { })
         }
         if (!(e instanceof ToolError)) console.error(`[ShopeePilot] thực thi ${plan.kind} ${plan.id} lỗi:`, e?.message || e)
@@ -1694,17 +1769,18 @@ const ketQuaGiaAi = (p: KeHoach, ghiChu = '') => {
  * Hàng có phân loại: không đổi (như kế hoạch Pilot) — trước 09/11/2026 tool đổi được khi đúng MỘT phân loại mang SKU.
  */
 export async function doiGiaQuaPilot(ctx: NgCanh, a: any): Promise<any> {
-    const { cfg, ch } = await canGianAi(ctx)
+    const { cfg, ch, may, cheDo } = await canGianAi(ctx)
     const gia = Math.round(num(a?.gia_moi, 0))
     if (!(gia > 0)) throw new ToolError('gia_moi không hợp lệ')
     const l = await timListing(ctx.prisma, ch.id, a)
     const itemId = String(l.platformProductId), ten = l.sku || itemId
-    const tuDong = cfg.executionMode === 'auto'
+    // dừng khẩn cấp / gian tạm dừng (Trung tâm Pilot) ⇒ AI chỉ lập nháp như Xem trước
+    const tuDong = cheDo === 'auto' && !may.chanMay
     const { khoa, cu } = await khoaViecAi(ctx, `ai:price:${ch.id}:${itemId}:${gia}:${ngayVN()}`)
     if (cu?.status === 'succeeded') return ketQuaGiaAi(cu, 'Giá này đã đổi xong trước đó trong ngày.')
     if (cu && cu.status !== 'draft') baoKeHoachCu(cu, `Đổi giá ${ten} → ${vnd(gia)}`)
     // Tự động: trần ghi ngày CHUNG với chu kỳ / người — hết lượt thì từ chối trước khi lập gì
-    if (tuDong) await conLuotGhi(ctx, cfg.policy)
+    if (tuDong) await conLuotGhi(ctx, cfg.policy, { ch, ...tranGhiCua(cfg, ch, may) })
     let plan: KeHoach
     try {
         plan = cu || await taoKeHoachGia(ctx, { itemId, price: gia, idempotencyKey: khoa, tuDong, thamSo: thamSoRaoAi(a), lyDo: a?.ly_do ? String(a.ly_do) : null })
@@ -1745,14 +1821,15 @@ async function soBan14NgayMa(prisma: any, channelId: string, itemId: string, sku
  *   - mỗi lần lên (hoặc không rõ đã lên) Shopee ghi một dòng ShopeePilotWrite ('unlist' / 'relist') kèm người 'ai:…'.
  */
 export async function anHienQuaPilot(ctx: NgCanh, a: any): Promise<any> {
-    const { cfg, ch } = await canGianAi(ctx)
+    const { cfg, ch, may, cheDo } = await canGianAi(ctx)
     const itemId = String(a?.item_id ?? '').trim()
     if (!/^\d+$/.test(itemId)) throw new ToolError('item_id không hợp lệ')
     const an = a?.an === true
-    if (cfg.executionMode !== 'auto') {
+    if (cheDo !== 'auto') {
         throw new ToolError(`Shopee Pilot đang ở chế độ Xem trước — chỉ chủ shop ${an ? 'ẩn' : 'hiện lại'} được khi Pilot đang Xem trước (trên Seller Center, hoặc chuyển Pilot sang Tự động). Báo chủ shop mã ${itemId} và lý do.`)
     }
-    await conLuotGhi(ctx, cfg.policy)
+    if (may.chanMay) throw new ToolError(`${may.chanMay} Báo chủ shop mã ${itemId} và lý do muốn ${an ? 'ẩn' : 'hiện lại'}.`)
+    await conLuotGhi(ctx, cfg.policy, { ch, ...tranGhiCua(cfg, ch, may) })
     const l = await ctx.prisma.onlineProduct.findFirst({ where: { channelId: ch.id, platformProductId: itemId } })
     const ten = l?.sku || itemId
     const svc = await dichVuCuaLuot(ctx, ch)
@@ -1806,13 +1883,14 @@ export async function anHienQuaPilot(ctx: NgCanh, a: any): Promise<any> {
  * shop duyệt. `chay_thu` vẫn là đọc thuần (không kế hoạch, không ghi).
  */
 export async function dangQuaPilot(ctx: NgCanh, a: any): Promise<any> {
-    const { cfg, ch } = await canGianAi(ctx)
+    const { cfg, ch, may, cheDo } = await canGianAi(ctx)
     // giá sàn theo lãi riêng của mã / nhóm hàng (12/11/2026) — AI chỉ được chặt hơn, không lỏng hơn
     const polH = await polMaKho(ctx.prisma, cfg.policy, a?.sku)
     const nen = nenGia(polH)
     if (a?.chay_thu === true) return dangSanPhamShopee(ctx.prisma, a, { ch, nen, tuDong: true })
-    const tuDong = cfg.executionMode === 'auto'
-    if (tuDong) await conLuotGhi(ctx, cfg.policy)
+    // dừng khẩn cấp / gian tạm dừng ⇒ chỉ lập nháp như Xem trước
+    const tuDong = cheDo === 'auto' && !may.chanMay
+    if (tuDong) await conLuotGhi(ctx, cfg.policy, { ch, ...tranGhiCua(cfg, ch, may) })
     const { chay_thu: _thu, kenh: _kenh, ...args } = a || {}
     // soát đủ mọi rào bằng chính đường đăng thật (chạy thử): trùng, giá sàn, tồn, tên / mô tả, ảnh, vận chuyển
     const thu = await dangSanPhamShopee(ctx.prisma, { ...args, chay_thu: true }, { ch, nen, tuDong: false })
@@ -2052,12 +2130,18 @@ export async function dayTonChuKy(o: {
 }
 
 export async function chayChuKy(ctx: NgCanh): Promise<any> {
-    const { cfg, ch } = await canGian(ctx)
+    const { cfg, ch, may, cheDo } = await canGian(ctx)
     const pol = cfg.policy
-    const tuDong = cfg.executionMode === 'auto'
+    /* Đội Pilot (05/12/2026): chế độ HIỆU LỰC của gian (ghi đè ở Trung tâm Pilot thắng chế độ chung). Dừng khẩn cấp / gian tạm dừng
+     * ⇒ lượt này chạy như Xem trước (đọc, lập nháp, KHÔNG ghi lên Shopee) — bỏ dừng là lượt kế ghi lại như thường. */
+    const tuDong = cheDo === 'auto' && !may.chanMay
+    // trần ghi / ngày: chế độ đội đếm RIÊNG gian (payload.channelId), trần = ghi đè của gian hoặc trần chung
+    const { theoGian: tranTheoGian, tran: tranNgay } = tranGhiCua(cfg, ch, may)
+    const cauTran = `${tranNgay} theo chính sách${tranTheoGian ? ` của gian "${ch.name}"` : ''}`
     // khoá riêng cho lượt Xem trước — sang Tự động, nháp xem trước bị huỷ mà khoá không chặn lập lại trong ngày
     const tienTo = tuDong ? 'cycle' : 'cycle:xem'
     const results: any[] = []
+    if (cheDo === 'auto' && may.chanMay) results.push({ action: 'cycle', status: 'skipped', message: `${may.chanMay} Lượt này chạy như Xem trước — chỉ lập nháp, không ghi lên Shopee.` })
     /* TOKEN HỎNG (10/11/2026, SP-13 — như TikTok Pilot TT-20): làm mới token lúc mở dịch vụ hỏng, hoặc Shopee trả invalid_access_token
      * giữa lượt ⇒ MỘT dòng action 'token' (lib/pilotBaoChuShop báo cả ở Xem trước) và KHÔNG ghi gì thêm lượt này. Dịch vụ mở ĐẦU
      * lượt (trước: mở lúc cần, lỗi làm mới chỉ console.warn) — đẩy tồn (lib/dayTonLenSan) đọc kênh lại từ CSDL nên dùng luôn token mới. */
@@ -2081,7 +2165,12 @@ export async function chayChuKy(ctx: NgCanh): Promise<any> {
             results.push({ action: 'stock', status: 'skipped', message: 'Không đẩy tồn lượt này — token Shopee của gian cần uỷ quyền lại (xem dòng token).' })
         } else {
             const day = (o: { dryRun?: boolean }) => ctx.dayTon ? ctx.dayTon(ctx.prisma, ch.id, o) : import('./dayTonLenSan').then(m => m.dayTonLenSan(ctx.prisma, ch.id, o))
-            const ton = await dayTonChuKy({ tuDong, san: 'Shopee', gian: ch.name, day, conLuot: () => conLuotGhi(ctx, pol), ghi: w => ctx.kho.ghiNhatKy(w) })
+            const ton = await dayTonChuKy({
+                tuDong, san: 'Shopee', gian: ch.name, day,
+                conLuot: () => conLuotGhi(ctx, pol, { ch, theoGian: tranTheoGian, tran: tranNgay }),
+                // gian vào sổ (05/12/2026) — chế độ đội đếm trần ghi / ngày theo gian
+                ghi: w => ctx.kho.ghiNhatKy({ ...w, payload: { ...(w?.payload || {}), channelId: ch.id } }),
+            })
             results.push(ton)
             // đẩy tồn (lần ghi đầu của lượt) gặp lỗi token ⇒ MỘT dòng 'token', không đổi giá / đăng lượt này — mỗi lần ghi sau cũng sẽ hỏng
             // y vậy, ăn trần ghi / ngày và thêm một dòng 'failed' khó hiểu
@@ -2104,7 +2193,7 @@ export async function chayChuKy(ctx: NgCanh): Promise<any> {
         results.push({ action: 'price', status: 'skipped', message: 'Không đổi giá lượt này — token Shopee của gian cần uỷ quyền lại (xem dòng token).' })
     } else if (pol.automation.reprice && bangPhiGian && !chuaBietPhi) {
         const bangPhi = bangPhiGian
-        const tranGhi = tuDong ? Math.min(TRAN_DOI_GIA_MOI_CHU_KY, pol.maxWritesPerDay - await ctx.kho.demGhiTuLuc(dauNgayVN())) : TRAN_DOI_GIA_MOI_CHU_KY
+        const tranGhi = tuDong ? Math.min(TRAN_DOI_GIA_MOI_CHU_KY, tranNgay - await ctx.kho.demGhiTuLuc(dauNgayVN(), tranTheoGian ? ch.id : null)) : TRAN_DOI_GIA_MOI_CHU_KY
         // SP-07 (09/11/2026): MỌI listing đang bán, thứ tự ổn định theo mã Shopee — lô của chu kỳ này theo con trỏ của gian
         const tatCa: any[] = [...((await ctx.prisma.onlineProduct.findMany({ where: { channelId: ch.id, status: 'NORMAL' } })) || [])]
             .sort((a, b) => soThuTuMa(String(a.platformProductId), String(b.platformProductId)))
@@ -2177,8 +2266,8 @@ export async function chayChuKy(ctx: NgCanh): Promise<any> {
                 }
             }
             results.push(duoi.length
-                ? { action: 'price', status: 'skipped', canNguoi: true, message: `HẾT LƯỢT GHI hôm nay (${pol.maxWritesPerDay} theo chính sách) — ${cauConDuoiSan('Shopee', duoi)}` }
-                : { action: 'price', status: 'skipped', message: `Đã đủ ${pol.maxWritesPerDay} lần ghi hôm nay theo chính sách — đổi giá để mai${loNay}.` })
+                ? { action: 'price', status: 'skipped', canNguoi: true, message: `HẾT LƯỢT GHI hôm nay (${cauTran}) — ${cauConDuoiSan('Shopee', duoi)}` }
+                : { action: 'price', status: 'skipped', message: `Đã đủ ${tranNgay} lần ghi hôm nay theo chính sách${tranTheoGian ? ` của gian "${ch.name}"` : ''} — đổi giá để mai${loNay}.` })
         } else if (coVon.length) {
             try { song = await giaSongShopee(await dichVuCuaLuot(ctx, ch), coVon.map(l => l.platformProductId)) } catch (e: any) {
                 if (laLoiTokenShopee(e)) baoToken(String(e?.message || e), e)
@@ -2286,8 +2375,8 @@ export async function chayChuKy(ctx: NgCanh): Promise<any> {
                     const duoi = [...xet.slice(iDung), ...uv.slice(xet.length)].filter(u => u.uu === 0)
                         .map(u => `${u.l.sku || u.l.platformProductId} ${vnd(u.s.giaGoc)} < sàn ${vnd(tinhGiaDeXuat(thamSoTinh(u.polH, u.v.giaVon, u.mauPhi)).giaSan)}`)
                     results.push(duoi.length
-                        ? { action: 'price', status: 'skipped', canNguoi: true, message: `HẾT LƯỢT GHI hôm nay (${pol.maxWritesPerDay} theo chính sách) — còn ${con} mã để mai; ${cauConDuoiSan('Shopee', duoi)}` }
-                        : { action: 'price', status: 'skipped', message: `Đã đủ ${pol.maxWritesPerDay} lần ghi hôm nay theo chính sách — còn ${con} mã để mai.` })
+                        ? { action: 'price', status: 'skipped', canNguoi: true, message: `HẾT LƯỢT GHI hôm nay (${cauTran}) — còn ${con} mã để mai; ${cauConDuoiSan('Shopee', duoi)}` }
+                        : { action: 'price', status: 'skipped', message: `Đã đủ ${tranNgay} lần ghi hôm nay theo chính sách${tranTheoGian ? ` của gian "${ch.name}"` : ''} — còn ${con} mã để mai.` })
                 } else {
                     results.push({ action: 'price', status: 'skipped', message: `Mỗi chu kỳ đổi tối đa ${tranGhi} mã — còn ${con} mã chờ ${soLo > 1 ? `vòng soát sau (${soLo} chu kỳ; mã nghi dưới sàn được xét lại mỗi chu kỳ)` : 'chu kỳ sau'}.` })
                 }
@@ -2348,7 +2437,23 @@ export async function chayChuKy(ctx: NgCanh): Promise<any> {
     if (pol.automation.campaign.enabled) {
         results.push({ action: 'campaign', status: 'skipped', message: 'Chu kỳ không tự tạo khuyến mãi — tạo ở trang Khuyến mãi để chọn mã, mức giảm và thời gian.' })
     }
-    return { mode: 'live', executionMode: cfg.executionMode, results }
+    /* COMBO & QUÀ TẶNG (05/12/2026, lib/comboPilot): theo dõi deal Pilot đã tạo (giá sàn từng món theo giá vốn / phí HIỆN TẠI, deal
+     * rỗng, hết hạn) + gợi ý / tự lập deal mới khi chính sách bật. Hỏng ở đây không làm gãy cả lượt. */
+    if (pol.automation.combo?.enabled) {
+        if (tokenHong()) {
+            results.push({ action: 'combo', status: 'skipped', message: 'Không soát combo / quà tặng lượt này — token Shopee của gian cần uỷ quyền lại (xem dòng token).' })
+        } else {
+            try {
+                const m = await import('./comboPilot')
+                for (const r of await m.chuKyCombo(ctx, { cfg, ch, tuDong, svc: svc0, tranNgay, tranTheoGian })) results.push(r)
+            } catch (e: any) {
+                if (laLoiTokenShopee(e)) baoToken(String(e?.message || e), e)
+                else results.push({ action: 'combo', status: 'failed', message: `Soát combo / quà tặng hỏng: ${String(e?.message || e).slice(0, 300)}` })
+            }
+        }
+    }
+    // chế độ lượt này THỰC SỰ chạy — dừng khẩn cấp / gian tạm dừng ⇒ 'preview' (báo chủ shop như Xem trước: chưa ghi gì)
+    return { mode: 'live', executionMode: tuDong ? 'auto' : 'preview', results }
 }
 
 // ─── Trợ giúp form đăng hàng ────────────────────────────────────────────────────
@@ -2497,9 +2602,14 @@ export async function luuCauHinh(ctx: NgCanh, b: any): Promise<CauHinhPilot> {
     const { marginRules: _boQua, ...polGui } = (b?.policy && typeof b.policy === 'object' ? b.policy : {}) as any
     const policy = chuanHoaChinhSach({ ...cfg.policy, ...polGui, automation: { ...cfg.policy.automation, ...(b?.policy?.automation || {}) } })
     const schedule = b?.schedule ? chuanHoaLich({ ...cfg.schedule, ...b.schedule }) : cfg.schedule
-    /* Lịch bật mới / đổi nhịp ⇒ lượt kế = bây giờ + nhịp. Lịch giữ nguyên ⇒ giữ lượt kế đã hẹn. Tắt ⇒ bỏ hẹn. */
-    const doiLich = schedule.enabled !== cfg.schedule.enabled || schedule.intervalMinutes !== cfg.schedule.intervalMinutes
-    const nextRunAt = !schedule.enabled ? null : (!doiLich && cfg.nextRunAt) ? cfg.nextRunAt : Date.now() + schedule.intervalMinutes * 60_000
+    /* Lịch bật mới / đổi nhịp ⇒ lượt kế = bây giờ + nhịp. Lịch giữ nguyên ⇒ giữ lượt kế đã hẹn. Tắt ⇒ bỏ hẹn.
+     * Đội («cho tất cả gian», 05/12/2026): hẹn của cấu hình chỉ là CHỐT GÁC mỗi phút — mỗi gian giữ hẹn riêng (lib/pilotDoi) ⇒
+     * bật đội là gác ngay phút sau; gian mới vào đội được dàn hẹn đều trong một nhịp. */
+    const doiLich = schedule.enabled !== cfg.schedule.enabled || schedule.intervalMinutes !== cfg.schedule.intervalMinutes || schedule.allChannels !== cfg.schedule.allChannels
+    const nextRunAt = !schedule.enabled ? null
+        : (!doiLich && cfg.nextRunAt) ? cfg.nextRunAt
+            : schedule.allChannels ? Date.now() + NHIP_GAC_DOI_MS
+                : Date.now() + schedule.intervalMinutes * 60_000
     const moi: CauHinhPilot = { ...cfg, channelId, executionMode, policy, schedule, nextRunAt, updatedAt: Date.now() }
     await ctx.kho.luuCauHinh(moi)
     // X-14: ai đổi gì — dòng sổ 'config' (không tính vào trần ghi / ngày)
@@ -2518,7 +2628,7 @@ export async function luuCauHinh(ctx: NgCanh, b: any): Promise<CauHinhPilot> {
  * Cửa hàng chưa từng dùng Pilot thì bảng không tồn tại ⇒ im lặng trả 'khong-dung' (KHÔNG tạo bảng hộ).
  * Giành lượt bằng cách dời nextRunAt nguyên tử — nhiều bản máy cùng quét chỉ một bản chạy.
  */
-export async function chayTheoLich(prisma: any, kho?: KhoPilot): Promise<'khong-dung' | 'chua-toi' | 'bi-gianh' | 'da-chay' | 'loi'> {
+export async function chayTheoLich(prisma: any, kho?: KhoPilot, doi?: KhoDoi): Promise<'khong-dung' | 'chua-toi' | 'bi-gianh' | 'da-chay' | 'loi'> {
     let den: number, lich: LichPilot
     if (kho) {
         const c = await kho.docCauHinh()
@@ -2537,12 +2647,22 @@ export async function chayTheoLich(prisma: any, kho?: KhoPilot): Promise<'khong-
     if (!lich.enabled) return 'khong-dung'
     if (den > Date.now()) return 'chua-toi'
     const k = kho || khoSql(prisma)
-    if (!(await k.gianhLich(den, Date.now() + lich.intervalMinutes * 60_000))) return 'bi-gianh'
+    /* ĐỘI (lịch «cho tất cả gian», 05/12/2026 — lib/pilotDoi): mỗi gian một hẹn riêng; hẹn của cấu hình chỉ còn là CHỐT GÁC một
+     * phút — bản máy giành được chốt thì quét các gian TỚI HẸN trong ngân sách thời gian của nhịp. Một gian: như cũ. */
+    const doiMode = lich.allChannels === true
+    if (!(await k.gianhLich(den, Date.now() + (doiMode ? NHIP_GAC_DOI_MS : lich.intervalMinutes * 60_000)))) return 'bi-gianh'
     const luc = Date.now()
     const truoc = (await k.docCauHinh().catch(() => null))?.lastResult?.baoChuShop
     let ketQua: any
     try {
-        ketQua = { ok: true, ...(await chuKyTheoLich(prisma, k, lich)) }
+        if (doiMode) {
+            const kq = await chayDoiShopee(prisma, k, lich, doi)
+            // không gian nào tới hẹn ⇒ không ghi đè kết quả lượt trước, không báo gì (nhịp gác chạy mỗi phút)
+            if (!kq.daChay.length) return 'chua-toi'
+            ketQua = { ok: true, executionMode: kq.executionMode, results: kq.results, doi: { daChay: kq.daChay, conCho: kq.conCho, tuDung: kq.tuDung } }
+        } else {
+            ketQua = { ok: true, ...(await chuKyMotGian(prisma, k, doi)) }
+        }
     } catch (e: any) {
         ketQua = { ok: false, message: String(e?.message || e).slice(0, 500) }
     }
@@ -2559,24 +2679,24 @@ export async function chayTheoLich(prisma: any, kho?: KhoPilot): Promise<'khong-
     return ketQua.ok ? 'da-chay' : 'loi'
 }
 
-/** Một lượt theo lịch: gian đang chọn, hoặc MỌI gian Shopee đã uỷ quyền khi bật "Chạy cho tất cả gian" (lich.allChannels). */
-async function chuKyTheoLich(prisma: any, k: KhoPilot, lich: LichPilot): Promise<{ executionMode: string; results: any[] }> {
-    if (!lich.allChannels) return chayChuKy({ prisma, kho: k, nguoi: 'lich' })
-    const kenh: any[] = ((await prisma.onlineChannel.findMany({ where: { platform: 'shopee' }, orderBy: { createdAt: 'asc' } })) || [])
-        .filter((c: any) => c.accessToken && c.shopId)
-    if (!kenh.length) return chayChuKy({ prisma, kho: k, nguoi: 'lich' })   // ném đúng lỗi "chưa kết nối / chưa uỷ quyền"
-    const results: any[] = []
-    let executionMode = 'preview'
-    for (const c of kenh) {
-        try {
-            const kq = await chayChuKy({ prisma, kho: k, nguoi: 'lich', kenhId: c.id })
-            executionMode = kq.executionMode
-            for (const r of kq.results || []) results.push({ ...r, channel: c.name, message: `[${c.name}] ${r.message ?? ''}` })
-        } catch (e: any) {
-            results.push({ action: 'cycle', status: 'failed', channel: c.name, message: `[${c.name}] ${String(e?.message || e).slice(0, 300)}` })
-        }
+/** Một lượt theo lịch của gian đang chọn (lịch MỘT gian). Gian bị tạm dừng ở Trung tâm Pilot ⇒ bỏ lượt, nói lý do. */
+async function chuKyMotGian(prisma: any, k: KhoPilot, doi?: KhoDoi): Promise<{ executionMode: string; results: any[] }> {
+    const ctx: NgCanh = { prisma, kho: k, nguoi: 'lich', ...(doi ? { doi } : {}) }
+    const { cfg, ch, may } = await docCauHinh(ctx)
+    if (ch && may.gian?.tamDung) {
+        return { executionMode: cfg.executionMode, results: [{ action: 'cycle', status: 'skipped', message: `${cauTamDung(may.gian, ch.name)} Lịch bỏ lượt này — bấm «Chạy lại» ở Trung tâm Pilot.` }] }
     }
-    return { executionMode, results }
+    return chayChuKy(ctx)
+}
+
+/** Lượt ĐỘI của Shopee Pilot: mọi gian Shopee đã uỷ quyền, gian nào tới hẹn thì chạy (lib/pilotDoi.chayDoi). */
+async function chayDoiShopee(prisma: any, k: KhoPilot, lich: LichPilot, doi?: KhoDoi) {
+    return chayDoi({
+        kho: doi || khoDoiSql(prisma), platform: 'shopee', nhipMacDinhPhut: lich.intervalMinutes, prisma,
+        dsGian: async () => ((await prisma.onlineChannel.findMany({ where: { platform: 'shopee' }, orderBy: { createdAt: 'asc' } })) || [])
+            .filter((c: any) => c.accessToken && c.shopId).map((c: any) => ({ id: String(c.id), name: String(c.name || c.id) })),
+        chay: kenhId => chayChuKy({ prisma, kho: k, nguoi: 'lich', kenhId, ...(doi ? { doi } : {}) }),
+    })
 }
 
 export const HUONG_DAN_PILOT = `SHOPEE PILOT TRÊN KENGI

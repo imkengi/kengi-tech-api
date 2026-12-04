@@ -33,6 +33,7 @@ import { num, giaVonHangLoat, soBan14Ngay, daBanCuaListing, timUngVien, THIEU_MO
 import { chuanHoaChinhSach, quyetDinhGia, vuotBienDong, dauNgayVN, dayTonChuKy, cauConDuoiSan, NGHI_DOI_GIA_MS } from './shopeePilot'
 import { baoChuShop, ketQuaDeBao } from './pilotBaoChuShop'
 import { ghiDoiCauHinh, NHAN_LAZADA } from './pilotDoiCauHinh'
+import { docTrangThaiMay, khoDoiCua, type KhoDoi } from './pilotDoi'
 import { LazadaService } from '../services/platforms/lazada'
 
 const docJson = (s: any, d: any = null) => { try { return s ? JSON.parse(s) : d } catch { return d } }
@@ -344,6 +345,8 @@ export interface NgCanhLazada {
     /** đẩy tồn giả cho bộ kiểm; bỏ trống ⇒ lib/dayTonLenSan */
     dayTon?: (prisma: any, channelId: string, o: { dryRun?: boolean; docSanTruoc?: any }) => Promise<KetQuaDayTonGon>
     bayGio?: () => number
+    /** Trung tâm Pilot giả cho bộ kiểm (dừng khẩn cấp / gian tạm dừng); bỏ trống ⇒ SQL trên schema cửa hàng */
+    doi?: KhoDoi
     /** dịch vụ đã mở trong lượt này (theo gian) — mở MỘT lần mỗi lượt: mỗi lần mở có thể làm mới token */
     _dichVu?: Map<string, Promise<DichVuLazada>>
 }
@@ -884,6 +887,11 @@ export async function thucThiLazada(ctx: NgCanhLazada, planId: string, tuyChon: 
     if (plan.status !== 'draft') return plan
     const { cfg, ch } = await canGian(ctx)
     if (cfg.executionMode !== 'auto') return { executed: false, plan }
+    // máy tự ghi: dừng khẩn cấp / gian tạm dừng ở Trung tâm Pilot ⇒ không ghi (đọc hỏng cũng không); người bấm duyệt tay vẫn được
+    if (tuyChon.tuDong === true) {
+        const may = await docTrangThaiMay(khoDoiCua(ctx), 'lazada', ch.id, ch.name)
+        if (may.chanMay) throw new ToolError(may.chanMay)
+    }
     await conLuotGhi(ctx, cfg.policy)
     if (!(await ctx.kho.gianhKeHoach(plan.id))) return (await ctx.kho.layKeHoach(plan.id)) || plan
 
@@ -1025,8 +1033,15 @@ export async function chayChuKyLazada(ctx0: NgCanhLazada): Promise<any> {
     const now = luc(ctx)
     const { cfg, ch } = await canGian(ctx)
     const pol = cfg.policy
-    const tuDong = cfg.executionMode === 'auto'
+    /* Trung tâm Pilot (05/12/2026): DỪNG KHẨN CẤP cả cửa hàng hoặc gian TẠM DỪNG (tay / cầu dao) ⇒ lượt này như Xem trước — đọc và
+     * lập nháp, không ghi gì lên Lazada. Đọc trạng thái hỏng cũng vậy (an toàn trước). Lịch gặp gian tạm dừng thì bỏ hẳn lượt. */
+    const may = await docTrangThaiMay(khoDoiCua(ctx), 'lazada', ch.id, ch.name)
+    if (may.gian?.tamDung && ctx.nguoi === 'lich') {
+        return { executionMode: cfg.executionMode, results: [{ action: 'cycle', status: 'skipped', message: `${may.chanMay} Lịch bỏ lượt này — bấm «Chạy lại» ở Trung tâm Pilot.` }] }
+    }
+    const tuDong = cfg.executionMode === 'auto' && !may.chanMay
     const results: any[] = []
+    if (cfg.executionMode === 'auto' && may.chanMay) results.push({ action: 'cycle', status: 'skipped', message: `${may.chanMay} Lượt này chạy như Xem trước — chỉ lập nháp, không ghi lên Lazada.` })
     /* TOKEN HỎNG: làm mới token lúc mở dịch vụ hỏng, hoặc Lazada trả IllegalAccessToken / InvalidToken / AccessTokenExpire ⇒ MỘT
      * dòng action 'token' (lib/pilotBaoChuShop bắt: chủ shop được báo đúng việc — uỷ quyền lại) và KHÔNG ghi gì thêm lượt này. */
     let loiToken: string | null = null
@@ -1248,7 +1263,8 @@ export async function chayChuKyLazada(ctx0: NgCanhLazada): Promise<any> {
         }
     }
     if (!results.length) results.push({ action: 'cycle', status: 'unchanged', message: 'Chính sách đang tắt cả đổi giá lẫn đẩy tồn.' })
-    return { executionMode: cfg.executionMode, results }
+    // dừng khẩn cấp / gian tạm dừng: lượt chạy như Xem trước ⇒ báo như Xem trước (không ghi gì lên sàn)
+    return { executionMode: tuDong ? 'auto' : 'preview', results }
 }
 
 // ─── Kiểm tra kết nối (chỉ đọc) ─────────────────────────────────────────────────

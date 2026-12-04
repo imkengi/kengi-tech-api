@@ -23,6 +23,7 @@ import {
     tuyChonDang, thuocTinhNganh, kiemKetNoi, luuCauHinh, luuHoSo, xoaHoSo, luuLaiRieng, xoaLaiRieng, timNganh, timHangChoHoSo,
     goiYAnhChoSku, HUONG_DAN_PILOT, type NgCanh,
 } from '../lib/shopeePilot'
+import { xayTrangThaiCombo, lapKeHoachCombo, lapKeHoachSuaCombo } from '../lib/comboPilot'
 
 const router = Router()
 const QUAN_LY = ['admin', 'manager', 'owner', 'superadmin']
@@ -62,6 +63,17 @@ router.get('/state', authMiddleware, chanChuaBat, chanXem, async (req: AuthReque
     const mot = (v: any) => (Array.isArray(v) ? v[0] : v)
     const o = { q: typeof mot(req.query.q) === 'string' ? mot(req.query.q) : undefined, offset: mot(req.query.offset), lim: mot(req.query.lim) }
     try { res.json(await xayTrangThai(ngCanh(req), o)) } catch (e) { traLoi(res, e, 'đọc trạng thái') }
+})
+
+/** Tab «Combo & Quà tặng» (05/12/2026, lib/comboPilot): gợi ý từ giỏ hàng 90 ngày, chương trình Pilot đã tạo, kế hoạch. ?channelId=
+ *  = gian (mặc định gian đang chọn của Pilot); ?live=1 = đọc thêm chương trình ĐANG có trên Shopee (vài lời gọi API — chỉ khi bấm). */
+router.get('/combo-state', authMiddleware, chanChuaBat, chanXem, async (req: AuthRequest, res: Response) => {
+    if (!req.storePrisma) { res.status(401).json({ error: 'Chưa xác thực cửa hàng' }); return }
+    const mot = (v: any) => (Array.isArray(v) ? v[0] : v)
+    const kenhId = typeof mot(req.query.channelId) === 'string' && mot(req.query.channelId) ? String(mot(req.query.channelId)) : null
+    try {
+        res.json(await xayTrangThaiCombo({ ...ngCanh(req), ...(kenhId ? { kenhId } : {}) }, { live: String(mot(req.query.live) || '') === '1' }))
+    } catch (e) { traLoi(res, e, 'đọc combo & quà tặng') }
 })
 
 router.get('/guide', authMiddleware, chanChuaBat, (_req: AuthRequest, res: Response) => {
@@ -111,6 +123,24 @@ const VIEC: Record<string, { ghi: boolean; chay: Viec }> = {
     'listing-attributes': { ghi: false, chay: (ctx, b) => thuocTinhNganh(ctx, { categoryId: Number(b?.categoryId) }) },
     // ảnh cần chụp cho một mặt hàng kho (12/11/2026) — đọc thuần
     'image-guide': { ghi: false, chay: (ctx, b) => goiYAnhChoSku(ctx, { sku: String(b?.sku || '') }) },
+    /* Combo & Quà tặng (05/12/2026, lib/comboPilot) — lập NHÁP; tạo thật trên Shopee đi qua 'execute' như mọi kế hoạch.
+     * combo-plan: { channelId?, loai: 'combo'|'mua-kem'|'qua-tang', ten?, batDau?, ketThuc?, quyTac?, mon?, monChinh?, monPhu?,
+     *               chiToiThieu?, soQua?, gioiHanMua?, nguon?, lyDo?, goiYId?, idempotencyKey? }
+     * combo-fix : { planId, viec: 'go-mon'|'ket-thuc', mon?, lyDo? } — chỉ chương trình DO PILOT TẠO */
+    'combo-plan': {
+        ghi: true,
+        chay: (ctx, b) => lapKeHoachCombo(ctx, {
+            channelId: b?.channelId ? String(b.channelId) : null, loai: b?.loai, ten: b?.ten, batDau: Number(b?.batDau) || null, ketThuc: Number(b?.ketThuc) || null,
+            quyTac: b?.quyTac, mon: Array.isArray(b?.mon) ? b.mon : undefined, monChinh: Array.isArray(b?.monChinh) ? b.monChinh : undefined,
+            monPhu: Array.isArray(b?.monPhu) ? b.monPhu : undefined, chiToiThieu: b?.chiToiThieu ?? null, soQua: b?.soQua ?? null, gioiHanMua: b?.gioiHanMua ?? null,
+            nguon: typeof b?.nguon === 'string' ? b.nguon : null, lyDo: typeof b?.lyDo === 'string' ? b.lyDo : null,
+            goiYId: typeof b?.goiYId === 'string' ? b.goiYId : null, idempotencyKey: typeof b?.idempotencyKey === 'string' ? b.idempotencyKey : null,
+        }),
+    },
+    'combo-fix': {
+        ghi: true,
+        chay: (ctx, b) => lapKeHoachSuaCombo(ctx, { planId: String(b?.planId || ''), viec: b?.viec === 'go-mon' ? 'go-mon' : 'ket-thuc', mon: Array.isArray(b?.mon) ? b.mon : undefined, lyDo: b?.lyDo }),
+    },
 }
 
 router.post('/:action', authMiddleware, chanChuaBat, chanXem, async (req: AuthRequest, res: Response) => {
