@@ -15228,6 +15228,59 @@ router.post('/mii-thu', async (req: Request, res: Response) => {
     }
 })
 
+/**
+ * DỜI NGÀY BÚT TOÁN CŨ VỀ NGÀY VIỆT NAM CỦA CHỨNG TỪ (04/12/2026, lib/doiNgayButToanCu.ts) — POST /admin/doi-ngay-but-toan-cu
+ *   { storeCode } | { storeCodes: [...] } | { tatCa: true }      chạy thử (CHỈ ĐỌC): số bút toán sẽ đổi theo kỳ + nguyên nhân
+ *   { storeCode, apply: true, loai: ['hong' | 'utc' | 'ngayTao' | 'phieuSua', …] }   GHI — một cửa hàng, loại phải nêu rõ
+ *   ho?: ['ban','nhap','chi','dao'] — mặc định cả bốn nhóm
+ *
+ * Sổ cũ ghi ngày theo UTC (đơn 00:00–06:59 sáng lùi một ngày, mùng 1 rơi về kỳ trước) và vài đường ghi theo ngày tạo phiếu.
+ * KHÔNG tự chạy: chủ shop xem số chạy thử rồi mới quyết từng loại. Bỏ qua bút toán có ngày cũ / mới nằm trong kỳ đã khoá;
+ * loại «khac» (không nhận ra cách tính sai) không bao giờ dời. Mỗi lệnh ghi có chốt ngày cũ ⇒ chạy lại ra 0.
+ */
+router.post('/doi-ngay-but-toan-cu', async (req: Request, res: Response) => {
+    try {
+        const b = req.body || {}
+        const D = await import('../lib/doiNgayButToanCu')
+        const ho = Array.isArray(b.ho) ? b.ho.map(String).filter((h: any) => (D.HO_BUT as string[]).includes(h)) as any[] : undefined
+        const apply = b.apply === true
+        if (apply) {
+            const storeCode = String(b.storeCode || '').trim()
+            const loai = Array.isArray(b.loai) ? b.loai.map(String) : []
+            if (!storeCode || b.storeCodes || b.tatCa) { res.status(400).json({ success: false, error: 'ghi chỉ MỘT cửa hàng: cần storeCode, không kèm storeCodes / tatCa' }); return }
+            if (!loai.length || loai.some((l: string) => !(D.LOAI_DOI_DUOC as string[]).includes(l))) {
+                res.status(400).json({ success: false, error: `ghi cần loai: một hoặc nhiều trong ${D.LOAI_DOI_DUOC.join(', ')} («khac» không bao giờ dời)` }); return
+            }
+            const store = await prisma.store.findFirst({ where: { code: storeCode }, select: { code: true, schema: true } })
+            if (!store) { res.status(404).json({ success: false, error: 'store?' }); return }
+            const kq = await D.chayDoiNgayButToan(getStorePrisma(store.schema), { ho, apply: true, loai: loai as any })
+            console.log(`[DoiNgayButToan] ${store.code} loai=${loai.join(',')} ho=${kq.ho.join(',')}: đã dời ${kq.daDoi}/${kq.chiTietDaDoi?.length ?? 0}, vướng khoá ${JSON.stringify(kq.keHoach.vuongKhoa)}`)
+            res.json({ success: true, data: { storeCode: store.code, ...kq } })
+            return
+        }
+        const ma: string[] = b.tatCa === true ? [] : (Array.isArray(b.storeCodes) ? b.storeCodes : [b.storeCode]).map((x: any) => String(x || '').trim()).filter(Boolean)
+        if (b.tatCa !== true && !ma.length) { res.status(400).json({ success: false, error: 'cần storeCode, storeCodes hoặc tatCa: true' }); return }
+        const stores = await prisma.store.findMany({
+            where: b.tatCa === true ? { status: 'active' } : { code: { in: ma } },
+            select: { code: true, schema: true }, orderBy: { code: 'asc' },
+        })
+        const ketQua: any[] = []
+        for (const s of stores) {
+            try {
+                const kq = await D.chayDoiNgayButToan(getStorePrisma(s.schema), { ho })
+                // Nhiều cửa hàng thì bỏ chỗ trống cho gọn: chỉ giữ cửa hàng có bút toán lệch hoặc đọc hỏng
+                if (stores.length > 1 && !kq.keHoach.tongLech && !Object.keys(kq.loiDoc).length) continue
+                ketQua.push({ storeCode: s.code, ...kq })
+            } catch (e: any) {
+                ketQua.push({ storeCode: s.code, loi: moTaLoi(e) })
+            }
+        }
+        res.json({ success: true, data: { chayThu: true, soCuaHang: stores.length, ketQua } })
+    } catch (err: any) {
+        res.status(500).json({ success: false, error: moTaLoi(err) })
+    }
+})
+
 
 // ─── Thông tin pháp lý của đơn vị vận hành (lib/thongTinPhapLy.ts, 12/11/2026) ───
 // Chủ shop tự điền ở tab "Pháp lý"; trang /dieu-khoan, /chinh-sach-bao-mat đọc qua GET /api/thong-tin-phap-ly.

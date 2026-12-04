@@ -11,7 +11,7 @@ import { postImportReceiptJournal, postExpenseJournal, refsOfImport, reverseJour
 import { tinhHanTraTheoQuyTac, quyTacTuSupplier, nhanQuyTac, mucHanTra } from '../lib/dieuKhoanThanhToan'
 import { tongPhieuChuaTraTheoNcc, congNoHienThi } from '../lib/congNoNcc'
 import { quyDoiDongMaGop, ghiChuQuyDoi, LoiQuyDoiMaGop, type DaQuyDoi } from '../lib/quyDoiMaGop'
-import { ngayVN, mocNgayLoc } from '../lib/vnTime'
+import { ngayVN, mocNgayLoc, ngayButToan } from '../lib/vnTime'
 import { cacheDel } from '../lib/cache'
 
 /* ─── PHỤ TRỢ CHUNG CHO TẠO / XÁC NHẬN / HUỶ / XOÁ PHIẾU (03/12/2026) ─────────────────────────── */
@@ -614,7 +614,7 @@ router.post('/tra-nhom', authMiddleware, async (req: AuthRequest, res: Response)
         }
         try {
             const { khoaSoChan } = await import('../lib/periodLock')
-            const khoa = await khoaSoChan(prisma, getBranchId(req) || null, ngayTraNhom.toISOString().slice(0, 10))
+            const khoa = await khoaSoChan(prisma, getBranchId(req) || null, ngayButToan(ngayTraNhom))   // ngày VN, cùng thước bút toán chi
             if (khoa) {
                 res.status(400).json({ success: false, error: `Kỳ kế toán đã khoá sổ đến ${(khoa as any).lockDate} — chọn ngày khác hoặc mở khoá sổ.` })
                 return
@@ -1469,11 +1469,11 @@ router.put('/:id/pay', authMiddleware, async (req: AuthRequest, res: Response) =
         }
         try {
             const { khoaSoChan } = await import('../lib/periodLock')
-            const khoa = await khoaSoChan(prisma, receipt.branchId || null, ngayTra.toISOString().slice(0, 10))
+            const khoa = await khoaSoChan(prisma, receipt.branchId || null, ngayButToan(ngayTra))   // ngày VN, cùng thước bút toán chi
             if (khoa) {
                 res.status(400).json({
                     success: false,
-                    error: `Kỳ kế toán đã khoá sổ đến ${(khoa as any).lockDate} — không ghi được khoản chi vào ngày ${ngayTra.toISOString().slice(0, 10)}. Chọn ngày khác hoặc mở khoá sổ.`,
+                    error: `Kỳ kế toán đã khoá sổ đến ${(khoa as any).lockDate} — không ghi được khoản chi vào ngày ${ngayButToan(ngayTra)}. Chọn ngày khác hoặc mở khoá sổ.`,
                 })
                 return
             }

@@ -25,6 +25,8 @@ import { soatSoSach, LOAI_KHO_DA_CO_BUT_TOAN } from '../lib/reconcile'
 import { TRANG_THAI_TRA_VAO_SO, canButToanChiTien, cachChiTienCuaPhieuTra } from '../lib/traHangPhieu'
 import { requirePermission } from '../middleware/permissionMiddleware'
 import { ROLE_PERMISSIONS } from '../lib/rolePermissions'
+import { ngayVN, mocNgayLoc } from '../lib/vnTime'
+import { theoNgayChungTu } from '../lib/soHoKinhDoanh'
 
 const router = Router()
 
@@ -39,22 +41,21 @@ const XEM_SO = requirePermission('tax.view')
 const GHI_BU = requirePermission('tax.edit', 'tax.create_entry')
 const moKhoaSoDuoc = (req: AuthRequest) => !!ROLE_PERMISSIONS[String(req.user?.role || '').toLowerCase()]?.includes('*')
 
-const ngay = (d: Date) => d.toISOString().slice(0, 10)
-
-/** Khoảng ngày: ?from&to (YYYY-MM-DD), mặc định từ đầu năm tới hôm nay */
+/**
+ * Khoảng ngày: ?from&to (YYYY-MM-DD = NGÀY VIỆT NAM), mặc định từ đầu năm tới hôm nay (giờ VN).
+ *
+ * `from`/`to` so với JournalEntry.date (ngày VN); `start`/`end` là mốc UTC của 00:00 ngày `from` → 23:59:59.999 ngày
+ * `to` THEO GIỜ VN để lọc chứng từ — cùng một thước (04/12/2026). Bản cũ: start = 07:00 sáng VN (rụng phiếu 0–7 giờ
+ * ngày đầu kỳ) và end = 23:59 UTC + 7 giờ = 13:59 CHIỀU HÔM SAU giờ VN (ôm thêm nửa ngày của kỳ sau) ⇒ phiếu đầu kỳ
+ * bị báo "chưa vào sổ" oan, ghi bù thì ghi luôn phiếu của ngày sau kỳ.
+ */
 function khoangNgay(q: any) {
-    const nay = new Date()
+    const homNay = ngayVN()
     const f = String(q.from || '')
     const t = String(q.to || '')
-    const from = /^\d{4}-\d{2}-\d{2}$/.test(f) ? f : `${nay.getFullYear()}-01-01`
-    const to = /^\d{4}-\d{2}-\d{2}$/.test(t) ? t : ngay(nay)
-    return {
-        from, to,
-        start: new Date(`${from}T00:00:00.000Z`),
-        // Lấy tới hết ngày `to` theo giờ VN (UTC+7) — cắt ở 00:00 UTC sẽ rụng
-        // các đơn buổi chiều tối của chính ngày cuối kỳ.
-        end: new Date(new Date(`${to}T23:59:59.999Z`).getTime() + 7 * 3600 * 1000),
-    }
+    const from = /^\d{4}-\d{2}-\d{2}$/.test(f) ? f : `${homNay.slice(0, 4)}-01-01`
+    const to = /^\d{4}-\d{2}-\d{2}$/.test(t) ? t : homNay
+    return { from, to, start: mocNgayLoc(from, 'dau'), end: mocNgayLoc(to, 'cuoi') }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -129,9 +130,9 @@ router.post('/reconcile/fix', authMiddleware, GHI_BU, async (req: AuthRequest, r
         const _bt = (await prisma.storeSettings.findFirst({ select: { businessType: true } }).catch(() => null))?.businessType || 'company'
         const vatKhauTru = !(_bt === 'household' || _bt === 'individual')
 
-        // Hóa đơn bán
+        // Hóa đơn bán — lọc theo NGÀY CHỨNG TỪ, cùng thước với ngày bút toán (autoJournal → ngayChungTuVN)
         const txs = await prisma.transaction.findMany({
-            where: { status: { in: ['completed', 'partial'] }, createdAt: { gte: start, lte: end } },
+            where: { status: { in: ['completed', 'partial'] }, AND: [theoNgayChungTu({ gte: start, lte: end })] },
             include: { payments: true, items: { include: { product: { select: { costPrice: true } } } } },
         })
         const txsLo = conNguyen(txs, (t: any) => daGhi(`SALE-${t.receiptNumber}`), quota)
@@ -143,7 +144,7 @@ router.post('/reconcile/fix', authMiddleware, GHI_BU, async (req: AuthRequest, r
 
         // Phiếu nhập
         const imps = await prisma.importReceipt.findMany({
-            where: { status: 'completed', createdAt: { gte: start, lte: end } },
+            where: { status: 'completed', AND: [theoNgayChungTu({ gte: start, lte: end })] },   // bút toán nhập mang ngày chứng từ
         })
         const impsLo = conNguyen(imps, (i: any) => daGhi(`IMP-${i.code}`), Math.max(0, quota))
         quota -= impsLo.length

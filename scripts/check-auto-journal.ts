@@ -33,8 +33,16 @@ function fakeClient() {
                 return data
             },
             findMany: async ({ where }: any) => {
-                const list: string[] = where?.reference?.in ?? []
-                return rows.filter(r => list.includes(r.reference))
+                // reference { in } / { startsWith } / chuỗi, và OR — đủ cho dò khoá lúc ghi lẫn đảo bút toán khi huỷ phiếu
+                const khop = (r: Entry, w: any): boolean => {
+                    if (Array.isArray(w?.OR)) return w.OR.some((x: any) => khop(r, x))
+                    const ref = w?.reference
+                    if (Array.isArray(ref?.in)) return ref.in.includes(r.reference)
+                    if (typeof ref?.startsWith === 'string') return r.reference.startsWith(ref.startsWith)
+                    if (typeof ref === 'string') return r.reference === ref
+                    return false
+                }
+                return rows.filter(r => khop(r, where))
             },
         },
     }
@@ -354,6 +362,100 @@ async function main() {
             soLoi++
             console.log(`✗ Đơn 00:30 sáng 01/09 giờ VN phải ghi ngày 2026-09-01 (đang ${sale?.date})`)
         } else console.log('✓ Bút toán bán ghi theo NGÀY VIỆT NAM — đơn sau nửa đêm không rơi về kỳ trước')
+    }
+
+    /* ── THU BẰNG NHIỀU LOẠI TIỀN (04/12/2026) ─────────────────────────────────────────────────────────────────
+     * Bản 03/12 lấy MỘT tài khoản cho cả phiếu theo khoản thu lớn nhất: 400k tiền mặt + 600k chuyển khoản ghi trọn
+     * 1tr vào 112 — quỹ tiền mặt trên sổ hụt 400k, tiền gửi dôi 400k so với sao kê. Nay doanh thu qua 131 rồi mỗi tài
+     * khoản một bút toán thu COLLECT-<số>-111 / -112; khoá chống trùng theo tiền tố giữ nguyên. Số liệu bịa. */
+    const { createJournalEntriesForTransaction: ghiBan, reverseJournalEntriesForTransaction: daoBan, PLATFORM_AR } = await import('../src/lib/autoJournal')
+    const phieuBan = (rn: string, them: Record<string, any>) => ({
+        id: `tx-${rn}`, receiptNumber: rn, subtotal: 1_000_000, discount: 0, tax: 0, total: 1_000_000,
+        amountReceived: 1_000_000, createdAt: new Date('2026-12-02T03:00:00Z'), items: [], ...them,
+    }) as any
+    const coKhoa = (rows: Entry[], ref: string) => rows.some(r => r.reference === ref)
+    const soDu = (rows: Entry[], tk: string) => rows.reduce((s, r) => s + (r.debitAccount === tk ? r.amount : 0) - (r.creditAccount === tk ? r.amount : 0), 0)
+    {
+        // Phải kêu: khách đưa 500k tiền mặt + chuyển khoản 600k cho phiếu 1tr ⇒ thối 100k TIỀN MẶT ⇒ 111 = 400k, 112 = 600k
+        const c = fakeClient()
+        const tx = phieuBan('HD610', { amountReceived: 1_100_000, payments: [{ type: 'cash', amount: 500_000 }, { type: 'bank_transfer', amount: 600_000 }] })
+        await ghiBan(c as any, tx)
+        kiemTra('Tiền mặt + chuyển khoản (có tiền thối) — doanh thu qua 131, thu tách 111 = 400k / 112 = 600k', c.rows, {
+            'N:131': 1_000_000, 'C:131': 1_000_000, 'C:511': 1_000_000, 'N:111': 400_000, 'N:112': 600_000,
+        })
+        soCa++
+        if (!coKhoa(c.rows, 'COLLECT-HD610-111') || !coKhoa(c.rows, 'COLLECT-HD610-112') || coKhoa(c.rows, 'COLLECT-HD610')) {
+            soLoi++
+            console.log(`✗ Khoá thu tách phải là COLLECT-HD610-111 / -112 (đang: ${c.rows.map(r => r.reference).join(', ')})`)
+        } else console.log('✓ Khoá thu tách theo SỐ TÀI KHOẢN (COLLECT-<số>-111 / -112), không có COLLECT-<số> trơn')
+
+        // Chạy lại (ghi bù / đối chiếu) — không thêm gì
+        const truoc = c.rows.length
+        const kq2 = await ghiBan(c as any, tx, { skipDupCheck: true })
+        soCa++
+        if (c.rows.length !== truoc || kq2.created.length !== 0) {
+            soLoi++
+            console.log(`✗ Chạy lại phiếu thu tách phải không ghi thêm (thêm ${c.rows.length - truoc})`)
+        } else console.log('✓ Chạy lại phiếu thu tách (kể cả skipDupCheck) không ghi trùng')
+
+        // Huỷ phiếu ⇒ đảo cả hai bút toán thu tách, mọi tài khoản về 0
+        await daoBan(c as any, 'HD610')
+        soCa++
+        const conDu = ['111', '112', '131', '511'].map(tk => `${tk}=${soDu(c.rows, tk)}`).filter(s => !s.endsWith('=0'))
+        if (conDu.length) {
+            soLoi++
+            console.log(`✗ Huỷ phiếu thu tách phải đưa mọi tài khoản về 0 (còn ${conDu.join(', ')})`)
+        } else console.log('✓ Huỷ phiếu thu tách — đảo đủ COLLECT-<số>-111 / -112, sổ về 0')
+    }
+    {
+        // Phải im: thẻ + ví cùng là 112 ⇒ MỘT tài khoản, ghi thẳng Nợ 112 như cũ, không qua 131
+        const c = fakeClient()
+        await ghiBan(c as any, phieuBan('HD611', { total: 500_000, subtotal: 500_000, amountReceived: 500_000, payments: [{ type: 'card', amount: 300_000 }, { type: 'MOMO_WALLET', amount: 200_000 }] }))
+        kiemTra('Thẻ + ví (cùng 112) — ghi thẳng Nợ 112, không tách', c.rows, { 'N:112': 500_000, 'N:131': 0, 'C:131': 0 })
+    }
+    {
+        // Phải im: phiếu ĐÃ vào sổ cách cũ (doanh thu Nợ 112 cả phiếu) — ghi bù chỉ thêm vế thiếu theo 112, KHÔNG thu tách
+        const c = fakeClient()
+        c.rows.push({ date: '2026-12-02', description: 'cũ', debitAccount: '112', creditAccount: '511', amount: 1_000_000, reference: 'SALE-HD612', referenceType: 'sale' })
+        await ghiBan(c as any, phieuBan('HD612', {
+            tax: 100_000, total: 1_100_000, amountReceived: 1_100_000,
+            payments: [{ type: 'cash', amount: 300_000 }, { type: 'bank_transfer', amount: 800_000 }],
+        }), { skipDupCheck: true })
+        kiemTra('Phiếu đã vào sổ cách cũ (Nợ 112) — ghi bù VAT theo 112, không ghi thu tách (khỏi đếm tiền hai lần)', c.rows, {
+            'N:112': 1_100_000, 'N:111': 0, 'N:131': 0, 'C:131': 0, 'C:3331': 100_000,
+        })
+    }
+    {
+        // Phải im: phiếu cũ đã có doanh thu Nợ 131 + COLLECT-<số> trơn ⇒ không thêm khoá thu tách nào
+        const c = fakeClient()
+        c.rows.push({ date: '2026-12-02', description: 'cũ', debitAccount: '131', creditAccount: '511', amount: 1_000_000, reference: 'SALE-HD613', referenceType: 'sale' })
+        c.rows.push({ date: '2026-12-02', description: 'cũ', debitAccount: '112', creditAccount: '131', amount: 1_000_000, reference: 'COLLECT-HD613', referenceType: 'sale' })
+        const kq = await ghiBan(c as any, phieuBan('HD613', { payments: [{ type: 'cash', amount: 400_000 }, { type: 'card', amount: 600_000 }] }))
+        soCa++
+        if (kq.created.length !== 0 || c.rows.length !== 2) {
+            soLoi++
+            console.log(`✗ Phiếu đã có COLLECT-<số> trơn phải không ghi thêm (ghi: ${kq.created.map(x => x.ref).join(', ')})`)
+        } else console.log('✓ Phiếu đã có bút toán thu kiểu cũ — không thu tách chồng lên')
+    }
+    {
+        // Phải kêu: bán chịu một phần, phần đã thu bằng HAI loại tiền ⇒ 131 còn đúng phần nợ, 111/112 đúng từng phần
+        const c = fakeClient()
+        await ghiBan(c as any, phieuBan('HD614', {
+            amountReceived: 500_000,
+            payments: [{ type: 'cash', amount: 200_000 }, { type: 'card', amount: 300_000 }, { type: 'credit', amount: 500_000 }],
+        }))
+        kiemTra('Bán chịu một phần, thu 200k tiền mặt + 300k thẻ — 131 còn 500k', c.rows, {
+            'N:131': 1_000_000, 'C:131': 500_000, 'N:111': 200_000, 'N:112': 300_000,
+        })
+    }
+    {
+        // Phải im: đơn SÀN (Nợ 131-<SÀN>) không đổi, dù dòng thanh toán có nhiều loại
+        const c = fakeClient()
+        await ghiBan(c as any, phieuBan('ONLINE-SPE-T1', { payments: [{ type: 'cash', amount: 400_000 }, { type: 'bank_transfer', amount: 600_000 }] }))
+        const tkSan = PLATFORM_AR.shopee.account
+        kiemTra(`Đơn sàn nhiều loại thanh toán — vẫn Nợ ${tkSan}, không thu tách`, c.rows, {
+            [`N:${tkSan}`]: 1_000_000, 'N:111': 0, 'N:112': 0, 'N:131': 0,
+        })
     }
 
     console.log(`\n${soCa - soLoi}/${soCa} ca đạt`)

@@ -1,5 +1,6 @@
 import { khoaSoChan, loiKhoaSo } from './periodLock'
 import { moTaLoi } from './gomLoi'
+import { ngayButToan, ngayChungTuVN } from './vnTime'
 
 // Helpers for auto-generating JournalEntry records from POS transactions.
 // Used by both the live POS flow (POST /api/transactions) and the
@@ -34,6 +35,10 @@ export type TxWithRelations = {
     total: number
     amountReceived: number
     createdAt: Date
+    /** Ngày bán thật (đồng bộ KiotViet / đơn sàn / kéo bù) — có thì bút toán mang ngày này, không thì createdAt */
+    transactionDate?: Date | string | null
+    /** Phiếu SỬA của phiếu khác — bút toán mang ngày sửa (xem ngayButToanPhieuBan) */
+    revisionOfId?: string | null
     branchId?: string | null
     items: Array<{
         productId: string
@@ -43,9 +48,20 @@ export type TxWithRelations = {
     payments: Array<{ type: string; amount: number }>
 }
 
-/* NGÀY VIỆT NAM của mốc thời gian (03/12/2026). Bản cũ lấy ngày UTC: đơn bán 00:00–06:59 sáng ghi
- * sang hôm TRƯỚC — ngày mùng 1 rơi về kỳ tháng trước, 01/01 rơi về năm trước. */
-const fmtDate = (d: Date) => new Date(new Date(d).getTime() + 7 * 3600_000).toISOString().slice(0, 10)
+/**
+ * NGÀY BÚT TOÁN CỦA PHIẾU BÁN (04/12/2026) — MỘT luật cho ghi sổ lúc bán, ghi bù, đối chiếu và công cụ dời ngày sổ cũ.
+ *
+ *  - Ngày CHỨNG TỪ theo giờ VN: ngày bán thật (`transactionDate`) nếu có, không thì lúc tạo phiếu. Đồng bộ đơn sàn đã
+ *    ghi theo ngày đặt đơn từ 03/09; phiếu kéo bù / MISA / nhập lịch sử có createdAt = lúc nhập ⇒ ghi theo createdAt là
+ *    dồn doanh thu cũ vào tháng chạy nhập. Mảng thuế cắt kỳ cùng luật này (soHoKinhDoanh.theoNgayChungTu).
+ *  - Phiếu SỬA (`revisionOfId`) giữ ngày bán gốc ở transactionDate cho báo cáo, nhưng bút toán ĐẢO phiếu gốc mang ngày
+ *    sửa ⇒ phiếu mới cũng phải mang NGÀY SỬA, nếu không kỳ gốc ôm cả phiếu cũ lẫn phiếu mới (doanh thu nhân đôi) còn kỳ
+ *    sửa chỉ thấy phần trừ.
+ *  - Bản UTC cũ (trước 03/12): đơn bán 00:00–06:59 sáng ghi sang hôm TRƯỚC — mùng 1 rơi về kỳ tháng trước.
+ */
+export function ngayButToanPhieuBan(tx: { transactionDate?: unknown; createdAt?: unknown; revisionOfId?: string | null }): string {
+    return tx?.revisionOfId ? ngayButToan(tx.createdAt || null) : ngayChungTuVN(tx)
+}
 
 /**
  * Tài khoản tiền theo loại thanh toán — cùng cách phân loại với Dòng Tiền (lib/dongTien.phuongThucThanhToan).
@@ -62,6 +78,64 @@ export function tkTienBan(type?: string | null): { code: '111' | '112'; name: st
 
 /** Dòng 'credit' là phần GHI NỢ (bán chịu) máy bán hàng gửi kèm — không phải tiền đã thu. */
 const laDongGhiNo = (p: { type?: string | null } | null | undefined) => String(p?.type || '').trim().toLowerCase() === 'credit'
+
+/**
+ * Khoá bút toán THU TIỀN TÁCH THEO TÀI KHOẢN của một phiếu (04/12/2026): `COLLECT-<số phiếu>-111` / `-112`.
+ *
+ * Đuôi là SỐ TÀI KHOẢN, KHÔNG phải payment.id: Dòng Tiền (dongTien.idThanhToanTuKhoaCollect) hiểu
+ * `COLLECT-<HĐ>-<cuid>` là một lần KHÁCH TRẢ NỢ sau ngày bán. Mọi nơi dọn / đảo bút toán của một phiếu theo khoá
+ * ĐÍCH DANH phải gồm hai khoá này (onlineOrderReversal, soát hồ sơ thanh tra); nơi dọn theo tiền tố `COLLECT-<số>-`
+ * (reverseJournalEntriesForTransaction, misa) và DELETE /api/tax/auto-journal (theo referenceType 'sale') đã phủ sẵn.
+ */
+export const TK_THU_TACH = ['111', '112'] as const
+export const khoaThuTach = (receiptNumber: string): string[] => TK_THU_TACH.map(tk => `COLLECT-${receiptNumber}-${tk}`)
+
+export interface NhomThu { code: '111' | '112'; name: string; tien: number }
+
+/**
+ * TIỀN ĐÃ THU CỦA PHIẾU, GOM THEO TÀI KHOẢN TIỀN (04/12/2026).
+ *
+ * Bản 03/12 chọn MỘT tài khoản cho cả phiếu theo khoản thu lớn nhất: phiếu 300k tiền mặt + 700k chuyển khoản ghi
+ * trọn 1tr vào 112 — quỹ tiền mặt trên sổ hụt 300k, tiền gửi ngân hàng dôi 300k so với sao kê. Nay gom từng dòng
+ * thanh toán (trừ dòng 'credit' = ghi nợ) về 111 / 112 theo `tkTienBan`.
+ *
+ * Phiếu thu ĐỦ mà khách đưa dư (tiền thối) thì phần dư trừ vào nhóm tiền mặt trước — tiền thối luôn trả bằng tiền mặt;
+ * nhờ vậy tổng các nhóm = đúng tổng phiếu và từng nhóm chuyển khoản/thẻ khớp sao kê đến từng đồng.
+ * Phiếu không có dòng thanh toán nào thì lấy `amountReceived` vào tiền mặt như cũ.
+ */
+export function phanThuTienBan(tx: {
+    total: number; amountReceived?: number | null
+    payments?: Array<{ type?: string | null; amount?: number | null }> | null
+}): { tongThu: number; daThuDu: boolean; nhom: NhomThu[] } {
+    const dongThat = (tx.payments || []).filter(p => !laDongGhiNo(p) && (Number(p?.amount) || 0) > 0)
+    const coDongGhiNo = (tx.payments || []).some(laDongGhiNo)
+    const theoTk = new Map<'111' | '112', NhomThu>()
+    for (const p of dongThat) {
+        const tk = tkTienBan(p.type)
+        const n = theoTk.get(tk.code) ?? { code: tk.code, name: tk.name, tien: 0 }
+        n.tien += Number(p.amount) || 0
+        theoTk.set(tk.code, n)
+    }
+    if (dongThat.length === 0 && !coDongGhiNo && (Number(tx.amountReceived) || 0) > 0) {
+        theoTk.set('111', { code: '111', name: 'Tiền mặt', tien: Number(tx.amountReceived) || 0 })
+    }
+    const tongThu = [...theoTk.values()].reduce((s, n) => s + n.tien, 0)
+    const total = Number(tx.total) || 0
+    const daThuDu = tongThu >= total
+    let nhom = [...theoTk.values()].sort((a, b) => b.tien - a.tien)
+    if (daThuDu && nhom.length > 1) {
+        let du = tongThu - total
+        for (const code of ['111', '112'] as const) {
+            const n = nhom.find(x => x.code === code)
+            if (!n || du <= 0) continue
+            const bot = Math.min(n.tien, du)
+            n.tien -= bot
+            du -= bot
+        }
+        nhom = nhom.filter(n => n.tien > 0.5).sort((a, b) => b.tien - a.tien)
+    }
+    return { tongThu, daThuDu, nhom }
+}
 
 /**
  * SỐ TIỀN giảm giá CẢ PHIẾU — dùng chung cho sổ, tờ khai, tiền hoàn, đẩy MISA.
@@ -254,21 +328,27 @@ export async function createJournalEntriesForTransaction(
     const discRef = `DISC-${tx.receiptNumber}`
     const cogsRef = `COGS-${tx.receiptNumber}`
     const collectRef = `COLLECT-${tx.receiptNumber}`
+    const collectTachRefs = khoaThuTach(tx.receiptNumber)
 
-    // Probe existing refs (unless caller already deduped) — keep this scoped
-    // to just the refs for this tx so we don't load the whole table.
-    let existing = new Set<string>()
-    if (!opts.skipDupCheck) {
-        try {
-            const rows = await prisma.journalEntry.findMany({
-                where: { reference: { in: [saleRef, vatRef, discRef, cogsRef, collectRef] } },
-                select: { reference: true },
-            })
-            existing = new Set(rows.map((r: any) => r.reference).filter(Boolean))
-        } catch (_) { /* table may not exist yet */ }
-    }
+    /* Dò bút toán ĐÃ CÓ của chính phiếu này — LUÔN dò, kể cả khi nơi gọi báo skipDupCheck (04/12/2026).
+     * Ghi bù (/api/tax/auto-journal, đối chiếu sổ) chạy lại trên phiếu đã vào sổ theo cách CŨ: doanh thu Nợ 111/112
+     * cho cả phiếu. Không biết điều đó mà ghi thêm các bút toán thu tách theo tài khoản là ĐẾM TIỀN HAI LẦN. Cần cả
+     * TK Nợ của bút toán doanh thu đã ghi, nên một câu đọc theo đúng các khoá của phiếu (rẻ, có chỉ mục unique). */
+    const existing = new Set<string>()
+    const daCo = new Map<string, { debitAccount: string; debitAccountName: string | null; amount: number }>()
+    try {
+        const rows = await prisma.journalEntry.findMany({
+            where: { reference: { in: [saleRef, vatRef, discRef, cogsRef, collectRef, ...collectTachRefs] } },
+            select: { reference: true, debitAccount: true, debitAccountName: true, amount: true },
+        })
+        for (const r of rows || []) {
+            if (!r?.reference) continue
+            existing.add(r.reference)
+            daCo.set(r.reference, { debitAccount: String(r.debitAccount || ''), debitAccountName: r.debitAccountName ?? null, amount: Number(r.amount) || 0 })
+        }
+    } catch (_) { /* table may not exist yet — khoá unique vẫn chặn ghi trùng */ }
 
-    const date = fmtDate(tx.createdAt)
+    const date = ngayButToanPhieuBan(tx)
     const revenue = tx.subtotal || (tx.total - (tx.tax || 0))
 
     /* So tien giam gia THAT.
@@ -297,34 +377,40 @@ export async function createJournalEntriesForTransaction(
     }
 
     // Choose debit account from payment mix:
-    //   đơn SÀN TMĐT          → 131-<SÀN> (phải thu pháp nhân Shopee/TikTok...)
-    //   fully paid in cash       → 111 (Tiền mặt)
-    //   fully paid via bank/xfer → 112 (Tiền gửi ngân hàng)
-    //   otherwise                → 131 (Phải thu khách hàng)
+    //   đơn SÀN TMĐT                          → 131-<SÀN> (phải thu pháp nhân Shopee/TikTok...)
+    //   thu đủ bằng MỘT loại tiền             → 111 (tiền mặt) hoặc 112 (chuyển khoản / thẻ / ví / VietQR)
+    //   thu đủ bằng NHIỀU loại tiền (04/12)   → 131, rồi mỗi tài khoản một bút toán thu Nợ 111|112 / Có 131
+    //   còn nợ (bán chịu)                     → 131, phần đã thu: Nợ 111|112 / Có 131
     const onlinePlatform = opts.san ?? detectOnlinePlatform(tx.receiptNumber)
     const platformAr = onlinePlatform ? PLATFORM_AR[onlinePlatform] : null
-    /* Tiền THẬT đã thu = các dòng thanh toán trừ dòng 'credit' (ghi nợ). Bản cũ cộng cả dòng ghi nợ ⇒
-     * đơn bán chịu bị coi là đã thu đủ, ghi Nợ 111 phần khách còn nợ, sổ 131 hụt so với công nợ khách.
-     * Đơn không có dòng thanh toán nào thì vẫn dựa `amountReceived` như cũ. */
-    const dongThat = (tx.payments || []).filter(p => !laDongGhiNo(p) && (Number(p?.amount) || 0) > 0)
-    const coDongGhiNo = (tx.payments || []).some(laDongGhiNo)
-    const totalPaid = dongThat.reduce((s, p) => s + (Number(p.amount) || 0), 0)
-        || (coDongGhiNo ? 0 : (tx.amountReceived || 0))
-    const isPaid = totalPaid >= tx.total
-    /* Tài khoản tiền theo khoản thu LỚN NHẤT (bản cũ lấy dòng đầu — có khi chính là dòng ghi nợ). */
-    const dongChinh = dongThat.slice().sort((a, b) => (Number(b.amount) || 0) - (Number(a.amount) || 0))[0]
-    const tkThu = tkTienBan(dongChinh?.type || 'cash')
+    /* Tiền THẬT đã thu = các dòng thanh toán trừ dòng 'credit' (ghi nợ), gom theo tài khoản. Bản cũ cộng cả dòng ghi
+     * nợ ⇒ đơn bán chịu bị coi là đã thu đủ, ghi Nợ 111 phần khách còn nợ, sổ 131 hụt so với công nợ khách. */
+    const thu = phanThuTienBan(tx)
+    const totalPaid = thu.tongThu
+    const isPaid = thu.daThuDu
+    const tkThu = thu.nhom[0] ?? tkTienBan('cash')
+    /* NHIỀU tài khoản tiền trên một phiếu ⇒ không có MỘT tài khoản Nợ nào đúng cho cả phiếu. Ghi doanh thu qua 131 rồi
+     * thu từng phần đúng tài khoản — sổ quỹ tiền mặt và sổ tiền gửi mỗi bên thấy đúng số của mình, 131 về 0 khi thu đủ.
+     * Cùng khuôn với phiếu bán chịu thu một phần (mục 6) nên báo cáo công nợ / đối chiếu 131 không phải học gì thêm. */
+    const tachTheoTk = !platformAr && thu.nhom.length > 1
     let debitAccount: string
     let debitName: string
     if (platformAr) {
         debitAccount = platformAr.account
         debitName = platformAr.name
-    } else if (isPaid) {
+    } else if (isPaid && !tachTheoTk) {
         debitAccount = tkThu.code
         debitName = tkThu.name
     } else {
         debitAccount = '131'
         debitName = 'Phải thu khách hàng'
+    }
+    /* Phiếu ĐÃ có bút toán doanh thu (vào sổ theo cách cũ) ⇒ bút toán anh em còn thiếu theo đúng TK Nợ đã ghi, đừng
+     * để SALE Nợ 112 mà DISC lại Có 131. Thu tách chỉ ghi khi doanh thu nằm ở 131 (xem mục 6). */
+    const butDoanhThu = daCo.get(saleRef)
+    if (butDoanhThu?.debitAccount) {
+        debitAccount = butDoanhThu.debitAccount
+        debitName = butDoanhThu.debitAccountName || debitName
     }
 
     // 1. Revenue entry — Nợ TK11x/131 / Có TK511
@@ -394,16 +480,37 @@ export async function createJournalEntriesForTransaction(
     // Doanh thu+VAT ở trên ghi Nợ 131 toàn bộ; bút toán này trừ lại phần đã thu
     // để 131 chỉ còn đúng số khách thực nợ (= Customer.debt). Chỉ áp dụng đơn
     // bán chịu thường (debitAccount==='131'), KHÔNG áp dụng đơn sàn (131-<SÀN>).
-    if (debitAccount === '131' && totalPaid > 0 && !existing.has(collectRef)) {
-        const isBank = tkThu.code === '112'
-        await ghiBut(prisma, {
-            date,
-            description: `Thu tiền bán hàng ${tx.receiptNumber}${tx.customerName ? ' - KH: ' + tx.customerName : ''}`,
-            debitAccount: isBank ? '112' : '111', debitAccountName: isBank ? 'Tiền gửi ngân hàng' : 'Tiền mặt',
-            creditAccount: '131', creditAccountName: 'Phải thu khách hàng',
-            amount: Math.round(totalPaid), reference: collectRef, referenceType: 'sale',
-            branchId, createdBy: userId,
-        }, 'collect', result)
+    //
+    // THU BẰNG NHIỀU LOẠI TIỀN (04/12/2026) — mỗi tài khoản một bút toán, khoá COLLECT-<số>-111 / -112 (khoaThuTach).
+    // Phiếu đã có COLLECT-<số> trơn (vào sổ theo cách cũ: toàn bộ tiền thu vào MỘT tài khoản) thì KHÔNG ghi thêm —
+    // ghi nữa là thu hai lần; dời phần sai tài khoản của phiếu cũ là việc sửa sổ có duyệt, không phải việc của ghi bù.
+    if (debitAccount === '131' && totalPaid > 0) {
+        const khach = tx.customerName ? ' - KH: ' + tx.customerName : ''
+        if (!tachTheoTk) {
+            if (!existing.has(collectRef)) {
+                await ghiBut(prisma, {
+                    date,
+                    description: `Thu tiền bán hàng ${tx.receiptNumber}${khach}`,
+                    debitAccount: tkThu.code, debitAccountName: tkThu.name,
+                    creditAccount: '131', creditAccountName: 'Phải thu khách hàng',
+                    amount: Math.round(totalPaid), reference: collectRef, referenceType: 'sale',
+                    branchId, createdBy: userId,
+                }, 'collect', result)
+            }
+        } else if (!existing.has(collectRef)) {
+            for (const n of thu.nhom) {
+                const ref = `COLLECT-${tx.receiptNumber}-${n.code}`
+                if (existing.has(ref) || Math.round(n.tien) <= 0) continue
+                await ghiBut(prisma, {
+                    date,
+                    description: `Thu tiền bán hàng ${tx.receiptNumber} — ${n.code === '111' ? 'tiền mặt' : 'chuyển khoản / thẻ / ví'}${khach}`,
+                    debitAccount: n.code, debitAccountName: n.name,
+                    creditAccount: '131', creditAccountName: 'Phải thu khách hàng',
+                    amount: Math.round(n.tien), reference: ref, referenceType: 'sale',
+                    branchId, createdBy: userId,
+                }, 'collect', result)
+            }
+        }
     }
 
     return result
@@ -461,7 +568,7 @@ export async function reverseJournalEntriesForTransaction(
         console.error(`[autoJournal] KHÔNG đọc được bút toán để đảo cho HĐ ${receiptNumber}: ${moTaLoi(e)}`)
         throw e
     }
-    const date = fmtDate(new Date())
+    const date = ngayButToan()   // đảo mang ngày HÔM NAY theo giờ VN
     for (const e of entries) await postReversal(prisma, e, date, opts)
 }
 
@@ -472,7 +579,7 @@ export async function reverseJournalByReference(
     if (!reference) return
     try {
         const entries = await prisma.journalEntry.findMany({ where: { reference } })
-        const date = fmtDate(new Date())
+        const date = ngayButToan()
         for (const e of entries) await postReversal(prisma, e, date, opts)
     } catch (e: any) {
         console.error(`[autoJournal] KHÔNG đảo được bút toán ref=${reference}: ${moTaLoi(e)}`)

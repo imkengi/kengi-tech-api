@@ -17,6 +17,8 @@
 import { adjustSellableStock } from '../lib/warehouseHelper'
 import { moTaLoi } from '../lib/gomLoi'
 import { cheDoKhoTuBien } from '../lib/donHoanTienSan'
+import { khoaThuTach } from '../lib/autoJournal'
+import { ngayButToan } from '../lib/vnTime'
 
 type StorePrisma = any
 
@@ -65,7 +67,9 @@ export interface ReversalResult {
     journalsReversed: number
 }
 
-const fmtDate = (d: Date) => d.toISOString().slice(0, 10)
+/* Bút toán đảo mang ngày HÔM NAY theo giờ VN (04/12/2026, hàm chung lib/vnTime) — bản cũ cắt UTC: huỷ đơn lúc
+ * 00:00–06:59 sáng ghi đảo sang hôm trước, mùng 1 rơi về kỳ trước (có thể đã khoá sổ). */
+const fmtDate = (d?: unknown) => ngayButToan(d)
 
 /**
  * Đảo toàn bộ hiệu ứng của một đơn sàn đã hủy/hoàn. `order` cần tối thiểu
@@ -197,6 +201,9 @@ export async function reverseOnlineOrderEffects(
     if (tx?.receiptNumber) receiptSet.add(tx.receiptNumber)
     for (const rn of receiptSet) {
         for (const p of JOURNAL_PREFIXES) refs.push(`${p}${rn}`)
+        // Thu tách theo tài khoản (COLLECT-<số>-111 / -112, autoJournal 04/12/2026) — đơn sàn hiện không sinh khoá này
+        // (Nợ 131-<SÀN>), nhưng phiếu nào có thì đảo hụt một vế là tiền thu còn treo trên sổ sau khi đơn đã huỷ.
+        refs.push(...khoaThuTach(rn))
     }
     try {
         const entries = await sp.journalEntry.findMany({ where: { reference: { in: refs } } })

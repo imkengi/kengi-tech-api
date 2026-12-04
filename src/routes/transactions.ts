@@ -11,6 +11,7 @@ import { nextCode } from '../lib/codeGenerator'
 import { getOrCreateDefaultWarehouse, updateWarehouseStock, adjustSellableStock, laDichVu } from '../lib/warehouseHelper'
 import { chuyenDangMoCuaDon, maChuyenTuHeader, maDichVuTrongDon, traHangLenXe, truSoBanChuyen, CHUYEN_DANG_BAN, nhanTrangThaiChuyen, tienMatCuaThanhToan, type DongLenXe } from '../lib/donBanTrenXe'
 import { nguonCuaPhieu, nguonThatCuaPhieu, nguonThatCuaCacPhieu, lyDoChanPhieu, lyDoChanTheoNguon, viecDuocLam, dieuKienNguon, NHAN_NGUON, gioVN, docDauHuy, mocNgayVN } from '../lib/nguonPhieu'
+import { ngayButToan } from '../lib/vnTime'
 import { traHangTheoPhieu, noConLaiCuaPhieu, phanTruNoCuaPhieuTra, cachHoanPhieuTra, donViCuaDong, PHIEU_TRA_KHONG_TINH } from '../lib/traHangPhieu'
 import { postReturnJournal, postReturnCashOut } from '../lib/autoJournalPurchase'
 import { emitStockChanged, webhooksActive, emitEntityEvent } from '../lib/webhookDispatch'
@@ -1974,7 +1975,7 @@ router.put('/:id/pay-debt', authMiddleware, requirePermission('pos.create_order'
             await postDebtCollectionJournal(tx, {
                 amount: payAmount,
                 refKey: `COLLECT-${existing.receiptNumber}-${payment.id}`, // khóa duy nhất theo lần thu (#19)
-                date: new Date().toISOString().slice(0, 10),
+                date: ngayButToan(),   // hôm nay theo giờ VN (04/12/2026) — bản cũ UTC: thu nợ 0–7 giờ sáng ghi sang hôm trước
                 paymentType: hinhThuc,
                 customerName: existing.customerName,
                 receiptNumber: existing.receiptNumber,

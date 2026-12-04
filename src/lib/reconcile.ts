@@ -11,6 +11,7 @@
 import { conLaiPhieu } from './congNoNcc'
 import { TRANG_THAI_TRA_VAO_SO, canButToanChiTien } from './traHangPhieu'
 import { laHoKinhDoanh as laHoKinhDoanhLoaiHinh } from './luatThueHKD'
+import { theoNgayChungTu } from './soHoKinhDoanh'
 
 /** Dòng thẻ kho 'adjustment' mà giá trị kho ĐÃ nằm trong bút toán khác ⇒ KHÔNG đòi ADJ-<id> (03/12/2026):
  *  huỷ phiếu ('void') và sửa phiếu ('revision') hoàn kho kèm đảo COGS- bằng VOID- (autoJournal.reverseJournalEntriesForTransaction);
@@ -124,7 +125,9 @@ export async function soatSoSach(
     const banChuaGhi: Array<{ receiptNumber: string; total: number }> = []
     {
         const txs = await prisma.transaction.findMany({
-            where: { status: { in: ['completed', 'partial'] }, createdAt: { gte: start, lte: end } },
+            /* NGÀY CHỨNG TỪ (04/12/2026): bút toán bán mang ngày bán thật (ngayChungTuVN) — lọc phiếu theo createdAt thì
+             * phiếu kéo bù / nhập lịch sử (createdAt = lúc nhập) rơi khỏi kỳ của bút toán, bị báo "chưa vào sổ" oan. */
+            where: { status: { in: ['completed', 'partial'] }, AND: [theoNgayChungTu({ gte: start, lte: end })] },
             select: { receiptNumber: true, total: true },
         })
         for (const t of txs) if (!daGhi(`SALE-${t.receiptNumber}`)) banChuaGhi.push(t)
@@ -143,7 +146,7 @@ export async function soatSoSach(
     const nhapChuaGhi: Array<{ code: string; totalCost: number }> = []
     {
         const imps = await prisma.importReceipt.findMany({
-            where: { status: 'completed', createdAt: { gte: start, lte: end } },
+            where: { status: 'completed', AND: [theoNgayChungTu({ gte: start, lte: end })] },
             select: { code: true, totalCost: true },
         })
         for (const i of imps) if (!daGhi(`IMP-${i.code}`)) nhapChuaGhi.push(i)

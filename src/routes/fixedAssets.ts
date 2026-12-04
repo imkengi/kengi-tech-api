@@ -24,6 +24,7 @@ import { authMiddleware, AuthRequest, getBranchId, getBranchFilter } from '../mi
 import { requireRole } from '../middleware/roleMiddleware'
 import { errMsg, guiLoi } from '../lib/errorResponse'
 import { khoaSoChan, loiKhoaSo } from '../lib/periodLock'
+import { ngayVN } from '../lib/vnTime'
 
 const router = Router()
 
@@ -248,7 +249,7 @@ router.post('/', authMiddleware, requireRole('admin', 'manager', 'superadmin'), 
         const data = await prisma.fixedAsset.create({
             data: {
                 code, name: String(b.name), category,
-                acquisitionDate: b.acquisitionDate || new Date().toISOString().slice(0, 10),
+                acquisitionDate: b.acquisitionDate || ngayVN(),   // hôm nay theo giờ VN (04/12/2026)
                 acquisitionCost: cost, originalCost: cost,
                 residualValue, usefulLifeMonths: life,
                 depreciationMethod, method: depreciationMethod,
@@ -472,7 +473,7 @@ router.post('/:id/dispose', authMiddleware, requireRole('admin', 'manager', 'sup
         if (asset.status === 'disposed') return res.status(400).json({ success: false, error: 'Tài sản đã được thanh lý' })
 
         const b = req.body || {}
-        const disposalDate = b.disposalDate || new Date().toISOString().slice(0, 10)
+        const disposalDate = b.disposalDate || ngayVN()   // ngày bút toán thanh lý = hôm nay theo giờ VN, không phải UTC
         const disposalAmount = num(b.disposalAmount)
         const branchId = getBranchId(req) || null
         const userId = req.user?.userId || null

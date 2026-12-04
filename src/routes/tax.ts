@@ -12,6 +12,7 @@ import { postImportReceiptJournal, postExpenseJournal, postReturnJournal, postRe
 import { TRANG_THAI_TRA_VAO_SO, canButToanChiTien, cachChiTienCuaPhieuTra } from '../lib/traHangPhieu'
 import { COA_SEED, accountName } from '../lib/chartOfAccounts'
 import { enforcePeriodLock, assertNotLocked } from '../lib/periodLock'
+import { ngayVN, ngayButToan, ngayVNCuaMoc, mocNgayLoc } from '../lib/vnTime'
 import { tinhB01, tinhB02, tinhB03 } from '../lib/baoCaoTaiChinh'
 import { giaiTrinhKhaiBoSung } from '../lib/amendmentExplain'
 import { ganTienChoMoc, type MocNghiaVu } from '../lib/taxCalendar'
@@ -2264,15 +2265,16 @@ router.get('/fixed-assets/summary', authMiddleware, XEM_THUE, async (req: AuthRe
 router.post('/fixed-assets/depreciation/run', authMiddleware, TAO_BUT_TOAN, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
-        const year = Number(req.query.year) || new Date().getFullYear()
-        const month = Number(req.query.month) || (new Date().getMonth() + 1)
+        const homNayVN = ngayVN()   // mặc định năm/tháng theo giờ VN — 0–7 giờ sáng mùng 1 giờ máy chủ còn ở tháng trước
+        const year = Number(req.query.year) || Number(homNayVN.slice(0, 4))
+        const month = Number(req.query.month) || Number(homNayVN.slice(5, 7))
         if (month < 1 || month > 12) return res.status(400).json({ success: false, error: 'Tháng không hợp lệ (1-12)' })
         const branchId = (req as any).branchId || null
         const userId = (req as any).userId || null
 
         const assets = await prisma.fixedAsset.findMany({ where: { status: 'active' } })
-        const monthEndDate = new Date(year, month, 0)
-        const depDate = monthEndDate.toISOString().slice(0, 10)
+        // Ngày cuối tháng dựng từ số (không qua múi giờ máy) — bản cũ toISOString() lệch một ngày trên máy chạy giờ VN
+        const depDate = new Date(Date.UTC(year, month, 0)).toISOString().slice(0, 10)
 
         // Pre-load existing refs for the period for idempotency
         const existingDepRefs = await prisma.journalEntry.findMany({
@@ -2426,7 +2428,7 @@ router.post('/fixed-assets', authMiddleware, SUA_THUE, async (req: AuthRequest, 
                 code: code.trim(),
                 name: name.trim(),
                 category: category || 'other',
-                acquisitionDate: acquisitionDate || new Date().toISOString().slice(0, 10),
+                acquisitionDate: acquisitionDate || ngayVN(),
                 originalCost: cost,
                 usefulLifeMonths: life,
                 method: depMethod,
@@ -2572,7 +2574,7 @@ router.delete('/fixed-assets/:id', authMiddleware, SUA_THUE, async (req: AuthReq
             return res.status(400).json({ success: false, error: 'Tài sản đã thanh lý trước đó' })
         }
 
-        const disposalDate = (req.body?.disposalDate as string) || new Date().toISOString().slice(0, 10)
+        const disposalDate = (req.body?.disposalDate as string) || ngayVN()
         const updated = await prisma.fixedAsset.update({
             where: { id },
             data: { status: 'disposed', disposalDate, monthlyDepreciation: 0 },
@@ -2713,10 +2715,15 @@ router.get('/revenue-analysis', authMiddleware, XEM_THUE, async (req: AuthReques
 router.post('/auto-journal', authMiddleware, TAO_BUT_TOAN, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
-        const year = Number(req.query.year) || new Date().getFullYear()
+        const year = Number(req.query.year) || Number(ngayVN().slice(0, 4))
         const month = req.query.month ? Number(req.query.month) : undefined
-        const start = month ? new Date(year, month - 1, 1) : new Date(year, 0, 1)
-        const end = month ? new Date(year, month, 0, 23, 59, 59, 999) : new Date(year, 11, 31, 23, 59, 59, 999)
+        /* KỲ THEO NGÀY VIỆT NAM (04/12/2026). Bản cũ `new Date(year, month - 1, 1)` = 00:00 giờ MÁY CHỦ (UTC) = 07:00
+         * sáng VN: phiếu 0–7 giờ sáng mùng 1 rơi khỏi kỳ, còn 0–7 giờ sáng mùng 1 tháng SAU lại lọt vào. Chứng từ lọc
+         * theo ngày chứng từ — cùng thước với ngày bút toán (ngayChungTuVN). */
+        const mm = (m: number) => String(m).padStart(2, '0')
+        const ngayCuoi = (y: number, m: number) => new Date(Date.UTC(y, m, 0)).toISOString().slice(0, 10)
+        const start = mocNgayLoc(month ? `${year}-${mm(month)}-01` : `${year}-01-01`, 'dau')
+        const end = mocNgayLoc(month ? ngayCuoi(year, month) : `${year}-12-31`, 'cuoi')
 
         // Get existing auto-generated references to avoid duplicates
         let existingRefs = new Set<string>()
@@ -2729,7 +2736,7 @@ router.post('/auto-journal', authMiddleware, TAO_BUT_TOAN, async (req: AuthReque
         } catch (_) { /* table may not exist yet */ }
 
         const created: any[] = []
-        const fmtDate = (d: Date) => d.toISOString().slice(0, 10)
+        const fmtDate = (d?: unknown) => ngayButToan(d)   // ngày VN (lib/vnTime) — bản cũ cắt UTC
         const branchId = (req as any).branchId || null
         const userId = (req as any).userId || null
 
@@ -2749,7 +2756,7 @@ router.post('/auto-journal', authMiddleware, TAO_BUT_TOAN, async (req: AuthReque
 
         // ═══ 1. TRANSACTIONS → Revenue + VAT + COGS journal entries ═══
         const txs = await prisma.transaction.findMany({
-            where: { status: { in: ['completed', 'partial'] }, createdAt: { gte: start, lte: end } },
+            where: { status: { in: ['completed', 'partial'] }, AND: [theoNgayChungTu({ gte: start, lte: end })] },
             include: { payments: true, items: { include: { product: { select: { costPrice: true } } } } },
             orderBy: { createdAt: 'asc' },
         })
@@ -2791,7 +2798,7 @@ router.post('/auto-journal', authMiddleware, TAO_BUT_TOAN, async (req: AuthReque
 
         // ═══ 3. IMPORT RECEIPTS → Inventory + Payable journal entries ═══
         const imports = await prisma.importReceipt.findMany({
-            where: { status: { not: 'draft' }, createdAt: { gte: start, lte: end } },
+            where: { status: { not: 'draft' }, AND: [theoNgayChungTu({ gte: start, lte: end })] },   // ngày chứng từ, như bút toán IMP-
             orderBy: { createdAt: 'asc' },
         })
 
@@ -3235,7 +3242,7 @@ router.post('/closing-entries', authMiddleware, TAO_BUT_TOAN, async (req: AuthRe
         const periodLabel = month ? `T${month}/${year}` : `năm ${year}`
         // Closing entry date = last day of period
         const closingDate = month
-            ? new Date(year, month, 0).toISOString().slice(0, 10)
+            ? new Date(Date.UTC(year, month, 0)).toISOString().slice(0, 10)
             : `${year}-12-31`
 
         const entries = await prisma.journalEntry.findMany({
@@ -3317,7 +3324,7 @@ router.get('/balance-sheet', authMiddleware, XEM_THUE, async (req: AuthRequest, 
         const month = req.query.month ? Number(req.query.month) : undefined
         // Cuối kỳ: ngày cuối THẬT của tháng, không phải "-31" cho mọi tháng
         const dateEnd = month
-            ? new Date(year, month, 0).toISOString().slice(0, 10)
+            ? new Date(Date.UTC(year, month, 0)).toISOString().slice(0, 10)
             : `${year}-12-31`
 
         /* Dùng CHUNG lib/baoCaoTaiChinh.ts với màn Kế Toán (/api/reports/*) và với
@@ -3372,7 +3379,7 @@ router.get('/income-statement', authMiddleware, XEM_THUE, async (req: AuthReques
         const month = req.query.month ? Number(req.query.month) : undefined
         const dateGte = month ? `${year}-${String(month).padStart(2, '0')}-01` : `${year}-01-01`
         const dateEnd = month
-            ? new Date(year, month, 0).toISOString().slice(0, 10)
+            ? new Date(Date.UTC(year, month, 0)).toISOString().slice(0, 10)
             : `${year}-12-31`
 
         /* Số kế toán lấy từ lib dùng chung. Hai thay đổi so với bản cũ của route này,
@@ -3478,7 +3485,7 @@ router.get('/cash-flow', authMiddleware, XEM_THUE, async (req: AuthRequest, res:
         const month = req.query.month ? Number(req.query.month) : undefined
         const dateGte = month ? `${year}-${String(month).padStart(2, '0')}-01` : `${year}-01-01`
         const dateEnd = month
-            ? new Date(year, month, 0).toISOString().slice(0, 10)
+            ? new Date(Date.UTC(year, month, 0)).toISOString().slice(0, 10)
             : `${year}-12-31`
 
         /* Bản cũ của route này thiếu nhánh "còn lại": thu/chi tiền có tài khoản đối
@@ -4883,12 +4890,10 @@ router.get('/hkd/s7', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Re
 
 // ─── INVENTORY COUNT (Kiểm kê — BC26-BH hàng hóa / D02-TS TSCĐ) ────────────
 
-// Normalize countDate to YYYY-MM-DD string (matches JournalEntry.date format).
+// Normalize countDate to YYYY-MM-DD string (matches JournalEntry.date format) — NGÀY VN, hàm chung lib/vnTime (04/12/2026).
 function normalizeCountDate(input: any): string | null {
-    if (!input) return new Date().toISOString().slice(0, 10)
-    const d = input instanceof Date ? input : new Date(String(input))
-    if (isNaN(d.getTime())) return null
-    return d.toISOString().slice(0, 10)
+    if (!input) return ngayVN()
+    return ngayVNCuaMoc(input instanceof Date ? input : String(input))
 }
 
 // Generate count code: KK-YYYYMMDD-NNN where NNN is daily sequence (zero-padded).
@@ -6053,10 +6058,8 @@ const ADJ_TYPES = ['increase', 'decrease', 'info_correction'] as const
 type AdjustmentType = typeof ADJ_TYPES[number]
 
 function normalizeAdjustmentDate(input: any): string | null {
-    if (!input) return new Date().toISOString().slice(0, 10)
-    const d = input instanceof Date ? input : new Date(String(input))
-    if (isNaN(d.getTime())) return null
-    return d.toISOString().slice(0, 10)
+    if (!input) return ngayVN()
+    return ngayVNCuaMoc(input instanceof Date ? input : String(input))   // NGÀY VN (04/12/2026)
 }
 
 async function nextAdjustmentInvoiceCode(prisma: any, dateStr: string): Promise<string> {

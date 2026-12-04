@@ -30,8 +30,11 @@
  * ngày vào kỳ đã khoá bị NÉM LỖI chứ không ghi nửa vời.
  */
 import { khoaSoChan, loiKhoaSo } from './periodLock'
+import { ngayButToan } from './vnTime'
 
-const fmtDate = (d: Date) => d.toISOString().slice(0, 10)
+/* Ngày bút toán = NGÀY VIỆT NAM của chứng từ (04/12/2026) — hàm chung lib/vnTime.ngayButToan. Bản cũ cắt UTC:
+ * phiếu nhập / chi phí / trả hàng / kiểm kê lúc 00:00–06:59 sáng ghi sang hôm trước, mùng 1 rơi về kỳ trước. */
+const fmtDate = (d?: unknown) => ngayButToan(d)
 
 export interface JournalOpts {
     branchId?: string | null

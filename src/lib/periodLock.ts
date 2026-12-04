@@ -11,6 +11,7 @@
 
 import { Response, NextFunction } from 'express'
 import { AuthRequest } from '../middleware/auth'
+import { ngayVN, ngayVNCuaMoc } from './vnTime'
 
 export interface CurrentLock {
     lockDate: string
@@ -21,16 +22,15 @@ export interface CurrentLock {
     lockedAt: Date
 }
 
-/** Normalise a voucher date (Date | string) to a YYYY-MM-DD string for comparison. */
+/**
+ * Ngày chứng từ (Date | chuỗi) → 'YYYY-MM-DD' NGÀY VIỆT NAM để so với lockDate.
+ *
+ * Bản cũ cắt UTC (`toISOString().slice(0, 10)`, chuỗi ISO có giờ cũng cắt thẳng): chứng từ 00:00–06:59 sáng giờ VN
+ * được so như ngày hôm TRƯỚC — chi phí mùng 1 lúc 6 giờ sáng bị chặn như thể thuộc tháng trước đã khoá, còn ngày
+ * cuối kỳ khoá lúc rạng sáng hôm sau lại lọt. Nay dùng chung `ngayVNCuaMoc` với mọi nơi ghi ngày bút toán (04/12/2026).
+ */
 export function toDateString(value: unknown): string | null {
-    if (!value) return null
-    if (value instanceof Date) return value.toISOString().slice(0, 10)
-    const s = String(value)
-    // Already an ISO-ish string — take the date portion.
-    if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10)
-    const d = new Date(s)
-    if (!isNaN(d.getTime())) return d.toISOString().slice(0, 10)
-    return null
+    return ngayVNCuaMoc(value)
 }
 
 /** Return the current active lock for the given branch, or null if none. */
@@ -123,7 +123,9 @@ export async function khoaSoChan(
      * đó mới là việc khoá sổ sinh ra để làm. (Các route nhập tay dùng
      * assertNotLocked vẫn giữ luật chặt hơn: ở đó có người ngồi sửa được ngày khoá.)
      */
-    const homNay = new Date().toISOString().slice(0, 10)
+    /* "Hôm nay" theo giờ VN — cùng thước với ngày bút toán. Bản cũ lấy ngày UTC: 00:00–06:59 sáng, chứng từ của
+     * HÔM QUA (theo giờ VN) được coi là "hôm nay" nên lọt qua khoá dù hôm qua nằm trong kỳ đã khoá. */
+    const homNay = ngayVN()
     if (d >= homNay) return null
 
     return d <= lock.lockDate ? lock : null

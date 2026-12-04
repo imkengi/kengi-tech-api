@@ -25,6 +25,7 @@ import { requireRole } from '../middleware/roleMiddleware'
 import { errMsg, guiLoi } from '../lib/errorResponse'
 import { postExpenseJournal, TK_CHI_PHI } from '../lib/autoJournalPurchase'
 import { khoaSoChan, loiKhoaSo } from '../lib/periodLock'
+import { ngayButToan } from '../lib/vnTime'
 
 const router = Router()
 
@@ -705,7 +706,8 @@ router.post('/transactions/:id/reconcile', authMiddleware, requireRole('admin', 
                 const creditAccount = isCredit ? counter : '112'
                 const creditAccountName = isCredit ? counterName : 'Tiền gửi ngân hàng'
                 const when = new Date(tx.transactionDate || tx.date || tx.createdAt)
-                const date = (isNaN(when.getTime()) ? new Date() : when).toISOString().slice(0, 10)
+                // Ngày VN của giao dịch ngân hàng (04/12/2026) — bản cũ cắt UTC: tiền về lúc 0–7 giờ sáng ghi sang hôm trước
+                const date = ngayButToan(isNaN(when.getTime()) ? null : when)
                 /* Nhánh này ghi THẲNG (nhánh phiếu chi bên trên đi qua postExpenseJournal
                  * nên đã được chặn). Sao kê hay được kéo về muộn nhiều ngày, nên bút toán
                  * đối soát rất dễ mang ngày thuộc kỳ đã khoá (điểm lỗi 6). */

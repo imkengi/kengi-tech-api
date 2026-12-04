@@ -22,6 +22,7 @@ import { authMiddleware, AuthRequest, getBranchId, getBranchFilter } from '../mi
 import { requireRole } from '../middleware/roleMiddleware'
 import { errMsg, guiLoi } from '../lib/errorResponse'
 import { khoaSoChan, loiKhoaSo } from '../lib/periodLock'
+import { ngayVN } from '../lib/vnTime'
 
 const router = Router()
 
@@ -177,7 +178,7 @@ router.post('/', authMiddleware, requireRole('admin', 'manager', 'superadmin'), 
         const data = await prisma.cCDC.create({
             data: {
                 code, name: String(b.name), category: b.category ?? null,
-                acquisitionDate: b.acquisitionDate || new Date().toISOString().slice(0, 10),
+                acquisitionDate: b.acquisitionDate || ngayVN(),   // hôm nay theo giờ VN (04/12/2026)
                 totalValue, allocationMonths, monthlyAllocation,
                 allocatedAmount: 0, remainingAmount: totalValue,
                 accountCode: b.accountCode || '242',
