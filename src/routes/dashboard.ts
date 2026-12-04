@@ -1,7 +1,8 @@
 import { Router, Response } from 'express'
 import { authMiddleware, AuthRequest, getBranchFilter } from '../middleware/auth'
 import { cacheGet, cacheSet } from '../lib/cache'
-import { getDashboardStats, getRevenueByDays, getTopProducts, getRecentActivity, DashboardPeriod } from '../lib/queries'
+import { getDashboardStats, getRevenueByDays, getTopProducts, getRecentActivity, getRevenueByKy, getTopProductsKy, DashboardPeriod } from '../lib/queries'
+import { laKyHopLe } from '../lib/kyTongQuan'
 import { tinhViecCanLam, type KetQuaViecCanLam } from '../lib/viecCanLam'
 import { tinhSoDoQuyTrinh, kySoDo } from '../lib/soDoQuyTrinh'
 import { getActiveConfig, parseConfigExtra, invoiceQueueStats } from './einvoice'
@@ -111,13 +112,23 @@ router.get('/stats', authMiddleware, async (req: AuthRequest, res: Response) => 
     }
 })
 
-// ─── GET /api/dashboard/revenue?days=7 ──────────────────────────────────────
+// ─── GET /api/dashboard/revenue?days=7 | ?ky=<kỳ Tổng Quan> ─────────────────
+// ?ky= (trang Tổng Quan từ 04/12/2026): điểm theo giờ / ngày / tháng của ĐÚNG kỳ đang chọn, cắt theo ngày chứng từ.
+// ?days= giữ nguyên cho app Android (màn Báo cáo, Tổng quan app).
 router.get('/revenue', authMiddleware, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const schema = req.user?.storeSchema || 'unknown'
         const branchFilter = getBranchFilter(req)
         const cacheBranch = req.user?.isMainBranch ? 'all' : (req.user?.branchId || 'none')
+        if (laKyHopLe(req.query.ky)) {
+            const khoaKy = `${schema}:${cacheBranch}:dashboard:revenue-ky:${req.query.ky}`
+            const daDem = req.query.fresh === '1' ? null : await cacheGet(khoaKy)
+            if (daDem) return res.json({ success: true, data: daDem, source: 'cache' })
+            const theoKy = await getRevenueByKy(prisma, req.query.ky, branchFilter)
+            await cacheSet(khoaKy, theoKy, 300)
+            return res.json({ success: true, data: theoKy, source: 'prisma' })
+        }
         const days = Math.min(90, Math.max(1, parseInt(req.query.days as string) || 7))
 
         const cacheKey = `${schema}:${cacheBranch}:dashboard:revenue:${days}`
@@ -137,11 +148,22 @@ router.get('/revenue', authMiddleware, async (req: AuthRequest, res: Response) =
     }
 })
 
-// ─── GET /api/dashboard/top-products ────────────────────────────────────────
+// ─── GET /api/dashboard/top-products[?ky=<kỳ Tổng Quan>] ────────────────────
+// Không tham số = bản cũ (mọi thời gian) cho app Android. ?ky= = bán chạy TRONG KỲ, bỏ phiếu huỷ / trả, theo chi nhánh.
 router.get('/top-products', authMiddleware, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const schema = req.user?.storeSchema || 'unknown'
+        if (laKyHopLe(req.query.ky)) {
+            const cacheBranch = req.user?.isMainBranch ? 'all' : (req.user?.branchId || 'none')
+            const khoaKy = `${schema}:${cacheBranch}:dashboard:top-products-ky:${req.query.ky}`
+            // `ky` đi kèm để web nhận ra máy chủ bản cũ (bỏ qua ?ky= và trả bảng MỌI THỜI GIAN) mà không vẽ nhầm dưới nhãn kỳ
+            const daDem = req.query.fresh === '1' ? null : await cacheGet(khoaKy)
+            if (daDem) return res.json({ success: true, ky: req.query.ky, data: daDem, source: 'cache' })
+            const theoKy = await getTopProductsKy(prisma, req.query.ky, getBranchFilter(req))
+            await cacheSet(khoaKy, theoKy, 300)
+            return res.json({ success: true, ky: req.query.ky, data: theoKy, source: 'prisma' })
+        }
 
         const cacheKey = `${schema}:dashboard:top-products`
         /* ?fresh=1 = người dùng BẤM Làm mới — bỏ qua cache đọc nhưng vẫn ghi lại

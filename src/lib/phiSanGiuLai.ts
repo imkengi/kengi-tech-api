@@ -15,6 +15,8 @@
  * Dòng netRevenue = 0 ('chua-lay-duoc') là "đã hỏi mà sàn chưa có số" — KHÔNG phải phí 0.
  */
 
+import { sqlNgayChungTu } from './kyTongQuan'
+
 /** Phần prisma mà file này dùng — để bộ kiểm thay bằng bản giả. */
 export interface DbThuan {
     $executeRawUnsafe(sql: string, ...thamSo: any[]): Promise<number>
@@ -181,7 +183,8 @@ export function sqlPhiSanKy(coBangGiu: boolean): string {
                -- Shopee MII: S-Retail mua theo giá nhập, KHÔNG có phí sàn ⇒ không phải "đơn chưa có phí" (lib/miiShopee.ts)
                AND t."receiptNumber" NOT LIKE 'ONLINE-MII-%'
                AND t.status NOT IN ('voided', 'returned')
-               AND t."createdAt" >= $1 AND t."createdAt" <= $2
+               -- NGÀY CHỨNG TỪ, cùng cách cắt với doanh thu của thẻ (lib/kyTongQuan): phiếu kéo từ KiotViet mang createdAt = lúc đồng bộ
+               AND ${sqlNgayChungTu('t', '$1', '$2')}
                AND ($3::text IS NULL OR t."branchId" = $3)`
 }
 
