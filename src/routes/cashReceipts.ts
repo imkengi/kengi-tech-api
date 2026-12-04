@@ -5,9 +5,13 @@ import { enforcePeriodLock } from '../lib/periodLock'
 import { postDebtCollectionJournal, reverseJournalByReference } from '../lib/autoJournal'
 import { emitEntityEvent } from '../lib/webhookDispatch'
 import { docPhieuThuRiengKV } from '../lib/phieuThuKiotViet'
-import { mocNgayLoc } from '../lib/vnTime'
+import { mocNgayLoc, ngayVN } from '../lib/vnTime'
+import { noTheoKiotViet, LOI_THU_NO_KIOTVIET } from '../lib/noKhachKiotViet'
 
 const router = Router()
+
+/** Thu nợ: lúc ghi thấy nợ đã đổi (vừa thu ở máy khác / đồng bộ chen giữa) ⇒ huỷ cả giao dịch, không phiếu nào được tạo */
+class NoVuaDoi extends Error {}
 
 // Payload gọn cho webhook phiếu thu
 const receiptPayload = (r: any) => ({
@@ -131,6 +135,42 @@ async function revertDebtCollection(prisma: any, receipt: any): Promise<void> {
     })
 }
 
+/** Huỷ MỘT phiếu thu: đổi trạng thái, hoàn phần trừ nợ (kèm đảo bút toán COLLECT-CR) và đảo giao dịch ngân hàng
+ *  đã soi gương. Dùng chung cho POST /cash-receipts/:id/cancel và nút «Huỷ phiếu thu» trong sổ nợ của khách
+ *  (customers.ts /:id/cancel-receipt) — trước 04/12/2026 nút ở sổ nợ chỉ xoá dòng sổ: nợ về lại nhưng phiếu thu
+ *  vẫn «hiệu lực» trong Sổ quỹ/Dòng tiền và bút toán thu nợ vẫn nằm trên sổ cái. */
+export async function huyPhieuThu(prisma: any, existing: any, reason?: unknown): Promise<any> {
+    const receipt = await prisma.cashReceipt.update({
+        where: { id: existing.id },
+        data: {
+            status: 'cancelled',
+            cancelledAt: new Date(),
+            cancelReason: typeof reason === 'string' && reason.trim() ? reason.trim() : null,
+        },
+    })
+
+    // Restore customer debt if this receipt had reduced it
+    await revertDebtCollection(prisma, existing)
+        .catch((e: any) => console.error('Debt collection reversal failed:', e.message))
+
+    // Reverse the mirrored bank transaction (withdraw same amount) if it was a bank receipt
+    if (existing.bankAccountId) {
+        await prisma.bankTransaction.create({
+            data: {
+                bankAccountId: existing.bankAccountId,
+                // 'withdraw' bị module ngân hàng đọc thành TIỀN VÀO ⇒ huỷ phiếu thu lại làm
+                // số dư TĂNG. Xem ghi chú dài ở routes/expenses.ts (20/08/2026).
+                type: 'debit',
+                amount: existing.amount,
+                description: `Hủy phiếu thu: ${existing.description}`,
+                reference: `CR-CANCEL-${existing.id}`,
+                date: new Date(),
+            },
+        }).catch((e: any) => console.error('Bank transaction reversal failed:', e.message))
+    }
+    return receipt
+}
+
 // POST /api/cash-receipts — create
 router.post('/', authMiddleware, requireRole('admin', 'manager'), enforcePeriodLock('date'), async (req: AuthRequest, res: Response) => {
     try {
@@ -142,6 +182,8 @@ router.post('/', authMiddleware, requireRole('admin', 'manager'), enforcePeriodL
 
         if (!description?.trim()) return res.status(400).json({ success: false, error: 'Mô tả không được để trống' })
         if (!amount || Number(amount) <= 0) return res.status(400).json({ success: false, error: 'Số tiền phải lớn hơn 0' })
+        // Ngày sai khuôn: trước đây rơi xuống lỗi 500 lúc ghi — nói thẳng ở đây
+        if (date && isNaN(new Date(date).getTime())) return res.status(400).json({ success: false, error: 'Ngày phiếu thu không hợp lệ' })
 
         const receiptData = {
             description: String(description).trim(),
@@ -159,57 +201,87 @@ router.post('/', authMiddleware, requireRole('admin', 'manager'), enforcePeriodL
         // Phiếu thu nợ khách hàng: phải giảm Customer.debt + ghi sổ DebtEntry cùng
         // transaction với phiếu — nếu không, màn hình công nợ không thấy tiền thu.
         let receipt: any
+        let noConLai: number | undefined
         if (receiptData.category === 'debt_collection' && customerId) {
             const customer = await prisma.customer.findUnique({ where: { id: String(customerId) } })
             if (!customer) return res.status(404).json({ success: false, error: 'Không tìm thấy khách hàng' })
 
-            const currentDebt = Math.max(0, customer.debt ?? 0)
-            // Số trừ nợ tối đa bằng nợ hiện có — phần vượt vẫn ghi nhận trên phiếu thu
-            const reduction = Math.min(Number(amount), currentDebt)
+            /* SIẾT 04/12/2026 — trang «Đối tác» thu nợ qua đây để tiền vào Sổ quỹ/Dòng tiền như mọi phiếu thu.
+             * Trước đó không giao diện nào gửi customerId nên nhánh này chưa chạy từ web.
+             *  - Khách lấy nợ từ KiotViet ⇒ 409 (lib/noKhachKiotViet): thu ở đây bị đồng bộ ghi đè, tiền dễ tính hai lần.
+             *  - Thu QUÁ nợ ⇒ 400. Bản cũ trừ nợ tối đa bằng số nợ mà phiếu vẫn ghi đủ tiền ⇒ phần dư thành tiền vào
+             *    không gắn với ai (không thành tiền khách trả trước).
+             *  - Trừ nợ CÓ ĐIỀU KIỆN ngay trong giao dịch (nợ còn ≥ số thu), vẫn là phép trừ nguyên tử ở DB như bản
+             *    20/08 — nhưng lệnh thua (hai máy cùng thu / đồng bộ chen giữa) nay bị TỪ CHỐI cả phiếu (409),
+             *    thay vì vẫn ghi phiếu đủ tiền mà chỉ trừ được một phần nợ.
+             *  - Bút toán mang NGÀY PHIẾU theo giờ VN (bản cũ: ngày UTC của lúc bấm — 0–7h sáng rơi sang hôm qua). */
+            if (await noTheoKiotViet(prisma, customer.id)) {
+                return res.status(409).json({ success: false, error: LOI_THU_NO_KIOTVIET, code: 'NO_THEO_KIOTVIET' })
+            }
+            // Thu nợ ghi lùi được (ngày trước), không ghi trước ngày: nợ đã trừ từ bây giờ mà phiếu lại nằm ở ngày mai
+            if (ngayVN(receiptData.date) > ngayVN(new Date())) {
+                return res.status(400).json({ success: false, error: 'Ngày thu nợ không được sau hôm nay' })
+            }
+            const soThu = Math.round(Number(amount))
+            const noHienCo = Math.round(Number(customer.debt) || 0)
+            if (soThu > noHienCo) {
+                return res.status(400).json({
+                    success: false,
+                    error: noHienCo > 0
+                        ? `Khách chỉ còn nợ ${noHienCo.toLocaleString('vi-VN')}đ — số thu không được lớn hơn số nợ`
+                        : 'Khách không còn nợ — không cần lập phiếu thu nợ',
+                })
+            }
+            receiptData.amount = soThu
 
-            receipt = await prisma.$transaction(async (tx: any) => {
-                const created = await tx.cashReceipt.create({ data: receiptData })
-                if (reduction > 0) {
-                    /* GHI TƯƠNG ĐỐI, không ghi đè bằng số đọc TRƯỚC transaction (20/08/2026).
-                     * `debt: currentDebt - reduction` là "lost update" kinh điển: hai phiếu thu
-                     * cùng lúc (hoặc một lần đồng bộ KiotViet chen giữa) thì bản ghi sau ĐÈ bản
-                     * trước — đúng họ với sự cố ghi 0 đè nợ thật hôm nay. `decrement` là phép
-                     * cộng trừ nguyên tử ở DB, rồi kẹp ≥ 0 ngay trong cùng transaction. */
-                    const sauTru = await tx.customer.update({
-                        where: { id: customer.id },
-                        data: { debt: { decrement: reduction } },
-                        select: { debt: true },
+            try {
+                receipt = await prisma.$transaction(async (tx: any) => {
+                    const tru = await tx.customer.updateMany({
+                        where: { id: customer.id, debt: { gte: soThu - 0.5 } },
+                        data: { debt: { decrement: soThu } },
                     })
-                    let noConLai = Number(sauTru?.debt) || 0
-                    if (noConLai < 0) {
+                    if (tru.count !== 1) throw new NoVuaDoi()
+                    const created = await tx.cashReceipt.create({ data: receiptData })
+                    const sauTru = await tx.customer.findUnique({ where: { id: customer.id }, select: { debt: true } })
+                    let con = Number(sauTru?.debt) || 0
+                    if (con < 0) {   // nợ lẻ (99.999,6đ) thu tròn 100.000đ ⇒ âm vài hào — kẹp về 0
                         await tx.customer.update({ where: { id: customer.id }, data: { debt: 0 } })
-                        noConLai = 0
+                        con = 0
                     }
+                    noConLai = con
                     await tx.debtEntry.create({
                         data: {
                             customerId: customer.id,
                             customerName: customer.name,
                             phone: customer.phone || null,
                             type: 'payment',
-                            amount: reduction,
+                            amount: soThu,
                             description: `Thu nợ - phiếu thu ${created.id}`,
-                            balance: noConLai,
+                            balance: con,
+                            // Cùng NGÀY PHIẾU: thu lùi ngày (khách trả hôm qua, hôm nay mới nhập) thì sổ nợ, sao kê công nợ
+                            // (accountingReports lọc theo createdAt) và Sổ quỹ nói cùng một ngày
+                            createdAt: receiptData.date,
                         },
                     })
                     // Bút toán giảm phải thu: Nợ 111/112 / Có 131
                     await postDebtCollectionJournal(tx, {
-                        amount: reduction,
+                        amount: soThu,
                         refKey: `COLLECT-CR-${created.id}`,
-                        date: new Date().toISOString().slice(0, 10),
+                        date: ngayVN(receiptData.date),
                         paymentType: bankAccountId ? 'bank' : 'cash',
                         customerName: customer.name,
                         receiptNumber: receiptData.reference,
                         branchId: receiptData.branchId,
                         userId: req.user?.userId ?? null,
                     })
+                    return created
+                })
+            } catch (e) {
+                if (e instanceof NoVuaDoi) {
+                    return res.status(409).json({ success: false, error: 'Nợ của khách vừa thay đổi (có thể vừa thu ở máy khác) — tải lại để xem số nợ mới; chưa lập phiếu thu nào' })
                 }
-                return created
-            })
+                throw e
+            }
         } else {
             receipt = await prisma.cashReceipt.create({ data: receiptData })
         }
@@ -223,7 +295,7 @@ router.post('/', authMiddleware, requireRole('admin', 'manager'), enforcePeriodL
                      * khác 'debit' là tiền vào. Dùng đúng từ vựng của module ('credit') để nếu mai
                      * kia ai đổi mặc định thì không lật hướng trong im lặng (20/08/2026). */
                     type: 'credit',
-                    amount: Number(amount),
+                    amount: receiptData.amount,
                     description: String(description).trim(),
                     reference: reference?.trim() || `CR-${receipt.id}`,
                     date: date ? new Date(date) : new Date(),
@@ -231,7 +303,7 @@ router.post('/', authMiddleware, requireRole('admin', 'manager'), enforcePeriodL
             }).catch((e: any) => console.error('Bank transaction mirror failed:', e.message))
         }
 
-        res.status(201).json({ success: true, data: receipt })
+        res.status(201).json({ success: true, data: receipt, ...(noConLai !== undefined ? { noConLai } : {}) })
         emitEntityEvent(prisma, 'cash_receipt.created', receiptPayload(receipt), req.user?.storeSchema).catch(() => { })
     } catch (err) {
         console.error('Create cash receipt error:', err)
@@ -284,34 +356,7 @@ router.post('/:id/cancel', authMiddleware, requireRole('admin', 'manager'), asyn
         if (!canAccessBranch(req, existing.branchId)) return res.status(404).json({ success: false, error: 'Không tìm thấy phiếu thu' })
         if (existing.status === 'cancelled') return res.status(400).json({ success: false, error: 'Phiếu thu đã bị hủy trước đó' })
 
-        const receipt = await prisma.cashReceipt.update({
-            where: { id },
-            data: {
-                status: 'cancelled',
-                cancelledAt: new Date(),
-                cancelReason: reason?.trim() || null,
-            },
-        })
-
-        // Restore customer debt if this receipt had reduced it
-        await revertDebtCollection(prisma, existing)
-            .catch((e: any) => console.error('Debt collection reversal failed:', e.message))
-
-        // Reverse the mirrored bank transaction (withdraw same amount) if it was a bank receipt
-        if (existing.bankAccountId) {
-            await prisma.bankTransaction.create({
-                data: {
-                    bankAccountId: existing.bankAccountId,
-                    // 'withdraw' bị module ngân hàng đọc thành TIỀN VÀO ⇒ huỷ phiếu thu lại làm
-                    // số dư TĂNG. Xem ghi chú dài ở routes/expenses.ts (20/08/2026).
-                    type: 'debit',
-                    amount: existing.amount,
-                    description: `Hủy phiếu thu: ${existing.description}`,
-                    reference: `CR-CANCEL-${existing.id}`,
-                    date: new Date(),
-                },
-            }).catch((e: any) => console.error('Bank transaction reversal failed:', e.message))
-        }
+        const receipt = await huyPhieuThu(prisma, existing, reason)
 
         res.json({ success: true, data: receipt })
         emitEntityEvent(prisma, 'cash_receipt.cancelled', receiptPayload(receipt), req.user?.storeSchema).catch(() => { })

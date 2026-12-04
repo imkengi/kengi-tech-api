@@ -6,9 +6,11 @@ import { requirePermission, coQuyen } from '../middleware/permissionMiddleware'
 import { requireRole } from '../middleware/roleMiddleware'
 import { validate } from '../middleware/validate'
 import { CreateCustomerSchema, UpdateCustomerSchema } from '../schemas'
-import { cacheGet, cacheSet, cacheDel } from '../lib/cache'
+import { cacheDel } from '../lib/cache'
 import { nextCode } from '../lib/codeGenerator'
-import { postDebtCollectionJournal } from '../lib/autoJournal'
+import { postDebtCollectionJournal, reverseJournalByReference } from '../lib/autoJournal'
+import { khachNoTheoKiotViet, noTheoKiotViet, LOI_THU_NO_KIOTVIET } from '../lib/noKhachKiotViet'
+import { huyPhieuThu } from './cashReceipts'
 import { emitEntityEvent } from '../lib/webhookDispatch'
 import { tinhTronBo } from '../lib/diemSucKhoeKhach'
 import { COT_HOA_DON_KHACH } from '../lib/hoaDonKhach'
@@ -16,6 +18,9 @@ import { traMst, LoiTraMst, boSungTuMst } from '../lib/traMst'
 import { docNgayPhieuThu, MA_PHIEU_THU_KV, maTuDongTraNoKV } from '../lib/phieuThuKiotViet'
 
 const router = Router()
+
+/** Hai lệnh thu nợ cùng lúc: lệnh sau thấy nợ đã đổi ⇒ huỷ cả giao dịch (không sổ, không bút toán) */
+class NoVuaDoi extends Error {}
 
 // Payload gọn cho webhook khách hàng
 const customerPayload = (c: any) => ({
@@ -73,13 +78,12 @@ router.get('/stats', authMiddleware, requirePermission('customers.view'), async 
 router.get('/', authMiddleware, requirePermission('customers.view'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
-        const schema = req.user?.storeSchema || 'default'
         const { search, groupId, salesUserId, page = '1', pageSize = '20' } = req.query
 
-        const cacheKey = `${schema}:customers:${JSON.stringify(req.query)}`
-        const cached = await cacheGet(cacheKey)
-        if (cached) return res.json(cached)
-
+        /* KHÔNG đệm RAM nữa (04/12/2026). Bộ đệm 300 giây cũ chỉ bị xoá khi thêm/sửa khách, còn thu nợ
+         * (/pay-debt), bán ghi nợ ở POS và đồng bộ KiotViet thì KHÔNG ⇒ thu nợ xong danh sách vẫn hiện nợ cũ
+         * tới 5 phút, dễ thu thêm lần nữa. Prod chạy nhiều bản, không Redis — xoá ở bản này cũng không tới
+         * bản kia. Một truy vấn count + findMany trên bảng khách là đủ nhanh. */
         const where: any = {}
         if (search) {
             where.OR = [
@@ -99,25 +103,29 @@ router.get('/', authMiddleware, requirePermission('customers.view'), async (req:
         const size = Math.max(1, Math.min(1000, parseInt(pageSize as string)))
         const skip = (pageNum - 1) * size
 
-        const [total, customers] = await Promise.all([
-            prisma.customer.count({ where }),
-            prisma.customer.findMany({
-                where,
-                include: { group: true },
-                orderBy: { createdAt: 'desc' },
-                skip,
-                take: size,
-            }),
-        ])
+        /* Thứ tự có khoá phụ `id` (04/12/2026): khách đổ từ KiotViet/MISA tạo hàng loạt trùng createdAt ⇒ chỉ xếp
+         * theo createdAt thì Postgres trả các dòng trùng theo thứ tự tuỳ ý giữa hai lần gọi, trang 2 lặp/bỏ sót
+         * khách của trang 1 — trang Đối tác tải trọn danh sách theo nhiều trang nên phải ổn định. */
+        const total = await prisma.customer.count({ where })
+        const customers = await prisma.customer.findMany({
+            where,
+            include: { group: true },
+            orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
+            skip,
+            take: size,
+        })
+        // Khách có nợ do KiotViet giữ ⇒ giao diện không mời thu nợ ở Kengi (lib/noKhachKiotViet)
+        const noKV = await khachNoTheoKiotViet(prisma, customers.map(c => c.id))
 
         const data = customers.map(c => ({
             ...c,
             lastPurchaseDate: c.lastPurchaseDate?.toISOString(),
             createdAt: c.createdAt.toISOString(),
             updatedAt: c.updatedAt.toISOString(),
+            noTheoKiotViet: noKV.has(c.id),
         }))
 
-        const response = {
+        res.json({
             success: true,
             data: {
                 items: data,
@@ -126,9 +134,7 @@ router.get('/', authMiddleware, requirePermission('customers.view'), async (req:
                 pageSize: size,
                 totalPages: Math.ceil(total / size),
             },
-        }
-        await cacheSet(cacheKey, response, 300)
-        res.json(response)
+        })
     } catch (err: any) {
         console.error('Get customers error:', err)
         res.status(500).json({ success: false, error: 'Internal server error', detail: errorDetail(err) })
@@ -248,8 +254,8 @@ router.get('/segments-live', authMiddleware, requirePermission('customers.view')
                 mapNo.set(t.customerId, ds)
             }
         }
-        const tuoiNoFifo = (custId: string, debt: number): { tuoi: number; soDon: number } => {
-            if (debt <= 0) return { tuoi: 0, soDon: 0 }
+        const tuoiNoFifo = (custId: string, debt: number): { tuoi: number; soDon: number; vuotDon: boolean } => {
+            if (debt <= 0) return { tuoi: 0, soDon: 0, vuotDon: false }
             const ds = mapNo.get(custId) || []
             let con = debt, moc: Date | null = null, soDon = 0
             for (const d of ds) {
@@ -260,8 +266,12 @@ router.get('/segments-live', authMiddleware, requirePermission('customers.view')
             // Nợ nhiều hơn tổng đơn bán (dư đầu kỳ không chứng từ): tuổi tính
             // tới đơn cổ nhất có thật, không bịa xa hơn. Không có đơn nào thì
             // không đoán tuổi (0 → 'dungHan', trung tính).
-            if (!moc) return { tuoi: 0, soDon: 0 }
-            return { tuoi: Math.floor((Date.now() - new Date(moc).getTime()) / (24 * 60 * 60 * 1000)), soDon }
+            // `vuotDon` (04/12/2026) báo cho giao diện biết con số tuổi ấy chỉ là MỨC TỐI THIỂU (hoặc không rõ
+            // khi 0 đơn) — trước đây trang Đối tác in «0 ngày» như nợ mới cho khách nợ đầu kỳ (đo: cửa hàng
+            // đổ từ MISA có 139 khách nợ mà không có một đơn bán nào).
+            const vuotDon = con > 0.5
+            if (!moc) return { tuoi: 0, soDon: 0, vuotDon }
+            return { tuoi: Math.floor((Date.now() - new Date(moc).getTime()) / (24 * 60 * 60 * 1000)), soDon, vuotDon }
         }
         const map90 = new Map(gan90.map((g: any) => [g.customerId as string, g._count?._all ?? 0]))
         const map12 = new Map(nam12.map((g: any) => [g.customerId as string, g]))
@@ -331,6 +341,8 @@ router.get('/segments-live', authMiddleware, requirePermission('customers.view')
                 id: c.id, code: c.code, name: c.name, phone: c.phone,
                 debt, totalOrders, totalPurchases, tier,
                 soDonGhiNo, tuoiNoNgay, thanhToan,
+                // true = có phần nợ đầu kỳ (lớn hơn mọi đơn bán): tuoiNoNgay là MỨC TỐI THIỂU, 0 đơn thì không rõ tuổi
+                noDauKy: noFifo.vuotDon,
                 donGan90, ngayTuLanCuoi, muaDeu,
                 doanhThuThang, donThang,
                 diemKhach,
@@ -345,7 +357,7 @@ router.get('/segments-live', authMiddleware, requirePermission('customers.view')
         res.json({ success: true, data })
     } catch (err) {
         console.error('segments-live error:', err)
-        res.status(500).json({ success: false, error: 'Internal server error' })
+        res.status(500).json({ success: false, error: 'Không tính được hạng / tuổi nợ của khách — thử lại sau ít phút' })
     }
 })
 
@@ -489,30 +501,22 @@ router.get('/:id', authMiddleware, requirePermission('customers.view'), async (r
         })
 
         if (!customer) {
-            res.status(404).json({ success: false, error: 'Customer not found' })
+            res.status(404).json({ success: false, error: 'Không tìm thấy khách — có thể đã bị xoá' })
             return
         }
 
-        // Compute stats dynamically from transactions
-        const whereConditions: any[] = [{ customerId: customer.id }]
-        if (customer.name) whereConditions.push({ customerName: customer.name })
-        if (customer.phone) whereConditions.push({ customerPhone: customer.phone })
-
-        const [txAgg, txCount, lastTx] = await Promise.all([
-            prisma.transaction.aggregate({
-                // Loại cả đơn trả hàng — tiền đã hoàn thì không tính vào tổng mua
-                where: { OR: whereConditions, status: { notIn: ['voided', 'returned'] } },
-                _sum: { total: true },
-            }),
-            prisma.transaction.count({
-                where: { OR: whereConditions, status: { not: 'voided' } },
-            }),
-            prisma.transaction.findFirst({
-                where: { OR: whereConditions, status: { not: 'voided' } },
-                orderBy: { createdAt: 'desc' },
-                select: { createdAt: true },
-            }),
-        ])
+        /* Số liệu tính SỐNG từ đơn CỦA khách này (customerId) — cùng luật với /segments-live mà danh sách đang
+         * hiện (04/12/2026). Bản cũ gom thêm đơn theo TÊN và SĐT gõ tay ⇒ khách tên «Anh Tuấn» được cộng cả đơn
+         * của mọi «Anh Tuấn» khác (kể cả đơn đã gắn khách khác), và đếm số đơn có cả đơn đã trả ⇒ chi tiết lệch
+         * danh sách. Ba truy vấn chạy NỐI TIẾP: pool mỗi cửa hàng ở prod chỉ có 1 kết nối. */
+        const cuaKhach = { customerId: customer.id, status: { notIn: ['voided', 'returned'] } }
+        const txAgg = await prisma.transaction.aggregate({ where: cuaKhach, _sum: { total: true } })
+        const txCount = await prisma.transaction.count({ where: cuaKhach })
+        const lastTx = await prisma.transaction.findFirst({
+            where: cuaKhach,
+            orderBy: { createdAt: 'desc' },
+            select: { createdAt: true },
+        })
 
         res.json({
             success: true,
@@ -523,11 +527,12 @@ router.get('/:id', authMiddleware, requirePermission('customers.view'), async (r
                 lastPurchaseDate: lastTx?.createdAt?.toISOString() || customer.lastPurchaseDate?.toISOString(),
                 createdAt: customer.createdAt.toISOString(),
                 updatedAt: customer.updatedAt.toISOString(),
+                noTheoKiotViet: await noTheoKiotViet(prisma, customer.id),
             },
         })
     } catch (err) {
         console.error('Get customer error:', err)
-        res.status(500).json({ success: false, error: 'Internal server error' })
+        res.status(500).json({ success: false, error: 'Không đọc được thông tin khách — thử lại sau ít phút' })
     }
 })
 
@@ -537,34 +542,36 @@ router.get('/:id/purchases', authMiddleware, requirePermission('customers.view')
         const prisma = req.storePrisma!
         const custId = String(req.params.id)
 
-        // Also look up customer name/phone so we can match by those too
-        const customer = await prisma.customer.findFirst({ where: { id: custId }, select: { name: true, phone: true } })
-
-        const whereConditions: any[] = [{ customerId: custId }]
-        if (customer?.name) whereConditions.push({ customerName: customer.name })
-        if (customer?.phone) whereConditions.push({ customerPhone: customer.phone })
-
+        /* Chỉ đơn gắn đúng khách này (04/12/2026) — bản cũ gom cả đơn trùng TÊN/SĐT của người khác.
+         * Tối đa 200 đơn mới nhất (trước 50); giao diện báo rõ khi chạm trần. Trạng thái giữ đúng nghĩa:
+         * bán chịu ('partial') không còn hiện «Hoàn thành», đơn trả hàng không còn hiện «Đã huỷ». */
         const transactions = await prisma.transaction.findMany({
-            where: { OR: whereConditions },
+            where: { customerId: custId },
             orderBy: { createdAt: 'desc' },
-            take: 50,
-            include: { items: true },
+            take: 200,
+            select: {
+                id: true, receiptNumber: true, createdAt: true, transactionDate: true, total: true, status: true,
+                _count: { select: { items: true } },
+            },
         })
 
         const purchases = transactions.map(t => ({
             id: t.id,
             orderId: t.receiptNumber,
             customerId: custId,
-            date: t.createdAt.toISOString(),
-            items: t.items.length,
+            date: (t.transactionDate ?? t.createdAt).toISOString(),
+            items: t._count.items,
             total: t.total,
-            status: t.status === 'voided' ? 'cancelled' : t.status === 'returned' ? 'cancelled' : 'completed',
+            status: t.status === 'voided' ? 'cancelled'
+                : t.status === 'returned' ? 'returned'
+                    : t.status === 'partial' ? 'partial'
+                        : 'completed',
         }))
 
         res.json(purchases)
     } catch (err) {
         console.error('Customer purchases error:', err)
-        res.status(500).json({ success: false, error: 'Internal server error' })
+        res.status(500).json({ success: false, error: 'Không đọc được đơn mua của khách — thử lại sau ít phút' })
     }
 })
 
@@ -577,13 +584,17 @@ router.get('/:id/prices/:productId', authMiddleware, requirePermission('customer
 
         const customer = await prisma.customer.findFirst({ where: { id: custId }, select: { name: true, phone: true } })
 
+        /* Đơn CỦA khách này (04/12/2026): bản cũ gom cả đơn theo TÊN/SĐT ⇒ «giá đã bán cho khách» lẫn giá bán cho
+         * mọi khách trùng tên (kể cả đơn đã gắn khách khác). Tên/SĐT chỉ còn dùng cho đơn CHƯA gắn khách nào
+         * (đơn cũ gõ tên tay); bỏ đơn đã huỷ. */
         const whereConditions: any[] = [{ customerId: custId }]
-        if (customer?.name) whereConditions.push({ customerName: customer.name })
-        if (customer?.phone) whereConditions.push({ customerPhone: customer.phone })
+        if (customer?.name) whereConditions.push({ customerId: null, customerName: customer.name })
+        if (customer?.phone) whereConditions.push({ customerId: null, customerPhone: customer.phone })
 
         const transactions = await prisma.transaction.findMany({
             where: {
                 OR: whereConditions,
+                status: { not: 'voided' },
                 items: { some: { productId: prodId } }
             },
             orderBy: { createdAt: 'desc' },
@@ -678,6 +689,8 @@ export async function buildDebtHistory(prisma: any, custId: string): Promise<{
             balance: number
             /** 'kiotviet' = chứng từ đồng bộ từ KiotViet — huỷ bên KiotViet, không huỷ ở đây */
             nguon?: 'kiotviet'
+            /** Dòng này là một phiếu thu «Thu nợ» của Sổ quỹ (04/12/2026) — mã giống mã ở Sổ quỹ / Dòng tiền */
+            soQuy?: true
         }
 
         const history: DebtHistoryItem[] = []
@@ -862,6 +875,20 @@ export async function buildDebtHistory(prisma: any, custId: string): Promise<{
             /^Hủy đơn .+ - xóa nợ$/,
             /^Hủy phiếu thu( nợ)? HĐ /,
         ]
+        /* Phiếu thu «Thu nợ» lập ở Sổ quỹ / trang Đối tác (DebtEntry «Thu nợ - phiếu thu <id>»): hiện ĐÚNG mã mà Sổ quỹ
+         * và Dòng tiền hiện (reference, hoặc 8 ký tự cuối id — lib/dongTien.ts) thay cho số PT tự đánh, để tìm
+         * «Mở trong Dòng tiền» ra đúng phiếu (04/12/2026). Đọc hỏng ⇒ giữ số PT tự đánh như cũ. */
+        const RX_PHIEU_SO_QUY = /^Thu nợ - phiếu thu (\S+)$/
+        const idPhieuSoQuy = debtEntries
+            .map((e: any) => RX_PHIEU_SO_QUY.exec(String(e.description || ''))?.[1])
+            .filter((x: string | undefined): x is string => !!x)
+        const maPhieuSoQuy = new Map<string, string>()
+        if (idPhieuSoQuy.length) {
+            const ds: { id: string; reference: string | null }[] = await prisma.cashReceipt
+                .findMany({ where: { id: { in: idPhieuSoQuy } }, select: { id: true, reference: true } })
+                .catch(() => [])
+            for (const r of ds) maPhieuSoQuy.set(r.id, r.reference || String(r.id).slice(-8).toUpperCase())
+        }
         for (const e of debtEntries) {
             if (TX_LINKED_ENTRY.some(rx => rx.test(e.description || ''))) continue
             let entryCode = makePTCode()
@@ -892,6 +919,8 @@ export async function buildDebtHistory(prisma: any, custId: string): Promise<{
                 entryAmount = -e.amount
             }
 
+            const maSoQuy = e.type === 'payment' ? maPhieuSoQuy.get(RX_PHIEU_SO_QUY.exec(String(e.description || ''))?.[1] ?? '') : undefined
+            if (maSoQuy) entryCode = maSoQuy
             history.push({
                 id: e.id,
                 code: entryCode,
@@ -901,6 +930,7 @@ export async function buildDebtHistory(prisma: any, custId: string): Promise<{
                 amount: entryAmount,
                 balance: 0,
                 ...(maKVTraNo ? { nguon: 'kiotviet' as const } : {}),
+                ...(maSoQuy ? { soQuy: true as const } : {}),
             })
         }
 
@@ -1049,7 +1079,7 @@ router.post('/:id/cancel-receipt', authMiddleware, requireRole('admin', 'manager
         const customerId = String(req.params.id)
         const entryId: string = String(req.body?.entryId || '').trim()
         if (!entryId) {
-            res.status(400).json({ success: false, error: 'entryId required' })
+            res.status(400).json({ success: false, error: 'Thiếu mã phiếu cần huỷ' })
             return
         }
         /* Chứng từ ĐỒNG BỘ TỪ KIOTVIET (23/10/2026): huỷ ở đây chỉ làm Kengi lệch KiotViet — số dư khách
@@ -1062,7 +1092,7 @@ router.post('/:id/cancel-receipt', authMiddleware, requireRole('admin', 'manager
 
         const customer = await prisma.customer.findFirst({ where: { id: customerId } })
         if (!customer) {
-            res.status(404).json({ success: false, error: 'Customer not found' })
+            res.status(404).json({ success: false, error: 'Không tìm thấy khách này — tải lại trang' })
             return
         }
         if (!entryId.endsWith('-receipt')) {
@@ -1078,7 +1108,7 @@ router.post('/:id/cancel-receipt', authMiddleware, requireRole('admin', 'manager
 
         let cancelledAmount = 0
         let cancelledCode = ''
-        let scope: 'sale-receipt' | 'debt-payment' | 'manual' = 'sale-receipt'
+        let scope: 'sale-receipt' | 'debt-payment' | 'manual' | 'cash-receipt' = 'sale-receipt'
 
         // ── Case 1: sale-time receipt ────────────────────────────────────────
         if (entryId.endsWith('-receipt')) {
@@ -1088,7 +1118,7 @@ router.post('/:id/cancel-receipt', authMiddleware, requireRole('admin', 'manager
                 include: { payments: true },
             })
             if (!tx) {
-                res.status(404).json({ success: false, error: 'Transaction not found' })
+                res.status(404).json({ success: false, error: 'Không tìm thấy đơn của phiếu thu này — tải lại sổ nợ' })
                 return
             }
             // Chống nhầm khách: giao dịch phải thuộc đúng khách :id — gọi với id khách X
@@ -1099,7 +1129,7 @@ router.post('/:id/cancel-receipt', authMiddleware, requireRole('admin', 'manager
                 : Boolean((customer.name && tx.customerName === customer.name) ||
                     (customer.phone && tx.customerPhone === customer.phone))
             if (!ownsTx) {
-                res.status(404).json({ success: false, error: 'Transaction not found' })
+                res.status(404).json({ success: false, error: 'Không tìm thấy đơn của phiếu thu này — tải lại sổ nợ' })
                 return
             }
             if (tx.status === 'voided' || tx.status === 'returned') {
@@ -1181,7 +1211,7 @@ router.post('/:id/cancel-receipt', authMiddleware, requireRole('admin', 'manager
                 include: { transaction: true },
             })
             if (!payment) {
-                res.status(404).json({ success: false, error: 'Payment not found' })
+                res.status(404).json({ success: false, error: 'Phiếu thu này không còn — tải lại sổ nợ' })
                 return
             }
             if (!payment.reference || !payment.reference.includes('Thanh toán nợ')) {
@@ -1196,7 +1226,7 @@ router.post('/:id/cancel-receipt', authMiddleware, requireRole('admin', 'manager
                 : Boolean((customer.name && parentTx.customerName === customer.name) ||
                     (customer.phone && parentTx.customerPhone === customer.phone))
             if (!ownsPayment) {
-                res.status(404).json({ success: false, error: 'Payment not found' })
+                res.status(404).json({ success: false, error: 'Phiếu thu này không còn — tải lại sổ nợ' })
                 return
             }
             cancelledAmount = payment.amount
@@ -1238,7 +1268,7 @@ router.post('/:id/cancel-receipt', authMiddleware, requireRole('admin', 'manager
         else if (await prisma.debtEntry.findUnique({ where: { id: entryId } })) {
             const entry = await prisma.debtEntry.findUnique({ where: { id: entryId } })
             if (!entry) {
-                res.status(404).json({ success: false, error: 'Debt entry not found' })
+                res.status(404).json({ success: false, error: 'Dòng sổ nợ này không còn — tải lại sổ nợ' })
                 return
             }
             if (entry.type !== 'payment') {
@@ -1247,21 +1277,41 @@ router.post('/:id/cancel-receipt', authMiddleware, requireRole('admin', 'manager
             }
             // Chống nhầm khách: entry phải thuộc đúng khách :id
             if (entry.customerId !== customerId) {
-                res.status(404).json({ success: false, error: 'Debt entry not found' })
+                res.status(404).json({ success: false, error: 'Dòng sổ nợ này không còn — tải lại sổ nợ' })
                 return
             }
             cancelledAmount = entry.amount
 
-            await prisma.$transaction(async (tx2) => {
-                await tx2.debtEntry.delete({ where: { id: entry.id } })
-                await tx2.customer.update({
-                    where: { id: customerId },
-                    data: { debt: { increment: cancelledAmount } },
+            /* Dòng sổ do PHIẾU THU Sổ quỹ sinh ra («Thu nợ - phiếu thu <id>», trang Đối tác thu nợ theo đường này
+             * từ 04/12/2026) ⇒ huỷ CHÍNH phiếu thu: phiếu thành «đã huỷ» trong Sổ quỹ/Dòng tiền, nợ về lại, bút toán
+             * COLLECT-CR đảo, giao dịch ngân hàng đảo. Chỉ xoá dòng sổ như nhánh dưới thì tiền vẫn nằm trong Sổ quỹ. */
+            const maPhieuThu = /^Thu nợ - phiếu thu (\S+)$/.exec(String(entry.description || ''))?.[1]
+            const phieuThu = maPhieuThu ? await (prisma as any).cashReceipt.findUnique({ where: { id: maPhieuThu } }) : null
+            if (phieuThu) {
+                if (phieuThu.status === 'cancelled') {
+                    res.status(400).json({ success: false, error: 'Phiếu thu này đã huỷ trước đó — tải lại sổ nợ' })
+                    return
+                }
+                await huyPhieuThu(prisma, phieuThu, 'Huỷ từ sổ nợ của khách')
+                cancelledCode = 'Phiếu thu Sổ quỹ'
+                scope = 'cash-receipt'
+            } else {
+                await prisma.$transaction(async (tx2) => {
+                    await tx2.debtEntry.delete({ where: { id: entry.id } })
+                    await tx2.customer.update({
+                        where: { id: customerId },
+                        data: { debt: { increment: cancelledAmount } },
+                    })
+                    /* Đảo bút toán thu nợ của chính dòng này (04/12/2026) — bản cũ để nguyên: nợ đã về lại mà sổ cái
+                     * vẫn ghi «đã thu tiền, đã giảm phải thu». Khoá của hai đường thu nợ không qua phiếu thu:
+                     * /customers/:id/pay-debt ⇒ COLLECT-CUST-<khách>-<dòng sổ>; POST /debts ⇒ COLLECT-DEBT-<dòng sổ>.
+                     * Không có bút toán (dòng nhập tay cũ) thì không đảo gì. */
+                    await reverseJournalByReference(tx2, `COLLECT-CUST-${customerId}-${entry.id}`, { userId: req.user?.userId ?? null })
+                    await reverseJournalByReference(tx2, `COLLECT-DEBT-${entry.id}`, { userId: req.user?.userId ?? null })
                 })
-            })
-
-            cancelledCode = 'PT (thủ công)'
-            scope = 'manual'
+                cancelledCode = 'PT (thủ công)'
+                scope = 'manual'
+            }
         }
 
         else {
@@ -1294,7 +1344,7 @@ router.post('/:id/cancel-receipt', authMiddleware, requireRole('admin', 'manager
         })
     } catch (err) {
         console.error('Cancel receipt error:', err)
-        res.status(500).json({ success: false, error: 'Internal server error' })
+        res.status(500).json({ success: false, error: 'Chưa huỷ được phiếu thu — thử lại sau ít phút' })
     }
 })
 
@@ -1305,9 +1355,14 @@ router.post('/', authMiddleware, requirePermission('customers.create'), validate
         const prisma = req.storePrisma!
         const { name, phone, email, address, notes, groupId, birthday, gender, taxCode, salesUserId, salesUserName } = req.body
 
-        if (!name) {
-            res.status(400).json({ success: false, error: 'Name is required' })
+        if (!name || !String(name).trim()) {
+            res.status(400).json({ success: false, error: 'Nhập tên khách' })
             return
+        }
+        // Mã tự gõ trùng mã đã có ⇒ 409 nói rõ (trước đây Prisma ném P2002 thành «Internal server error»)
+        if (req.body.code && String(req.body.code).trim()) {
+            const trung = await prisma.customer.findFirst({ where: { code: String(req.body.code).trim() }, select: { name: true } })
+            if (trung) return res.status(409).json({ success: false, error: `Mã «${String(req.body.code).trim()}» đã dùng cho khách «${trung.name}»` })
         }
 
         // Auto-generate customer code if not provided. Uses an atomic sequence
@@ -1353,9 +1408,10 @@ router.post('/', authMiddleware, requirePermission('customers.create'), validate
         })
         cacheDel(`${req.user?.storeSchema || 'default'}:customers:*`).catch(() => { })
         emitEntityEvent(prisma, 'customer.created', customerPayload(customer), req.user?.storeSchema).catch(() => { })
-    } catch (err) {
+    } catch (err: any) {
         console.error('Create customer error:', err)
-        res.status(500).json({ success: false, error: 'Internal server error' })
+        if (err?.code === 'P2002') return res.status(409).json({ success: false, error: 'Mã khách này vừa được dùng — bấm Lưu lại để lấy mã mới' })
+        res.status(500).json({ success: false, error: 'Không thêm được khách — thử lại sau ít phút' })
     }
 })
 
@@ -1364,7 +1420,9 @@ router.put('/:id', authMiddleware, requirePermission('customers.edit'), validate
     try {
         const prisma = req.storePrisma!
         const existing = await prisma.customer.findFirst({ where: { id: String(req.params.id) } })
-        if (!existing) return res.status(404).json({ success: false, error: 'Customer not found' })
+        if (!existing) return res.status(404).json({ success: false, error: 'Không tìm thấy khách — có thể đã bị xoá' })
+        // phone là cột BẮT BUỘC (chuỗi): gửi null để «xoá số» từng làm Prisma ném lỗi ⇒ quy về chuỗi rỗng
+        if (req.body.phone === null) req.body.phone = ''
         // Explicitly allowlist updatable fields — prevent overwriting debt/points via mass assignment
         const { name, phone, email, address, groupId, taxCode, note, notes, loyaltyPoints, birthday, gender, salesUserId, salesUserName } = req.body
         // Thông tin xuất HĐ + TỰ LẤY từ MST cho khách đã có MST mà thiếu tên đơn vị / địa chỉ (09/10/2026)
@@ -1406,7 +1464,7 @@ router.put('/:id', authMiddleware, requirePermission('customers.edit'), validate
         emitEntityEvent(prisma, 'customer.updated', customerPayload(customer), req.user?.storeSchema).catch(() => { })
     } catch (err) {
         console.error('Update customer error:', err)
-        res.status(500).json({ success: false, error: 'Internal server error' })
+        res.status(500).json({ success: false, error: 'Không lưu được thông tin khách — thử lại sau ít phút' })
     }
 })
 
@@ -1416,18 +1474,54 @@ router.delete('/:id', authMiddleware, requirePermission('customers.delete'), asy
         const prisma = req.storePrisma!
         // Verify ownership before delete
         const toDelete = await prisma.customer.findFirst({ where: { id: String(req.params.id) } })
-        if (!toDelete) return res.status(404).json({ success: false, error: 'Customer not found' })
+        if (!toDelete) return res.status(404).json({ success: false, error: 'Khách này đã bị xoá — tải lại danh sách' })
+        /* CHẶN XOÁ khách còn nợ hoặc đã có chứng từ (04/12/2026). Xoá cũ đi thẳng: Transaction.customerId là
+         * ON DELETE SET NULL nên mọi phiếu bán mất chủ, còn DebtEntry không có khoá ngoại nên sổ nợ mồ côi —
+         * khách còn nợ bị xoá là khoản phải thu biến mất khỏi mọi danh sách. Đếm NỐI TIẾP (pool 1 kết nối). */
+        const no = Math.round(Number(toDelete.debt) || 0)
+        if (no !== 0) {
+            return res.status(409).json({
+                success: false,
+                error: no > 0
+                    ? `Khách còn nợ ${no.toLocaleString('vi-VN')}đ — thu hết nợ rồi mới xoá được`
+                    : `Cửa hàng đang giữ ${(-no).toLocaleString('vi-VN')}đ tiền khách trả dư — trả lại hoặc bù trừ rồi mới xoá được`,
+            })
+        }
+        // Bảng chưa có ở schema cũ (P2021) = không có chứng từ loại đó. Lỗi KHÁC (mất kết nối…) thì KHÔNG được coi
+        // là 0 rồi xoá tiếp — ném ra, khách còn nguyên, người dùng bấm lại sau.
+        const dem = async (f: () => Promise<number>) => {
+            try { return await f() } catch (e: any) { if (e?.code === 'P2021') return 0; throw e }
+        }
+        const soPhieu = await dem(() => prisma.transaction.count({ where: { customerId: toDelete.id } }))
+        const soSo = await dem(() => prisma.debtEntry.count({ where: { customerId: toDelete.id } }))
+        const soDonDat = await dem(() => prisma.salesOrder.count({ where: { customerId: toDelete.id } }))
+        const soBaoGia = await dem(() => (prisma as any).quotation.count({ where: { customerId: toDelete.id } }))
+        const soSuaChua = await dem(() => (prisma as any).repair.count({ where: { customerId: toDelete.id } }))
+        const lyDo = [
+            soPhieu && `${soPhieu.toLocaleString('vi-VN')} phiếu bán`,
+            soSo && `${soSo.toLocaleString('vi-VN')} dòng sổ công nợ`,
+            soDonDat && `${soDonDat.toLocaleString('vi-VN')} đơn đặt hàng`,
+            soBaoGia && `${soBaoGia.toLocaleString('vi-VN')} báo giá`,
+            soSuaChua && `${soSuaChua.toLocaleString('vi-VN')} phiếu sửa chữa`,
+        ].filter(Boolean) as string[]
+        if (lyDo.length) {
+            return res.status(409).json({
+                success: false,
+                error: `Khách đã có ${lyDo.join(', ')} — giữ lại để lịch sử mua và sổ sách không bị mất`,
+                data: { lyDo },
+            })
+        }
         await prisma.customer.delete({ where: { id: toDelete.id } })
-        res.json({ success: true, message: 'Customer deleted' })
+        res.json({ success: true, message: 'Đã xoá khách' })
         emitEntityEvent(prisma, 'customer.deleted', customerPayload(toDelete), req.user?.storeSchema).catch(() => { })
     } catch (err) {
         console.error('Delete customer error:', err)
-        res.status(500).json({ success: false, error: 'Internal server error' })
+        res.status(500).json({ success: false, error: 'Không xoá được khách — thử lại sau ít phút' })
     }
 })
 
 // PATCH /api/customers/:id/geocode — Lưu tọa độ geocode vào database
-router.patch('/:id/geocode', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.patch('/:id/geocode', authMiddleware, requirePermission('customers.view'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const { latitude, longitude } = req.body
@@ -1457,10 +1551,11 @@ router.patch('/:id/geocode', authMiddleware, async (req: AuthRequest, res: Respo
 router.post('/:id/pay-debt', authMiddleware, requireRole('admin', 'manager', 'superadmin', 'owner'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
-        const { amount, method, reference, note } = req.body
+        const { method, reference, note } = req.body
+        const amount = Math.round(Number(req.body.amount))
 
-        if (!amount || amount <= 0) {
-            res.status(400).json({ success: false, error: 'Amount must be positive' })
+        if (!Number.isFinite(amount) || amount <= 0) {
+            res.status(400).json({ success: false, error: 'Nhập số tiền thu lớn hơn 0' })
             return
         }
 
@@ -1469,7 +1564,11 @@ router.post('/:id/pay-debt', authMiddleware, requireRole('admin', 'manager', 'su
         })
 
         if (!customer) {
-            res.status(404).json({ success: false, error: 'Customer not found' })
+            res.status(404).json({ success: false, error: 'Không tìm thấy khách — có thể đã bị xoá' })
+            return
+        }
+        if (await noTheoKiotViet(prisma, customer.id)) {
+            res.status(409).json({ success: false, error: LOI_THU_NO_KIOTVIET, code: 'NO_THEO_KIOTVIET' })
             return
         }
 
@@ -1480,12 +1579,21 @@ router.post('/:id/pay-debt', authMiddleware, requireRole('admin', 'manager', 'su
             return
         }
 
-        // Số dư hiện tại lấy từ Customer.debt (nguồn sự thật) — KHÔNG lấy từ
-        // lastEntry.balance vì sổ chi tiết có thể lệch (entry cũ/xóa tay).
-        const currentBalance = Math.max(0, customer.debt)
+        // Số dư sau thu lấy từ Customer.debt NGAY SAU lệnh trừ trong giao dịch (nguồn sự thật) — KHÔNG lấy
+        // từ lastEntry.balance vì sổ chi tiết có thể lệch (entry cũ/xóa tay).
 
         // Sổ chi tiết + số dư + bút toán phải đi cùng nhau trong một transaction
         const updated = await prisma.$transaction(async (tx) => {
+            /* TRỪ CÓ ĐIỀU KIỆN, làm TRƯỚC (04/12/2026). Phép soát «không thu quá nợ» ở trên đọc nợ NGOÀI giao dịch:
+             * bấm đúp hoặc hai máy cùng thu thì cả hai lệnh cùng lọt ⇒ nợ xuống âm, hai dòng sổ, hai bút toán.
+             * UPDATE … WHERE debt >= số thu: lệnh thứ hai chờ khoá dòng, thấy nợ đã giảm thì trừ 0 dòng ⇒ dừng. */
+            const tru = await tx.customer.updateMany({
+                where: { id: customer.id, debt: { gte: payAmount - 0.5 } },
+                data: { debt: { decrement: payAmount } },
+            })
+            if (tru.count !== 1) throw new NoVuaDoi()
+            const updatedCustomer = await tx.customer.findUniqueOrThrow({ where: { id: customer.id }, include: { group: true } })
+
             const debtEntry = await tx.debtEntry.create({
                 data: {
                     customerId: customer.id,
@@ -1494,16 +1602,8 @@ router.post('/:id/pay-debt', authMiddleware, requireRole('admin', 'manager', 'su
                     type: 'payment',
                     amount: payAmount,
                     description: note || reference || `Thanh toán nợ (${method || 'cash'})`,
-                    balance: Math.max(0, currentBalance - payAmount),
+                    balance: Math.max(0, updatedCustomer.debt),
                 },
-            })
-
-            const updatedCustomer = await tx.customer.update({
-                where: { id: String(req.params.id) },
-                data: {
-                    debt: { decrement: payAmount },
-                },
-                include: { group: true },
             })
 
             // Bút toán giảm phải thu: Nợ 111/112 / Có 131.
@@ -1536,8 +1636,11 @@ router.post('/:id/pay-debt', authMiddleware, requireRole('admin', 'manager', 'su
             },
         })
     } catch (err) {
+        if (err instanceof NoVuaDoi) {
+            return res.status(409).json({ success: false, error: 'Nợ của khách vừa thay đổi (có thể vừa thu ở máy khác) — tải lại để xem số nợ mới, chưa thu thêm đồng nào' })
+        }
         console.error('Pay customer debt error:', err)
-        res.status(500).json({ success: false, error: 'Internal server error' })
+        res.status(500).json({ success: false, error: 'Không ghi được phiếu thu nợ — thử lại sau ít phút' })
     }
 })
 

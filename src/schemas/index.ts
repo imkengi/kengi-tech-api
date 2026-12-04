@@ -95,8 +95,10 @@ export const CreateTransactionSchema = z.object({
 // ─── Customers ────────────────────────────────────────────────────────────────
 export const CreateCustomerSchema = z.object({
     name: z.string().min(1, 'Tên khách hàng không được để trống').max(200),
-    phone: z.string().max(20).optional().nullable(),
-    email: z.string().email().optional().nullable().or(z.literal('')),
+    /* 50 ký tự (trước 20): dữ liệu đổ từ phần mềm cũ có ô SĐT ghi HAI số «0912 345 678 / 0987 654 321» — trần 20
+     * làm MỌI lần sửa khách đó (kể cả chỉ đổi địa chỉ) bị từ chối, vì giao diện gửi lại nguyên ô SĐT. */
+    phone: z.string().max(50, 'Số điện thoại quá dài (tối đa 50 ký tự)').optional().nullable(),
+    email: z.string().email('Email không hợp lệ').optional().nullable().or(z.literal('')),
     address: z.string().max(500).optional().nullable(),
     groupId: z.string().optional().nullable(),
     taxCode: z.string().max(20).optional().nullable(),
