@@ -967,6 +967,168 @@ export async function doVideoDongHang(
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
+//  ĐO TỐC ĐỘ TẢI VIDEO LÊN DRIVE (04/12/2026 — chủ shop: "kiểm tra xem sao load video lên lâu").
+//  CHỈ ĐỌC. Trạm quay đặt tên file kèm giờ QUAY XONG (epoch ms): `DON_<mã>_<người>_<ms>.webm`,
+//  `HOAN_<mã>_<ms>.webm`; `createdTime` của Drive là lúc file tải xong ⇒ hiệu hai mốc = từ lúc bấm
+//  dừng tới lúc video nằm trên Drive (xin quyền + chờ lượt + tải). Kèm dung lượng, độ dài
+//  (videoMediaMetadata — Drive chỉ có sau khi xử lý xong file), tên trùng (MỘT lần quay mà lên Drive
+//  nhiều bản) và số lượt tải chồng lên nhau (cùng lúc tranh đường mạng của cửa hàng).
+//  Phần 1 / phần 2 / bản ghép của video hoàn mang giờ BẮT ĐẦU quay phần 1 ⇒ không tính độ trễ;
+//  giờ máy trạm lệch thì độ trễ lệch theo ⇒ trả kèm số file "lên Drive trước cả giờ quay".
+// ═══════════════════════════════════════════════════════════════════════════════
+export type VideoDoTai = { name: string; createdTime: string; size: number | null; durationMs: number | null }
+
+const MOC_TEN = /_(\d{13})(_partial|_GD1|_GD2)?\.[a-z0-9]{2,5}$/i
+
+export function tomTatTocDoTai(ds: VideoDoTai[]) {
+    const MB = 1048576
+    const sapXep = (a: number[]) => [...a].sort((x, y) => x - y)
+    const phanVi = (a: number[], p: number) => {
+        if (!a.length) return null
+        const s = sapXep(a)
+        return s[Math.min(s.length - 1, Math.round(p * (s.length - 1)))]
+    }
+    const lam = (v: number | null, so = 1) => (v == null ? null : Math.round(v * 10 ** so) / 10 ** so)
+    const gioVN = (iso: string) => new Date(Date.parse(iso) + 7 * 3600_000).getUTCHours()
+
+    // Tên trùng = một lần quay mà có nhiều bản trên Drive (vòng tải lại chạy đè lượt tải đang dở…)
+    const theoTen = new Map<string, VideoDoTai[]>()
+    for (const f of ds) {
+        const a = theoTen.get(f.name)
+        if (a) a.push(f)
+        else theoTen.set(f.name, [f])
+    }
+    let tenTrung = 0, banThua = 0, mbThua = 0
+    const cachNhauGiay: number[] = []
+    for (const a of theoTen.values()) {
+        if (a.length < 2) continue
+        tenTrung++
+        banThua += a.length - 1
+        const t = sapXep(a.map(f => Date.parse(f.createdTime)))
+        cachNhauGiay.push((t[t.length - 1] - t[0]) / 1000)
+        for (const f of a.slice(1)) mbThua += (f.size || 0) / MB
+    }
+
+    type Dong = { loai: string; nguoi: string; tre: number | null; mb: number | null; giay: number | null; batDau: number | null; xong: number; gio: number; ten: string }
+    const dong: Dong[] = []
+    let khongMoc = 0, lechGio = 0, treBatThuong = 0, mocBatDau = 0, khanCap = 0
+    for (const a of theoTen.values()) {
+        const f = a.reduce((x, y) => (Date.parse(y.createdTime) < Date.parse(x.createdTime) ? y : x))
+        const loai = /^DON_/i.test(f.name) ? 'DON' : /^HOAN/i.test(f.name) ? 'HOAN' : 'KHAC'
+        const m = MOC_TEN.exec(f.name)
+        const xong = Date.parse(f.createdTime)
+        let tre: number | null = null
+        let batDau: number | null = null
+        if (!m) khongMoc++
+        else if (m[2] && /GD/i.test(m[2])) mocBatDau++
+        else {
+            if (m[2]) khanCap++
+            tre = (xong - Number(m[1])) / 1000
+            if (tre < -5) { lechGio++; tre = null }
+            else if (loai === 'HOAN' && tre > 3 * 3600) { treBatThuong++; tre = null }   // bản ghép mang giờ phần 1
+            else { tre = Math.max(0, tre); batDau = Number(m[1]) }
+        }
+        const nguoi = loai === 'DON' ? (/^DON_[^_]+_(.+)_\d{13}/i.exec(f.name)?.[1] || '(không tên)') : '(video hoàn)'
+        dong.push({
+            loai, nguoi, tre, xong, batDau, gio: gioVN(f.createdTime), ten: f.name,
+            mb: f.size != null ? f.size / MB : null,
+            giay: f.durationMs != null && f.durationMs > 0 ? f.durationMs / 1000 : null,
+        })
+    }
+
+    // Lượt tải chồng nhau: khoảng [quay xong → lên Drive] của file này cắt bao nhiêu khoảng khác
+    const khoang = dong.filter(d => d.batDau != null) as (Dong & { batDau: number })[]
+    for (const d of khoang) (d as any).chong = khoang.filter(k => k !== d && k.batDau < d.xong && k.xong > d.batDau).length
+
+    const tomNhom = (ds2: Dong[]) => {
+        const tre = ds2.map(d => d.tre).filter((x): x is number => x != null)
+        const mb = ds2.map(d => d.mb).filter((x): x is number => x != null)
+        const giay = ds2.map(d => d.giay).filter((x): x is number => x != null)
+        const mbps = ds2.filter(d => d.mb != null && d.giay != null && d.giay > 1).map(d => (d.mb! * 8 * 1.048576) / d.giay!)
+        const tocDo = ds2.filter(d => d.mb != null && d.tre != null && d.tre > 0).map(d => (d.mb! * 60) / d.tre!)
+        const chong = ds2.map(d => (d as any).chong).filter((x: any): x is number => typeof x === 'number')
+        return {
+            so: ds2.length,
+            mbTong: lam(mb.reduce((s, x) => s + x, 0)),
+            mb: { trungVi: lam(phanVi(mb, 0.5)), p90: lam(phanVi(mb, 0.9)), max: lam(phanVi(mb, 1)) },
+            giayVideo: { coSo: giay.length, trungVi: lam(phanVi(giay, 0.5)), p90: lam(phanVi(giay, 0.9)) },
+            mbpsVideo: { trungVi: lam(phanVi(mbps, 0.5), 2), p90: lam(phanVi(mbps, 0.9), 2) },
+            treGiay: {
+                coSo: tre.length, min: lam(phanVi(tre, 0)), trungVi: lam(phanVi(tre, 0.5)), p75: lam(phanVi(tre, 0.75)),
+                p90: lam(phanVi(tre, 0.9)), max: lam(phanVi(tre, 1)),
+                tren1Phut: tre.filter(x => x > 60).length, tren5Phut: tre.filter(x => x > 300).length, tren30Phut: tre.filter(x => x > 1800).length,
+            },
+            mbMoiPhutThucTe: { trungVi: lam(phanVi(tocDo, 0.5)), p10: lam(phanVi(tocDo, 0.1)) },
+            luotChong: { trungVi: phanVi(chong, 0.5), p90: phanVi(chong, 0.9), max: phanVi(chong, 1) },
+        }
+    }
+
+    const nhomTheo = (khoa: (d: Dong) => string) => {
+        const m = new Map<string, Dong[]>()
+        for (const d of dong) {
+            const k = khoa(d)
+            const a = m.get(k)
+            if (a) a.push(d)
+            else m.set(k, [d])
+        }
+        return m
+    }
+    const theoGio = [...nhomTheo(d => String(d.gio).padStart(2, '0')).entries()].sort((a, b) => a[0].localeCompare(b[0]))
+        .map(([gio, a]) => {
+            const t = tomNhom(a)
+            return { gio, so: t.so, mbTong: t.mbTong, treTrungVi: t.treGiay.trungVi, treP90: t.treGiay.p90, chongTrungVi: t.luotChong.trungVi }
+        })
+    const theoNguoi = [...nhomTheo(d => d.nguoi).entries()].sort((a, b) => b[1].length - a[1].length).slice(0, 12)
+        .map(([nguoi, a]) => {
+            const t = tomNhom(a)
+            return { nguoi, so: t.so, mbTrungVi: t.mb.trungVi, treMin: t.treGiay.min, treTrungVi: t.treGiay.trungVi, treP90: t.treGiay.p90 }
+        })
+
+    return {
+        soFile: ds.length,
+        soLanQuay: theoTen.size,
+        tatCa: tomNhom(dong),
+        theoLoai: Object.fromEntries([...nhomTheo(d => d.loai).entries()].map(([k, a]) => [k, tomNhom(a)])),
+        theoGio,
+        theoNguoi,
+        trung: {
+            tenTrung, banThua, mbThua: lam(mbThua),
+            cachNhauGiay: { trungVi: lam(phanVi(cachNhauGiay, 0.5)), max: lam(phanVi(cachNhauGiay, 1)) },
+        },
+        khongTinhTre: { khongMoc, mocBatDauPhan1: mocBatDau, lenDriveTruocGioQuay: lechGio, treBatThuongVideoHoan: treBatThuong },
+        banKhanCap: khanCap,
+        chamNhat: dong.filter(d => d.tre != null).sort((a, b) => b.tre! - a.tre!).slice(0, 12)
+            .map(d => ({ ten: d.ten, treGiay: lam(d.tre), mb: lam(d.mb), giayVideo: lam(d.giay), chong: (d as any).chong ?? null })),
+    }
+}
+
+export async function doTocDoTaiVideo(prisma: NonNullable<AuthRequest['storePrisma']>, opts: { soGio: number }) {
+    const folderId = await getStoreFolderId(prisma)
+    if (!folderId) return { configured: false as const }
+    const drive = getDrive()
+    const subIds = await listSubfolderIds(drive, folderId)
+    const tu = new Date(Date.now() - opts.soGio * 3600_000).toISOString()
+    const q = `${parentsClause(folderId, subIds)} and mimeType contains 'video' and trashed = false and createdTime > '${tu}'`
+    const ds: VideoDoTai[] = []
+    let pageToken: string | undefined
+    let soTrang = 0
+    do {
+        const resp = await drive.files.list({
+            q, fields: 'nextPageToken, files(name, createdTime, size, videoMediaMetadata(durationMillis))',
+            pageSize: 1000, orderBy: 'createdTime desc', supportsAllDrives: true, includeItemsFromAllDrives: true, pageToken,
+        })
+        for (const f of resp.data.files || []) {
+            if (!f.name || !f.createdTime) continue
+            const ms = f.videoMediaMetadata?.durationMillis
+            ds.push({ name: f.name, createdTime: f.createdTime, size: f.size != null ? Number(f.size) : null, durationMs: ms != null ? Number(ms) : null })
+        }
+        pageToken = resp.data.nextPageToken || undefined
+        soTrang++
+    } while (pageToken && soTrang < 20)
+    return { configured: true as const, tu, soThuMucCon: subIds.length, danhDu: !pageToken, ...tomTatTocDoTai(ds) }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
 //  TÊN VIDEO MỞ HÀNG HOÀN (09/10/2026) — cho "Việc cần làm › Hàng hoàn chưa nhận".
 //  MỘT lượt liệt kê theo tiền tố tên (HOAN… / RETURN / HTH / UNBOX) thay vì tra từng
 //  mã: Drive `name contains` khớp theo tiền tố, nên 'HOAN' bắt cả HOAN_ lẫn

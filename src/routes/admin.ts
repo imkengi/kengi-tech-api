@@ -8263,6 +8263,27 @@ router.get('/do-video-dong-hang', async (req: Request, res: Response) => {
 })
 
 /**
+ * ĐO TỐC ĐỘ TẢI VIDEO LÊN DRIVE — GET /admin/do-toc-do-tai-video?storeCode=X&gio=48
+ * CHỈ ĐỌC (04/12/2026, chủ shop: "kiểm tra xem sao load video lên lâu"). Từ lúc quay xong (giờ
+ * trong tên file) tới lúc file nằm trên Drive mất bao lâu, file nặng bao nhiêu, mấy lượt tải chồng
+ * nhau, mấy lần quay bị tải lên hai bản — theo giờ trong ngày và theo người đóng. Xem doTocDoTaiVideo.
+ */
+router.get('/do-toc-do-tai-video', async (req: Request, res: Response) => {
+    try {
+        const storeCode = String(req.query.storeCode || 'KENGISTORE').trim()
+        const store = await prisma.store.findFirst({ where: { code: storeCode }, select: { schema: true, name: true } })
+        if (!store) { res.status(404).json({ success: false, error: 'store?' }); return }
+        const soGio = Math.min(24 * 14, Math.max(1, parseInt(String(req.query.gio || '48'), 10) || 48))
+        const { doTocDoTaiVideo } = await import('./driveVideos')
+        const t0 = Date.now()
+        const kq = await doTocDoTaiVideo(getStorePrisma(store.schema) as any, { soGio })
+        res.json({ success: true, data: { cuaHang: store.name, soGio, msDo: Date.now() - t0, ...kq } })
+    } catch (err: any) {
+        res.status(500).json({ success: false, error: String(err?.message || err).slice(0, 300) })
+    }
+})
+
+/**
  * BỘ ĐO ĐƯỜNG TẢI KHỐI LÊN DRIVE — POST /admin/do-tai-khoi-drive?storeCode=
  *
  * Chủ shop báo "Mất kết nối khi đang tải lên". Đã đổi sang tải theo KHỐI qua máy
