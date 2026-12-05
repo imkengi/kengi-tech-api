@@ -123,7 +123,7 @@ function prismaGia(rows: M[]) {
     const ly = (m: any, t = now) => { const u = laUngVien(m, t); return u.ok ? 'ok' : u.ly }
     dung('lỗi dài quá ⇒ ứng viên', ly(goc) === 'ok')
     dung('nháp TỰ ĐỘNG dài quá ⇒ ứng viên', ly({ ...goc, trangThai: 'nhap', loiCuoi: null, tienTrinhDang: null }) === 'ok')
-    dung('nháp TAY dài quá ⇒ không (chưa đưa đi đăng)', ly({ ...goc, trangThai: 'nhap', tuDong: null }) === 'khong-phai')
+    dung('nháp TAY dài quá ⇒ có (trang Media khoá nút Đăng video quá 60 giây — máy chủ là đường duy nhất)', ly({ ...goc, trangThai: 'nhap', tuDong: null }) === 'ok')
     dung('lỗi dài quá của video TẢI TAY ⇒ có (đã bấm đăng)', ly({ ...goc, tuDong: null }) === 'ok')
     dung('đã hẹn / đã lên lịch / đã đăng ⇒ không', ['hen_gio', 'da_len_lich', 'da_dang', 'cho_dang'].every(s => ly({ ...goc, trangThai: s }) === 'khong-phai'))
     dung('TikTok / liên kết ngoài / chưa có tệp ⇒ không', ly({ ...goc, kenh: 'tiktok' }) === 'khong-phai' && ly({ ...goc, nguon: 'lien_ket' }) === 'khong-phai' && ly({ ...goc, nguonId: null }) === 'khong-phai')

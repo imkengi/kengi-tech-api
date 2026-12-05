@@ -276,10 +276,11 @@ export function laQuaTran(m: DongUng): boolean {
 
 export type XetUng = { ok: true } | { ok: false; ly: 'khong-phai' | 'da-bo' | 'dang-cat' | 'dang-dang' | 'het-luot' | 'cho-thu-lai' }
 
-/** Video này có phải việc của máy tua lúc này không. 'loi' bất kể nguồn; 'nhap' chỉ nháp TỰ ĐỘNG (nháp tay chủ shop chưa đưa đi đăng). */
+/** Video này có phải việc của máy tua lúc này không: 'loi' hoặc 'nhap' (nháp tự động LẪN nháp tay — trang Media khoá nút Đăng
+ *  của video Shopee quá 60 giây, nên máy chủ là đường duy nhất; nháp tay tua xong vẫn là nháp, không tự xếp lịch — nenXepLai). */
 export function laUngVien(m: DongUng, now = Date.now()): XetUng {
     if (m.kenh !== 'shopee' || m.nguon !== 'drive' || !m.nguonId) return { ok: false, ly: 'khong-phai' }
-    if (!(m.trangThai === 'loi' || (m.trangThai === 'nhap' && !!m.tuDong))) return { ok: false, ly: 'khong-phai' }
+    if (!(m.trangThai === 'loi' || m.trangThai === 'nhap')) return { ok: false, ly: 'khong-phai' }
     if (!laQuaTran(m)) return { ok: false, ly: 'khong-phai' }
     const t = docTt(m.tienTrinhDang)
     if (t.tuCatBo) return { ok: false, ly: 'da-bo' }
@@ -306,7 +307,7 @@ const SQL_UNG = (schema: string) => `
     SELECT id, kenh, nguon, "nguonId", "trangThai", "tuDong", "thoiLuongS", "loiCuoi", "tienTrinhDang"
       FROM "${schema}"."SanMedia"
      WHERE kenh = 'shopee' AND nguon = 'drive' AND "nguonId" IS NOT NULL
-       AND ("trangThai" = 'loi' OR ("trangThai" = 'nhap' AND "tuDong" IS NOT NULL))
+       AND "trangThai" IN ('loi', 'nhap')
        AND ("thoiLuongS" >= 60.5 OR ("trangThai" = 'loi' AND ("loiCuoi" ILIKE $1 OR "loiCuoi" ILIKE $2)))
      ORDER BY "createdAt" ASC
      LIMIT 300`

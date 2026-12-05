@@ -94,11 +94,12 @@ function lyDoChuaDu(m: any, gian: Map<string, any>): string | null {
     if (!g.videoUserId) return `Gian "${g.name}" chưa uỷ quyền Shopee Video`
     if (m.coNoiDungAI !== true && m.coNoiDungAI !== false) return 'Chưa khai video có dùng AI hay không (Shopee bắt buộc) — chọn "Có AI"/"Không AI" dưới tên video'
     if (quaTranShopee(m.thoiLuongS)) {
-        /* Máy tự tua (lib/tuCatVideo.ts) tua nháp TỰ ĐỘNG rồi tự xếp lịch; nháp TAY chỉ tua khi đã đưa đi đăng (lỗi dài quá). */
+        /* Máy tự tua (lib/tuCatVideo.ts) tua mọi nháp Shopee trên Drive: nháp TỰ ĐỘNG tua xong tự xếp lịch, nháp TAY tua xong
+         * vẫn là nháp (chủ shop tự đăng / hẹn). Video ngoài Drive đã bị chặn ở dòng đầu hàm này. */
         if (process.env.TU_CAT_VIDEO === '0') return `Dài quá ${GIAY_TOI_DA_SHOPEE} giây — Shopee Video không nhận (dựng lại bản ngắn hơn)`
         return m.tuDong
             ? `Dài quá ${GIAY_TOI_DA_SHOPEE} giây — máy chủ đang tự tua cho vừa 59 giây, xong sẽ tự xếp lịch`
-            : `Dài quá ${GIAY_TOI_DA_SHOPEE} giây — Shopee Video không nhận. Dựng lại bản ngắn hơn, hoặc bấm «Đăng»: máy chủ sẽ tự tua cho vừa 59 giây rồi xếp lịch đăng`
+            : `Dài quá ${GIAY_TOI_DA_SHOPEE} giây — máy chủ đang tự tua cho vừa 59 giây; xong thì xếp lịch lại (nháp tải tay không tự xếp)`
     }
     return null
 }
