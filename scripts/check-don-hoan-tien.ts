@@ -265,7 +265,10 @@ async function main() {
     const goc = path.resolve(__dirname, '..')
     const docNguon = (f: string) => fs.readFileSync(path.join(goc, f), 'utf8')
     ok('lý do thẻ kho TRÙNG chuỗi onlineOrderReversal ghi', docNguon('src/services/onlineOrderReversal.ts').includes(`reason: '${LY_DO_HOAN_KHO}'`))
-    ok('lý do thẻ kho TRÙNG chuỗi lib/hangHoanHu đọc (món đã nằm trong tồn bán được)', docNguon('src/lib/hangHoanHu.ts').includes(`reason: '${LY_DO_HOAN_KHO}'`))
+    ok('lib/hangHoanHu đọc ĐÚNG hằng LY_DO_HOAN_KHO + LY_DO_TRU_LAI_HOAN (món còn trong tồn bán được), không gõ tay chuỗi',
+        /import \{[^}]*\bLY_DO_HOAN_KHO\b[^}]*\bLY_DO_TRU_LAI_HOAN\b[^}]*\} from '\.\/donHoanTienSan'/.test(docNguon('src/lib/hangHoanHu.ts'))
+        && /reason: \{ in: \[LY_DO_HOAN_KHO, LY_DO_TRU_LAI_HOAN\] \}/.test(docNguon('src/lib/hangHoanHu.ts'))
+        && !docNguon('src/lib/hangHoanHu.ts').includes(`'${LY_DO_HOAN_KHO}'`))
     ok('returnSync gọi lượt soát tiền Shopee + đường TikTok đơn đã dọn', /soatTienHoanShopeeTheoLich\(/.test(docNguon('src/services/returnSync.ts')) && (docNguon('src/services/returnSync.ts').match(/daoPhieuTikTokDaHoan\(/g) || []).length === 2)
     ok('route admin: ghi thật bắt buộc nói cheDoKho', /if \(apply && !cheDoKho\)/.test(docNguon('src/routes/admin.ts')))
     ok('trạm quay gọi cộng kho khi hàng về nguyên vẹn', /congKhoKhiHangVeNguyenVen\(/.test(docNguon('src/routes/onlineOrders.ts')))

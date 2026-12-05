@@ -11058,6 +11058,47 @@ router.post('/dao-phieu-don-hoan-tien', async (req: Request, res: Response) => {
     }
 })
 
+// ─── POST /admin/tru-ton-hoan-khong-nguyen-ven ───────────────────────────────
+// HÀNG HOÀN KHÔNG NGUYÊN VẸN ĐÃ BỊ CỘNG VÀO TỒN BÁN ĐƯỢC LÚC SÀN HOÀN TIỀN (05/12/2026) — services/truTonHoanKhongNguyenVen.ts.
+// Đường đảo cũ (trước f100191) cộng tồn bán được ngay lúc vụ trả sang 'refunded', không chờ trạm quay ⇒ hàng về vỡ / đã dùng
+// / hư vỏ vẫn nằm trong tồn bán được. Công cụ trừ lại ĐÚNG phần đã cộng (thẻ kho xuất, ref ONLINE-<mã>), KHÔNG đưa vào Kho
+// Hư Hỏng (chỉ khi khiếu nại thắng — lib/hangHoanHu khi đó thấy thẻ trừ lại nên không trừ lần hai).
+// ⚠ MẶC ĐỊNH CHẠY THỬ: in từng vụ (dòng nhận hàng, lúc hoàn tiền, thẻ cộng, tồn hiện tại, chỉnh tồn sau đó, kho hư) + tổng
+// theo mã hàng — KHÔNG ghi gì. {"apply":true} CHỈ sau khi chủ shop duyệt bản chạy thử, PHẢI nói ghiGiaVon (true/false — chủ
+// shop chọn: ghi lại giá vốn Nợ 632 / Có 156 phần đã đảo lúc hoàn) và duyet (ai duyệt, lúc nào — ghi vào thẻ kho + nhật ký).
+// Body: { storeCode, san? ('tiktok' mặc định | 'shopee'), apply?, ghiGiaVon?, duyet?, ma? (mảng TIK-…/RTN-TT-…), chiViec? }
+// Chạy lại vô hại: thẻ trừ lại được đếm, bút toán GVHONG- unique. Sau khi ghi, chạy thử lại phải ra vuSeTru = 0.
+router.post('/tru-ton-hoan-khong-nguyen-ven', async (req: Request, res: Response) => {
+    let nha: (() => void) | null = null
+    try {
+        const b = req.body || {}
+        const storeCode = String(b.storeCode || '').trim()
+        const sai = (m: string) => { res.status(400).json({ success: false, error: m }) }
+        if (!storeCode) return sai('Thiếu storeCode')
+        const san = b.san == null || b.san === '' ? 'tiktok' : String(b.san)
+        if (san !== 'tiktok' && san !== 'shopee') return sai("san phải là 'tiktok' hoặc 'shopee'")
+        const apply = b.apply === true
+        if (b.ghiGiaVon != null && typeof b.ghiGiaVon !== 'boolean') return sai('ghiGiaVon phải là true/false')
+        if (apply && typeof b.ghiGiaVon !== 'boolean') return sai('Ghi thật phải nói rõ ghiGiaVon (true/false) — chủ shop chọn')
+        const duyet = String(b.duyet || '').trim().slice(0, 120)
+        if (apply && !duyet) return sai('Ghi thật phải ghi duyet (ai duyệt, lúc nào)')
+        if (b.ma != null && (!Array.isArray(b.ma) || b.ma.some((x: any) => typeof x !== 'string'))) return sai('ma phải là mảng chuỗi')
+        const ma: string[] | null = Array.isArray(b.ma) ? b.ma.map((x: string) => x.trim()).filter(Boolean).slice(0, 500) : null
+        const store = await prisma.store.findFirst({ where: { code: storeCode }, select: { schema: true } })
+        if (!store) { res.status(404).json({ success: false, error: 'Không tìm thấy cửa hàng' }); return }
+        nha = giuClient(store.schema)
+        const sp = getStorePrisma(store.schema) as any
+        const { soatTruTonHoanKhongNguyenVen } = await import('../services/truTonHoanKhongNguyenVen')
+        const kq = await soatTruTonHoanKhongNguyenVen(sp, { san, apply, ghiGiaVon: b.ghiGiaVon === true, ma, duyet: duyet || null })
+        res.json({ success: true, data: b.chiViec === true ? { ...kq, vu: kq.vu.filter(v => v.hanhDong !== 'xong') } : kq })
+    } catch (err: any) {
+        console.error('Admin tru-ton-hoan-khong-nguyen-ven error:', err)
+        res.status(500).json({ success: false, error: err?.message || 'Internal server error' })
+    } finally {
+        nha?.()
+    }
+})
+
 // ─── GET /admin/order-trace?code=… ───────────────────────────────────────────
 // CHỈ ĐỌC: tra trọn vòng đời 1 đơn sàn — đơn gốc, phiếu bán, phiếu trả hàng,
 // hoá đơn điện tử. Nhận mã đơn sàn có/không prefix (260703PVMJ7K94 hoặc

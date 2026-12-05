@@ -17,7 +17,10 @@
 //      "Hoàn kho do hủy/hoàn đơn online", referenceId ONLINE-<đơn>) ⇒ món này đang nằm
 //      trong tồn BÁN ĐƯỢC ⇒ 'tu-kho' (trừ tồn bán được, cộng kho hư hỏng);
 //    · chưa hoàn kho (khiếu nại thắng = sàn KHÔNG hoàn tiền ⇒ không đảo đơn) ⇒ món về tay
-//      shop mà không nằm trong tồn nào ⇒ 'ngoai' (chỉ cộng kho hư hỏng).
+//      shop mà không nằm trong tồn nào ⇒ 'ngoai' (chỉ cộng kho hư hỏng);
+//    · đã hoàn kho NHƯNG đã có thẻ trừ lại LY_DO_TRU_LAI_HOAN (05/12/2026, dọn phần đường đảo
+//      cũ cộng nhầm cho hàng hoàn hư — services/truTonHoanKhongNguyenVen) ⇒ món đã ra khỏi tồn
+//      bán được ⇒ 'ngoai'. Trừ nữa là trừ hai lần cho cùng một món hư.
 //  Sai chiều là tồn bán được lệch đúng số món — nên mỗi món một lần tra, không suy chung.
 //
 //  MỘT LẦN DUY NHẤT: dấu "[Vào kho hư hỏng]" + giành quyền bằng updateMany có điều kiện ghi
@@ -28,10 +31,32 @@
 import { khoHuHong, updateWarehouseStock, adjustSellableStock } from './warehouseHelper'
 import { DAU_VAO_KHO_HU, lanNhanCuoi, daVaoKhoHu } from './nhanHangHoan'
 import { moKhoMeHu, nhapKhoHuMe, type KhoMeHu } from './khoMeHu'
+import { LY_DO_HOAN_KHO, LY_DO_TRU_LAI_HOAN, maDonTuPhieuTra } from './donHoanTienSan'
 
 const gioVN = () => new Date().toLocaleString('vi-VN', {
     timeZone: 'Asia/Ho_Chi_Minh', hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit', year: 'numeric',
 })
+
+/**
+ * Món của vụ còn nằm trong tồn BÁN ĐƯỢC của cửa hàng này không — đọc thẻ kho của đơn, không đoán:
+ *  · có thẻ cộng LY_DO_HOAN_KHO (đường đảo cộng lại lúc sàn hoàn tiền / huỷ đơn) ⇒ có;
+ *  · đã có thẻ trừ lại LY_DO_TRU_LAI_HOAN (trừ đúng phần hàng hoàn hư đã cộng nhầm) ⇒ KHÔNG.
+ * Mã đơn chuẩn hoá qua maDonTuPhieuTra: phiếu trả của đơn đã dọn lưu mã TRẦN, còn thẻ kho ghi ONLINE-TIK-…/ONLINE-SPE-…
+ * — tra bằng mã trần là trượt, món đang nằm trong tồn bán được bị coi là 'ngoai'.
+ * `client` = tx trong giao dịch (pool 1 kết nối — gọi prisma bên trong là tự khoá chết), prisma ngoài giao dịch.
+ */
+export async function conTrongTonBanDuoc(client: any, maVu: string, soDon: string, productId: string): Promise<boolean> {
+    const ma = maDonTuPhieuTra(maVu, soDon)
+    const ds: any[] = await client.inventoryTransaction.findMany({
+        where: {
+            referenceId: { in: [...new Set([`ONLINE-${soDon}`, ...(ma ? [`ONLINE-${ma}`] : [])])] },
+            productId, reason: { in: [LY_DO_HOAN_KHO, LY_DO_TRU_LAI_HOAN] },
+        },
+        select: { reason: true },
+    })
+    if (ds.some(t => t.reason === LY_DO_TRU_LAI_HOAN)) return false
+    return ds.some(t => t.reason === LY_DO_HOAN_KHO)
+}
 
 /** Chuông + push cho việc hàng hoàn hư. DÙNG LẠI loại 'dispute_result' (nhóm Khiếu nại, kênh ưu
  *  tiên cao trên Android, mở tab Trả hàng) — loại MỚI phải khai đủ 3 nơi BE/Android/chuông web,
@@ -111,11 +136,8 @@ export async function chuyenHangHoanVaoKhoHu(
                 if (!productId) { ra.boQua.push({ sku: m.sku, ten: m.ten, lyDo: 'không xác định được mặt hàng' }); continue }
                 const sp = await tx.product.findUnique({ where: { id: productId }, select: { stock: true, sku: true, name: true } })
                 if (!sp) { ra.boQua.push({ sku: m.sku, ten: m.ten, lyDo: 'mặt hàng đã bị xoá' }); continue }
-                // Đơn đã được HOÀN KHO chưa — đọc thẻ kho do reverseOnlineOrderEffects ghi
-                const daHoanKho = soDon ? await tx.inventoryTransaction.findFirst({
-                    where: { referenceId: `ONLINE-${soDon}`, reason: 'Hoàn kho do hủy/hoàn đơn online', productId },
-                    select: { id: true },
-                }) : null
+                // Món còn trong tồn bán được không — thẻ kho cộng lúc hoàn kho, trừ thẻ trừ lại
+                const daHoanKho = soDon ? await conTrongTonBanDuoc(tx, maVu, soDon, productId) : false
                 const nguon: 'tu-kho' | 'ngoai' = daHoanKho ? 'tu-kho' : 'ngoai'
                 if (nguon === 'tu-kho' && (sp.stock ?? 0) < m.sl) {
                     // Không ép tồn bán được xuống âm — để người xem tay
@@ -218,12 +240,8 @@ export async function chuyenSangKhoHuMe(
             })
             if (!kq.ok) { ra.boQua.push({ sku: sku || '', ten, lyDo: kq.lyDo || 'không vào được kho mẹ' }); continue }
             let truCon = false
-            if (productId && soDon && !kq.daCo) {
-                const daHoanKho = await prisma.inventoryTransaction.findFirst({
-                    where: { referenceId: `ONLINE-${soDon}`, reason: 'Hoàn kho do hủy/hoàn đơn online', productId },
-                    select: { id: true },
-                })
-                if (daHoanKho) { await adjustSellableStock(prisma, productId, branchId, -m.sl, 'nhap-kho-hu-hong (kho mẹ)'); truCon = true }
+            if (productId && soDon && !kq.daCo && await conTrongTonBanDuoc(prisma, maVu, soDon, productId)) {
+                await adjustSellableStock(prisma, productId, branchId, -m.sl, 'nhap-kho-hu-hong (kho mẹ)'); truCon = true
             }
             ra.daChuyen.push({ sku: kq.skuMe || sku || '', ten, sl: m.sl, nguon: truCon ? 'tu-kho' : 'ngoai', khoMe: me.ma })
         } catch (e: any) {

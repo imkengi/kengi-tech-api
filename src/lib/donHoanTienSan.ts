@@ -30,6 +30,10 @@ export type HanhDongHoan = 'dao-phieu-cong-kho' | 'dao-phieu-cho-hang' | 'bo-qua
 /** TRÙNG chuỗi onlineOrderReversal ghi — lib/hangHoanHu đọc ĐÚNG chuỗi này để biết món đã nằm trong tồn bán được
  *  (đưa vào kho hư thì trừ tồn bán được). Đổi chuỗi là hàng hư bị cộng kho hai lần. */
 export const LY_DO_HOAN_KHO = 'Hoàn kho do hủy/hoàn đơn online'
+/** Thẻ kho TRỪ LẠI phần LY_DO_HOAN_KHO đã cộng cho hàng hoàn KHÔNG nguyên vẹn (services/truTonHoanKhongNguyenVen,
+ *  05/12/2026) — cùng ref ONLINE-<mã>, số âm. lib/hangHoanHu thấy chuỗi này thì coi món đã ra khỏi tồn bán được;
+ *  đổi chuỗi là lúc khiếu nại thắng hàng hư bị trừ tồn bán được lần hai. */
+export const LY_DO_TRU_LAI_HOAN = 'Trừ lại tồn: hàng hoàn không nguyên vẹn đã cộng lúc sàn hoàn tiền'
 /** Dấu trên ghi chú phiếu bán do công cụ này huỷ — lượt sau gặp lại phiếu đã huỷ có dấu này thì làm nốt (vô hại),
  *  phiếu huỷ bởi đường khác thì KHÔNG đụng. */
 export const DAU_DAO_HOAN_TIEN = '[Đảo do sàn hoàn tiền]'
