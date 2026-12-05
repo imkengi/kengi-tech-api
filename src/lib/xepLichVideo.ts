@@ -93,7 +93,13 @@ function lyDoChuaDu(m: any, gian: Map<string, any>): string | null {
     if (!g) return 'Gian Shopee của video không còn'
     if (!g.videoUserId) return `Gian "${g.name}" chưa uỷ quyền Shopee Video`
     if (m.coNoiDungAI !== true && m.coNoiDungAI !== false) return 'Chưa khai video có dùng AI hay không (Shopee bắt buộc) — chọn "Có AI"/"Không AI" dưới tên video'
-    if (quaTranShopee(m.thoiLuongS)) return `Dài quá ${GIAY_TOI_DA_SHOPEE} giây — Shopee Video không nhận (dựng lại bản ngắn hơn)`
+    if (quaTranShopee(m.thoiLuongS)) {
+        /* Máy tự tua (lib/tuCatVideo.ts) tua nháp TỰ ĐỘNG rồi tự xếp lịch; nháp TAY chỉ tua khi đã đưa đi đăng (lỗi dài quá). */
+        if (process.env.TU_CAT_VIDEO === '0') return `Dài quá ${GIAY_TOI_DA_SHOPEE} giây — Shopee Video không nhận (dựng lại bản ngắn hơn)`
+        return m.tuDong
+            ? `Dài quá ${GIAY_TOI_DA_SHOPEE} giây — máy chủ đang tự tua cho vừa 59 giây, xong sẽ tự xếp lịch`
+            : `Dài quá ${GIAY_TOI_DA_SHOPEE} giây — Shopee Video không nhận. Dựng lại bản ngắn hơn, hoặc bấm «Đăng»: máy chủ sẽ tự tua cho vừa 59 giây rồi xếp lịch đăng`
+    }
     return null
 }
 
@@ -110,7 +116,7 @@ export async function lapLich(prisma: any, o: { ids?: string[]; xep: CauHinhXep;
         where: { trangThai: 'nhap', ...(ids.length ? { id: { in: ids } } : {}) },
         orderBy: { createdAt: 'asc' }, take: 300,
         select: { id: true, ten: true, kenh: true, channelId: true, nguon: true, nguonId: true, coNoiDungAI: true, thoiLuongS: true, createdAt: true,
-            sanPham: { select: { sku: true } } },
+            tuDong: true, sanPham: { select: { sku: true } } },
     })
     const kenh: any[] = await prisma.onlineChannel.findMany({ where: { platform: 'shopee' }, select: { id: true, name: true, videoUserId: true } as any })
     const gian = new Map<string, any>(kenh.map(c => [c.id, c]))

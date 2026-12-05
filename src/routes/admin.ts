@@ -6142,6 +6142,26 @@ router.get('/do-ung-vien-video', async (req: Request, res: Response) => {
     }
 })
 
+/* ─── MÁY TỰ TUA VIDEO QUÁ 60 GIÂY — GET /admin/do-tu-cat-video?store=<mã>[&thu=<mediaId>] (05/12/2026) ──────────────────
+ * ffmpeg trên bản máy (tự kiểm bằng clip giả), RAM, video chờ tua theo lý do, video đã tua gần nhất (lib/tuCatVideo.ts).
+ * `thu` = chạy thử ĐÚNG đường thật trên một video (tải về + tua + soát bản ra, đo giờ) nhưng KHÔNG giữ chỗ, KHÔNG tải lên
+ * Drive, KHÔNG ghi dòng nào — để soát trên máy chủ thật trước khi tin máy tua. */
+router.get('/do-tu-cat-video', async (req: Request, res: Response) => {
+    try {
+        const code = String(req.query.store || '').trim().toUpperCase()
+        const st = await prisma.store.findFirst({ where: { code }, select: { code: true, schema: true } })
+        if (!st) { res.status(404).json({ success: false, error: `Không thấy cửa hàng ${code}` }); return }
+        const { baoCaoTuCat } = await import('../lib/tuCatVideo')
+        const nha = giuClient(st.schema)
+        try {
+            const thu = typeof req.query.thu === 'string' && /^[A-Za-z0-9_-]{6,40}$/.test(req.query.thu) ? req.query.thu : undefined
+            res.json({ success: true, data: await baoCaoTuCat(getStorePrisma(st.schema), st.schema, { thu }) })
+        } finally { nha() }
+    } catch (err: any) {
+        res.status(500).json({ success: false, error: String(err?.message || err).slice(0, 400) })
+    }
+})
+
 /* ─── THỬ AI VIẾT CÂU CHUYỆN (chỉ đọc, KHÔNG lưu) — GET /admin/do-cau-chuyen?store=KENGISTORE&so=2[&sku=…] ──────────────
  * (17/10/2026, kiểu video "câu chuyện lồng ghép sản phẩm"): lấy ngẫu nhiên `so` mã (≤5) có mô tả dài + ảnh kho + đang bán Shopee,
  * hoặc đúng `sku`; cho AI viết truyện bằng key AI của CỬA HÀNG rồi lọc như thật (lib/aiCauChuyen.ts → vietTruyenAi) — trả truyện đạt

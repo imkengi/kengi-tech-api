@@ -36,10 +36,11 @@ export function laUrlTaiLenGoogle(u: string): boolean {
 
 /**
  * Mở phiên tải nối tiếp trên Drive, trả về URL phiên (Location).
- * `token` là access token GHI của cửa hàng (layTokenGhiDrive).
+ * `token` là access token GHI của cửa hàng (layTokenGhiDrive). `them` = trường siêu dữ liệu thêm cho tệp
+ * (appProperties, description… — máy tự tua video ghi mã tệp gốc, lib/tuCatVideo.ts); name/parents luôn theo tham số.
  */
 export async function moPhienResumable(
-    token: string, folderId: string, name: string, mime: string, size: number,
+    token: string, folderId: string, name: string, mime: string, size: number, them?: Record<string, unknown>,
 ): Promise<string> {
     const r = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true', {
         method: 'POST',
@@ -49,7 +50,7 @@ export async function moPhienResumable(
             'X-Upload-Content-Type': mime,
             'X-Upload-Content-Length': String(size),
         },
-        body: JSON.stringify({ name: name.slice(0, 200), parents: [folderId] }),
+        body: JSON.stringify({ ...(them || {}), name: name.slice(0, 200), parents: [folderId] }),
     })
     if (!r.ok) {
         const chiTiet = (await r.text().catch(() => '')).slice(0, 400)

@@ -158,12 +158,44 @@ router.post('/tick', async (req: Request, res: Response) => {
         } catch (e: any) { ra.mii = 'loi: ' + (e?.message || e) }
     }
 
+    /* Tự tua video Shopee quá 60 giây rồi xếp lịch đăng lại (05/12/2026). Nhịp CHỈ dò (SQL rẻ) rồi gọi yêu cầu riêng
+     * POST /tu-cat-video ở dưới: tua mất 30–90 giây, mà Cloud Scheduler KHÔNG chạy chồng nhịp — tua ngay trong nhịp là
+     * nhịp phút sau bị bỏ (lỡ đăng video hẹn giờ, gửi Zalo). lib/tuCatVideo.ts */
+    try {
+        const { kichTuCatVideo } = await import('../lib/tuCatVideo')
+        ra.tuCatVideo = await kichTuCatVideo(process.env.ADMIN_KEY ? khoaNhip(process.env.ADMIN_KEY) : '')
+    } catch (e: any) { ra.tuCatVideo = 'loi: ' + (e?.message || e) }
     /* Một dòng mỗi nhịp (27/10/2026): RAM đầu → cuối nhịp + việc đăng video đã làm. Cloud Run từng giết máy chủ
      * vì vượt 512 MiB giữa nhịp lúc đang đẩy video lên Shopee — dòng này cho thấy nhịp nào làm RAM nhích bao nhiêu. */
     const ramCuoi = chupBoNho()
     const video = ra.henGioVideo && ra.henGioVideo !== 'khong-co-viec' ? ` · video: ${ra.henGioVideo.slice(0, 160)}` : ''
-    console.log(`[Nhịp] ${Date.now() - batDau}ms · RAM ${ramDau.cgroupMB ?? ramDau.rssMB}→${ramCuoi.cgroupMB ?? ramCuoi.rssMB}/${ramCuoi.tranMB}MB (rss ${ramCuoi.rssMB}, heap ${ramCuoi.heapMB}, arrayBuffers ${ramCuoi.arrayBuffersMB})${video}`)
+    const tua = ra.tuCatVideo && /^kich|^loi/.test(ra.tuCatVideo) ? ` · tua: ${ra.tuCatVideo.slice(0, 120)}` : ''
+    console.log(`[Nhịp] ${Date.now() - batDau}ms · RAM ${ramDau.cgroupMB ?? ramDau.rssMB}→${ramCuoi.cgroupMB ?? ramCuoi.rssMB}/${ramCuoi.tranMB}MB (rss ${ramCuoi.rssMB}, heap ${ramCuoi.heapMB}, arrayBuffers ${ramCuoi.arrayBuffersMB})${video}${tua}`)
     res.json({ success: true, data: { ...ra, ms: Date.now() - batDau } })
+})
+
+/* TỰ TUA VIDEO QUÁ 60 GIÂY (05/12/2026) — nhịp ở trên gọi vào đây khi dò thấy việc. Cùng khoá nhịp. Đẩy đầu đáp NGAY
+ * (nhịp chỉ đợi tới đó rồi về) nhưng GIỮ yêu cầu tới khi tua xong: Cloud Run chỉ cấp CPU khi đang có yêu cầu
+ * (cpu-throttling). Mỗi lượt một video; cả dịch vụ một video một lúc (giữ chỗ trên dòng SanMedia). lib/tuCatVideo.ts */
+router.post('/tu-cat-video', async (req: Request, res: Response) => {
+    if (!dungKhoa(req.headers['x-cron-key'])) {
+        res.status(401).json({ success: false, error: 'Sai khoá nhịp' })
+        return
+    }
+    res.status(200)
+    res.setHeader('Content-Type', 'application/json; charset=utf-8')
+    res.flushHeaders()
+    const batDau = Date.now()
+    let kq: string
+    try {
+        const { chayTuCat } = await import('../lib/tuCatVideo')
+        kq = await chayTuCat()
+    } catch (e: any) { kq = 'loi: ' + String(e?.message || e).slice(0, 300) }
+    const ram = chupBoNho()
+    if (kq !== 'khong-co-viec' && kq !== 'dang-chay') {
+        console.log(`[Tự tua video] ${Date.now() - batDau}ms · RAM ${ram.cgroupMB ?? ram.rssMB}/${ram.tranMB}MB · ${kq}`)
+    }
+    res.end(JSON.stringify({ success: true, data: { kq, ms: Date.now() - batDau } }))
 })
 
 export default router

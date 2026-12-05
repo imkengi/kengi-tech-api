@@ -142,8 +142,15 @@ export async function buocDangShopee(prisma: any, mediaId: string, nganSachMs = 
             if (fileSize > MOT_GB) throw new Error(`File ${(fileSize / 1048576).toFixed(0)}MB lớn hơn 1GB — Shopee Video tối đa 1GB`)
             if (!duration) throw new Error('Không đọc được thời lượng video từ Drive — Drive có thể chưa xử lý xong file, thử lại sau vài phút')
             // Shopee từ chối > 60 giây ("Video duration cannot exceed 60 seconds", đo 03/12/2026) — báo sớm bằng tiếng Việt;
-            // câu có "Shopee Video chỉ nhận" ⇒ henGioDangVideo coi là lỗi vĩnh viễn, không thử lại vô ích
-            if (duration < 1 || duration > GIAY_TOI_DA_SHOPEE) throw new Error(`Video dài ${duration} giây — Shopee Video chỉ nhận video 1–${GIAY_TOI_DA_SHOPEE} giây. Dựng lại bản ngắn hơn (máy dựng tự động từ bản 11 dựng tối đa 59,5 giây).`)
+            // câu có "Shopee Video chỉ nhận video 1–60 giây" ⇒ henGioDangVideo coi là lỗi vĩnh viễn (không thử lại vô ích), máy tự tua
+            // (lib/tuCatVideo.ts) nhận ra video cần tua, trang Media xếp vào nhóm «quá 60 giây». ĐỪNG đổi cụm đó.
+            if (duration > GIAY_TOI_DA_SHOPEE) {
+                throw new Error(`Video dài ${duration} giây — Shopee Video chỉ nhận video 1–${GIAY_TOI_DA_SHOPEE} giây. `
+                    + (process.env.TU_CAT_VIDEO === '0'
+                        ? 'Dựng lại bản ngắn hơn (máy dựng tự động từ bản 11 dựng tối đa 59,5 giây).'
+                        : 'Máy chủ sẽ tự tua cho vừa 59 giây (giữ tệp gốc trên Drive) rồi xếp lịch đăng lại — không cần làm gì.'))
+            }
+            if (duration < 1) throw new Error(`Video dài ${duration} giây — Shopee Video chỉ nhận video 1–${GIAY_TOI_DA_SHOPEE} giây.`)
 
             const r = await svc.goiCong('/api/v2/media/init_video_upload', 'POST', undefined, {
                 business: 3, scene: 1,
@@ -372,7 +379,9 @@ export async function chayBuocDangShopee(prisma: any, mediaId: string, nganSachM
             ? 'Máy chủ đang tự đăng tiếp (Shopee đã báo chuyển mã xong) — đợi vài giây'
             : String(tt.dangChayBoi || '').startsWith('hen')
                 ? 'Máy chủ đang tải video theo giờ hẹn — đợi vài giây'
-                : 'Video này đang được đăng ở một cửa sổ khác — đợi lượt đó xong',
+                : String(tt.dangChayBoi || '').startsWith('cat')
+                    ? 'Máy chủ đang tua video cho vừa 59 giây (Shopee chỉ nhận ≤ 60 giây) — xong sẽ tự xếp lịch đăng, đợi một hai phút'
+                    : 'Video này đang được đăng ở một cửa sổ khác — đợi lượt đó xong',
     })
     const m = await prisma.sanMedia.findUnique({ where: { id: mediaId }, select: { tienTrinhDang: true } })
     if (!m) throw new Error('Không có video này trong kho')

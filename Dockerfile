@@ -14,7 +14,9 @@ FROM node:20-alpine AS runner
 WORKDIR /app
 # Múi giờ VN cho mọi phép tính "hôm nay"/đầu tháng (new Date(y,m,d) dùng TZ server;
 # thiếu dòng này Cloud Run chạy UTC → ngày bắt đầu lúc 7h sáng VN)
-RUN apk add --no-cache tzdata
+# ffmpeg (05/12/2026): máy chủ tự tua video Shopee quá 60 giây cho vừa 59 giây (src/lib/tuCatVideo.ts) — gói
+# Alpine có libx264 + aac + atempo; máy tua tự kiểm trước khi đụng video thật, thiếu thì đứng yên.
+RUN apk add --no-cache tzdata ffmpeg
 ENV TZ=Asia/Ho_Chi_Minh
 COPY package.json package-lock.json ./
 COPY prisma ./prisma
