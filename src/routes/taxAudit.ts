@@ -16,6 +16,7 @@ import { authMiddleware, AuthRequest } from '../middleware/auth'
 import { requireRole } from '../middleware/roleMiddleware'
 import { requirePermission } from '../middleware/permissionMiddleware'
 import { errMsg } from '../lib/errorResponse'
+import { ipNguoiGoi } from '../lib/ipNguoiGoi'
 import { kiemTraThue, type KhoangKy } from '../lib/taxAudit'
 import { boHoSoThanhTra, sangCsv, truyVetChungTu } from '../lib/auditPack'
 import { moPhongThanhTra } from '../lib/auditDrill'
@@ -478,7 +479,7 @@ router.post('/audit-save', authMiddleware, SUA_THUE, async (req: AuthRequest, re
                 userId: req.user?.userId || null,
                 userName: (req.user as any)?.name || (req.user as any)?.email || null,
                 changes: JSON.stringify(tomTat),
-                ip: (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() || null,
+                ip: ipNguoiGoi(req),
             },
         })
 

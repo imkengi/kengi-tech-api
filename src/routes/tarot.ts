@@ -19,6 +19,7 @@ import { Router, Request, Response, NextFunction } from 'express'
 import jwt from 'jsonwebtoken'
 import { registryPrisma } from '../lib/prisma'
 import { errMsg } from '../lib/errorResponse'
+import { ipNguoiGoi } from '../lib/ipNguoiGoi'
 import { kiemTraYeuCau, luanGiai, kiemTraYeuCauCosmic, luanGiaiCosmic, kiemTraYeuCauChiTay, luanGiaiChiTay } from '../lib/tarotAi'
 
 const router = Router()
@@ -104,9 +105,12 @@ function locMaKhach(v: any): string {
     return /^[A-Za-z0-9_-]{8,64}$/.test(s) ? s : ''
 }
 
+/* Khoá đếm trần aiDailyLimitIp + cột ip của TarotVisit/TarotReading. Từng lấy phần tử ĐẦU X-Forwarded-For ⇒ mỗi lượt
+ * đổi header là có "IP mới", vượt trần. Trang gọi thẳng api.kengi.vn từ trình duyệt (đo 05/12/2026: 151 IP / 30 ngày,
+ * không qua máy chủ trung gian) nên req.ip đúng là IP người xem; với trình duyệt thường hai cách ra cùng một giá trị ⇒
+ * số đã đếm trong ngày vẫn khớp. */
 function layIp(req: Request): string {
-    const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim()
-    return (xff || req.ip || '').slice(0, 60)
+    return ipNguoiGoi(req, 60) || ''
 }
 
 /** Cho qua cả người đã đăng nhập lẫn khách có mã. Không có gì thì 401. */

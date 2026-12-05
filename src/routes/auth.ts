@@ -11,6 +11,7 @@ import { generateOtpCode, saveOtp, verifyOtp, consumeOtp, canSendOtp, OTP_CONFIG
 import {
     layTokenThietBi, timThietBi, chamThietBi, themThietBi, boThietBi, thietBiCongKhai, THIET_BI_TIN_CAY,
 } from '../lib/trustedDevice'
+import { ipNguoiGoi } from '../lib/ipNguoiGoi'
 import { sendEmail, buildOtpEmail } from '../services/emailService'
 import { khoaDoiDuocToken, lyDoChanDucPhien, lyDoChanDoiThongTinDangNhap, diBangKhoaApi, lyDoChanQuanLyTaiKhoan, truongCoMat } from '../lib/phamViKhoaApi'
 
@@ -264,7 +265,7 @@ async function nhoThietBiNeuXin(
         name: deviceName,
         browser: req.headers['user-agent']?.split('/')[0],
         os: deviceName,
-        ip: req.headers['x-forwarded-for']?.toString().split(',')[0] || req.ip,
+        ip: ipNguoiGoi(req), // chỉ để hiện trong danh sách thiết bị — khớp thiết bị theo token băm, không theo IP
     })
     try {
         await branchPrisma.user.update({ where: { id: userId }, data: { trustedDevices: json } })

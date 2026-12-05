@@ -2,6 +2,7 @@ import { Router, Request, Response, NextFunction } from 'express'
 import { conLaiPhieu, congNoHienThi } from '../lib/congNoNcc'
 import { phanBoTuoiNoFifo, roRong, doVaoRo, tuoiNgay } from '../lib/tuoiNoFifo'
 import { errMsg } from '../lib/errorResponse'
+import { ipNguoiGoi } from '../lib/ipNguoiGoi'
 import { authMiddleware, getBranchFilter, AuthRequest, getBranchId } from '../middleware/auth'
 import { requireRole } from '../middleware/roleMiddleware'
 import { requirePermission, coQuyen } from '../middleware/permissionMiddleware'
@@ -7013,16 +7014,14 @@ async function logTaxAction(
     args: { action: string; entityType: string; entityId?: string | null; changes?: any },
 ) {
     try {
-        const ip = (req.headers?.['x-forwarded-for'] as string)?.split(',')[0]?.trim()
-            || (req as any).ip
-            || (req.socket as any)?.remoteAddress
-            || null
+        const ip = ipNguoiGoi(req)
         await prisma.taxAuditLog.create({
             data: {
                 action: args.action,
                 entityType: args.entityType,
                 entityId: args.entityId || null,
-                userId: (req as any).user?.id || null,
+                // token mang `userId`, không có `id` — đọc user.id từng làm cột này LUÔN null (lọc ?userId= không ra dòng nào)
+                userId: req.user?.userId || null,
                 userName: (req as any).user?.name || (req as any).user?.email || null,
                 changes: args.changes !== undefined ? JSON.stringify(args.changes) : null,
                 ip,

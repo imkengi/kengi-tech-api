@@ -1,5 +1,6 @@
 import { Request, Response, NextFunction } from 'express'
 import { AuthRequest } from './auth'
+import { ipNguoiGoi } from '../lib/ipNguoiGoi'
 
 /**
  * Audit Logger Middleware
@@ -65,11 +66,9 @@ function getEntityId(path: string): string | null {
     return null
 }
 
+// IP do Cloud Run ghi nhận (req.ip), KHÔNG phải phần tử đầu X-Forwarded-For — phần đó người gọi tự điền được (lib/ipNguoiGoi.ts)
 function getIpAddress(req: Request): string {
-    const forwarded = req.headers['x-forwarded-for']
-    if (typeof forwarded === 'string') return forwarded.split(',')[0]?.trim() || req.ip || '—'
-    if (Array.isArray(forwarded)) return forwarded[0] || req.ip || '—'
-    return req.ip || req.socket.remoteAddress || '—'
+    return ipNguoiGoi(req) || '—'
 }
 
 function getDeviceInfo(req: Request): string | null {
