@@ -485,8 +485,11 @@ async function main() {
         ok('khi-hang-ve: MỌI vụ sàn đã hoàn tiền chỉ huỷ phiếu — trạm quay ghi nguyên vẹn mới cộng (cả TikTok còn đơn trong bảng, từ 05/12/2026)',
             KHV.includes('Vụ sàn đã hoàn tiền: phiếu bán đã huỷ, kho chỉ cộng khi trạm quay ghi hàng về nguyên vẹn')
             && !KHV.includes('vụ TikTok sàn đã hoàn tiền lúc đơn còn') && !KHV.includes('Vụ hoàn tiền khác'), KHV)
-        ok('khi-hang-ve: nói rõ vụ đã cộng TRƯỚC lần đổi + đơn trừ kho lúc đổi trạng thái tay (kho đã cộng ⇒ chưa về là ghi dư)',
-            KHV.includes('riêng vụ hoàn tiền trước 05/12/2026 lúc đơn còn trong danh sách đơn online, và đơn trừ kho lúc đổi trạng thái tay, thì kho đã cộng lúc hoàn — kiện chưa về là kho đang ghi dư'), KHV)
+        ok('khi-hang-ve: nêu ĐÍCH DANH vụ đã cộng trước lần đổi theo từng sàn + đơn trừ kho lúc đổi trạng thái tay (kho đã cộng ⇒ chưa về là ghi dư)',
+            KHV.includes('Riêng vụ lúc đơn còn trong danh sách đơn online mà TikTok hoàn tiền trước 05/12/2026, Shopee khách yêu cầu trả trước 02/12/2026, hoặc sàn hoàn tiền đơn từng trừ kho lúc đổi trạng thái tay: kho đã cộng sẵn — kiện chưa về là kho đang ghi dư'), KHV)
+        // Vụ Shopee hoàn tiền 02/12–05/12 đi đường đảo theo tiền (CHỜ trạm quay) — câu ngoại lệ không được gộp chung "mọi vụ hoàn trước 05/12"
+        ok('khi-hang-ve: không gộp mọi vụ hoàn trước 05/12 vào "kho đã cộng" (Shopee từ 02/12 đang chờ trạm quay)',
+            !KHV.includes('vụ hoàn tiền trước 05/12/2026'), KHV)
         ok('khi-hang-ve: vụ sàn chưa hoàn tiền — phiếu bán còn nguyên, kho chưa cộng',
             KHV.includes('Vụ sàn chưa hoàn tiền: phiếu bán còn nguyên, kho chưa cộng'), KHV)
         // Lời khi-hang-ve tả ĐÚNG các đường mã đang chạy — đổi đường nào thì ca dưới (và mục [15]) đỏ, nhớ sửa lời theo

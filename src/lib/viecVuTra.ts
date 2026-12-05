@@ -308,17 +308,19 @@ export function kienChuaNhan(cho: KienHoan[], tenVideo: string[]): KienHoan[] {
  *       – đơn huỷ SAU khi ĐVVC đã lấy (CANCELLED ⇒ reverseOnlineOrderEffects) = kiện "giao thất bại";
  *       – đơn trừ kho lúc đổi trạng thái tay (PUT status — không ghi thẻ kho xuất, trạm quay không cộng lại được) mà sàn
  *         hoàn tiền lúc đơn còn trong bảng (daoDonSanDaHoanTien để cách cũ);
- *       – vụ đã cộng TRƯỚC khi đổi: vụ 'refunded' còn đơn trong bảng trước 05/12/2026, vụ đảo lúc TO_RETURN khi công tắc
- *         còn tắt (trước 02/12/2026 — chỉ Shopee, xem dưới).
+ *       – vụ đã cộng TRƯỚC khi đổi: vụ TikTok 'refunded' còn đơn trong bảng trước 05/12/2026; vụ Shopee đảo lúc TO_RETURN
+ *         khi công tắc còn tắt (trước 02/12/2026, đơn còn trong bảng). Vụ Shopee hoàn tiền từ 02/12 đi đường đảo theo tiền
+ *         (chờ trạm quay), đơn Shopee đã dọn trước 02/12 được huỷ phiếu kèm dấu chờ trong lượt ghi thật 02/12 — nên lời
+ *         chỉ nêu đích danh TikTok trước 05/12 và Shopee khách yêu cầu trả trước 02/12.
  * Đo prod 05/12/2026 (chỉ đọc): kiện hàng khách trả trong danh sách đều là TikTok, gần hết là vụ 'refunded' đã cộng kho
- * lúc hoàn (thẻ kho "Hoàn tiền TikTok - phiếu …"); đơn giao thất bại đều đã cộng lúc huỷ. Vụ Shopee KHÔNG vào danh sách
- * này vì ghi chú luôn "Need return: Không" ⇒ sửa cờ đó thì soát lại lời này (vụ Shopee đảo lúc TO_RETURN trước 02/12 đã
- * cộng kho). Đổi đường kho nào ở returnSync / onlineOrderReversal ⇒ mục [14] đỏ, sửa lời theo.
+ * lúc hoàn (thẻ kho "Hoàn tiền TikTok - phiếu …"); đơn giao thất bại đều đã cộng lúc huỷ. Vụ Shopee chưa vào danh sách
+ * này vì ghi chú luôn "Need return: Không" (shopee.ts đọc sai tên trường) — lời đã nêu sẵn trường hợp Shopee để khi sửa cờ
+ * đó vẫn đúng. Đổi đường kho nào ở returnSync / onlineOrderReversal ⇒ mục [14]/[15] đỏ, sửa lời theo.
  * Chỉ đổi LỜI — luật đếm / mức gấp / danh sách ở lib/viecCanLam mục 6c giữ nguyên. Bộ kiểm: mục [14] check-don-hoan-tien. */
 export function chiTietHangHoanChuaNhan(env: string | null | undefined = process.env.DAO_PHIEU_HOAN_TIEN): string {
     const cheDo = cheDoKhoTuBien(env)
     const kho = cheDo === 'khi-hang-ve'
-        ? 'Đơn giao thất bại: kho đã cộng lại lúc huỷ — kiện chưa về là kho đang ghi dư. Vụ sàn đã hoàn tiền: phiếu bán đã huỷ, kho chỉ cộng khi trạm quay ghi hàng về nguyên vẹn; riêng vụ hoàn tiền trước 05/12/2026 lúc đơn còn trong danh sách đơn online, và đơn trừ kho lúc đổi trạng thái tay, thì kho đã cộng lúc hoàn — kiện chưa về là kho đang ghi dư. Vụ sàn chưa hoàn tiền: phiếu bán còn nguyên, kho chưa cộng.'
+        ? 'Đơn giao thất bại: kho đã cộng lại lúc huỷ — kiện chưa về là kho đang ghi dư. Vụ sàn đã hoàn tiền: phiếu bán đã huỷ, kho chỉ cộng khi trạm quay ghi hàng về nguyên vẹn. Vụ sàn chưa hoàn tiền: phiếu bán còn nguyên, kho chưa cộng. Riêng vụ lúc đơn còn trong danh sách đơn online mà TikTok hoàn tiền trước 05/12/2026, Shopee khách yêu cầu trả trước 02/12/2026, hoặc sàn hoàn tiền đơn từng trừ kho lúc đổi trạng thái tay: kho đã cộng sẵn — kiện chưa về là kho đang ghi dư.'
         : cheDo === 'cong-kho'
             ? 'Kho đã được cộng lại lúc sàn hoàn tiền / huỷ đơn — kiện chưa về là kho đang ghi dư (vụ khách trả mà sàn chưa hoàn tiền thì kho chưa cộng).'
             : 'Kho đã được cộng lại lúc khách yêu cầu trả / sàn hoàn tiền / huỷ đơn — kiện chưa về là kho đang ghi dư.'
