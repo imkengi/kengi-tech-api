@@ -1,10 +1,15 @@
 /**
  * MỐC THỜI GIAN THEO GIỜ VIỆT NAM (UTC+7).
  *
- * Máy chủ chạy UTC. Dùng `new Date()` để cắt ngày là cắt theo giờ UTC — tức
- * 07:00 sáng giờ VN. Hậu quả: việc xảy ra lúc 8 giờ tối hôm qua bị tính sang
+ * `new Date().toISOString()` luôn là giờ UTC — cắt ngày từ đó là cắt lúc 07:00
+ * sáng giờ VN. Hậu quả: việc xảy ra lúc 8 giờ tối hôm qua bị tính sang
  * "hôm nay", còn việc lúc 6 giờ sáng nay lại rơi về "hôm qua". Người dùng đối
  * chiếu với sổ sách/biên bản thực tế là lệch ngay.
+ *
+ * ⚠ Prod chạy GIỜ VN (Dockerfile `ENV TZ=Asia/Ho_Chi_Minh`), không phải UTC: ở đó
+ * `new Date(y, m, d)` = 00:00 giờ VN = 17:00Z hôm trước ⇒ `.toISOString().slice(0, 10)`
+ * ra HÔM TRƯỚC. Đừng trộn mốc dựng theo múi máy với chuỗi ngày UTC — dùng các hàm
+ * dưới đây (hoặc dựng chuỗi 'YYYY-MM-DD' thẳng từ năm/tháng/ngày).
  *
  * VN không có giờ mùa hè nên độ lệch cố định +7, không cần thư viện múi giờ.
  */

@@ -331,10 +331,13 @@ router.get('/invoices', authMiddleware, XEM_THUE, async (req: AuthRequest, res: 
         const vatOnly = req.query.vatOnly === 'true'
         const quarter = Number(req.query.quarter) || 0
 
+        /* Kỳ theo NGÀY VN, cùng hàm với POST /declarations (getPeriodDateRange) — danh sách chọn hoá đơn và phép soát
+         * "hoá đơn ngoài kỳ" lúc lập tờ khai phải dùng chung một thước, kể cả khi máy không chạy giờ VN. */
         let startDate: Date, endDate: Date
         if (month) {
-            startDate = new Date(year, month - 1, 1)
-            endDate = new Date(year, month, 0, 23, 59, 59, 999)
+            const k = getPeriodDateRange('month', year, month)
+            startDate = k.startDate
+            endDate = k.endDate
         } else if (quarter >= 1 && quarter <= 4) {
             /* Kỳ QUÝ: bản trước không nhận `quarter` nên trả CẢ NĂM — hộp lập tờ khai chọn sẵn hết, tờ khai quý
              * cộng doanh thu từ đầu năm (rồi xét ngưỡng trên số đã cộng trùng). */
@@ -342,8 +345,8 @@ router.get('/invoices', authMiddleware, XEM_THUE, async (req: AuthRequest, res: 
             startDate = q.startDate
             endDate = q.endDate
         } else {
-            startDate = new Date(year, 0, 1)
-            endDate = new Date(year, 11, 31, 23, 59, 59, 999)
+            startDate = mocNgayLoc(`${year}-01-01`, 'dau')
+            endDate = mocNgayLoc(`${year}-12-31`, 'cuoi')
         }
 
         /* Theo NGÀY BÁN (theoNgayChungTu), không theo ngày tạo phiếu — cùng mốc tờ khai và sổ S2c. */
@@ -387,24 +390,29 @@ router.get('/invoices', authMiddleware, XEM_THUE, async (req: AuthRequest, res: 
 //  TAX DECLARATIONS (01/GTGT + 01/CNKD)
 // ═══════════════════════════════════════════════════════════════════════════════
 
-// ── Helper: get date range for period ───────────────────────────────────────
+// ── Helper: kỳ khai theo NGÀY VIỆT NAM, không phụ thuộc múi giờ máy ─────────
+/** Ngày cuối tháng 'YYYY-MM-DD' (tháng 1–12) dựng từ số — không qua múi giờ máy. */
+const ngayCuoiThang = (y: number, m1to12: number) =>
+    `${y}-${String(m1to12).padStart(2, '0')}-${String(new Date(Date.UTC(y, m1to12, 0)).getUTCDate()).padStart(2, '0')}`
+
+/* KỲ KHAI (05/12/2026). Bản cũ dựng `new Date(year, m, 1)` theo múi giờ MÁY. Prod chạy TZ=Asia/Ho_Chi_Minh (Dockerfile)
+ * nên đầu kỳ = 00:00 giờ VN = 17:00Z hôm trước: so với cột DateTime thì đúng, nhưng `startDate.toISOString().slice(0, 10)`
+ * để lọc cột NGÀY DẠNG CHUỖI (EInvoice.invoiceDate) ra NGÀY CUỐI THÁNG TRƯỚC ⇒ hoá đơn xuất ngày cuối tháng bị cộng vào
+ * CẢ kỳ của nó LẪN kỳ sau (01/GTGT [23]–[28]). Còn máy chạy UTC thì ngược lại: chuỗi đúng, mốc DateTime lệch 7 giờ.
+ * Nay dựng từ số: `tuNgay` / `denNgay` là chuỗi 'YYYY-MM-DD' cho cột ngày dạng chuỗi; `startDate` / `endDate` là 00:00 và
+ * 23:59:59.999 giờ VN cho cột DateTime — trên prod trùng từng mili giây với bản cũ, máy UTC cũng ra đúng như vậy. */
 function getPeriodDateRange(periodType: string, year: number, month?: number, quarter?: number) {
-    let startDate: Date, endDate: Date
-    if (periodType === 'quarter' && quarter) {
-        const startMonth = (quarter - 1) * 3 // 0-indexed
-        startDate = new Date(year, startMonth, 1)
-        endDate = new Date(year, startMonth + 3, 0, 23, 59, 59, 999)
-    } else {
-        const m = (month || 1) - 1 // 0-indexed
-        startDate = new Date(year, m, 1)
-        endDate = new Date(year, m + 1, 0, 23, 59, 59, 999)
-    }
-    return { startDate, endDate }
+    const theoQuy = periodType === 'quarter' && !!quarter
+    const thangDau = theoQuy ? (quarter! - 1) * 3 + 1 : (month || 1)
+    const thangCuoi = theoQuy ? thangDau + 2 : thangDau
+    const tuNgay = `${year}-${String(thangDau).padStart(2, '0')}-01`
+    const denNgay = ngayCuoiThang(year, thangCuoi)
+    return { startDate: mocNgayLoc(tuNgay, 'dau'), endDate: mocNgayLoc(denNgay, 'cuoi'), tuNgay, denNgay }
 }
 
 // ── Helper: calculate 01/GTGT data from transactions & imports ──────────────
 async function calculate01GTGT(prisma: any, req: any, periodType: string, year: number, month?: number, quarter?: number) {
-    const { startDate, endDate } = getPeriodDateRange(periodType, year, month, quarter)
+    const { startDate, endDate, tuNgay, denNgay } = getPeriodDateRange(periodType, year, month, quarter)
 
     const transactions = await prisma.transaction.findMany({
         where: { status: { in: ['completed', 'partial'] }, ...theoNgayChungTu({ gte: startDate, lte: endDate }) },
@@ -447,14 +455,14 @@ async function calculate01GTGT(prisma: any, req: any, periodType: string, year: 
      *
      * Dòng hóa đơn điện tử có sẵn `vatRate` từng dòng — và đó mới là số CƠ QUAN
      * THUẾ nhìn thấy, vì hóa đơn đã lên hệ thống của họ. Có hóa đơn thì lấy hóa
-     * đơn làm gốc; chưa dùng hóa đơn điện tử thì mới lùi về cách cũ. */
+     * đơn làm gốc; chưa dùng hóa đơn điện tử thì mới lùi về cách cũ.
+     *
+     * `invoiceDate` là CHUỖI ngày VN ⇒ so bằng chuỗi dựng từ số của kỳ (tuNgay / denNgay). Bản cũ
+     * `startDate.toISOString()` ra ngày cuối tháng trước trên prod (giờ VN) — xem getPeriodDateRange. */
     const dongHoaDon: any[] = await prisma.eInvoiceItem.findMany({
         where: {
             eInvoice: {
-                invoiceDate: {
-                    gte: startDate.toISOString().slice(0, 10),
-                    lte: endDate.toISOString().slice(0, 10),
-                },
+                invoiceDate: { gte: tuNgay, lte: denNgay },
                 status: { in: ['SIGNED', 'SENT'] },
             },
         },
@@ -579,7 +587,8 @@ async function doanhThuLuyKeNam(prisma: any, year: number, denNgay: Date): Promi
     const agg = await prisma.transaction.aggregate({
         where: {
             status: { in: ['completed', 'partial'] },
-            ...theoNgayChungTu({ gte: new Date(year, 0, 1), lte: denNgay }),
+            // 00:00 ngày 01/01 giờ VN — cùng thước với getPeriodDateRange, không theo múi giờ máy
+            ...theoNgayChungTu({ gte: mocNgayLoc(`${year}-01-01`, 'dau'), lte: denNgay }),
         },
         _sum: { total: true },
     })
@@ -643,7 +652,8 @@ async function thueCnkdCuaKy(
     prisma: any, year: number, startDate: Date, endDate: Date, doanhThuKhai: number,
     opts: { doanhThuCaKy?: number; tyLeGtgtPct?: number; tyLeTncnPct?: number; giaoDichChon?: boolean } = {},
 ) {
-    const dauNam = startDate.getMonth() === 0 && startDate.getDate() === 1
+    // Kỳ bắt đầu ngày 01/01 theo NGÀY VN của mốc đầu kỳ (getMonth/getDate đọc theo múi giờ máy)
+    const dauNam = (ngayVNCuaMoc(startDate) || '').slice(5) === '01-01'
     /* KHÔNG nuốt lỗi: đọc hỏng luỹ kế mà coi là 0 thì kết luận "chưa vượt ngưỡng, thuế = 0". */
     const luyKeDau = dauNam ? 0 : await doanhThuLuyKeNam(prisma, year, new Date(startDate.getTime() - 1))
     const caKy = Math.max(Number(opts.doanhThuCaKy ?? doanhThuKhai) || 0, doanhThuKhai)
@@ -829,9 +839,9 @@ router.post('/declarations', authMiddleware, KHAI_GTGT, async (req: AuthRequest,
             return res.status(400).json({ success: false, error: 'year, taxCode, companyName required' })
         }
 
-        // Check annual revenue (used as fallback suggestion only)
-        const yearStart = new Date(year, 0, 1)
-        const yearEnd = new Date(year, 11, 31, 23, 59, 59, 999)
+        // Check annual revenue (used as fallback suggestion only) — năm theo NGÀY VN, không theo múi giờ máy
+        const yearStart = mocNgayLoc(`${year}-01-01`, 'dau')
+        const yearEnd = mocNgayLoc(`${year}-12-31`, 'cuoi')
         const tongNam = await prisma.transaction.aggregate({
             where: { status: { in: ['completed', 'partial'] }, ...theoNgayChungTu({ gte: yearStart, lte: yearEnd }) },
             _sum: { total: true },
@@ -2179,7 +2189,12 @@ function buildDepreciationSchedule(asset: any): { entries: any[]; totalDepreciat
     const residual = Number(asset.residualValue) || 0
     const life = Number(asset.usefulLifeMonths) || 0
     const method = asset.method || 'straight-line'
-    const acqDate = new Date(asset.acquisitionDate)
+    /* Tháng mua theo NGÀY VN ('YYYY-MM-DD' giữ nguyên). Ngày từng kỳ = ngày cuối tháng DỰNG TỪ SỐ (05/12/2026): bản cũ
+     * `new Date(y, m + i, 0).toISOString()` = 00:00 giờ VN của ngày cuối tháng ⇒ ra NGÀY HÔM TRƯỚC trên prod (30/01
+     * thay cho 31/01), lệch với ngày bút toán mà /fixed-assets/depreciation/run ghi thật. */
+    const ngayMua = ngayVNCuaMoc(asset.acquisitionDate)
+    const namMua = ngayMua ? Number(ngayMua.slice(0, 4)) : NaN
+    const thangMua0 = ngayMua ? Number(ngayMua.slice(5, 7)) - 1 : NaN   // 0–11
     const entries: any[] = []
     let netBook = original
     let accumulated = 0
@@ -2191,12 +2206,12 @@ function buildDepreciationSchedule(asset: any): { entries: any[]; totalDepreciat
         if (accumulated + monthly > depreciableTotal) monthly = depreciableTotal - accumulated
         accumulated += monthly
         netBook = original - accumulated
-        const periodDate = new Date(acqDate.getFullYear(), acqDate.getMonth() + i, 0)
+        const cuoiKy = new Date(Date.UTC(namMua, thangMua0 + i, 0))   // ngày cuối của tháng thứ i (kỳ 1 = tháng mua)
         entries.push({
             period: i,
-            year: periodDate.getFullYear(),
-            month: periodDate.getMonth() + 1,
-            date: periodDate.toISOString().slice(0, 10),
+            year: cuoiKy.getUTCFullYear(),
+            month: cuoiKy.getUTCMonth() + 1,
+            date: cuoiKy.toISOString().slice(0, 10),
             depreciation: monthly,
             accumulated,
             netBookValue: netBook,
@@ -2211,11 +2226,16 @@ function recalcAsset(asset: any, asOf: Date = new Date()): any {
     const residual = Number(asset.residualValue) || 0
     const life = Number(asset.usefulLifeMonths) || 0
     const method = asset.method || 'straight-line'
-    const acqDate = new Date(asset.acquisitionDate)
     if (asset.status === 'disposed') {
         return { ...asset, monthlyDepreciation: 0 }
     }
-    const monthsElapsed = Math.max(0, (asOf.getFullYear() - acqDate.getFullYear()) * 12 + (asOf.getMonth() - acqDate.getMonth()))
+    /* Số tháng đã dùng tính trên NGÀY VN của cả hai mốc (cùng thước với buildDepreciationSchedule) — getMonth() đọc theo
+     * múi giờ máy: máy chạy UTC thì 00:00–06:59 sáng mùng 1 giờ VN vẫn còn ở tháng trước. */
+    const thangSo = (moc: unknown) => {
+        const d = ngayVNCuaMoc(moc)
+        return d ? Number(d.slice(0, 4)) * 12 + Number(d.slice(5, 7)) - 1 : NaN
+    }
+    const monthsElapsed = Math.max(0, thangSo(asOf) - thangSo(asset.acquisitionDate))
     const monthsUsed = Math.min(life, monthsElapsed)
     const depreciableTotal = Math.max(0, original - residual)
     const monthlyDep = computeMonthlyDepreciation(method, original, residual, life, original)
@@ -7084,7 +7104,9 @@ router.post('/deadlines/:id/submit', authMiddleware, KHAI_BAT_KY, async (req: Au
 router.get('/deadlines/overdue', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
-        const today = new Date().toISOString().slice(0, 10)
+        /* "Hôm nay" theo giờ VN (dueDate là chuỗi ngày VN). Bản cũ `new Date().toISOString()` là ngày UTC ⇒ từ 00:00 tới
+         * 06:59 sáng giờ VN, mốc hạn hôm qua chưa bị chuyển sang quá hạn. */
+        const today = ngayVN()
         // Refresh overdue status first
         await prisma.taxDeadline.updateMany({
             where: { status: 'pending', dueDate: { lt: today } },
@@ -7557,8 +7579,9 @@ router.get('/reports/summary', authMiddleware, XEM_THUE, async (req: AuthRequest
 router.get('/reports/tax-obligations', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
-        const year = Number(req.query.year) || new Date().getFullYear()
-        const today = new Date().toISOString().slice(0, 10)
+        // Năm và "hôm nay" theo giờ VN — cùng thước dueDate (chuỗi ngày VN); ngày UTC lùi một ngày lúc 00:00–06:59 sáng
+        const today = ngayVN()
+        const year = Number(req.query.year) || Number(today.slice(0, 4))
 
         /* KHÔNG gieo lịch ở đây. Việc gieo nằm ở GET /deadlines, nơi biết loại
          * hình và kỳ kê khai thật của cửa hàng. Trước đây hai endpoint cùng gieo

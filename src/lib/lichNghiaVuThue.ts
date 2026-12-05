@@ -9,6 +9,7 @@
 
 import { ganTienChoMoc, type MocNghiaVu } from './taxCalendar'
 import { suyHoSoThue, gieoLichNghiaVu } from './taxCalendarStore'
+import { ngayVN } from './vnTime'
 
 /* Bảng CHƯA MIGRATE (P2021) thì coi như rỗng — cửa hàng chưa bật tính năng đó, đúng là không có
  * số liệu. Lỗi ĐỌC khác (mất kết nối, hết pool…) phải nổi lên, không nuốt thành 0 (20/08/2026). */
@@ -42,8 +43,9 @@ export async function docLichNghiaVu(prisma: any, q: ThamSoLich) {
     const seeds = await gieoLichNghiaVu(prisma, year, hoSo)
 
 
-    // Auto-mark overdue: pending items whose dueDate < today
-    const today = new Date().toISOString().slice(0, 10)
+    /* Auto-mark overdue: pending items whose dueDate < today. "Hôm nay" theo giờ VN — dueDate là chuỗi ngày VN; bản cũ
+     * lấy ngày UTC nên 00:00–06:59 sáng mốc hạn hôm qua chưa thành quá hạn (cùng thước /deadlines/overdue, 05/12/2026). */
+    const today = ngayVN()
     await prisma.taxDeadline.updateMany({
         where: { status: 'pending', dueDate: { lt: today } },
         data: { status: 'overdue' },

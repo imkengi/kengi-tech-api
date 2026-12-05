@@ -2,7 +2,9 @@
  * NGÀY BÚT TOÁN = NGÀY VIỆT NAM, KHOÁ SỔ SO CÙNG MỘT THƯỚC (04/12/2026).
  *
  * Chạy:  npx tsx scripts/check-ngay-but-toan.ts
- *        TZ=UTC npx tsx scripts/check-ngay-but-toan.ts   (Cloud Run chạy UTC — máy dev UTC+7 dễ XANH OAN)
+ *        TZ=UTC npx tsx scripts/check-ngay-but-toan.ts
+ *   Chạy CẢ HAI múi: prod chạy giờ VN (Dockerfile `ENV TZ=Asia/Ho_Chi_Minh`, máy dev cũng UTC+7), nhưng code đúng không
+ *   được phụ thuộc múi giờ máy — mỗi múi lộ một kiểu lỗi khác nhau (mục 6).
  *
  * Prisma giả (chỉ ghi vào mảng) — không đụng cơ sở dữ liệu nào. Số phiếu, số tiền trong ca là BỊA (repo công khai).
  *
@@ -326,8 +328,237 @@ async function main() {
             !!thuHong.loiDoc.nhap && /đọc hỏng/.test(nemDocHong) && t3.goi.length === 0, `loiDoc=${JSON.stringify(thuHong.loiDoc)} nem=${nemDocHong}`)
     }
 
+    await kiemKyThue()
+
     console.log(`\n${soCa - soLoi}/${soCa} ca đạt`)
     process.exit(soLoi > 0 ? 1 : 0)
+}
+
+/* ── 6. KỲ THUẾ THEO NGÀY VN — routes/tax.ts, chạy handler THẬT với prisma giả (05/12/2026) ─────────────────────────
+ * Prod chạy TZ=Asia/Ho_Chi_Minh: `new Date(y, m, 1)` = 00:00 giờ VN = 17:00Z hôm trước ⇒ `.toISOString().slice(0, 10)`
+ * ra HÔM TRƯỚC. Bản cũ lọc hoá đơn điện tử (EInvoice.invoiceDate — chuỗi ngày VN) của 01/GTGT từ NGÀY CUỐI THÁNG TRƯỚC,
+ * lịch khấu hao xem trước lùi một ngày, còn "hôm nay" của hạn nộp là ngày UTC. Máy UTC thì ngược lại: chuỗi đúng nhưng
+ * mốc DateTime của kỳ lệch 7 giờ. Ca dưới đây đỏ với bản cũ ở ÍT NHẤT một trong hai múi (máy UTC+7 và TZ=UTC). */
+
+type Dong = Record<string, any>
+
+/** So khoảng như Postgres: cột chuỗi với chuỗi, cột DateTime với Date. Lệch kiểu thì Prisma ném lỗi — prisma giả cũng ném. */
+function soKhoang(v: any, op: string, x: any): boolean {
+    if (v === null || v === undefined) return false
+    if ((v instanceof Date) !== (x instanceof Date) || (!(v instanceof Date) && typeof v !== typeof x)) {
+        throw new Error(`prisma giả: so cột ${v instanceof Date ? 'DateTime' : typeof v} với ${x instanceof Date ? 'Date' : typeof x} (${op})`)
+    }
+    const a = v instanceof Date ? v.getTime() : v
+    const b = x instanceof Date ? x.getTime() : x
+    if (typeof b === 'number' && Number.isNaN(b)) throw new Error('prisma giả: Provided Date object is invalid')
+    return op === 'gte' ? a >= b : op === 'gt' ? a > b : op === 'lte' ? a <= b : a < b
+}
+function khopDk(v: any, dk: any): boolean {
+    if (dk === null) return v === null || v === undefined
+    if (dk instanceof Date) return v instanceof Date && v.getTime() === dk.getTime()
+    if (typeof dk !== 'object') return v === dk
+    for (const [op, x] of Object.entries(dk)) {
+        if (op === 'in') { if (!(x as any[]).includes(v)) return false }
+        else if (op === 'notIn') { if ((x as any[]).includes(v)) return false }
+        else if (op === 'not') { if (v === x) return false }
+        else if (op === 'contains') { if (!String(v ?? '').includes(String(x))) return false }
+        else if (['gte', 'gt', 'lte', 'lt'].includes(op)) { if (!soKhoang(v, op, x)) return false }
+        else throw new Error(`prisma giả chưa hiểu toán tử ${op}`)
+    }
+    return true
+}
+function khopDong(r: Dong, where: any): boolean {
+    for (const [k, dk] of Object.entries(where || {})) {
+        if (k === 'OR') { if (!(dk as any[]).some(w => khopDong(r, w))) return false; continue }
+        if (k === 'AND') { if (!(dk as any[]).every(w => khopDong(r, w))) return false; continue }
+        if (!khopDk(r[k], dk)) return false
+    }
+    return true
+}
+/** Bảng giả trong bộ nhớ — đủ cho các route thuế trong mục này (findMany trả nguyên dòng, bỏ qua select / orderBy). */
+function bangGia(rows: Dong[] = []) {
+    let so = 0
+    return {
+        rows,
+        findMany: async (a: any = {}) => rows.filter(r => khopDong(r, a.where)),
+        findFirst: async (a: any = {}) => rows.find(r => khopDong(r, a.where)) ?? null,
+        findUnique: async (a: any) => rows.find(r => khopDong(r, a.where)) ?? null,
+        count: async (a: any = {}) => rows.filter(r => khopDong(r, a.where)).length,
+        aggregate: async (a: any = {}) => {
+            const ds = rows.filter(r => khopDong(r, a.where))
+            return { _sum: Object.fromEntries(Object.keys(a._sum || {}).map(f => [f, ds.length ? ds.reduce((s, r) => s + (Number(r[f]) || 0), 0) : null])) }
+        },
+        create: async ({ data }: any) => { const r = { id: `gia-${++so}`, ...data }; rows.push(r); return r },
+        updateMany: async ({ where, data }: any) => {
+            let n = 0
+            for (const r of rows) if (khopDong(r, where)) { Object.assign(r, data); n++ }
+            return { count: n }
+        },
+        deleteMany: async ({ where }: any = {}) => {
+            const truoc = rows.length
+            for (let i = rows.length - 1; i >= 0; i--) if (khopDong(rows[i], where)) rows.splice(i, 1)
+            return { count: truoc - rows.length }
+        },
+        upsert: async ({ where, create, update }: any) => {
+            // khoá ghép { taxType_period: { taxType, period } } ⇒ trải thành điều kiện thường
+            const dk = Object.fromEntries(Object.entries(where).flatMap(([k, v]: [string, any]) =>
+                k.includes('_') && v && typeof v === 'object' ? Object.entries(v) : [[k, v]]))
+            const r = rows.find(x => khopDong(x, dk))
+            if (r) { Object.assign(r, update); return r }
+            const m = { id: `gia-${++so}`, ...create }
+            rows.push(m)
+            return m
+        },
+    }
+}
+
+async function kiemKyThue() {
+    console.log('\n── 6. Kỳ thuế theo ngày VN (routes/tax.ts)')
+    const { default: taxRouter } = await import('../src/routes/tax')
+    const { docLichNghiaVu } = await import('../src/lib/lichNghiaVuThue')
+
+    /** Chạy handler THẬT (bỏ authMiddleware, gắn sẵn chủ cửa hàng); log thường của route tắt cho gọn đầu ra. */
+    async function goi(method: string, duong: string, prisma: any, o: { body?: any; params?: any; query?: any } = {}) {
+        const buoc: Function[] = (taxRouter as any).stack
+            .find((l: any) => l.route?.path === duong && l.route.methods[method])?.route.stack.map((l: any) => l.handle) || []
+        if (!buoc.length) throw new Error(`không thấy route ${method} ${duong}`)
+        const req: any = {
+            params: o.params || {}, query: o.query || {}, body: o.body, headers: {}, method: method.toUpperCase(),
+            storePrisma: prisma, user: { userId: 'chu', role: 'admin', isMainBranch: true },
+        }
+        const res: any = { ma: 200, than: null, status(c: number) { this.ma = c; return this }, json(b: any) { this.than = b; return this } }
+        const log = console.log
+        console.log = () => {}
+        try {
+            for (const b of buoc.slice(1)) { let tiep = false; await b(req, res, () => { tiep = true }); if (!tiep) break }
+        } finally { console.log = log }
+        return { ma: res.ma as number, than: res.than }
+    }
+
+    /* Hoá đơn và phiếu BỊA (repo công khai). Mỗi phiếu có đúng một hoá đơn cùng tiền ⇒ kỳ nào lọc đúng thì "doanh thu
+     * chưa xuất hoá đơn" = 0 và mọi chỉ tiêu [23]–[28] chỉ đến từ hoá đơn của kỳ. */
+    const hd = (so: string, ngay: string, trangThai: string, vatRate: number, amount: number) =>
+        ({ vatRate, amount, vatAmount: amount * vatRate / 100, eInvoice: { invoiceNumber: so, invoiceDate: ngay, status: trangThai, invoiceType: 'NORMAL' } })
+    const dongHd = [
+        hd('T-01', '2026-09-30', 'SIGNED', 10, 500_000),      // ngày cuối quý 3
+        hd('T-02', '2026-11-30', 'SIGNED', 10, 1_000_000),    // NGÀY CUỐI tháng 11
+        hd('T-03', '2026-12-01', 'SENT', 5, 2_000_000),       // ngày đầu tháng 12
+        hd('T-04', '2026-12-31', 'SIGNED', 8, 3_000_000),     // ngày cuối tháng 12
+        hd('T-05', '2027-01-01', 'SIGNED', 10, 4_000_000),    // sang năm
+        hd('T-06', '2026-12-15', 'CANCELLED', 10, 9_000_000), // đã huỷ — không bao giờ tính
+    ]
+    const ban = (id: string, subtotal: number, createdAt: string, transactionDate: string | null) => ({
+        id, status: 'completed', subtotal, tax: subtotal / 10, total: subtotal + subtotal / 10, discount: 0, discountType: null,
+        createdAt: new Date(createdAt), transactionDate: transactionDate ? new Date(transactionDate) : null,
+    })
+    const cuaHang = (loaiHinh: string) => ({
+        transaction: bangGia([
+            ban('b1', 500_000, '2026-09-30T10:00:00Z', '2026-09-30T10:00:00Z'),    // 17:00 chiều 30/09 giờ VN
+            ban('b2', 1_000_000, '2026-12-02T02:00:00Z', '2026-11-30T16:30:00Z'),  // bán 23:30 tối 30/11 giờ VN (nhập bù 02/12)
+            ban('b3', 2_000_000, '2026-11-30T20:00:00Z', null),                    // POS 03:00 sáng 01/12 giờ VN
+            ban('b4', 3_000_000, '2026-12-31T16:30:00Z', '2026-12-31T16:30:00Z'),  // 23:30 tối 31/12 giờ VN
+            ban('b5', 4_000_000, '2026-12-31T17:30:00Z', null),                    // POS 00:30 sáng 01/01/2027 giờ VN
+        ]),
+        importReceipt: bangGia(), expense: bangGia(), journalEntry: bangGia(), taxDeclaration: bangGia(),
+        taxConfig: bangGia([{ id: 'tc1', isDefault: true, rate: 10, status: 'active' }]),
+        storeSettings: bangGia([{ id: 'ss1', businessType: loaiHinh }]),
+        eInvoiceItem: { findMany: async ({ where }: any) => dongHd.filter(d => khopDong(d.eInvoice, where?.eInvoice)) },
+        $queryRawUnsafe: async () => [],
+    })
+    const lap = async (ky: Record<string, any>, loaiHinh = 'company') => {
+        const r = await goi('post', '/declarations', cuaHang(loaiHinh), {
+            body: { taxCode: '0000000000', companyName: 'Cửa hàng thử', businessType: loaiHinh, ...ky },
+        })
+        return { ma: r.ma, d: r.than?.data || {}, loi: r.than?.error }
+    }
+    const tt = (d: any) => JSON.stringify({ ct23: d.ct23, ct24: d.ct24, ct25: d.ct25, ct26: d.ct26, ct27: d.ct27, ct28: d.ct28, ct29: d.ct29, nguon: d.nguonDoanhThu })
+
+    {
+        const { ma, d, loi } = await lap({ periodType: 'month', year: 2026, month: 12 })
+        ca('01/GTGT T12/2026: hoá đơn NGÀY CUỐI THÁNG TRƯỚC (30/11) KHÔNG cộng vào tháng 12 — [27] = [28] = 0',
+            ma === 201 && d.ct27 === 0 && d.ct28 === 0, `${ma} ${loi || tt(d)}`)
+        ca('01/GTGT T12/2026: hoá đơn 01/12 (5%) và 31/12 (8%) tính đủ; hoá đơn huỷ và hoá đơn 01/01 năm sau không tính',
+            d.ct23 === 2_000_000 && d.ct24 === 100_000 && d.ct25 === 3_000_000 && d.ct26 === 240_000 && d.ct29 === 5_000_000, tt(d))
+        ca('01/GTGT T12/2026: phiếu 03:00 sáng 01/12 giờ VN thuộc tháng 12, phiếu 00:30 sáng 01/01 thuộc năm sau ⇒ không có "doanh thu chưa xuất hoá đơn"',
+            d.nguonDoanhThu === 'hóa đơn điện tử đã phát hành', String(d.nguonDoanhThu))
+    }
+    {
+        const t11 = (await lap({ periodType: 'month', year: 2026, month: 11 })).d
+        const t12 = (await lap({ periodType: 'month', year: 2026, month: 12 })).d
+        ca('01/GTGT T11 + T12/2026: hoá đơn 30/11 tính ĐÚNG MỘT LẦN, ở tháng 11 — tổng [29] hai tháng = tổng hoá đơn hai tháng (6 triệu)',
+            t11.ct27 === 1_000_000 && t11.ct28 === 100_000 && t11.ct23 === 0 && t11.ct29 + t12.ct29 === 6_000_000,
+            `T11 ${tt(t11)} · T12 [29]=${t12.ct29}`)
+    }
+    {
+        const { d } = await lap({ periodType: 'quarter', year: 2026, quarter: 4 })
+        ca('01/GTGT Q4/2026: từ 01/10 tới 31/12 — hoá đơn 30/09 (cuối quý 3) không lọt vào',
+            d.ct27 === 1_000_000 && d.ct28 === 100_000 && d.ct23 === 2_000_000 && d.ct25 === 3_000_000 && d.ct29 === 6_000_000, tt(d))
+    }
+    {
+        const { d } = await lap({ periodType: 'month', year: 2027, month: 1 })
+        ca('01/GTGT T01/2027: qua năm — hoá đơn 31/12/2026 không lọt vào tháng 1 năm sau',
+            d.ct25 === 0 && d.ct26 === 0 && d.ct27 === 4_000_000 && d.ct28 === 400_000 && d.nguonDoanhThu === 'hóa đơn điện tử đã phát hành', tt(d))
+    }
+    {
+        const { ma, d, loi } = await lap({ periodType: 'month', year: 2026, month: 12 }, 'household')
+        ca('01/CNKD T12/2026 (hộ KD): doanh thu kỳ theo ngày VN 5.500.000đ; luỹ kế từ 00:00 01/01 tới hết 30/11 giờ VN ⇒ cuối kỳ 7.150.000đ',
+            ma === 201 && d.formType === '01_CNKD' && d.cnkdRevenue === 5_500_000 && String(d.nguonDoanhThu || '').includes('7.150.000'),
+            `${ma} ${loi || JSON.stringify({ dt: d.cnkdRevenue, nguon: d.nguonDoanhThu })}`)
+    }
+
+    // Lịch khấu hao xem trước + khấu hao luỹ kế (TSCĐ bịa)
+    {
+        const p = {
+            fixedAsset: bangGia([
+                { id: 'ts1', code: 'TS-THU-1', name: 'Máy thử', acquisitionDate: '2026-01-15', originalCost: 1_200_000, residualValue: 0, usefulLifeMonths: 12, method: 'straight-line', status: 'active', accumulatedDepreciation: 0 },
+                { id: 'ts2', code: 'TS-THU-2', name: 'Máy thử 2', acquisitionDate: '2026-12-20', originalCost: 200_000, residualValue: 0, usefulLifeMonths: 2, method: 'straight-line', status: 'active', accumulatedDepreciation: 0 },
+            ]),
+        }
+        const lich = (await goi('get', '/fixed-assets/:id/depreciation', p, { params: { id: 'ts1' } })).than?.data?.schedule || []
+        ca('Lịch khấu hao xem trước: mỗi kỳ mang NGÀY CUỐI THÁNG thật (31/01, 28/02 … 31/12) — không lùi một ngày',
+            lich.length === 12 && lich[0].date === '2026-01-31' && lich[1].date === '2026-02-28' && lich[11].date === '2026-12-31'
+            && lich[0].year === 2026 && lich[0].month === 1 && lich[11].month === 12, JSON.stringify(lich.map((x: any) => x.date)))
+        const lich2 = (await goi('get', '/fixed-assets/:id/depreciation', p, { params: { id: 'ts2' } })).than?.data?.schedule || []
+        ca('Lịch khấu hao qua năm: mua 20/12/2026 ⇒ kỳ 31/12/2026 rồi 31/01/2027',
+            lich2.map((x: any) => `${x.date}|${x.year}-${x.month}`).join(',') === '2026-12-31|2026-12,2027-01-31|2027-1', JSON.stringify(lich2))
+        await voiDongHoGhim('2026-03-01T06:30:00+07:00', async () => {
+            const r = await goi('get', '/fixed-assets/:id', p, { params: { id: 'ts1' } })
+            ca('Khấu hao luỹ kế lúc 06:30 sáng 01/03 giờ VN (ngày UTC còn 28/02): đã dùng 2 tháng ⇒ 200.000đ',
+                r.than?.data?.accumulatedDepreciation === 200_000, `luỹ kế: ${r.than?.data?.accumulatedDepreciation}`)
+        })
+    }
+
+    // "Hôm nay" của hạn nộp thuế = ngày VN (mốc bịa, loại 'thu-nghiem' để việc gieo lịch không đụng tới)
+    await voiDongHoGhim('2026-12-01T06:30:00+07:00', async () => {
+        const moc = () => bangGia([
+            { id: 'h1', taxType: 'thu-nghiem', period: 'T10/2026', dueDate: '2026-11-30', status: 'pending', notes: 'mốc thử' },
+            { id: 'h2', taxType: 'thu-nghiem', period: 'T11/2026', dueDate: '2026-12-01', status: 'pending', notes: 'mốc thử' },
+            { id: 'h3', taxType: 'thu-nghiem', period: 'T09/2026', dueDate: '2026-10-20', status: 'submitted', notes: 'mốc thử' },
+        ])
+        const trangThai = (b: any, id: string) => b.rows.find((x: any) => x.id === id)?.status
+
+        const p1 = { taxDeadline: moc() }
+        const r1 = await goi('get', '/deadlines/overdue', p1)
+        ca('06:30 sáng 01/12 giờ VN (ngày UTC còn 30/11): /deadlines/overdue chuyển mốc hạn 30/11 sang QUÁ HẠN, mốc hạn hôm nay vẫn chờ',
+            (r1.than?.data || []).map((x: any) => x.id).join(',') === 'h1' && trangThai(p1.taxDeadline, 'h2') === 'pending', JSON.stringify(r1.than))
+
+        const p2 = { taxDeadline: moc(), journalEntry: bangGia() }
+        const r2 = await goi('get', '/reports/tax-obligations', p2)
+        ca('… /reports/tax-obligations: today = 2026-12-01, năm mặc định 2026, mốc hạn 30/11 thành quá hạn',
+            r2.than?.data?.today === '2026-12-01' && r2.than?.data?.year === 2026 && trangThai(p2.taxDeadline, 'h1') === 'overdue'
+            && trangThai(p2.taxDeadline, 'h2') === 'pending', JSON.stringify({ ma: r2.ma, today: r2.than?.data?.today, year: r2.than?.data?.year, loi: r2.than?.error }))
+
+        const p3: any = {
+            taxDeadline: moc(), storeSettings: bangGia([{ id: 'ss1', businessType: 'company' }]), taxDeclaration: bangGia(),
+            journalEntry: bangGia(), payrollEntry: bangGia(), payrollPeriod: bangGia(),
+        }
+        const log = console.log
+        console.log = () => {}
+        try { await docLichNghiaVu(p3, { year: 2026 }) } finally { console.log = log }
+        ca('… GET /deadlines (lib/lichNghiaVuThue, chung với công cụ AI): mốc hạn 30/11 thành quá hạn, mốc hạn hôm nay vẫn chờ',
+            trangThai(p3.taxDeadline, 'h1') === 'overdue' && trangThai(p3.taxDeadline, 'h2') === 'pending',
+            JSON.stringify(p3.taxDeadline.rows.filter((x: any) => x.taxType === 'thu-nghiem').map((x: any) => `${x.id}:${x.status}`)))
+    })
 }
 
 main().catch(e => { console.error(e); process.exit(1) })
