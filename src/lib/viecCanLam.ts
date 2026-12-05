@@ -262,10 +262,10 @@ export async function tinhViecCanLam(prisma: any, opts?: { branchFilter?: any })
     // Kiện đang về shop: hàng khách trả (phải gửi lại, đã có mã vận đơn) + đơn huỷ SAU khi
     // ĐVVC đã lấy (giao thất bại). "Đã nhận" = có video mở hàng HOAN_<mã> trên Drive — đúng
     // quy trình quay video mở hàng của shop. Kiện chưa về có làm kho ghi dư không là TUỲ đường
-    // đảo và công tắc DAO_PHIEU_HOAN_TIEN: giao thất bại thì kho đã cộng lúc huỷ đơn; vụ TikTok
-    // hoàn tiền lúc đơn còn trong bảng thì returnSync cộng kho ngay (không theo công tắc) — hai
-    // loại này chưa về là kho ghi dư. Ở chế độ 'khi-hang-ve' (prod bật 02/12/2026) vụ hoàn tiền
-    // khác chỉ huỷ phiếu, trạm quay ghi hàng về nguyên vẹn mới cộng. Lời theo từng chế độ ở
+    // đảo và công tắc DAO_PHIEU_HOAN_TIEN: giao thất bại thì kho đã cộng lúc huỷ đơn — chưa về
+    // là kho ghi dư. Ở chế độ 'khi-hang-ve' (prod bật 02/12/2026) vụ sàn hoàn tiền chỉ huỷ phiếu,
+    // trạm quay ghi hàng về nguyên vẹn mới cộng — từ 05/12/2026 gồm cả vụ hoàn lúc đơn còn trong
+    // bảng (returnSync ⇒ daoDonSanDaHoanTien; trước đó cộng ngay). Lời theo từng chế độ ở
     // viecVuTra.chiTietHangHoanChuaNhan, đọc công tắc lúc gọi. Drive không đọc được thì ghi
     // "không đọc được", KHÔNG coi mọi kiện là chưa nhận.
     const hoan = await doAn('Hàng hoàn chưa nhận', async () => {

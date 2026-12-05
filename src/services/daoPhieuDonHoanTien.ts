@@ -6,7 +6,8 @@
  *  1. POST /admin/dao-phieu-don-hoan-tien — soát đơn cũ, MẶC ĐỊNH chạy thử, in từng đơn kèm lý do (soatDonHoanTien).
  *  2. returnSync — lượt soát tiền Shopee sau mỗi lần đồng bộ trả hàng (soatTienHoanShopeeTheoLich) và vụ TikTok
  *     'refunded' mà đơn đã dọn (daoPhieuTikTokDaHoan). Cả hai chỉ GHI khi bật DAO_PHIEU_HOAN_TIEN=khi-hang-ve|cong-kho;
- *     tắt (mặc định) thì chỉ in log "SẼ đảo…".
+ *     tắt (mặc định) thì chỉ in log "SẼ đảo…". Vụ 'refunded' mà đơn gốc CÒN trong bảng đi daoDonSanDaHoanTien (05/12/2026):
+ *     đảo cả đơn như cũ, chỉ kho + giá vốn theo công tắc.
  *  3. Trạm quay nhận hàng NGUYÊN VẸN (POST /online-orders/returns/nhan-hang-hoan) — phiếu đã đảo mà còn dấu "chờ hàng
  *     về" thì giờ mới cộng kho + đảo giá vốn (congKhoKhiHangVeNguyenVen).
  *
@@ -26,6 +27,8 @@ import { dongKhoCanCong } from '../lib/suaPhieuDonDaXoa'
 import { adjustSellableStock } from '../lib/warehouseHelper'
 import { moTaLoi } from '../lib/gomLoi'
 import { nenNghiLichNen } from '../lib/trangThaiCsdl'
+import { laDonKeoBu } from '../lib/dauKeoBu'
+import { reverseOnlineOrderEffects, type ReversalResult } from './onlineOrderReversal'
 
 type Sp = any
 type ChinhKho = typeof adjustSellableStock
@@ -239,6 +242,73 @@ export async function congKhoKhiHangVeNguyenVen(
     }
     const daoBt = await daoButToan(sp, maDon, soPhieu, { daoDoanhThu: false, daoGiaVon: true, homNay, viSao: 'hàng hoàn về nguyên vẹn, nhập lại kho' })
     return { soPhieu, congKho, daoButToan: daoBt, boQua }
+}
+
+export interface KetQuaHoanTienConDon {
+    /** 'cu' = đảo như trước 05/12/2026 (cộng kho ngay); 'cho-hang' = giữ kho + giá vốn chờ trạm quay;
+     *  'hang-da-ve' = trạm quay đã ghi hàng về nguyên vẹn TRƯỚC lúc hoàn ⇒ cộng kho + đảo giá vốn ngay */
+    cach: 'cu' | 'cho-hang' | 'hang-da-ve'
+    viSao: string
+    dao: ReversalResult
+    congKho?: number
+}
+
+/**
+ * Vụ trả sàn vừa sang 'refunded' mà ĐƠN GỐC CÒN trong bảng (services/returnSync, hai chỗ). Trước 05/12/2026 đường này gọi
+ * thẳng reverseOnlineOrderEffects ⇒ cộng kho NGAY lúc sàn hoàn tiền, không xét công tắc: kiện chưa về (vụ chỉ hoàn tiền thì
+ * hàng không bao giờ về) đã nằm trong tồn bán được, và hàng về HỎNG trước lúc hoàn cũng bị cộng vào tồn bán được.
+ *
+ * Nay kho theo công tắc DAO_PHIEU_HOAN_TIEN như đường đảo theo tiền:
+ *  - 'khi-hang-ve': huỷ phiếu KÈM dấu chờ + đảo doanh thu như cũ (cả đơn), GIỮ kho + COGS-. Trạm quay ghi hàng về NGUYÊN
+ *    VẸN ⇒ congKhoKhiHangVeNguyenVen cộng kho + đảo COGS-. Hàng đã về nguyên vẹn TRƯỚC lúc hoàn ⇒ cộng ngay bây giờ; về
+ *    không nguyên vẹn / đã vào Kho Hư Hỏng ⇒ không cộng tồn bán được.
+ *  - tắt / 'cong-kho' / kho mẹ đang bật / đơn Shopee MII ⇒ như cũ.
+ *  - đơn ĐÃ trừ kho mà KHÔNG có thẻ kho xuất 'ONLINE-<mã>' ⇒ như cũ: đổi trạng thái tay (PUT /online-orders/:id/status)
+ *    trừ kho mà không ghi thẻ kho, còn trạm quay cộng THEO THẺ KHO ⇒ gặp đơn này sẽ cộng 0 mà cờ stockDeducted đã nhả =
+ *    mất tồn. Đơn kéo bù (cờ bật mà chưa từng trừ) thì vẫn chờ — trạm quay cộng 0 là đúng.
+ *
+ * KHÔNG dùng luật tiền phanLoaiTienHoanTikTok ở đây: đo prod 05/12/2026 (chỉ đọc) — vụ TikTok khách trả TRỌN món mà tiền
+ * hoàn thường thấp hơn tiền phiếu, luật tiền xếp nhầm thành "hoàn một phần" và bỏ qua. Đường này
+ * giữ cách đảo doanh thu cũ, chỉ dời kho + giá vốn.
+ */
+export async function daoDonSanDaHoanTien(
+    sp: Sp,
+    order: { id: string; orderNumber: string },
+    o: { lyDo: string; returnOrderId?: string | null; maPhieuTra?: string | null; cheDo?: CheDoKho | null },
+    deps: { chinhKho?: ChinhKho } = {},
+): Promise<KetQuaHoanTienConDon> {
+    const cheDo = o.cheDo !== undefined ? o.cheDo : cheDoKhoTuBien(process.env.DAO_PHIEU_HOAN_TIEN)
+    const xong = (kq: KetQuaHoanTienConDon) => {
+        console.log(`[HoanTien] ${order.orderNumber}: ${kq.cach === 'cu' ? 'đảo như cũ (cộng kho ngay)' : kq.cach === 'cho-hang' ? 'huỷ phiếu, CHỜ hàng về mới cộng kho' : `hàng đã về nguyên vẹn — cộng ${kq.congKho ?? 0}`} — ${kq.viSao}`)
+        return kq
+    }
+    const cu = async (viSao: string) => xong({ cach: 'cu', viSao, dao: await reverseOnlineOrderEffects(sp, order, { reason: o.lyDo }, deps) })
+    if (cheDo !== 'khi-hang-ve') return cu(cheDo === 'cong-kho' ? 'chế độ cộng kho ngay' : 'công tắc DAO_PHIEU_HOAN_TIEN tắt')
+    if (await dangDungKhoMe(sp)) return cu('cửa hàng đang dùng kho mẹ')
+    const don = await sp.onlineOrder.findFirst({ where: { id: order.id }, select: { stockDeducted: true, platform: true, note: true } })
+    if (!don) return cu('không đọc được đơn')
+    if (String(don.platform || '') === 'mii') return cu('đơn Shopee MII — lối huỷ riêng')
+    if (don.stockDeducted && !laDonKeoBu(don.note)) {
+        const theXuat = await sp.inventoryTransaction.count({ where: { referenceId: `ONLINE-${order.orderNumber}`, quantity: { lt: 0 } } })
+        if (!theXuat) return cu('đơn trừ kho không kèm thẻ kho xuất (đổi trạng thái tay) — trạm quay không cộng lại được')
+    }
+    const dao = await reverseOnlineOrderEffects(sp, order, { reason: o.lyDo, choHangVe: true }, deps)
+    if (!dao.giuKhoChoHangVe) return xong({ cach: 'cu', viSao: 'phiếu bán đã huỷ / đã trả từ trước — đường đã huỷ lo kho', dao })
+    const bc = await docBoiCanh(sp, order.orderNumber, `ONLINE-${order.orderNumber}`)
+    if (bc.hangVe !== 'nguyen-ven') {
+        return xong({
+            cach: 'cho-hang', dao,
+            viSao: bc.hangVe === 'chua' ? 'hàng chưa về — trạm quay ghi nguyên vẹn mới cộng kho + đảo giá vốn'
+                : bc.hangVe === 'kho-hu' ? 'hàng đã vào Kho Hư Hỏng — không cộng tồn bán được, giữ giá vốn'
+                    : 'hàng về KHÔNG nguyên vẹn — không cộng tồn bán được (chờ khiếu nại → Kho Hư Hỏng), giữ giá vốn',
+        })
+    }
+    let returnOrderId = o.returnOrderId || null
+    if (!returnOrderId && o.maPhieuTra) {
+        returnOrderId = (await sp.returnOrder.findFirst({ where: { code: o.maPhieuTra }, select: { id: true } }))?.id || null
+    }
+    const k = await congKhoKhiHangVeNguyenVen(sp, order.orderNumber, { returnOrderId }, deps)
+    return xong({ cach: 'hang-da-ve', viSao: 'trạm quay đã ghi hàng về nguyên vẹn trước lúc sàn hoàn tiền', dao, congKho: k?.congKho ?? 0 })
 }
 
 // ═════════════════════════════════════════════════════════════════════════════

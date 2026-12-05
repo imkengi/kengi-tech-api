@@ -8,8 +8,7 @@ import { ShopeeService, TikTokService } from './platforms'
 import { postReturnJournal } from '../lib/autoJournalPurchase'
 import { PLATFORM_AR } from '../lib/autoJournal'
 import { thuGhiSo, sanCuaDon } from '../lib/ghiSoDongBo'
-import { reverseOnlineOrderEffects } from './onlineOrderReversal'
-import { soatTienHoanShopeeTheoLich, daoPhieuTikTokDaHoan } from './daoPhieuDonHoanTien'
+import { soatTienHoanShopeeTheoLich, daoPhieuTikTokDaHoan, daoDonSanDaHoanTien } from './daoPhieuDonHoanTien'
 import { dichLyDoTraHang } from '../lib/lyDoTraHang'
 import { vongKhieuNai, ketQuaKhieuNai } from '../lib/viecVuTra'
 import { choKhieuNaiThang } from '../lib/nhanHangHoan'
@@ -303,7 +302,8 @@ export async function syncChannelReturns(prisma: any, channel: any, since: Date,
                                 data: { status: 'returned', paymentStatus: 'refunded' },
                             })
                             try {
-                                await reverseOnlineOrderEffects(prisma, order, { reason: `Hoàn tiền ${platformLabel} - phiếu ${ret.returnSn}` })
+                                // Kho + giá vốn theo công tắc DAO_PHIEU_HOAN_TIEN (05/12/2026): khi-hang-ve ⇒ chờ trạm quay ghi hàng về nguyên vẹn
+                                await daoDonSanDaHoanTien(prisma, order, { lyDo: `Hoàn tiền ${platformLabel} - phiếu ${ret.returnSn}`, returnOrderId: existingReturn.id })
                             } catch (revErr: any) {
                                 console.error(`[Sync Returns] Reversal failed for ${order.orderNumber}:`, revErr.message)
                             }
@@ -408,7 +408,7 @@ export async function syncChannelReturns(prisma: any, channel: any, since: Date,
              * chưa về tới kho lúc này, và sàn không cho biết giá vốn.
              *
              * CHỈ ghi khi KHÔNG còn đường đảo phiếu bán (03/12/2026). Còn đơn gốc thì ngay dưới đây
-             * reverseOnlineOrderEffects đảo cả SALE-/VAT-/COGS- (Nợ 511 / Có 131-<SÀN>); đơn TikTok đã
+             * daoDonSanDaHoanTien đảo SALE-/VAT- (Nợ 511 / Có 131-<SÀN>), COGS- theo công tắc kho; đơn TikTok đã
              * bị dọn thì daoPhieuTikTokDaHoan đảo. Ghi thêm RET- (Nợ 5212 / Có 131-<SÀN>) là giảm doanh
              * thu HAI lần cho cùng một vụ hoàn tiền và kéo 131-<SÀN> âm. */
             if (ret.status === 'refunded' && !order && !isTikTok) {
@@ -432,7 +432,8 @@ export async function syncChannelReturns(prisma: any, channel: any, since: Date,
                     data: { status: 'returned', paymentStatus: 'refunded' },
                 })
                 try {
-                    await reverseOnlineOrderEffects(prisma, order, { reason: `Hoàn tiền ${platformLabel} - phiếu ${ret.returnSn}` })
+                    // Kho + giá vốn theo công tắc DAO_PHIEU_HOAN_TIEN (05/12/2026): khi-hang-ve ⇒ chờ trạm quay ghi hàng về nguyên vẹn
+                    await daoDonSanDaHoanTien(prisma, order, { lyDo: `Hoàn tiền ${platformLabel} - phiếu ${ret.returnSn}`, maPhieuTra: returnCode })
                 } catch (revErr: any) {
                     console.error(`[Sync Returns] Reversal failed for ${order.orderNumber}:`, revErr.message)
                 }

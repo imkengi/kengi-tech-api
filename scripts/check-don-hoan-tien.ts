@@ -8,6 +8,8 @@
  *   - chạy lại không cộng / không đảo thêm; phiếu huỷ bởi đường khác thì không đụng; đơn còn trong bảng thì giành cờ;
  *   - công tắc DAO_PHIEU_HOAN_TIEN tắt ⇒ lượt tự động KHÔNG ghi gì;
  *   - lời việc «Hàng hoàn chưa nhận» (Việc cần làm) nói đúng kho đã / chưa cộng theo công tắc (mục [14]);
+ *   - vụ sàn báo 'refunded' lúc đơn gốc CÒN trong bảng (returnSync ⇒ daoDonSanDaHoanTien) theo công tắc: khi-hang-ve
+ *     giữ kho + giá vốn tới trạm quay; phiếu đang chờ thì webhook / đổi trạng thái tay sau đó không cộng kho sớm (mục [15]);
  *   - không câu nào ghi vào EInvoice.
  * Số liệu đều là số giả.
  */
@@ -17,9 +19,10 @@ import {
     phanLoaiTienHoanShopee, phanLoaiTienHoanTikTok, hangVeTuGhiChu, quyetDinhDaoPhieu, refCanDao, cheDoKhoTuBien, maDonTuPhieuTra,
     laLoiKetNoiCsdl, LY_DO_HOAN_KHO, DAU_DAO_HOAN_TIEN, DAU_CHO_HANG_VE, DAU_DA_CONG_KHO, type DauVaoDao,
 } from '../src/lib/donHoanTienSan'
-import { daoMotPhieu, congKhoKhiHangVeNguyenVen, soatTienHoanShopeeTheoLich, daoPhieuTikTokDaHoan } from '../src/services/daoPhieuDonHoanTien'
+import { daoMotPhieu, congKhoKhiHangVeNguyenVen, soatTienHoanShopeeTheoLich, daoPhieuTikTokDaHoan, daoDonSanDaHoanTien } from '../src/services/daoPhieuDonHoanTien'
 import { DAU_NHAN_HOAN, DAU_VAO_KHO_HU } from '../src/lib/nhanHangHoan'
-import { isReversalStatus, laTrangThaiHuyHoan } from '../src/services/onlineOrderReversal'
+import { isReversalStatus, laTrangThaiHuyHoan, reverseOnlineOrderEffects, phieuDangChoHangVe } from '../src/services/onlineOrderReversal'
+import { GHI_CHU_KEO_BU } from '../src/lib/dauKeoBu'
 import { chiTietHangHoanChuaNhan } from '../src/lib/viecVuTra'
 
 let dat = 0, hong = 0
@@ -37,11 +40,13 @@ function chon(r: Row | undefined | null, select?: Record<string, any>) {
     for (const k of Object.keys(select)) if (select[k]) o[k] = r[k]
     return o
 }
-const khop = (r: Row, where: Row = {}) => Object.entries(where).every(([k, v]) => {
+const khop = (r: Row, where: Row = {}): boolean => Object.entries(where).every(([k, v]) => {
+    if (k === 'NOT') return !khop(r, v)
     if (v && typeof v === 'object' && !Array.isArray(v) && !(v instanceof Date)) {
         if ('in' in v) return (v.in as any[]).includes(r[k])
         if ('startsWith' in v) return String(r[k] ?? '').startsWith(v.startsWith)
         if ('not' in v) return r[k] !== v.not
+        if ('lt' in v) return Number(r[k]) < v.lt
         return false
     }
     return (r[k] ?? null) === (v ?? null)
@@ -66,6 +71,8 @@ function soGia(init: Partial<Record<'tx' | 'don' | 'the' | 'hang' | 'bt' | 'tra'
         },
         onlineOrder: {
             findFirst: async ({ where, select }: any) => chon(db.don.find(r => khop(r, where)), select),
+            // onlineOrderReversal nạp đơn kèm dòng hàng — dòng hàng nằm sẵn trong hàng đơn giả (trường items)
+            findUnique: async ({ where }: any) => { const r = db.don.find(x => khop(x, where)); return r ? { ...r, items: (r.items || []).map((i: Row) => ({ ...i })) } : null },
             updateMany: async ({ where, data }: any) => {
                 const ds = db.don.filter(r => khop(r, where))
                 for (const r of ds) Object.assign(r, data)
@@ -81,9 +88,13 @@ function soGia(init: Partial<Record<'tx' | 'don' | 'the' | 'hang' | 'bt' | 'tra'
             },
             aggregate: async ({ where }: any) => ({ _sum: { quantity: db.the.filter(r => khop(r, where)).reduce((s, r) => s + r.quantity, 0) } }),
             findFirst: async ({ where, select }: any) => chon(db.the.find(r => khop(r, where)), select),
+            count: async ({ where }: any) => db.the.filter(r => khop(r, where)).length,
             create: async ({ data }: any) => { db.the.push({ ...data }); ghi.the++; return data },
         },
-        product: { findMany: async ({ where, select }: any) => db.hang.filter(r => khop(r, where)).map(r => chon(r, select)) },
+        product: {
+            findMany: async ({ where, select }: any) => db.hang.filter(r => khop(r, where)).map(r => chon(r, select)),
+            findFirst: async ({ where, select }: any) => chon(db.hang.find(r => khop(r, where)), select),
+        },
         journalEntry: {
             findMany: async ({ where }: any) => db.bt.filter(r => khop(r, where)).map(r => ({ ...r })),
             count: async ({ where }: any) => db.bt.filter(r => khop(r, where)).length,
@@ -93,7 +104,10 @@ function soGia(init: Partial<Record<'tx' | 'don' | 'the' | 'hang' | 'bt' | 'tra'
                 return data
             },
         },
-        returnOrder: { findMany: async ({ where, select }: any) => db.tra.filter(r => khop(r, where)).map(r => chon(r, select)) },
+        returnOrder: {
+            findMany: async ({ where, select }: any) => db.tra.filter(r => khop(r, where)).map(r => chon(r, select)),
+            findFirst: async ({ where, select }: any) => chon(db.tra.find(r => khop(r, where)), select),
+        },
         returnItem: {
             updateMany: async ({ where, data }: any) => {
                 const ds = db.traItem.filter(r => khop(r, where))
@@ -466,16 +480,20 @@ async function main() {
         const CK = chiTietHangHoanChuaNhan('cong-kho')
         const TAT = chiTietHangHoanChuaNhan(null)
         ok('khi-hang-ve: KHÔNG còn câu cũ «kho đã cộng lúc sàn hoàn tiền» cho mọi kiện', !KHV.includes(CAU_CU), KHV)
-        ok('khi-hang-ve: giao thất bại + TikTok hoàn tiền lúc đơn còn trong bảng — kho đã cộng ⇒ kiện chưa về là ghi dư',
-            KHV.includes('Đơn giao thất bại và vụ TikTok sàn đã hoàn tiền lúc đơn còn trong danh sách đơn online: kho đã cộng lại lúc huỷ / hoàn tiền — kiện chưa về là kho đang ghi dư'), KHV)
-        ok('khi-hang-ve: vụ hoàn tiền khác chỉ huỷ phiếu — trạm quay ghi hàng về nguyên vẹn mới cộng kho',
-            KHV.includes('Vụ hoàn tiền khác (Shopee, TikTok đơn đã dọn) chỉ huỷ phiếu bán: kho chỉ cộng khi trạm quay ghi hàng về nguyên vẹn'), KHV)
+        ok('khi-hang-ve: giao thất bại — kho đã cộng lúc huỷ ⇒ kiện chưa về là ghi dư',
+            KHV.includes('Đơn giao thất bại: kho đã cộng lại lúc huỷ — kiện chưa về là kho đang ghi dư'), KHV)
+        ok('khi-hang-ve: MỌI vụ sàn đã hoàn tiền chỉ huỷ phiếu — trạm quay ghi nguyên vẹn mới cộng (cả TikTok còn đơn trong bảng, từ 05/12/2026)',
+            KHV.includes('Vụ sàn đã hoàn tiền: phiếu bán đã huỷ, kho chỉ cộng khi trạm quay ghi hàng về nguyên vẹn')
+            && !KHV.includes('vụ TikTok sàn đã hoàn tiền lúc đơn còn') && !KHV.includes('Vụ hoàn tiền khác'), KHV)
+        ok('khi-hang-ve: nói rõ vụ đã cộng TRƯỚC lần đổi + đơn trừ kho lúc đổi trạng thái tay (kho đã cộng ⇒ chưa về là ghi dư)',
+            KHV.includes('riêng vụ hoàn tiền trước 05/12/2026 lúc đơn còn trong danh sách đơn online, và đơn trừ kho lúc đổi trạng thái tay, thì kho đã cộng lúc hoàn — kiện chưa về là kho đang ghi dư'), KHV)
         ok('khi-hang-ve: vụ sàn chưa hoàn tiền — phiếu bán còn nguyên, kho chưa cộng',
             KHV.includes('Vụ sàn chưa hoàn tiền: phiếu bán còn nguyên, kho chưa cộng'), KHV)
-        // Lời khi-hang-ve tả ĐÚNG hai đường mã đang chạy — đổi đường nào thì ca dưới đỏ, nhớ sửa lời theo
+        // Lời khi-hang-ve tả ĐÚNG các đường mã đang chạy — đổi đường nào thì ca dưới (và mục [15]) đỏ, nhớ sửa lời theo
         ok('lời khớp mã: đơn CANCELLED vẫn đảo + cộng kho khi bật khi-hang-ve (giao thất bại)', isReversalStatus('CANCELLED', 'khi-hang-ve') === true)
-        ok('lời khớp mã: returnSync vẫn cộng kho NGAY cho vụ refunded còn đơn trong bảng (2 chỗ gọi «Hoàn tiền …», không xét công tắc)',
-            (docNguon('src/services/returnSync.ts').match(/reverseOnlineOrderEffects\(prisma, order, \{ reason: `Hoàn tiền \$\{platformLabel\}/g) || []).length === 2)
+        const nguonTra = docNguon('src/services/returnSync.ts')
+        ok('lời khớp mã: returnSync đi daoDonSanDaHoanTien ở CẢ 2 chỗ vụ refunded còn đơn trong bảng, không còn gọi thẳng reverseOnlineOrderEffects',
+            (nguonTra.match(/daoDonSanDaHoanTien\(prisma, order, \{ lyDo: `Hoàn tiền \$\{platformLabel\}/g) || []).length === 2 && !/reverseOnlineOrderEffects\(/.test(nguonTra))
         ok('cong-kho: kho đã cộng lúc sàn hoàn tiền / huỷ đơn ⇒ ghi dư; vụ sàn chưa hoàn thì chưa cộng',
             CK.startsWith(CAU_CU) && CK.includes('kiện chưa về là kho đang ghi dư') && CK.includes('sàn chưa hoàn tiền thì kho chưa cộng'), CK)
         ok('tắt: kho đã cộng từ lúc khách yêu cầu trả (TO_RETURN vẫn đảo + cộng kho)',
@@ -503,6 +521,156 @@ async function main() {
         ok('viecCanLam mục hang-hoan-chua-nhan: chiTiet = chiTietHangHoanChuaNhan(process.env.DAO_PHIEU_HOAN_TIEN)',
             /chiTiet: chiTietHangHoanChuaNhan\(process\.env\.DAO_PHIEU_HOAN_TIEN\),/.test(khoi), khoi.slice(0, 300))
         ok('viecCanLam không còn chép cứng câu cũ', !nguonViec.includes(CAU_CU))
+    }
+
+    console.log('\n[15] Vụ sàn báo refunded lúc đơn gốc CÒN trong bảng (returnSync ⇒ daoDonSanDaHoanTien) — kho theo công tắc')
+    {
+        /** Đơn còn trong bảng: phiếu + thẻ kho xuất + bút toán như donMau; đơn mang dòng hàng (đường cũ cộng THEO DÒNG HÀNG). */
+        const donCon = (ma: string, o: { status?: string; notes?: string | null; note?: string | null; khongTheXuat?: boolean; tra?: Row[] } = {}) => {
+            const m = donMau(ma, { conDon: true, stockDeducted: true, status: o.status, notes: o.notes })
+            return soGia({
+                tx: m.tx, the: o.khongTheXuat ? [] : m.the, hang: m.hang, bt: m.bt, tra: o.tra || [],
+                don: [{
+                    ...m.don[0], platform: 'tiktok', note: o.note ?? null,
+                    items: [{ productId: 'p1', productName: 'Mũi vít', sku: 'MV', quantity: 2 }, { productId: 'p2', productName: 'Hàng cũ', sku: 'HC', quantity: 1 }],
+                }],
+            })
+        }
+        const vuTT = (id: string, goc: string, notes: string) =>
+            ({ id, code: `RTN-TT-${goc.replace(/^TIK-/, '')}`, status: 'refunded', refundAmount: 80000, totalRefund: 80000, channelId: 'g1', notes, originalInvoice: goc, createdAt: ngay })
+        const dem = (s: ReturnType<typeof soGia>, ref: string) => s.db.bt.filter(b => b.reference === ref).length
+        const coDau = (s: ReturnType<typeof soGia>, dau: string) => String(s.db.tx[0]!.notes ?? '').includes(dau)
+        // Dịch vụ in log từng bước — tắt tiếng trong lúc gọi để kết quả kiểm dễ đọc
+        const im = async <T>(fn: () => Promise<T>): Promise<T> => {
+            const [l, w] = [console.log, console.warn]
+            console.log = () => {}; console.warn = () => {}
+            try { return await fn() } finally { console.log = l; console.warn = w }
+        }
+        const LY = 'Hoàn tiền TikTok - phiếu 9001'
+        const hoan = (s: ReturnType<typeof soGia>, ma: string, o: { cheDo?: 'khi-hang-ve' | 'cong-kho' | null; maPhieuTra?: string } = { cheDo: 'khi-hang-ve' }) =>
+            im(() => daoDonSanDaHoanTien(s.sp, { id: `d-${ma}`, orderNumber: ma }, { lyDo: LY, ...o }, { chinhKho: s.chinhKho }))
+        const daoTiep = (s: ReturnType<typeof soGia>, ma: string) =>
+            im(() => reverseOnlineOrderEffects(s.sp, { id: `d-${ma}`, orderNumber: ma }, { reason: `Đơn ${ma} hủy/hoàn` }, { chinhKho: s.chinhKho }))
+
+        {
+            const s = donCon('TIK-H1')
+            const kq = await hoan(s, 'TIK-H1')
+            const t = s.db.tx[0]!
+            ok('khi-hang-ve, hàng chưa về: huỷ phiếu KÈM dấu đảo + dấu CHỜ (cùng dấu đường đảo theo tiền), ghi lý do',
+                kq.cach === 'cho-hang' && t.status === 'voided' && coDau(s, DAU_DAO_HOAN_TIEN) && coDau(s, DAU_CHO_HANG_VE) && !coDau(s, DAU_DA_CONG_KHO) && coDau(s, LY),
+                { cach: kq.cach, viSao: kq.viSao, notes: t.notes })
+            ok('… KHÔNG cộng kho, không thẻ kho mới, cờ stockDeducted GIỮ true (trạm quay còn giành được)',
+                s.ghi.chinhKho.length === 0 && s.ghi.the === 0 && s.db.don[0]!.stockDeducted === true, s.ghi.chinhKho)
+            ok('… đảo SALE + VAT như cũ (cả đơn), GIỮ COGS; không ghi EInvoice',
+                dem(s, 'REV-SALE-ONLINE-TIK-H1') === 1 && dem(s, 'REV-VAT-ONLINE-TIK-H1') === 1 && dem(s, 'REV-COGS-ONLINE-TIK-H1') === 0 && s.ghi.einvoice === 0,
+                s.db.bt.map(b => b.reference))
+            ok('… phieuDangChoHangVe nhận ra phiếu', phieuDangChoHangVe(t.notes) && !phieuDangChoHangVe(`${t.notes} ${DAU_DA_CONG_KHO}`) && !phieuDangChoHangVe(null))
+
+            const soBt = s.db.bt.length, soTx = s.ghi.tx
+            const lai = await hoan(s, 'TIK-H1')
+            ok('chạy lại: không ghi thêm gì, không gắn dấu hai lần',
+                lai.cach === 'cho-hang' && s.db.bt.length === soBt && s.ghi.tx === soTx && s.ghi.chinhKho.length === 0 && String(t.notes).split(DAU_DAO_HOAN_TIEN).length === 2,
+                { cach: lai.cach, notes: t.notes })
+
+            const r = await daoTiep(s, 'TIK-H1')
+            ok('webhook / đổi trạng thái tay tới SAU: phiếu đang chờ ⇒ KHÔNG cộng kho sớm, KHÔNG đảo COGS, cờ giữ nguyên',
+                r.giuKhoChoHangVe === true && !r.stockRestored && s.ghi.chinhKho.length === 0 && s.ghi.the === 0
+                && dem(s, 'REV-COGS-ONLINE-TIK-H1') === 0 && s.db.don[0]!.stockDeducted === true && s.db.bt.length === soBt, r)
+
+            s.db.traItem.push({ returnOrderId: 'r-h1', restocked: false })
+            const k = await im(() => congKhoKhiHangVeNguyenVen(s.sp, 'TIK-H1', { returnOrderId: 'r-h1', homNay: '2026-12-06' }, { chinhKho: s.chinhKho }))
+            ok('trạm quay ghi nguyên vẹn: cộng phần còn âm theo thẻ kho (2 cái p1, bỏ hàng đã gộp) + đảo COGS + nhả cờ, một lần',
+                k?.congKho === 2 && s.ghi.chinhKho.length === 1 && dem(s, 'REV-COGS-ONLINE-TIK-H1') === 1 && s.db.don[0]!.stockDeducted === false
+                && s.db.traItem[0]!.restocked === true && coDau(s, DAU_DA_CONG_KHO), k)
+            const soBt2 = s.db.bt.length
+            const r2 = await daoTiep(s, 'TIK-H1')
+            ok('đảo lần nữa sau khi trạm quay đã cộng ⇒ không cộng / không đảo thêm',
+                !r2.giuKhoChoHangVe && !r2.stockRestored && s.ghi.chinhKho.length === 1 && s.db.bt.length === soBt2, r2)
+        }
+        {
+            const s = donCon('TIK-H2', { tra: [vuTT('r-h2', 'TIK-H2', `[TikTok] Status: x\n${DAU_NHAN_HOAN} 03/12 10:00 — Nguyên vẹn — a@b`)] })
+            s.db.traItem.push({ returnOrderId: 'r-h2', restocked: false })
+            const kq = await hoan(s, 'TIK-H2', { cheDo: 'khi-hang-ve', maPhieuTra: 'RTN-TT-H2' })
+            ok('hàng đã về NGUYÊN VẸN trước lúc hoàn ⇒ cộng ngay theo thẻ kho + đảo COGS, dòng phiếu trả đánh dấu đã nhập (tra theo mã phiếu trả)',
+                kq.cach === 'hang-da-ve' && kq.congKho === 2 && s.ghi.chinhKho.length === 1 && dem(s, 'REV-COGS-ONLINE-TIK-H2') === 1
+                && coDau(s, DAU_DA_CONG_KHO) && s.db.traItem[0]!.restocked === true, { cach: kq.cach, congKho: kq.congKho })
+        }
+        for (const [ma, ghiNhan, ten] of [
+            ['TIK-H3', `${DAU_NHAN_HOAN} 03/12 10:00 — Vỡ, hư hỏng`, 'về KHÔNG nguyên vẹn'],
+            ['TIK-H4', `${DAU_NHAN_HOAN} 03/12 10:00 — Vỡ, hư hỏng\n${DAU_VAO_KHO_HU} 04/12`, 'đã vào Kho Hư Hỏng'],
+        ] as const) {
+            const s = donCon(ma, { tra: [vuTT(`r-${ma}`, ma, ghiNhan)] })
+            const kq = await hoan(s, ma)
+            ok(`hàng ${ten} trước lúc hoàn ⇒ KHÔNG cộng tồn bán được, giữ COGS (trước 05/12 bị cộng vào tồn bán được)`,
+                kq.cach === 'cho-hang' && s.ghi.chinhKho.length === 0 && s.ghi.the === 0 && dem(s, `REV-COGS-ONLINE-${ma}`) === 0 && coDau(s, DAU_CHO_HANG_VE),
+                { cach: kq.cach, viSao: kq.viSao })
+        }
+        for (const cheDo of [null, 'cong-kho'] as const) {
+            const s = donCon('TIK-H5')
+            const kq = await hoan(s, 'TIK-H5', { cheDo })
+            ok(`${cheDo ?? 'công tắc tắt'}: như cũ — cộng kho NGAY theo dòng hàng, nhả cờ, huỷ phiếu không dấu chờ, đảo đủ SALE/VAT/COGS`,
+                kq.cach === 'cu' && s.ghi.chinhKho.length === 2 && s.db.don[0]!.stockDeducted === false && s.db.tx[0]!.status === 'voided'
+                && !coDau(s, DAU_CHO_HANG_VE) && ['SALE', 'VAT', 'COGS'].every(p => dem(s, `REV-${p}-ONLINE-TIK-H5`) === 1),
+                { cach: kq.cach, kho: s.ghi.chinhKho })
+        }
+        {
+            // Đường khác sửa ghi chú phiếu ĐÚNG lúc này: lần ghi đầu trượt (chốt ghi chú cũ) ⇒ đọc lại, gắn dấu trên ghi chú MỚI
+            const s = donCon('TIK-HC', { notes: 'ghi chú cũ' })
+            const ghiThat = s.sp.transaction.updateMany
+            let chen = 1
+            s.sp.transaction.updateMany = async (x: any) => {
+                if (chen-- > 0) s.db.tx[0]!.notes = 'ghi chú cũ | NV sửa ngang'
+                return ghiThat(x)
+            }
+            const kq = await hoan(s, 'TIK-HC')
+            const n = String(s.db.tx[0]!.notes)
+            ok('phiếu bị sửa ngang lúc gắn dấu ⇒ đọc lại, giữ phần người khác vừa ghi, dấu chờ gắn đúng một lần',
+                kq.cach === 'cho-hang' && n.startsWith('ghi chú cũ | NV sửa ngang | ') && n.split(DAU_CHO_HANG_VE).length === 2 && s.ghi.chinhKho.length === 0, n)
+        }
+        {
+            const s = donCon('TIK-H6', { status: 'voided', notes: 'huỷ tay' })
+            const kq = await hoan(s, 'TIK-H6')
+            ok('phiếu đã huỷ bởi đường KHÁC (không dấu) ⇒ không gắn dấu chờ, không sửa ghi chú, đi đường cũ',
+                kq.cach === 'cu' && s.db.tx[0]!.notes === 'huỷ tay' && !kq.dao.giuKhoChoHangVe, { cach: kq.cach, notes: s.db.tx[0]!.notes })
+        }
+        {
+            const s = donCon('TIK-H7', { khongTheXuat: true })
+            const kq = await hoan(s, 'TIK-H7')
+            ok('đơn ĐÃ trừ kho mà KHÔNG có thẻ kho xuất (đổi trạng thái tay) ⇒ như cũ: cộng ngay theo dòng hàng (trạm quay cộng theo thẻ kho sẽ cộng 0)',
+                kq.cach === 'cu' && s.ghi.chinhKho.length === 2 && s.db.don[0]!.stockDeducted === false && !coDau(s, DAU_CHO_HANG_VE),
+                { cach: kq.cach, viSao: kq.viSao })
+        }
+        {
+            const s = donCon('TIK-H8', { khongTheXuat: true, note: GHI_CHU_KEO_BU })
+            const kq = await hoan(s, 'TIK-H8')
+            ok('đơn kéo bù (cờ bật mà CHƯA từng trừ kho, không thẻ xuất) ⇒ vẫn chờ, KHÔNG cộng theo dòng hàng (cộng là thừa)',
+                kq.cach === 'cho-hang' && s.ghi.chinhKho.length === 0 && coDau(s, DAU_CHO_HANG_VE), { cach: kq.cach, viSao: kq.viSao })
+            const k = await im(() => congKhoKhiHangVeNguyenVen(s.sp, 'TIK-H8', {}, { chinhKho: s.chinhKho }))
+            ok('… trạm quay ghi nguyên vẹn sau đó cộng 0 (không có thẻ kho xuất)', k?.congKho === 0 && s.ghi.chinhKho.length === 0, k)
+        }
+        {
+            // Phiếu đảo theo tiền (Shopee, đơn còn trong bảng, chế độ chờ) rồi webhook CANCELLED / đổi tay — trước 05/12 cộng kho sớm
+            const s = donCon('SPE-H9')
+            await im(() => daoMotPhieu(s.sp, { ma: 'SPE-H9', soPhieu: 'ONLINE-SPE-H9', congKho: false, daoDoanhThu: true, lyDo: 'hoàn', homNay: '2026-12-05' }, { chinhKho: s.chinhKho }))
+            const r = await daoTiep(s, 'SPE-H9')
+            ok('phiếu đã đảo theo tiền đang chờ + webhook / đổi trạng thái tay sau đó ⇒ không cộng kho sớm, giữ COGS',
+                r.giuKhoChoHangVe === true && s.ghi.chinhKho.length === 0 && s.db.don[0]!.stockDeducted === true && dem(s, 'REV-COGS-ONLINE-SPE-H9') === 0, r)
+        }
+        {
+            const cu = process.env.DAO_PHIEU_HOAN_TIEN
+            try {
+                process.env.DAO_PHIEU_HOAN_TIEN = 'khi-hang-ve'
+                const s1 = donCon('TIK-HA')
+                const k1 = await hoan(s1, 'TIK-HA', {})
+                delete process.env.DAO_PHIEU_HOAN_TIEN
+                const s2 = donCon('TIK-HB')
+                const k2 = await hoan(s2, 'TIK-HB', {})
+                ok('không truyền cheDo ⇒ đọc công tắc process.env LÚC GỌI', k1.cach === 'cho-hang' && k2.cach === 'cu', [k1.cach, k2.cach])
+            } finally {
+                if (cu === undefined) delete process.env.DAO_PHIEU_HOAN_TIEN
+                else process.env.DAO_PHIEU_HOAN_TIEN = cu
+            }
+        }
     }
 
     console.log(`\n${dat}/${dat + hong} ca đạt`)
