@@ -9,7 +9,7 @@
  *   · phân loại tệp trong cây thư mục video (đóng hàng sống / bản trùng / thùng rác / Media). */
 import {
     tuStorageQuota, laLoiDriveDay, cauDriveDay, chuDungLuong, docDungLuongDrive, danhDauDriveDay, kiemDriveChoMayDung,
-    phanLoaiTep, cheEmail, _xoaDemDungLuong, CON_TOI_THIEU,
+    phanLoaiTep, cheEmail, _xoaDemDungLuong, CON_TOI_THIEU, kieuDriveDay, gopNgoaiCay,
 } from '../src/lib/dungLuongDrive'
 import { loiDriveDay } from '../src/lib/driveChunkUpload'
 import { nhanViec, xongViec } from '../src/lib/videoTuDong'
@@ -76,6 +76,52 @@ async function main() {
         const q = tuStorageQuota({ limit: String(15 * GB), usage: String(15 * GB - CON_TOI_THIEU) }, { nguon: 'chu-shop' })
         dung('còn ĐÚNG ngưỡng 300MB ⇒ chưa đầy (biên)', q.docDuoc && !q.day)
     }
+    /* ── 2b. Đầy KIỂU NÀO — dáng ca thật 05/12/2026 (số giả): hạn mức gói miễn phí 15 GB mà đang chứa gấp hàng chục lần ── */
+    {
+        const q = tuStorageQuota({ limit: String(15 * GB), usage: String(600 * GB), usageInDrive: String(599 * GB), usageInDriveTrash: String(150 * GB) }, { nguon: 'chu-shop', email: 'a@b.c' })
+        const k = kieuDriveDay(q)
+        dung('15 GB mà chứa 600 GB ⇒ hạn mức bị HẠ (gói Google One hết hạn)', k?.kieu === 'ha-han-muc', JSON.stringify(k))
+        const c = cauDriveDay(q)
+        dung('câu hạ hạn mức: bảo gia hạn Google One, nói rõ dọn thùng rác KHÔNG đủ', /Google One/.test(c) && /hết hạn/.test(c) && /one\.google\.com/.test(c) && /thì không đủ/.test(c), c)
+        dung('câu hạ hạn mức KHÔNG bảo «dọn thùng rác là có chỗ ngay» (câu cũ nói sai)', !/là có chỗ ngay/.test(c))
+        dung('câu hạ hạn mức vẫn là lời Drive đầy (máy dựng gửi lại làm thongDiep)', laLoiDriveDay(c))
+    }
+    {
+        // đầy sát mức, thùng rác 20 GB ≥ phần cần nhả ⇒ dọn thùng rác là đủ
+        const q = tuStorageQuota({ limit: String(100 * GB), usage: String(100 * GB - 10 * 1024 * 1024), usageInDrive: String(99 * GB), usageInDriveTrash: String(20 * GB) }, { nguon: 'chu-shop' })
+        dung('thùng rác đủ nhả ⇒ «don-thung-rac»', kieuDriveDay(q)?.kieu === 'don-thung-rac')
+        dung('câu dọn thùng rác: chỉ thẳng «Dọn sạch thùng rác»', /Dọn sạch thùng rác/.test(cauDriveDay(q)) && /là có chỗ ngay/.test(cauDriveDay(q)))
+    }
+    {
+        // đầy sát mức, thùng rác 50 MB < phần cần nhả (~290 MB) ⇒ phải mua thêm / xoá bớt
+        const q = tuStorageQuota({ limit: String(100 * GB), usage: String(100 * GB - 10 * 1024 * 1024), usageInDrive: String(99 * GB), usageInDriveTrash: String(50 * 1024 * 1024) }, { nguon: 'chu-shop' })
+        const c = cauDriveDay(q)
+        dung('thùng rác không đủ ⇒ «can-them», câu bảo mua thêm / xoá bớt, KHÔNG hứa «có chỗ ngay»', kieuDriveDay(q)?.kieu === 'can-them' && /^Google Drive/.test(c) && /Mua thêm dung lượng Google One/.test(c) && !/là có chỗ ngay/.test(c), c)
+        // vượt 10 GB (dưới ngưỡng 20%) với thùng rác 4 GB ⇒ vẫn «can-them», kèm số cần nhả
+        const q2 = tuStorageQuota({ limit: String(100 * GB), usage: String(110 * GB), usageInDrive: String(109 * GB), usageInDriveTrash: String(4 * GB) }, { nguon: 'chu-shop' })
+        dung('vượt 10% ⇒ «can-them» kèm «Cần nhả ít nhất 10,3 GB»', kieuDriveDay(q2)?.kieu === 'can-them' && /Cần nhả ít nhất 10,3 GB/.test(cauDriveDay(q2)), cauDriveDay(q2))
+    }
+    dung('không có số / không giới hạn ⇒ kieuDriveDay = null', kieuDriveDay(null) === null && kieuDriveDay({ docDuoc: false, lyDo: 'x', docLuc: '' }) === null
+        && kieuDriveDay(tuStorageQuota({ usage: '1' }, { nguon: 'chu-shop' })) === null)
+
+    /* ── 2c. Phần Drive NGOÀI cây video Kengi — chỉ gộp số ── */
+    {
+        const MB = 1024 * 1024
+        const g = gopNgoaiCay([
+            { name: 'DON_A_1.webm', size: 30 * MB, mimeType: 'video/webm', parents: ['cay1'], createdTime: '2026-12-01T00:00:00Z' },   // trong cây ⇒ bỏ
+            { name: 'DON_B_1.webm', size: 30 * MB, mimeType: 'video/webm', parents: ['cu1'], createdTime: '2025-03-01T00:00:00Z' },
+            { name: 'HOAN_C_1.webm', size: 20 * MB, mimeType: 'video/webm', parents: ['cu1'], createdTime: '2025-05-01T00:00:00Z' },
+            { name: 'DON_D_1.webm', size: 10 * MB, mimeType: 'video/webm', parents: [], createdTime: '2025-01-01T00:00:00Z' },
+            { name: 'quay-tet.mp4', size: 500 * MB, mimeType: 'video/mp4', parents: ['rieng'] },
+            { name: 'anh.jpg', size: 5 * MB, mimeType: 'image/jpeg', parents: ['rieng'] },
+            { name: 'so.xlsx', size: 1 * MB, mimeType: 'application/vnd.ms-excel', parents: ['rieng'] },
+        ], new Set(['cay1']))
+        dung('ngoài cây: đóng hàng 3 tệp / 60MB, bỏ tệp trong cây', g.dongHang.soTep === 3 && g.dongHang.bytes === 60 * MB, JSON.stringify(g.dongHang))
+        dung('ngoài cây: cũ nhất / mới nhất của video đóng hàng', g.dongHang.cuNhat === '2025-01-01T00:00:00Z' && g.dongHang.moiNhat === '2025-05-01T00:00:00Z')
+        dung('ngoài cây: gộp theo thư mục cha (tệp ở gốc Drive có nhóm riêng)', g.thuMucDongHang.get('cu1')?.bytes === 50 * MB && g.thuMucDongHang.get('(gốc Drive)')?.soTep === 1)
+        dung('ngoài cây: video khác / ảnh / khác tách riêng', g.video.bytes === 500 * MB && g.anh.soTep === 1 && g.khac.soTep === 1)
+    }
+
     dung('chữ dung lượng: 1.995 GB / 1,5 GB / 850 MB', chuDungLuong(1995 * GB) === '1.995 GB' && chuDungLuong(1.5 * GB) === '1,5 GB' && chuDungLuong(850 * 1024 * 1024) === '850 MB' && chuDungLuong(null) === '—', [chuDungLuong(1995 * GB), chuDungLuong(1.5 * GB), chuDungLuong(850 * 1024 * 1024)].join(' | '))
     dung('che email: chỉ chữ đầu + miền', cheEmail('chu.cua.hang@example.com') === 'c***@example.com' && cheEmail(null) === null)
 

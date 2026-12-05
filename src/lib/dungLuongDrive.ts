@@ -156,20 +156,48 @@ export function chuDungLuong(b: number | null | undefined): string {
 }
 
 /**
- * Câu cho chủ shop khi Drive đầy — nói PHẢI LÀM GÌ. Có số đo thì kèm số (đã dùng / giới hạn, thùng rác giữ bao nhiêu);
- * thùng rác đáng kể thì chỉ thẳng vào đó vì đó là chỗ nhả dung lượng nhanh nhất.
+ * Đầy KIỂU NÀO — quyết định phải bảo chủ shop làm gì. Đo 05/12/2026: tài khoản bị Google tính hạn mức gói miễn phí (15 GB) mà
+ * đang chứa gấp hàng chục lần, thùng rác chỉ là một phần ⇒ câu cũ «dọn thùng rác là có chỗ ngay» nói SAI (dọn xong vẫn vượt xa).
+ *  · 'ha-han-muc'    — đang chứa vượt hạn mức hơn 20%: tải lên bình thường không thể vượt hạn mức (Google chặn ngay ở mức đó)
+ *                      ⇒ hạn mức đã bị HẠ: gói Google One hết hạn / gia hạn hỏng thanh toán / hạ gói. Việc cần làm: gia hạn gói.
+ *  · 'don-thung-rac' — thùng rác đủ nhả về dưới hạn mức (kèm 300 MB đệm): dọn thùng rác là xong.
+ *  · 'can-them'      — thùng rác không đủ: mua thêm dung lượng, hoặc dọn rác + xoá bớt.
+ * `canNha` = số byte phải nhả để tải lại được. Không có số / không giới hạn ⇒ null.
+ */
+export function kieuDriveDay(q: DungLuongDrive | null | undefined): { kieu: 'ha-han-muc' | 'don-thung-rac' | 'can-them'; canNha: number } | null {
+    if (!q || !q.docDuoc || q.gioiHan == null) return null
+    const canNha = Math.max(0, q.daDung - q.gioiHan + CON_TOI_THIEU)
+    if (q.daDung > q.gioiHan * 1.2) return { kieu: 'ha-han-muc', canNha }
+    if (q.thungRac > 0 && q.thungRac >= canNha) return { kieu: 'don-thung-rac', canNha }
+    return { kieu: 'can-them', canNha }
+}
+
+/**
+ * Câu cho chủ shop khi Drive đầy — nói PHẢI LÀM GÌ, theo kieuDriveDay. Có số đo thì kèm số (đã dùng / giới hạn, thùng rác
+ * giữ bao nhiêu); chỉ bảo «dọn thùng rác là có chỗ» khi thùng rác ĐỦ nhả.
  */
 export function cauDriveDay(q?: DungLuongDrive | null): string {
     const dau = 'Google Drive của cửa hàng đã hết dung lượng — Google không nhận thêm video'
     const tk = q?.docDuoc && q.nguon === 'chu-shop' && q.email ? ` (tài khoản ${q.email})` : ''
-    if (!q || !q.docDuoc || q.gioiHan == null) {
+    const k = kieuDriveDay(q)
+    if (!q || !q.docDuoc || !k) {
         return `${dau}${tk}. Dọn thùng rác Drive hoặc mua thêm dung lượng Google One; còn chỗ là máy tự chạy lại.`
     }
+    const GB = 1024 ** 3
+    if (k.kieu === 'ha-han-muc') {
+        return `${dau}${tk}. Google đang tính tài khoản này ở mức ${chuDungLuong(q.gioiHan)} nhưng nó đang chứa ${chuDungLuong(q.daDung)} — `
+            + `gói dung lượng trả phí (Google One) có vẻ đã hết hạn hoặc bị hạ. Vào one.google.com bằng tài khoản đó để gia hạn gói `
+            + `(lớn hơn ${chuDungLuong(q.daDung)}); gia hạn xong là máy tự chạy lại. `
+            + `Chỉ dọn thùng rác${q.thungRac >= GB ? ` (${chuDungLuong(q.thungRac)})` : ''} thì không đủ.`
+    }
     const dung = `Đã dùng ${chuDungLuong(q.daDung)} / ${chuDungLuong(q.gioiHan)}`
-    const rac = q.thungRac >= 1024 ** 3
-        ? `, thùng rác Drive đang giữ ${chuDungLuong(q.thungRac)} — vào drive.google.com → Thùng rác → «Dọn sạch thùng rác» là có chỗ ngay`
-        : ''
-    return `${dau}${tk}. ${dung}${rac}. Hoặc mua thêm dung lượng Google One; còn chỗ là máy tự chạy lại.`
+    if (k.kieu === 'don-thung-rac') {
+        return `${dau}${tk}. ${dung}, thùng rác Drive đang giữ ${chuDungLuong(q.thungRac)} — vào drive.google.com → Thùng rác → `
+            + `«Dọn sạch thùng rác» là có chỗ ngay. Hoặc mua thêm dung lượng Google One; còn chỗ là máy tự chạy lại.`
+    }
+    const rac = q.thungRac >= GB ? `, thùng rác Drive giữ ${chuDungLuong(q.thungRac)}` : ''
+    const viec = 'mua thêm dung lượng Google One, hoặc dọn thùng rác và xoá bớt tệp không cần; còn chỗ là máy tự chạy lại.'
+    return `${dau}${tk}. ${dung}${rac}. ${k.canNha >= GB ? `Cần nhả ít nhất ${chuDungLuong(k.canNha)}: ${viec}` : viec[0]!.toUpperCase() + viec.slice(1)}`
 }
 
 /**
@@ -323,18 +351,7 @@ export async function phanTichDriveKengi(storePrisma: any, o: { hanMs?: number; 
     if (!goc) return { loi: 'Cửa hàng chưa khai thư mục Google Drive chứa video' }
     let drive: any
     try { drive = (await (await import('./driveOAuth')).getStoreDriveWriter(storePrisma)).drive } catch (e: any) { return { loi: moTaLoiGoogle(e) } }
-    const thuMuc: string[] = [goc]
-    for (let i = 0; i < thuMuc.length && i < 500; i++) {
-        let pageToken: string | undefined
-        do {
-            const r = await drive.files.list({
-                q: `'${thuMuc[i]}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`,
-                fields: 'nextPageToken, files(id)', pageSize: 200, pageToken,
-            }, { timeout: 60_000 })
-            for (const f of r.data.files || []) thuMuc.push(f.id)
-            pageToken = r.data.nextPageToken || undefined
-        } while (pageToken)
-    }
+    const thuMuc = await lietKeCay(drive, goc)
     const media = await storePrisma.sanMedia.findMany({ where: { nguon: 'drive', nguonId: { not: null } }, select: { nguonId: true } }).catch(() => []) as any[]
     const mediaIds = new Set<string>(media.map(m => String(m.nguonId)))
     const tep: any[] = []
@@ -355,4 +372,103 @@ export async function phanTichDriveKengi(storePrisma: any, o: { hanMs?: number; 
         } while (pageToken)
     }
     return { thuMuc: thuMuc.length, ...phanLoaiTep(tep, mediaIds), ms: Date.now() - batDau, biCatTran }
+}
+
+/** Cây thư mục video Kengi: thư mục gốc (StoreSettings.driveFolderId) + mọi thư mục con còn sống. */
+async function lietKeCay(drive: any, goc: string): Promise<string[]> {
+    const thuMuc: string[] = [goc]
+    for (let i = 0; i < thuMuc.length && i < 500; i++) {
+        let pageToken: string | undefined
+        do {
+            const r = await drive.files.list({
+                q: `'${thuMuc[i]}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`,
+                fields: 'nextPageToken, files(id)', pageSize: 200, pageToken,
+            }, { timeout: 60_000 })
+            for (const f of r.data.files || []) thuMuc.push(f.id)
+            pageToken = r.data.nextPageToken || undefined
+        } while (pageToken)
+    }
+    return thuMuc
+}
+
+/* ─── PHẦN DRIVE NGOÀI CÂY VIDEO KENGI ─────────────────────────────────────────────────────────────────────── */
+
+export type PhanTichNgoaiCay = {
+    /** tệp tên DON_/HOAN_ (video đóng hàng) nằm NGOÀI cây — cron dọn 45 ngày không với tới */
+    dongHang: NhomDungLuong & { cuNhat: string | null; moiNhat: string | null; thuMuc: { ten: string | null; soTep: number; bytes: number }[] }
+    video: NhomDungLuong
+    anh: NhomDungLuong
+    khac: NhomDungLuong
+    ms: number
+    biCatTran: boolean
+}
+
+/**
+ * Thuần: gộp các tệp CÒN SỐNG của tài khoản mà KHÔNG nằm trong cây video Kengi. Đo 05/12/2026: phần cây Kengi (sống + thùng
+ * rác) chỉ khoảng 3/5 dung lượng Drive ⇒ phần còn lại nằm chỗ khác. CHỈ gộp số — KHÔNG trả tên tệp riêng của chủ shop; thư mục chỉ
+ * kể (theo id) cho video đóng hàng.
+ */
+export function gopNgoaiCay(
+    tep: { name?: string | null; size?: string | number | null; mimeType?: string | null; parents?: string[] | null; createdTime?: string | null }[],
+    cay: Set<string>,
+): Omit<PhanTichNgoaiCay, 'ms' | 'biCatTran'> & { thuMucDongHang: Map<string, NhomDungLuong> } {
+    const dongHang = { ...rong(), cuNhat: null as string | null, moiNhat: null as string | null, thuMuc: [] as { ten: string | null; soTep: number; bytes: number }[] }
+    const video = rong(), anh = rong(), khac = rong()
+    const thuMucDongHang = new Map<string, NhomDungLuong>()
+    for (const f of tep) {
+        if ((f.parents || []).some(p => cay.has(p))) continue
+        const b = Number(f.size) || 0
+        const mime = String(f.mimeType || '')
+        if (TEN_DONG_HANG.test(String(f.name || ''))) {
+            them(dongHang, b)
+            const t = f.createdTime ? String(f.createdTime) : null
+            if (t && (!dongHang.cuNhat || t < dongHang.cuNhat)) dongHang.cuNhat = t
+            if (t && (!dongHang.moiNhat || t > dongHang.moiNhat)) dongHang.moiNhat = t
+            const cha = String(f.parents?.[0] || '(gốc Drive)')
+            const n = thuMucDongHang.get(cha) || rong()
+            them(n, b); thuMucDongHang.set(cha, n)
+        } else if (mime.startsWith('video/')) them(video, b)
+        else if (mime.startsWith('image/')) them(anh, b)
+        else them(khac, b)
+    }
+    return { dongHang, video, anh, khac, thuMucDongHang }
+}
+
+/**
+ * Liệt kê tệp còn sống do chính tài khoản sở hữu, bỏ phần trong cây video Kengi, gộp theo loại (gopNgoaiCay). CHỈ ĐỌC.
+ * Tên thư mục chỉ hỏi cho tối đa 8 thư mục chứa nhiều video đóng hàng nhất (thư mục ngày do trạm quay tạo).
+ */
+export async function phanTichNgoaiCayKengi(storePrisma: any, o: { hanMs?: number; tranTep?: number } = {}): Promise<PhanTichNgoaiCay | { loi: string }> {
+    const batDau = Date.now()
+    const han = o.hanMs ?? 150_000
+    const tran = o.tranTep ?? 100_000
+    const st = await storePrisma.storeSettings.findFirst({ select: { driveFolderId: true } as any }).catch(() => null) as any
+    const goc = String(st?.driveFolderId || '').trim()
+    if (!goc) return { loi: 'Cửa hàng chưa khai thư mục Google Drive chứa video' }
+    let drive: any
+    try { drive = (await (await import('./driveOAuth')).getStoreDriveWriter(storePrisma)).drive } catch (e: any) { return { loi: moTaLoiGoogle(e) } }
+    const cay = new Set(await lietKeCay(drive, goc))
+    const tep: any[] = []
+    let biCatTran = false
+    let pageToken: string | undefined
+    do {
+        if (Date.now() - batDau > han || tep.length >= tran) { biCatTran = true; break }
+        const r = await drive.files.list({
+            q: `'me' in owners and trashed = false and mimeType != 'application/vnd.google-apps.folder'`,
+            fields: 'nextPageToken, files(name, size, mimeType, parents, createdTime)',
+            pageSize: 1000, pageToken,
+        }, { timeout: 60_000 })
+        tep.push(...(r.data.files || []))
+        pageToken = r.data.nextPageToken || undefined
+    } while (pageToken)
+    const { thuMucDongHang, ...gop } = gopNgoaiCay(tep, cay)
+    const lon = [...thuMucDongHang.entries()].sort((a, b) => b[1].bytes - a[1].bytes).slice(0, 8)
+    for (const [id, n] of lon) {
+        let ten: string | null = null
+        if (id !== '(gốc Drive)') {
+            try { ten = String((await drive.files.get({ fileId: id, fields: 'name' }, { timeout: 20_000 })).data?.name || '') || null } catch { ten = null }
+        } else ten = '(gốc Drive)'
+        gop.dongHang.thuMuc.push({ ten, ...n })
+    }
+    return { ...gop, ms: Date.now() - batDau, biCatTran }
 }

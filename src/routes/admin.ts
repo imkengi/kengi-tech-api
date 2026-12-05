@@ -8236,6 +8236,7 @@ router.post('/don-video-dong-hang', async (req: Request, res: Response) => {
  * Chủ shop gửi ảnh máy dựng «storage quota has been exceeded». Trả: hạn mức (about.get), Kengi đang để gì trong cây thư
  * mục video (đóng hàng sống / bản trùng / thùng rác theo tuổi, video Media theo SanMedia.nguonId, chủ sở hữu tệp) và
  * dung lượng video Media theo trạng thái trong sổ. Email đều CHE. Không xoá, không chuyển thùng rác.
+ * `&ngoaiCay=1` (thay cho phân tích cây): gộp phần Drive NGOÀI cây video Kengi theo loại — chỉ số, không tên tệp riêng.
  */
 router.get('/do-dung-luong-drive', async (req: Request, res: Response) => {
     try {
@@ -8243,9 +8244,20 @@ router.get('/do-dung-luong-drive', async (req: Request, res: Response) => {
         const store = await prisma.store.findFirst({ where: { code: storeCode }, select: { schema: true, name: true } })
         if (!store) { res.status(404).json({ success: false, error: 'store?' }); return }
         const sp: any = getStorePrisma(store.schema)
-        const { docDungLuongDrive, phanTichDriveKengi, cheEmail, chuDungLuong } = await import('../lib/dungLuongDrive')
+        const { docDungLuongDrive, phanTichDriveKengi, phanTichNgoaiCayKengi, kieuDriveDay, cheEmail, chuDungLuong } = await import('../lib/dungLuongDrive')
         const q: any = await docDungLuongDrive(sp, { lamMoi: true })
+        const kieu = kieuDriveDay(q)
         if (q.docDuoc) q.email = cheEmail(q.email)
+        if (req.query.ngoaiCay === '1') {
+            const nc: any = await phanTichNgoaiCayKengi(sp, { hanMs: 240_000 })
+            const chuN = (n: any) => (n && typeof n === 'object' && 'bytes' in n ? { ...n, chu: chuDungLuong(n.bytes) } : n)
+            if (nc && !nc.loi) {
+                for (const k of ['dongHang', 'video', 'anh', 'khac'] as const) nc[k] = chuN(nc[k])
+                nc.dongHang.thuMuc = nc.dongHang.thuMuc.map(chuN)
+            }
+            res.json({ success: true, data: { cuaHang: store.name, kieuDay: kieu, ngoaiCay: nc } })
+            return
+        }
         const pt: any = req.query.phanTich === '0' ? null : await phanTichDriveKengi(sp, { hanMs: 240_000 })
         if (Array.isArray(pt?.nguoiSoHuu)) pt.nguoiSoHuu = pt.nguoiSoHuu.map((x: any) => ({ ...x, email: cheEmail(x.email) }))
         const media = await sp.$queryRawUnsafe(`SELECT "trangThai", COUNT(*)::int AS so, COALESCE(SUM("bytes"), 0)::float8 AS bytes FROM "SanMedia" WHERE "nguon" = 'drive' GROUP BY 1 ORDER BY 1`).catch((e: any) => [{ loi: String(e?.message || e).slice(0, 120) }])
@@ -8260,6 +8272,7 @@ router.get('/do-dung-luong-drive', async (req: Request, res: Response) => {
             data: {
                 cuaHang: store.name,
                 dungLuong: q.docDuoc ? { ...q, chu: { gioiHan: chuDungLuong(q.gioiHan), daDung: chuDungLuong(q.daDung), trongDrive: chuDungLuong(q.trongDrive), thungRac: chuDungLuong(q.thungRac), conTrong: chuDungLuong(q.conTrong) } } : q,
+                kieuDay: kieu,
                 phanTich: pt,
                 mediaTrongSo: media,
             },

@@ -1192,10 +1192,11 @@ const TRAN_VIDEO_BYTE = 2 * 1024 * 1024 * 1024
 // cây thư mục video (sống + thùng rác, ~vài chục giây, đệm 30 phút) để biết Kengi đang để gì trong đó. CHỈ ĐỌC.
 router.get('/dung-luong', authMiddleware, requirePermission('packing.view', 'online_orders.view', 'orders.view'), async (req: AuthRequest, res: Response) => {
     try {
-        const { docDungLuongDrive, cauDriveDay, phanTichDriveCoDem, cheEmail } = await import('../lib/dungLuongDrive')
+        const { docDungLuongDrive, cauDriveDay, kieuDriveDay, phanTichDriveCoDem, cheEmail } = await import('../lib/dungLuongDrive')
         const lamMoi = req.query.lamMoi === '1'
         const q = await docDungLuongDrive(req.storePrisma, { lamMoi })
-        const data: any = { ...q, cau: q.docDuoc && q.day ? cauDriveDay(q) : null }
+        // kieuDay: 'ha-han-muc' (gói Google One hết hạn — dọn thùng rác KHÔNG đủ) / 'don-thung-rac' / 'can-them' — trang chọn việc theo đó
+        const data: any = { ...q, cau: q.docDuoc && q.day ? cauDriveDay(q) : null, kieuDay: q.docDuoc && q.day ? kieuDriveDay(q) : null }
         if (req.query.chiTiet === '1') {
             const pt: any = await phanTichDriveCoDem(req.storePrisma, { lamMoi })
             // tài khoản đã kết nối là của chính cửa hàng ⇒ để nguyên; tài khoản khác (vd tài khoản chạy Apps Script) thì che
