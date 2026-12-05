@@ -263,9 +263,12 @@ export interface KetQuaHoanTienConDon {
  *    VẸN ⇒ congKhoKhiHangVeNguyenVen cộng kho + đảo COGS-. Hàng đã về nguyên vẹn TRƯỚC lúc hoàn ⇒ cộng ngay bây giờ; về
  *    không nguyên vẹn / đã vào Kho Hư Hỏng ⇒ không cộng tồn bán được.
  *  - tắt / 'cong-kho' / kho mẹ đang bật / đơn Shopee MII ⇒ như cũ.
- *  - đơn ĐÃ trừ kho mà KHÔNG có thẻ kho xuất 'ONLINE-<mã>' ⇒ như cũ: đổi trạng thái tay (PUT /online-orders/:id/status)
- *    trừ kho mà không ghi thẻ kho, còn trạm quay cộng THEO THẺ KHO ⇒ gặp đơn này sẽ cộng 0 mà cờ stockDeducted đã nhả =
- *    mất tồn. Đơn kéo bù (cờ bật mà chưa từng trừ) thì vẫn chờ — trạm quay cộng 0 là đúng.
+ *  - đơn mang cờ đã trừ kho mà KHÔNG có thẻ kho xuất 'ONLINE-<mã>' ⇒ như cũ (cộng theo dòng hàng): trạm quay cộng THEO
+ *    THẺ KHO ⇒ gặp đơn này sẽ cộng 0 mà cờ stockDeducted đã nhả. Đo prod 05/12/2026: đơn loại này KHÔNG đến từ đổi trạng
+ *    thái tay (PUT /online-orders/:id/status gần như không ai dùng, và từ 05/12/2026 ghi thẻ — lib/theKhoXuatDonSan) mà
+ *    từ lượt lập phiếu hỏng giữa chừng lúc CSDL nghẽn. Hỏng ở thẻ ⇒ tồn đã trừ, cộng lại là đúng; hỏng ở chính lệnh trừ
+ *    ⇒ tồn CHƯA trừ, cộng lại là tồn ẢO — mã không phân biệt được hai ca, đơn loại này phải ghi bù thẻ / tồn có duyệt.
+ *    Đơn kéo bù (cờ bật mà chưa từng trừ) thì vẫn chờ — trạm quay cộng 0 là đúng.
  *
  * KHÔNG dùng luật tiền phanLoaiTienHoanTikTok ở đây: đo prod 05/12/2026 (chỉ đọc) — vụ TikTok khách trả TRỌN món mà tiền
  * hoàn thường thấp hơn tiền phiếu, luật tiền xếp nhầm thành "hoàn một phần" và bỏ qua. Đường này
@@ -290,7 +293,7 @@ export async function daoDonSanDaHoanTien(
     if (String(don.platform || '') === 'mii') return cu('đơn Shopee MII — lối huỷ riêng')
     if (don.stockDeducted && !laDonKeoBu(don.note)) {
         const theXuat = await sp.inventoryTransaction.count({ where: { referenceId: `ONLINE-${order.orderNumber}`, quantity: { lt: 0 } } })
-        if (!theXuat) return cu('đơn trừ kho không kèm thẻ kho xuất (đổi trạng thái tay) — trạm quay không cộng lại được')
+        if (!theXuat) return cu('đơn mang cờ đã trừ kho mà không có thẻ kho xuất (lập phiếu hỏng giữa chừng) — trạm quay không cộng lại được')
     }
     const dao = await reverseOnlineOrderEffects(sp, order, { reason: o.lyDo, choHangVe: true }, deps)
     if (!dao.giuKhoChoHangVe) return xong({ cach: 'cu', viSao: 'phiếu bán đã huỷ / đã trả từ trước — đường đã huỷ lo kho', dao })

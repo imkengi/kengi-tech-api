@@ -306,8 +306,10 @@ export function kienChuaNhan(cho: KienHoan[], tenVideo: string[]): KienHoan[] {
  *     lúc đơn gốc CÒN trong bảng (returnSync ⇒ daoDonSanDaHoanTien; trước đó cộng kho ngay, không theo công tắc).
  *     Vẫn cộng ngay:
  *       – đơn huỷ SAU khi ĐVVC đã lấy (CANCELLED ⇒ reverseOnlineOrderEffects) = kiện "giao thất bại";
- *       – đơn trừ kho lúc đổi trạng thái tay (PUT status — không ghi thẻ kho xuất, trạm quay không cộng lại được) mà sàn
- *         hoàn tiền lúc đơn còn trong bảng (daoDonSanDaHoanTien để cách cũ);
+ *       – đơn mang cờ đã trừ kho mà thẻ kho KHÔNG có dòng xuất 'ONLINE-<mã>' (lập phiếu hỏng giữa chừng — trạm quay
+ *         cộng theo thẻ nên không cộng lại được) mà sàn hoàn tiền lúc đơn còn trong bảng (daoDonSanDaHoanTien để cách
+ *         cũ). Lời nêu theo CƠ CHẾ «thẻ kho thiếu dòng Bán hàng online», không theo đường trừ: từ 05/12/2026 đổi trạng
+ *         thái tay (PUT status) cũng ghi thẻ (lib/theKhoXuatDonSan), và đo prod thì đơn thiếu thẻ đều do lập phiếu hỏng;
  *       – vụ đã cộng TRƯỚC khi đổi: vụ TikTok 'refunded' còn đơn trong bảng trước 05/12/2026; vụ Shopee đảo lúc TO_RETURN
  *         khi công tắc còn tắt (trước 02/12/2026, đơn còn trong bảng). Vụ Shopee hoàn tiền từ 02/12 đi đường đảo theo tiền
  *         (chờ trạm quay), đơn Shopee đã dọn trước 02/12 được huỷ phiếu kèm dấu chờ trong lượt ghi thật 02/12 — nên lời
@@ -320,7 +322,7 @@ export function kienChuaNhan(cho: KienHoan[], tenVideo: string[]): KienHoan[] {
 export function chiTietHangHoanChuaNhan(env: string | null | undefined = process.env.DAO_PHIEU_HOAN_TIEN): string {
     const cheDo = cheDoKhoTuBien(env)
     const kho = cheDo === 'khi-hang-ve'
-        ? 'Đơn giao thất bại: kho đã cộng lại lúc huỷ — kiện chưa về là kho đang ghi dư. Vụ sàn đã hoàn tiền: phiếu bán đã huỷ, kho chỉ cộng khi trạm quay ghi hàng về nguyên vẹn. Vụ sàn chưa hoàn tiền: phiếu bán còn nguyên, kho chưa cộng. Riêng vụ lúc đơn còn trong danh sách đơn online mà TikTok hoàn tiền trước 05/12/2026, Shopee khách yêu cầu trả trước 02/12/2026, hoặc sàn hoàn tiền đơn từng trừ kho lúc đổi trạng thái tay: kho đã cộng sẵn — kiện chưa về là kho đang ghi dư.'
+        ? 'Đơn giao thất bại: kho đã cộng lại lúc huỷ — kiện chưa về là kho đang ghi dư. Vụ sàn đã hoàn tiền: phiếu bán đã huỷ, kho chỉ cộng khi trạm quay ghi hàng về nguyên vẹn. Vụ sàn chưa hoàn tiền: phiếu bán còn nguyên, kho chưa cộng. Riêng vụ lúc đơn còn trong danh sách đơn online mà TikTok hoàn tiền trước 05/12/2026, Shopee khách yêu cầu trả trước 02/12/2026, hoặc sàn hoàn tiền đơn mà thẻ kho thiếu dòng «Bán hàng online» của đơn: kho đã cộng sẵn — kiện chưa về là kho đang ghi dư.'
         : cheDo === 'cong-kho'
             ? 'Kho đã được cộng lại lúc sàn hoàn tiền / huỷ đơn — kiện chưa về là kho đang ghi dư (vụ khách trả mà sàn chưa hoàn tiền thì kho chưa cộng).'
             : 'Kho đã được cộng lại lúc khách yêu cầu trả / sàn hoàn tiền / huỷ đơn — kiện chưa về là kho đang ghi dư.'

@@ -11,6 +11,8 @@
  *   - vụ sàn báo 'refunded' lúc đơn gốc CÒN trong bảng (returnSync ⇒ daoDonSanDaHoanTien) theo công tắc: khi-hang-ve
  *     giữ kho + giá vốn tới trạm quay; phiếu đang chờ thì webhook / đổi trạng thái tay sau đó không cộng kho sớm (mục [15]);
  *   - không câu nào ghi vào EInvoice.
+ *   - đổi trạng thái tay (PUT /online-orders/:id/status) trừ kho ⇒ thẻ kho xuất CÙNG giao dịch, hỏng giữa chừng lùi hết;
+ *     trạm quay cộng lại đúng số đó (mục [17]).
  * Số liệu đều là số giả.
  */
 import fs from 'fs'
@@ -22,6 +24,7 @@ import {
 import { daoMotPhieu, congKhoKhiHangVeNguyenVen, soatTienHoanShopeeTheoLich, daoPhieuTikTokDaHoan, daoDonSanDaHoanTien } from '../src/services/daoPhieuDonHoanTien'
 import { DAU_NHAN_HOAN, DAU_VAO_KHO_HU } from '../src/lib/nhanHangHoan'
 import { isReversalStatus, laTrangThaiHuyHoan, reverseOnlineOrderEffects, phieuDangChoHangVe } from '../src/services/onlineOrderReversal'
+import { truKhoDoiTrangThaiTay, LY_DO_BAN_ONLINE, GHI_THEM_DOI_TAY } from '../src/lib/theKhoXuatDonSan'
 import { GHI_CHU_KEO_BU } from '../src/lib/dauKeoBu'
 import { chiTietHangHoanChuaNhan } from '../src/lib/viecVuTra'
 
@@ -485,8 +488,12 @@ async function main() {
         ok('khi-hang-ve: MỌI vụ sàn đã hoàn tiền chỉ huỷ phiếu — trạm quay ghi nguyên vẹn mới cộng (cả TikTok còn đơn trong bảng, từ 05/12/2026)',
             KHV.includes('Vụ sàn đã hoàn tiền: phiếu bán đã huỷ, kho chỉ cộng khi trạm quay ghi hàng về nguyên vẹn')
             && !KHV.includes('vụ TikTok sàn đã hoàn tiền lúc đơn còn') && !KHV.includes('Vụ hoàn tiền khác'), KHV)
-        ok('khi-hang-ve: nêu ĐÍCH DANH vụ đã cộng trước lần đổi theo từng sàn + đơn trừ kho lúc đổi trạng thái tay (kho đã cộng ⇒ chưa về là ghi dư)',
-            KHV.includes('Riêng vụ lúc đơn còn trong danh sách đơn online mà TikTok hoàn tiền trước 05/12/2026, Shopee khách yêu cầu trả trước 02/12/2026, hoặc sàn hoàn tiền đơn từng trừ kho lúc đổi trạng thái tay: kho đã cộng sẵn — kiện chưa về là kho đang ghi dư'), KHV)
+        ok('khi-hang-ve: nêu ĐÍCH DANH vụ đã cộng trước lần đổi theo từng sàn + đơn thẻ kho thiếu dòng xuất (kho đã cộng ⇒ chưa về là ghi dư)',
+            KHV.includes('Riêng vụ lúc đơn còn trong danh sách đơn online mà TikTok hoàn tiền trước 05/12/2026, Shopee khách yêu cầu trả trước 02/12/2026, hoặc sàn hoàn tiền đơn mà thẻ kho thiếu dòng «Bán hàng online» của đơn: kho đã cộng sẵn — kiện chưa về là kho đang ghi dư'), KHV)
+        // Từ 05/12/2026 đổi trạng thái tay ghi thẻ kho xuất (mục [17]) ⇒ vụ hoàn của đơn đó CHỜ trạm quay như mọi đơn — lời
+        // không được còn xếp "đổi trạng thái tay" vào nhóm kho đã cộng sẵn
+        ok('khi-hang-ve: không còn xếp đơn đổi trạng thái tay vào nhóm "kho đã cộng sẵn" (nay có thẻ xuất, chờ trạm quay)',
+            !KHV.includes('đổi trạng thái tay'), KHV)
         // Vụ Shopee hoàn tiền 02/12–05/12 đi đường đảo theo tiền (CHỜ trạm quay) — câu ngoại lệ không được gộp chung "mọi vụ hoàn trước 05/12"
         ok('khi-hang-ve: không gộp mọi vụ hoàn trước 05/12 vào "kho đã cộng" (Shopee từ 02/12 đang chờ trạm quay)',
             !KHV.includes('vụ hoàn tiền trước 05/12/2026'), KHV)
@@ -639,7 +646,7 @@ async function main() {
         {
             const s = donCon('TIK-H7', { khongTheXuat: true })
             const kq = await hoan(s, 'TIK-H7')
-            ok('đơn ĐÃ trừ kho mà KHÔNG có thẻ kho xuất (đổi trạng thái tay) ⇒ như cũ: cộng ngay theo dòng hàng (trạm quay cộng theo thẻ kho sẽ cộng 0)',
+            ok('đơn mang cờ đã trừ mà KHÔNG có thẻ kho xuất (lập phiếu hỏng giữa chừng) ⇒ như cũ: cộng ngay theo dòng hàng (trạm quay cộng theo thẻ kho sẽ cộng 0)',
                 kq.cach === 'cu' && s.ghi.chinhKho.length === 2 && s.db.don[0]!.stockDeducted === false && !coDau(s, DAU_CHO_HANG_VE),
                 { cach: kq.cach, viSao: kq.viSao })
         }
@@ -674,6 +681,151 @@ async function main() {
                 else process.env.DAO_PHIEU_HOAN_TIEN = cu
             }
         }
+    }
+
+    console.log('\n[17] Đổi trạng thái tay (PUT /online-orders/:id/status) trừ kho ⇒ thẻ kho xuất CÙNG giao dịch; trạm quay cộng lại đúng số đó')
+    {
+        const im = async <T>(fn: () => Promise<T>): Promise<T> => {
+            const [l, w, e] = [console.log, console.warn, console.error]
+            console.log = () => {}; console.warn = () => {}; console.error = () => {}
+            try { return await fn() } finally { console.log = l; console.warn = w; console.error = e }
+        }
+        const ngayDat = new Date('2026-12-01T02:00:00Z')
+        const nguoiDung: Row[] = [{ id: 'u1', name: 'NV Kho' }]
+        /** Đơn còn trong bảng, CHƯA trừ kho (cờ false), có phiếu + bút toán như donMau nhưng chưa có thẻ kho nào. Sổ giả có
+         *  GIAO DỊCH THẬT: lỗi giữa chừng ⇒ đơn / thẻ kho / tồn trở về như trước giao dịch; gọi `sp` (không qua `tx`) lúc giao
+         *  dịch đang mở ⇒ ném — pool prod 1 kết nối mỗi cửa hàng, gọi `sp` lúc đó là treo tới hết giờ. */
+        const soTay = (ma: string, items: Row[]) => {
+            const m = donMau(ma)
+            const s = soGia({
+                tx: m.tx, bt: m.bt, the: [],
+                hang: [{ id: 'p1', name: 'Mũi vít', sku: 'MV', mergedIntoId: null }, { id: 'p3', name: 'Đinh tán', sku: 'DT', mergedIntoId: null }],
+                don: [{ id: `d-${ma}`, orderNumber: ma, channelId: 'g1', platform: 'tiktok', note: null, internalNote: null, status: 'AWAITING_SHIPMENT', stockDeducted: false, createdAt: ngayDat, items }],
+            })
+            const spThat = s.sp
+            spThat.product.findUnique = async ({ where, select }: any) => chon(s.db.hang.find(r => khop(r, where)), select)
+            spThat.user = { findUnique: async ({ where, select }: any) => chon(nguoiDung.find(r => khop(r, where)), select) }
+            let dangMo = false
+            const ngoai: any = {}
+            for (const [bang, v] of Object.entries(spThat)) {
+                ngoai[bang] = v && typeof v === 'object'
+                    ? new Proxy(v as any, {
+                        get: (t, f) => typeof t[f] !== 'function' ? t[f] : (...a: any[]) => {
+                            if (dangMo) throw new Error(`gọi sp.${bang}.${String(f)} lúc giao dịch đang mở — trong giao dịch chỉ dùng tx`)
+                            return t[f](...a)
+                        },
+                    })
+                    : v
+            }
+            ngoai.$transaction = async (fn: any) => {
+                if (dangMo) throw new Error('giao dịch lồng nhau')
+                const chup = structuredClone({ don: s.db.don, the: s.db.the, kho: s.ghi.chinhKho })
+                dangMo = true
+                try { return await fn(spThat) } catch (e) {
+                    s.db.don.splice(0, s.db.don.length, ...chup.don)
+                    s.db.the.splice(0, s.db.the.length, ...chup.the)
+                    s.ghi.chinhKho.splice(0, s.ghi.chinhKho.length, ...chup.kho)
+                    throw e
+                } finally { dangMo = false }
+            }
+            const lanChinh: Array<{ trongGiaoDich: boolean; quaTx: boolean }> = []
+            const chinhKho: any = async (c: any, productId: string, _b: any, sl: number) => {
+                if (dangMo && c !== spThat) throw new Error('chỉnh kho bằng sp lúc giao dịch đang mở')
+                lanChinh.push({ trongGiaoDich: dangMo, quaTx: c === spThat })
+                s.ghi.chinhKho.push({ productId, sl })
+            }
+            const don = () => s.db.don[0]!
+            const theXuat = () => s.db.the.filter(t => t.referenceId === `ONLINE-${ma}` && t.quantity < 0)
+            const rong = (pid: string) => s.db.the.filter(t => t.referenceId === `ONLINE-${ma}` && t.productId === pid).reduce((a, t) => a + t.quantity, 0)
+            // Ném (lỗi CSDL giả, hoặc mã gọi sp lúc giao dịch đang mở) ⇒ trả về kèm `loi` để báo thành ca đỏ có lời, ca sau vẫn chạy
+            const tru = (nguoi: { userId?: string | null; email?: string | null } = { userId: 'u1', email: 'nv@vd.vn' }) =>
+                im(() => truKhoDoiTrangThaiTay(ngoai, { id: `d-${ma}`, orderNumber: ma, platform: 'tiktok', createdAt: ngayDat, items: items as any }, nguoi, { chinhKho }))
+                    .catch((e: any) => ({ soDong: -1, boQua: [] as string[], lyDo: `NÉM: ${e?.message || e}`, loi: e }))
+            return { s, spThat, ngoai, chinhKho, lanChinh, don, theXuat, rong, tru }
+        }
+        const xep = (ds: Array<{ productId: string; sl: number }>) => JSON.stringify([...ds].sort((a, b) => a.productId.localeCompare(b.productId)))
+
+        {
+            const k = soTay('TIK-T1', [
+                { productId: 'p1', productName: 'Mũi vít', sku: 'MV', quantity: 2 },
+                { productId: null, productName: 'Đinh', sku: 'DT', quantity: 1 },            // khớp theo SKU
+                { productId: null, productName: 'Hàng lạ', sku: 'KHONG-CO', quantity: 4 },   // không khớp hàng kho
+            ])
+            const kq = await k.tru()
+            const the = k.theXuat()
+            ok('đổi tay sang đã xác nhận: giành cờ + trừ tồn đúng dòng khớp (theo productId và theo SKU), dòng không khớp báo bỏ qua',
+                kq.soDong === 2 && k.don().stockDeducted === true && xep(k.s.ghi.chinhKho) === xep([{ productId: 'p1', sl: -2 }, { productId: 'p3', sl: -1 }])
+                && kq.boQua.length === 1 && kq.boQua[0] === 'KHONG-CO ×4', { kq, kho: k.s.ghi.chinhKho })
+            ok('… mỗi dòng đã trừ có thẻ kho xuất ĐÚNG khuôn đường lập phiếu: out · số âm · «Bán hàng online» · ONLINE-<mã> · sale · ngày đặt đơn',
+                the.length === 2 && the.every(t => t.type === 'out' && t.reason === LY_DO_BAN_ONLINE && t.referenceType === 'sale' && t.transactionDate?.getTime?.() === ngayDat.getTime())
+                && the.some(t => t.productId === 'p1' && t.quantity === -2 && t.productSku === 'MV')
+                && the.some(t => t.productId === 'p3' && t.quantity === -1 && t.productSku === 'DT' && t.productName === 'Đinh tán'), the)
+            ok('… thẻ nói đường nào trừ + ai làm (tên tra từ bảng User — token không mang tên)',
+                the.every(t => t.note === `Đơn TIK-T1 (tiktok) — ${GHI_THEM_DOI_TAY}` && t.userId === 'u1' && t.userName === 'NV Kho'), the.map(t => [t.note, t.userId, t.userName]))
+            ok('… trừ tồn nằm TRONG giao dịch, chỉnh kho qua tx', k.lanChinh.length === 2 && k.lanChinh.every(l => l.trongGiaoDich && l.quaTx), k.lanChinh)
+
+            const lai = await k.tru()
+            ok('gọi lại (đổi trạng thái lần nữa / đường lập phiếu tới sau) ⇒ cờ đã bật, không trừ lần hai, không thẻ mới',
+                lai.soDong === 0 && /đã trừ kho trước đó/.test(String(lai.lyDo)) && k.s.ghi.chinhKho.length === 2 && k.theXuat().length === 2, lai)
+
+            // Sàn hoàn tiền lúc đơn còn trong bảng: có thẻ xuất ⇒ CHỜ trạm quay như mọi đơn — không còn đi cách cũ (mục [15] TIK-H7)
+            const h = await im(() => daoDonSanDaHoanTien(k.ngoai, { id: 'd-TIK-T1', orderNumber: 'TIK-T1' }, { lyDo: 'Hoàn tiền TikTok - phiếu 9017', cheDo: 'khi-hang-ve' }, { chinhKho: k.chinhKho }))
+            ok('sàn hoàn tiền (khi-hang-ve) ⇒ chờ trạm quay: huỷ phiếu kèm dấu chờ, KHÔNG cộng kho, cờ giữ true',
+                h.cach === 'cho-hang' && k.s.ghi.chinhKho.length === 2 && k.don().stockDeducted === true && String(k.s.db.tx[0]!.notes).includes(DAU_CHO_HANG_VE),
+                { cach: h.cach, viSao: h.viSao })
+            const c = await im(() => congKhoKhiHangVeNguyenVen(k.ngoai, 'TIK-T1', { homNay: '2026-12-06' }, { chinhKho: k.chinhKho }))
+            ok('trạm quay ghi nguyên vẹn ⇒ cộng lại ĐÚNG số đổi tay đã trừ (2 p1 + 1 p3), nhả cờ, thẻ kho từng hàng về 0',
+                c?.congKho === 3 && k.don().stockDeducted === false && k.rong('p1') === 0 && k.rong('p3') === 0
+                && xep(k.s.ghi.chinhKho.slice(2)) === xep([{ productId: 'p1', sl: 2 }, { productId: 'p3', sl: 1 }]), { c, kho: k.s.ghi.chinhKho })
+        }
+        {
+            // Đổi tay sang đã xác nhận rồi sang CANCELLED (route gọi reverseOnlineOrderEffects): dòng khớp theo SKU cũng phải có
+            // thẻ 'in' — bản cũ chỉ ghi thẻ cho dòng có sẵn productId ⇒ thẻ kho hàng đó lệch đúng số đã cộng
+            const k = soTay('TIK-T2', [{ productId: 'p1', productName: 'Mũi vít', sku: 'MV', quantity: 1 }, { productId: null, productName: 'Đinh', sku: 'DT', quantity: 2 }])
+            await k.tru()
+            const r = await im(() => reverseOnlineOrderEffects(k.ngoai, { id: 'd-TIK-T2', orderNumber: 'TIK-T2' }, { userId: 'u1' }, { chinhKho: k.chinhKho }))
+            const vao = k.s.db.the.filter(t => t.referenceId === 'ONLINE-TIK-T2' && t.quantity > 0)
+            ok("đổi tay sang CANCELLED ⇒ cộng lại cả dòng khớp theo SKU, MỖI dòng đã cộng có thẻ 'in', thẻ kho từng hàng về 0",
+                r.stockRestored && k.don().stockDeducted === false && vao.length === 2 && vao.every(t => t.type === 'in' && t.reason === LY_DO_HOAN_KHO)
+                && k.rong('p1') === 0 && k.rong('p3') === 0, { r, the: k.s.db.the })
+        }
+        {
+            const k = soTay('TIK-T3', [{ productId: null, productName: 'Hàng lạ', sku: 'KHONG-CO', quantity: 3 }, { productId: 'p-da-xoa', productName: 'Hàng đã xoá', sku: 'XX', quantity: 1 }])
+            const kq = await k.tru()
+            ok('không dòng nào khớp hàng kho (SKU lạ / hàng đã xoá) ⇒ KHÔNG giành cờ (lượt lập phiếu còn trừ theo quy đổi), không thẻ, không chỉnh kho',
+                kq.soDong === 0 && /chưa giành cờ/.test(String(kq.lyDo)) && k.don().stockDeducted === false && k.s.db.the.length === 0
+                && k.s.ghi.chinhKho.length === 0 && kq.boQua.length === 2, kq)
+        }
+        {
+            const k = soTay('TIK-T4', [{ productId: 'p1', productName: 'Mũi vít', sku: 'MV', quantity: 2 }, { productId: 'p3', productName: 'Đinh tán', sku: 'DT', quantity: 1 }])
+            const ghiThe = k.spThat.inventoryTransaction.create
+            let lan = 0
+            k.spThat.inventoryTransaction.create = async (x: any) => {
+                if (++lan === 2) throw Object.assign(new Error("Can't reach database server"), { code: 'P1001' })
+                return ghiThe(x)
+            }
+            const nem: any = ((await k.tru()) as any).loi
+            ok('CSDL rớt giữa chừng (thẻ thứ hai) ⇒ ném cho route bắt, LÙI cả cờ / tồn / thẻ — không còn ca "cờ bật mà trừ thiếu"',
+                nem?.code === 'P1001' && k.don().stockDeducted === false && k.s.db.the.length === 0 && k.s.ghi.chinhKho.length === 0,
+                { nem: String(nem), co: k.don().stockDeducted, the: k.s.db.the.length, kho: k.s.ghi.chinhKho })
+            k.spThat.inventoryTransaction.create = ghiThe
+            const lai = await k.tru()
+            ok('… lần sau trừ đủ từ đầu', lai.soDong === 2 && k.theXuat().length === 2 && k.s.ghi.chinhKho.length === 2 && k.don().stockDeducted === true, lai)
+        }
+        {
+            const k = soTay('TIK-T5', [{ productId: 'p1', productName: 'Mũi vít', sku: 'MV', quantity: 1 }])
+            await k.tru({ userId: 'u-khong-co', email: 'nv@vd.vn' })
+            const t = k.theXuat()[0]
+            ok('userId không có trong bảng User ⇒ thẻ không mang userId (khoá ngoại hỏng là lùi cả lần trừ), tên lấy email',
+                t?.userId === null && t?.userName === 'nv@vd.vn', t)
+        }
+        const nguonRoute = docNguon('src/routes/onlineOrders.ts')
+        ok('route PUT /online-orders/:id/status trừ kho qua truKhoDoiTrangThaiTay — không còn vòng trừ tồn không thẻ',
+            /truKhoDoiTrangThaiTay\(prisma, order, \{ userId: req\.user\?\.userId, email: req\.user\?\.email \}\)/.test(nguonRoute)
+            && !nguonRoute.includes('adjustSellableStock(prisma, productId, null, -item.quantity)'))
+        const nguonSync = docNguon('src/services/orderSync.ts')
+        ok('đường lập phiếu (orderSync) ghi thẻ xuất bằng CÙNG khuôn theKhoXuatDonSan — không tự chép chuỗi lý do',
+            /data: theKhoXuatDonSan\(\{/.test(nguonSync) && !nguonSync.includes(`reason: '${LY_DO_BAN_ONLINE}'`))
     }
 
     console.log(`\n${dat}/${dat + hong} ca đạt`)

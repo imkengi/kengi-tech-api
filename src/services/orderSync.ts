@@ -4,6 +4,7 @@
  */
 
 import { adjustSellableStock } from '../lib/warehouseHelper'
+import { theKhoXuatDonSan } from '../lib/theKhoXuatDonSan'
 import { createJournalEntriesForTransaction } from '../lib/autoJournal'
 import { thuGhiSo, sanCuaDon } from '../lib/ghiSoDongBo'
 import { moTaLoi } from '../lib/gomLoi'
@@ -393,22 +394,13 @@ export async function convertOnlineOrderToTransaction(prisma: StorePrisma, order
                 // branchId → null, dùng kho main null-branch khớp reindex/sync)
                 await adjustSellableStock(prisma, inv.productId, null, -inv.quantity)
 
-                // Create inventory transaction log
+                // Thẻ kho xuất — khuôn CHUNG với PUT /online-orders/:id/status (lib/theKhoXuatDonSan): trạm quay cộng lại theo nó
                 await prisma.inventoryTransaction.create({
-                    data: {
-                        type: 'out',
-                        productId: inv.productId,
-                        productName: inv.productName,
-                        productSku: inv.productSku,
-                        quantity: -inv.quantity,
-                        reason: 'Bán hàng online',
-                        note: `Đơn ${order.orderNumber} (${order.platform || 'Shopee'})`,
-                        referenceId: `ONLINE-${order.orderNumber}`,
-                        referenceType: 'sale',
-                        userId: systemUser.id,
-                        userName: 'Hệ thống',
-                        transactionDate: order.createdAt,
-                    },
+                    data: theKhoXuatDonSan({
+                        maDon: order.orderNumber, san: order.platform,
+                        productId: inv.productId, productName: inv.productName, productSku: inv.productSku, soLuong: inv.quantity,
+                        userId: systemUser.id, userName: 'Hệ thống', ngay: order.createdAt,
+                    }),
                 })
                 deducted++
             }

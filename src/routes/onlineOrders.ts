@@ -12,6 +12,7 @@ import { requirePermission } from '../middleware/permissionMiddleware'
 import { nextCode } from '../lib/codeGenerator'
 import { reverseOnlineOrderEffects, isReversalStatus } from '../services/onlineOrderReversal'
 import { adjustSellableStock, updateWarehouseStock, khoHuHong } from '../lib/warehouseHelper'
+import { truKhoDoiTrangThaiTay } from '../lib/theKhoXuatDonSan'
 import { moKhoMeHu, nhapKhoHuMe, type KhoMeHu } from '../lib/khoMeHu'
 import { registryPrisma, mapWithConcurrency } from '../lib/prisma'
 import { computeOrderProfits } from '../lib/onlineOrderProfit'
@@ -2085,35 +2086,18 @@ router.put('/:id/status', authMiddleware, requirePermission('online_orders.updat
         const isNowConfirmed = confirmStatuses.includes(status)
 
         if (order.items?.length && wasNotConfirmed && isNowConfirmed) {
+            /* Giành cờ stockDeducted + trừ tồn + ghi thẻ kho xuất `ONLINE-<mã>` (khuôn chung với đường lập phiếu orderSync)
+             * trong MỘT giao dịch — lib/theKhoXuatDonSan.truKhoDoiTrangThaiTay. Tới 05/12/2026 đường này trừ tồn mà KHÔNG
+             * ghi thẻ kho: trạm quay cộng lại THEO THẺ ⇒ đơn đó được cộng 0 mà cờ đã nhả = mất tồn.
+             * CHỐNG TRỪ HAI LẦN: đường lập phiếu cũng giành cờ này — bên nào giành trước thì bên kia bỏ qua. */
             try {
-                // CHỐNG TRỪ KHO 2 LẦN: đường convert (orderSync) cũng trừ kho độc lập
-                // → claim cờ stockDeducted trước (updateMany false→true là atomic).
-                // count=0 nghĩa là đơn đã trừ rồi (đường kia nhanh hơn) → SKIP.
-                const claim = await prisma.onlineOrder.updateMany({
-                    where: { id: order.id, stockDeducted: false },
-                    data: { stockDeducted: true },
-                })
-                if (claim.count > 0) {
-                    // Deduct inventory — mirror sang kho main (adjustSellableStock cần
-                    // productId): ưu tiên item.productId, fallback resolve theo SKU.
-                    // Đơn sàn không có branchId → null (kho main null-branch).
-                    for (const item of order.items) {
-                        let productId = item.productId as string | null
-                        if (!productId && item.sku) {
-                            const p = await prisma.product.findFirst({ where: { sku: item.sku } })
-                            productId = p?.id ?? null
-                        }
-                        if (productId) {
-                            await adjustSellableStock(prisma, productId, null, -item.quantity)
-                        }
-                    }
-                    console.log(`[Inventory Sync] ✅ Deducted stock for order ${order.orderNumber} (${order.items.length} items)`)
-                } else {
-                    console.log(`[Inventory Sync] Order ${order.orderNumber} đã trừ kho trước đó (stockDeducted=true) — bỏ qua`)
-                }
+                const kq = await truKhoDoiTrangThaiTay(prisma, order, { userId: req.user?.userId, email: req.user?.email })
+                if (kq.soDong) console.log(`[Inventory Sync] ✅ ${order.orderNumber}: trừ kho + thẻ kho xuất ${kq.soDong}/${order.items.length} dòng`)
+                else console.log(`[Inventory Sync] ${order.orderNumber}: không trừ kho — ${kq.lyDo}`)
+                if (kq.boQua.length) console.warn(`[Inventory Sync] ${order.orderNumber}: dòng không khớp hàng kho, KHÔNG trừ: ${kq.boQua.join(', ')}`)
             } catch (invErr) {
-                console.error(`[Inventory Sync] ⚠️ Error syncing inventory for ${order.orderNumber}:`, invErr)
-                // Don't fail the status update due to inventory errors
+                // Giao dịch lùi cả ba (cờ / tồn / thẻ) ⇒ lượt lập phiếu sau còn trừ được. Lỗi kho không làm hỏng việc đổi trạng thái.
+                console.error(`[Inventory Sync] ⚠️ ${order.orderNumber}: trừ kho hỏng, đã lùi lại — ${moTaLoi(invErr)}`)
             }
         }
 

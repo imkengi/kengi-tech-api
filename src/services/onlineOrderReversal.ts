@@ -192,6 +192,10 @@ export async function reverseOnlineOrderEffects(
         })
         if (claim.count > 0) {
             result.stockRestored = true
+            /* Thẻ kho 'in' cho MỌI dòng ĐÃ cộng (05/12/2026). Bản cũ chỉ ghi dòng có sẵn item.productId: dòng khớp theo SKU
+             * được cộng tồn mà thẻ kho không có dòng nào, trong khi đường trừ (PUT status — lib/theKhoXuatDonSan) ghi thẻ xuất
+             * cho cả dòng khớp SKU ⇒ thẻ kho lệch đúng số đó. Cộng hỏng ⇒ không ghi thẻ (thẻ phải nói đúng việc đã làm). */
+            const daCong: Array<{ productId: string; item: any }> = []
             for (const item of full.items || []) {
                 try {
                     // Ưu tiên productId (chính xác), fallback resolve từ SKU — mirror kho
@@ -204,19 +208,19 @@ export async function reverseOnlineOrderEffects(
                     }
                     if (productId) {
                         await chinhKho(sp, productId, null, item.quantity)
+                        daCong.push({ productId, item })
                     }
                 } catch (e: any) {
                     console.error(`[OrderReversal] Hoàn kho lỗi cho item ${item.productName} (đơn ${full.orderNumber}):`, e.message)
                 }
             }
-            // Log sổ kho (best-effort) cho các item định danh được sản phẩm
-            for (const item of full.items || []) {
-                if (!item.productId) continue
+            // Log sổ kho (best-effort) cho các dòng đã cộng
+            for (const { productId, item } of daCong) {
                 try {
                     await sp.inventoryTransaction.create({
                         data: {
                             type: 'in',
-                            productId: item.productId,
+                            productId,
                             productName: item.productName,
                             productSku: item.sku || '',
                             quantity: item.quantity,
