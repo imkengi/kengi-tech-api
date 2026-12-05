@@ -8236,7 +8236,8 @@ router.post('/don-video-dong-hang', async (req: Request, res: Response) => {
  * Chủ shop gửi ảnh máy dựng «storage quota has been exceeded». Trả: hạn mức (about.get), Kengi đang để gì trong cây thư
  * mục video (đóng hàng sống / bản trùng / thùng rác theo tuổi, video Media theo SanMedia.nguonId, chủ sở hữu tệp) và
  * dung lượng video Media theo trạng thái trong sổ. Email đều CHE. Không xoá, không chuyển thùng rác.
- * `&ngoaiCay=1` (thay cho phân tích cây): gộp phần Drive NGOÀI cây video Kengi theo loại — chỉ số, không tên tệp riêng.
+ * `&ngoaiCay=1` (thay cho phân tích cây): gộp phần Drive NGOÀI cây video Kengi theo loại — chỉ số, không tên tệp riêng;
+ * video khác kèm định dạng + tên vài thư mục chứa nhiều nhất (để chủ shop nhận ra là video gì).
  */
 router.get('/do-dung-luong-drive', async (req: Request, res: Response) => {
     try {
@@ -8254,6 +8255,8 @@ router.get('/do-dung-luong-drive', async (req: Request, res: Response) => {
             if (nc && !nc.loi) {
                 for (const k of ['dongHang', 'video', 'anh', 'khac'] as const) nc[k] = chuN(nc[k])
                 nc.dongHang.thuMuc = nc.dongHang.thuMuc.map(chuN)
+                nc.video.thuMuc = nc.video.thuMuc.map(chuN)
+                nc.video.theoKieu = nc.video.theoKieu.map(chuN)
             }
             res.json({ success: true, data: { cuaHang: store.name, kieuDay: kieu, ngoaiCay: nc } })
             return

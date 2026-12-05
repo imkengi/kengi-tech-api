@@ -113,13 +113,21 @@ async function main() {
             { name: 'HOAN_C_1.webm', size: 20 * MB, mimeType: 'video/webm', parents: ['cu1'], createdTime: '2025-05-01T00:00:00Z' },
             { name: 'DON_D_1.webm', size: 10 * MB, mimeType: 'video/webm', parents: [], createdTime: '2025-01-01T00:00:00Z' },
             { name: 'quay-tet.mp4', size: 500 * MB, mimeType: 'video/mp4', parents: ['rieng'] },
+            { name: 'live-1.mp4', size: 300 * MB, mimeType: 'video/mp4', parents: ['live'], createdTime: '2025-06-01T00:00:00Z' },
+            { name: 'cam.mov', size: 100 * MB, mimeType: 'video/quicktime', parents: [], createdTime: '2025-02-01T00:00:00Z' },
+            { name: 'media-sp.mp4', size: 15 * MB, mimeType: 'video/mp4', parents: ['cay1'] },   // video Media trong cây ⇒ bỏ
             { name: 'anh.jpg', size: 5 * MB, mimeType: 'image/jpeg', parents: ['rieng'] },
             { name: 'so.xlsx', size: 1 * MB, mimeType: 'application/vnd.ms-excel', parents: ['rieng'] },
         ], new Set(['cay1']))
         dung('ngoài cây: đóng hàng 3 tệp / 60MB, bỏ tệp trong cây', g.dongHang.soTep === 3 && g.dongHang.bytes === 60 * MB, JSON.stringify(g.dongHang))
         dung('ngoài cây: cũ nhất / mới nhất của video đóng hàng', g.dongHang.cuNhat === '2025-01-01T00:00:00Z' && g.dongHang.moiNhat === '2025-05-01T00:00:00Z')
         dung('ngoài cây: gộp theo thư mục cha (tệp ở gốc Drive có nhóm riêng)', g.thuMucDongHang.get('cu1')?.bytes === 50 * MB && g.thuMucDongHang.get('(gốc Drive)')?.soTep === 1)
-        dung('ngoài cây: video khác / ảnh / khác tách riêng', g.video.bytes === 500 * MB && g.anh.soTep === 1 && g.khac.soTep === 1)
+        dung('ngoài cây: video khác / ảnh / khác tách riêng, video trong cây bỏ', g.video.soTep === 3 && g.video.bytes === 900 * MB && g.anh.soTep === 1 && g.khac.soTep === 1, JSON.stringify(g.video))
+        dung('ngoài cây: video khác theo định dạng, lớn trước', g.video.theoKieu.length === 2 && g.video.theoKieu[0].mime === 'video/mp4' && g.video.theoKieu[0].bytes === 800 * MB
+            && g.video.theoKieu[1].mime === 'video/quicktime' && g.video.theoKieu[1].soTep === 1, JSON.stringify(g.video.theoKieu))
+        dung('ngoài cây: video khác gộp theo thư mục + ngày (tệp thiếu ngày không làm lệch)', g.thuMucVideo.get('rieng')?.bytes === 500 * MB && g.thuMucVideo.get('rieng')?.cuNhat === null
+            && g.thuMucVideo.get('live')?.moiNhat === '2025-06-01T00:00:00Z' && g.thuMucVideo.get('(gốc Drive)')?.soTep === 1
+            && g.video.cuNhat === '2025-02-01T00:00:00Z' && g.video.moiNhat === '2025-06-01T00:00:00Z', JSON.stringify([...g.thuMucVideo]))
     }
 
     dung('chữ dung lượng: 1.995 GB / 1,5 GB / 850 MB', chuDungLuong(1995 * GB) === '1.995 GB' && chuDungLuong(1.5 * GB) === '1,5 GB' && chuDungLuong(850 * 1024 * 1024) === '850 MB' && chuDungLuong(null) === '—', [chuDungLuong(1995 * GB), chuDungLuong(1.5 * GB), chuDungLuong(850 * 1024 * 1024)].join(' | '))

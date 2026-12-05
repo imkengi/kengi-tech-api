@@ -393,50 +393,73 @@ async function lietKeCay(drive: any, goc: string): Promise<string[]> {
 
 /* ─── PHẦN DRIVE NGOÀI CÂY VIDEO KENGI ─────────────────────────────────────────────────────────────────────── */
 
+/** Nhóm có ngày tạo cũ nhất / mới nhất — đủ để chủ shop nhận ra «à, video của đợt đó» mà không cần kể tên tệp */
+export type NhomCoNgay = NhomDungLuong & { cuNhat: string | null; moiNhat: string | null }
+export type ThuMucNgoaiCay = NhomCoNgay & { ten: string | null }
+
 export type PhanTichNgoaiCay = {
     /** tệp tên DON_/HOAN_ (video đóng hàng) nằm NGOÀI cây — cron dọn 45 ngày không với tới */
-    dongHang: NhomDungLuong & { cuNhat: string | null; moiNhat: string | null; thuMuc: { ten: string | null; soTep: number; bytes: number }[] }
-    video: NhomDungLuong
+    dongHang: NhomCoNgay & { thuMuc: ThuMucNgoaiCay[] }
+    /** video KHÔNG mang tên video đóng hàng — theo định dạng + những thư mục chứa nhiều nhất, để chủ shop nhận ra là video gì */
+    video: NhomCoNgay & { theoKieu: (NhomDungLuong & { mime: string })[]; thuMuc: ThuMucNgoaiCay[] }
     anh: NhomDungLuong
     khac: NhomDungLuong
     ms: number
     biCatTran: boolean
 }
 
+const GOC_DRIVE = '(gốc Drive)'
+const rongNgay = (): NhomCoNgay => ({ soTep: 0, bytes: 0, cuNhat: null, moiNhat: null })
+function themNgay(n: NhomCoNgay, b: number, t: string | null) {
+    them(n, b)
+    if (t && (!n.cuNhat || t < n.cuNhat)) n.cuNhat = t
+    if (t && (!n.moiNhat || t > n.moiNhat)) n.moiNhat = t
+}
+
 /**
  * Thuần: gộp các tệp CÒN SỐNG của tài khoản mà KHÔNG nằm trong cây video Kengi. Đo 05/12/2026: phần cây Kengi (sống + thùng
- * rác) chỉ khoảng 3/5 dung lượng Drive ⇒ phần còn lại nằm chỗ khác. CHỈ gộp số — KHÔNG trả tên tệp riêng của chủ shop; thư mục chỉ
- * kể (theo id) cho video đóng hàng.
+ * rác) chỉ khoảng 3/5 dung lượng Drive ⇒ phần còn lại nằm chỗ khác, và phần lớn là video KHÔNG mang tên video đóng hàng.
+ * CHỈ gộp số — KHÔNG trả tên tệp riêng của chủ shop; thư mục gộp theo id (tên do bên gọi hỏi cho vài thư mục lớn nhất).
  */
 export function gopNgoaiCay(
     tep: { name?: string | null; size?: string | number | null; mimeType?: string | null; parents?: string[] | null; createdTime?: string | null }[],
     cay: Set<string>,
-): Omit<PhanTichNgoaiCay, 'ms' | 'biCatTran'> & { thuMucDongHang: Map<string, NhomDungLuong> } {
-    const dongHang = { ...rong(), cuNhat: null as string | null, moiNhat: null as string | null, thuMuc: [] as { ten: string | null; soTep: number; bytes: number }[] }
-    const video = rong(), anh = rong(), khac = rong()
-    const thuMucDongHang = new Map<string, NhomDungLuong>()
+): Omit<PhanTichNgoaiCay, 'ms' | 'biCatTran'> & { thuMucDongHang: Map<string, NhomCoNgay>; thuMucVideo: Map<string, NhomCoNgay> } {
+    const dongHang = { ...rongNgay(), thuMuc: [] as ThuMucNgoaiCay[] }
+    const video = { ...rongNgay(), theoKieu: [] as (NhomDungLuong & { mime: string })[], thuMuc: [] as ThuMucNgoaiCay[] }
+    const anh = rong(), khac = rong()
+    const thuMucDongHang = new Map<string, NhomCoNgay>()
+    const thuMucVideo = new Map<string, NhomCoNgay>()
+    const kieuVideo = new Map<string, NhomDungLuong>()
+    const vaoThuMuc = (m: Map<string, NhomCoNgay>, cha: string, b: number, t: string | null) => {
+        const n = m.get(cha) || rongNgay()
+        themNgay(n, b, t); m.set(cha, n)
+    }
     for (const f of tep) {
         if ((f.parents || []).some(p => cay.has(p))) continue
         const b = Number(f.size) || 0
         const mime = String(f.mimeType || '')
+        const t = f.createdTime ? String(f.createdTime) : null
+        const cha = String(f.parents?.[0] || GOC_DRIVE)
         if (TEN_DONG_HANG.test(String(f.name || ''))) {
-            them(dongHang, b)
-            const t = f.createdTime ? String(f.createdTime) : null
-            if (t && (!dongHang.cuNhat || t < dongHang.cuNhat)) dongHang.cuNhat = t
-            if (t && (!dongHang.moiNhat || t > dongHang.moiNhat)) dongHang.moiNhat = t
-            const cha = String(f.parents?.[0] || '(gốc Drive)')
-            const n = thuMucDongHang.get(cha) || rong()
-            them(n, b); thuMucDongHang.set(cha, n)
-        } else if (mime.startsWith('video/')) them(video, b)
-        else if (mime.startsWith('image/')) them(anh, b)
+            themNgay(dongHang, b, t)
+            vaoThuMuc(thuMucDongHang, cha, b, t)
+        } else if (mime.startsWith('video/')) {
+            themNgay(video, b, t)
+            vaoThuMuc(thuMucVideo, cha, b, t)
+            const k = kieuVideo.get(mime) || rong()
+            them(k, b); kieuVideo.set(mime, k)
+        } else if (mime.startsWith('image/')) them(anh, b)
         else them(khac, b)
     }
-    return { dongHang, video, anh, khac, thuMucDongHang }
+    video.theoKieu = [...kieuVideo.entries()].sort((a, b) => b[1].bytes - a[1].bytes).map(([mime, n]) => ({ mime, ...n }))
+    return { dongHang, video, anh, khac, thuMucDongHang, thuMucVideo }
 }
 
 /**
  * Liệt kê tệp còn sống do chính tài khoản sở hữu, bỏ phần trong cây video Kengi, gộp theo loại (gopNgoaiCay). CHỈ ĐỌC.
- * Tên thư mục chỉ hỏi cho tối đa 8 thư mục chứa nhiều video đóng hàng nhất (thư mục ngày do trạm quay tạo).
+ * Tên thư mục (kèm tên thư mục cha) chỉ hỏi cho tối đa 8 thư mục chứa nhiều video đóng hàng nhất và 8 thư mục chứa nhiều
+ * video khác nhất.
  */
 export async function phanTichNgoaiCayKengi(storePrisma: any, o: { hanMs?: number; tranTep?: number } = {}): Promise<PhanTichNgoaiCay | { loi: string }> {
     const batDau = Date.now()
@@ -461,14 +484,21 @@ export async function phanTichNgoaiCayKengi(storePrisma: any, o: { hanMs?: numbe
         tep.push(...(r.data.files || []))
         pageToken = r.data.nextPageToken || undefined
     } while (pageToken)
-    const { thuMucDongHang, ...gop } = gopNgoaiCay(tep, cay)
-    const lon = [...thuMucDongHang.entries()].sort((a, b) => b[1].bytes - a[1].bytes).slice(0, 8)
-    for (const [id, n] of lon) {
-        let ten: string | null = null
-        if (id !== '(gốc Drive)') {
-            try { ten = String((await drive.files.get({ fileId: id, fields: 'name' }, { timeout: 20_000 })).data?.name || '') || null } catch { ten = null }
-        } else ten = '(gốc Drive)'
-        gop.dongHang.thuMuc.push({ ten, ...n })
+    const { thuMucDongHang, thuMucVideo, ...gop } = gopNgoaiCay(tep, cay)
+    /** «Cha / Con» — tên trơn như «Video» dễ lẫn; hỏng thì null (không đoán) */
+    const tenThuMuc = async (id: string): Promise<string | null> => {
+        if (id === GOC_DRIVE) return GOC_DRIVE
+        try {
+            const r = (await drive.files.get({ fileId: id, fields: 'name, parents' }, { timeout: 20_000 })).data || {}
+            const ten = String(r.name || '') || null
+            const cha = r.parents?.[0]
+            if (!ten || !cha) return ten
+            const tenCha = await drive.files.get({ fileId: cha, fields: 'name' }, { timeout: 20_000 }).then((x: any) => String(x.data?.name || ''), () => '')
+            return tenCha ? `${tenCha} / ${ten}` : ten
+        } catch { return null }
     }
+    const lonNhat = (m: Map<string, NhomCoNgay>) => [...m.entries()].sort((a, b) => b[1].bytes - a[1].bytes).slice(0, 8)
+    for (const [id, n] of lonNhat(thuMucDongHang)) gop.dongHang.thuMuc.push({ ten: await tenThuMuc(id), ...n })
+    for (const [id, n] of lonNhat(thuMucVideo)) gop.video.thuMuc.push({ ten: await tenThuMuc(id), ...n })
     return { ...gop, ms: Date.now() - batDau, biCatTran }
 }
