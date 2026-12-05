@@ -111,6 +111,8 @@ function khoGia(goc: {
             delete: async ({ where }: any) => { s.noi = s.noi.filter(r => !(r.entity === where.entity_kvId.entity && r.kvId === where.entity_kvId.kvId)) },
         },
         repair: { findMany: async () => [], update: async () => ({}) },
+        // giờ trả nợ theo hoá đơn (lib/traNoTheoHoaDon) — bộ này không có lần trả nợ nào; ca riêng ở check-tra-no-hoa-don.ts
+        journalEntry: { findMany: async () => [] },
         $transaction: async (fn: any) => fn(db),
         $queryRawUnsafe: async (sql: string, ...a: any[]) => {
             s.sql.push(sql)

@@ -15,6 +15,7 @@ import { tinhTronBo } from '../lib/diemSucKhoeKhach'
 import { COT_HOA_DON_KHACH } from '../lib/hoaDonKhach'
 import { traMst, LoiTraMst, boSungTuMst } from '../lib/traMst'
 import { docNgayPhieuThu, MA_PHIEU_THU_KV, maTuDongTraNoKV } from '../lib/phieuThuKiotViet'
+import { docGioTraNoHoaDon, coChuThanhToanNo } from '../lib/traNoTheoHoaDon'
 
 const router = Router()
 
@@ -714,6 +715,18 @@ export async function buildDebtHistory(prisma: any, custId: string): Promise<{
         // phieu = các hoá đơn mang phần của mã đó — đúng MỘT hoá đơn thì dòng gom mới gắn hoaDonId
         const theoMaKV = new Map<string, { amount: number; date: string; phieu: Set<string> }>()
 
+        /* LẦN TRẢ NỢ THEO HOÁ ĐƠN ĐÚNG NGÀY TRẢ (05/12/2026, lib/traNoTheoHoaDon.ts). Payment không có cột ngày ⇒ trước đây
+         * mọi lần trả nợ theo hoá đơn nằm ở NGÀY HOÁ ĐƠN, dư nợ chạy sai thứ tự; tham chiếu gõ tay còn bị gộp vào dòng thu
+         * lúc bán. Giờ thật = giờ bút toán COLLECT-<HĐ>-<payment.id> (cùng nguồn với Dòng Tiền). Chỉ đổi NGÀY và tách dòng:
+         * id, số tiền, hoaDonId, tổng và số dư cuối giữ nguyên. Không có bút toán / đọc hỏng ⇒ như cũ (ngày hoá đơn). */
+        let gioTraNo = new Map<string, Date>()
+        try {
+            gioTraNo = await docGioTraNoHoaDon(prisma, transactions.filter((t: any) => t.status !== 'voided'))
+        } catch (e) {
+            console.error(`[debt-history] Customer ${custId}: không đọc được giờ trả nợ theo hoá đơn — các lần trả nợ giữ ngày hoá đơn:`, e)
+        }
+        const laTraNo = (p: any) => coChuThanhToanNo(p) || gioTraNo.has(p.id)
+
         // Helper: generate PT code from receipt number or sequential
         const makePTCode = (receiptNumber?: string) => {
             ptCounter++
@@ -763,11 +776,8 @@ export async function buildDebtHistory(prisma: any, custId: string): Promise<{
             }
 
             // ── 2. "Phiếu thu lúc bán": payments at time of sale
-            //    = all payments that are NOT credit AND NOT "Thanh toán nợ"
-            const salePayments = t.payments.filter((p: any) =>
-                p.type !== 'credit' &&
-                !(p.reference && p.reference.includes('Thanh toán nợ'))
-            )
+            //    = all payments that are NOT credit AND NOT một lần trả nợ theo hoá đơn (mục 3)
+            const salePayments = t.payments.filter((p: any) => p.type !== 'credit' && !laTraNo(p))
             // Phần là phiếu thu KiotViet đã biết ngày ⇒ dồn về dòng của chính mã đó (xem khối trên)
             const conLaiLucBan: any[] = []
             for (const p of salePayments) {
@@ -792,16 +802,15 @@ export async function buildDebtHistory(prisma: any, custId: string): Promise<{
                 })
             }
 
-            // ── 3. "Phiếu thu trả nợ": each debt payment record
-            const debtPaymentRecords = t.payments.filter((p: any) =>
-                p.reference && p.reference.includes('Thanh toán nợ')
-            )
+            // ── 3. "Phiếu thu trả nợ": mỗi lần trả nợ theo hoá đơn một dòng — chữ «Thanh toán nợ» HOẶC có bút toán
+            //    COLLECT-<HĐ>-<payment.id> (tham chiếu gõ tay); ngày = giờ bút toán, không có thì ngày hoá đơn như cũ
+            const debtPaymentRecords = t.payments.filter(laTraNo)
             for (const dp of debtPaymentRecords) {
                 if (dp.amount <= 0) continue
                 history.push({
                     id: dp.id,
                     code: makePTCode(t.receiptNumber),
-                    date: (dp as any).createdAt?.toISOString?.() || t.createdAt.toISOString(),
+                    date: (gioTraNo.get(dp.id) ?? t.createdAt).toISOString(),
                     type: 'payment',
                     label: 'Phiếu thu',
                     amount: -dp.amount,
@@ -1080,8 +1089,8 @@ router.get('/:id/debt-history', authMiddleware, requirePermission('customers.vie
 // POST /api/customers/:id/cancel-receipt
 // Cancel a "Phiếu thu" — keep the sale, convert it to debt
 // Body: { entryId: string } — the debt-history item id
-//   - "<txId>-receipt" → sale-time receipt: drop non-credit payments, add credit, status=partial, debt+=amount
-//   - Payment.id ("Thanh toán nợ") → debt-payment receipt: delete payment, status=partial, debt+=amount
+//   - "<txId>-receipt" → sale-time receipt: drop non-credit payments (trừ các lần trả nợ theo hoá đơn), add credit, status=partial, debt+=amount
+//   - Payment.id ("Thanh toán nợ", hoặc tham chiếu gõ tay có bút toán COLLECT-<HĐ>-<payment>) → debt-payment receipt: delete payment, status=partial, debt+=amount
 //   - DebtEntry.id (type=payment) → manual payment: delete entry, debt+=amount
 router.post('/:id/cancel-receipt', authMiddleware, requireRole('admin', 'manager', 'superadmin', 'owner'), async (req: AuthRequest, res: Response) => {
     try {
@@ -1146,10 +1155,11 @@ router.post('/:id/cancel-receipt', authMiddleware, requireRole('admin', 'manager
                 res.status(400).json({ success: false, error: 'Giao dịch đã hủy/trả hàng' })
                 return
             }
-            const saleReceipts = tx.payments.filter(p =>
-                p.type !== 'credit' &&
-                !(p.reference && p.reference.includes('Thanh toán nợ'))
-            )
+            /* ĐÚNG tập thanh toán mà dòng «…-receipt» của Lịch sử công nợ đang hiện (buildDebtHistory mục 2): bỏ mọi lần trả nợ
+             * theo hoá đơn — cả lần tham chiếu gõ tay có bút toán COLLECT-<HĐ>-<payment> (05/12/2026): chúng là dòng riêng, huỷ
+             * theo id của chúng. Đọc bút toán hỏng ⇒ ném lỗi (500), KHÔNG huỷ — huỷ khác số tiền đang hiện là sai tiền. */
+            const gioTraNo = await docGioTraNoHoaDon(prisma, [tx])
+            const saleReceipts = tx.payments.filter(p => p.type !== 'credit' && !coChuThanhToanNo(p) && !gioTraNo.has(p.id))
             // Dòng PT gộp vẫn có thể chứa phiếu thu KiotViet chưa biết ngày — cũng không huỷ ở đây
             if (saleReceipts.some(p => MA_PHIEU_THU_KV.test(String(p.reference || '')))) {
                 res.status(400).json({ success: false, error: LOI_KV })
@@ -1224,7 +1234,11 @@ router.post('/:id/cancel-receipt', authMiddleware, requireRole('admin', 'manager
                 res.status(404).json({ success: false, error: 'Phiếu thu này không còn — tải lại sổ nợ' })
                 return
             }
-            if (!payment.reference || !payment.reference.includes('Thanh toán nợ')) {
+            // Lần trả nợ theo hoá đơn = chữ «Thanh toán nợ», HOẶC tham chiếu gõ tay mà có bút toán COLLECT-<HĐ>-<payment> —
+            // cùng luật tách dòng của buildDebtHistory (lib/traNoTheoHoaDon), để dòng nào hiện riêng thì huỷ được đúng dòng đó
+            const laLanTraNo = coChuThanhToanNo(payment)
+                || (await docGioTraNoHoaDon(prisma, [{ receiptNumber: payment.transaction.receiptNumber, payments: [payment] }])).has(payment.id)
+            if (!laLanTraNo) {
                 res.status(400).json({ success: false, error: 'Phiếu này không phải phiếu thu nợ — vui lòng hủy theo đường khác' })
                 return
             }

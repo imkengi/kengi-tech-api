@@ -6,7 +6,7 @@ import { validate } from '../middleware/validate'
 import { CreateTransactionSchema } from '../schemas'
 import { cacheGet, cacheSet, cacheDel } from '../lib/cache'
 import { publishEvent } from '../lib/pubsub'
-import { createJournalEntriesForTransaction, postDebtCollectionJournal, reverseJournalEntriesForTransaction, tienGiamGiaPhieu } from '../lib/autoJournal'
+import { createJournalEntriesForTransaction, postDebtCollectionJournal, reverseJournalEntriesForTransaction, tienGiamGiaPhieu, khoaThuNoHoaDon } from '../lib/autoJournal'
 import { nextCode } from '../lib/codeGenerator'
 import { getOrCreateDefaultWarehouse, updateWarehouseStock, adjustSellableStock, laDichVu } from '../lib/warehouseHelper'
 import { chuyenDangMoCuaDon, maChuyenTuHeader, maDichVuTrongDon, traHangLenXe, truSoBanChuyen, CHUYEN_DANG_BAN, nhanTrangThaiChuyen, tienMatCuaThanhToan, type DongLenXe } from '../lib/donBanTrenXe'
@@ -1974,7 +1974,7 @@ router.put('/:id/pay-debt', authMiddleware, requirePermission('pos.create_order'
              * không thấy, 131 treo mãi. Customer.debt vẫn chỉ trừ tới 0 như trên. */
             await postDebtCollectionJournal(tx, {
                 amount: payAmount,
-                refKey: `COLLECT-${existing.receiptNumber}-${payment.id}`, // khóa duy nhất theo lần thu (#19)
+                refKey: khoaThuNoHoaDon(existing.receiptNumber, payment.id), // khóa duy nhất theo lần thu (#19) — giờ bút toán = ngày trả nợ ở Lịch sử công nợ / Dòng Tiền
                 date: ngayButToan(),   // hôm nay theo giờ VN (04/12/2026) — bản cũ UTC: thu nợ 0–7 giờ sáng ghi sang hôm trước
                 paymentType: hinhThuc,
                 customerName: existing.customerName,

@@ -90,6 +90,14 @@ const laDongGhiNo = (p: { type?: string | null } | null | undefined) => String(p
 export const TK_THU_TACH = ['111', '112'] as const
 export const khoaThuTach = (receiptNumber: string): string[] => TK_THU_TACH.map(tk => `COLLECT-${receiptNumber}-${tk}`)
 
+/**
+ * Khoá bút toán MỘT LẦN KHÁCH TRẢ NỢ THEO HOÁ ĐƠN (PUT /transactions/:id/pay-debt): `COLLECT-<số HĐ>-<payment.id>`.
+ * Ghi trong CÙNG giao dịch CSDL với dòng Payment ⇒ giờ tạo bút toán là giờ khách trả thật — Payment không có cột ngày,
+ * nên Dòng Tiền (dongTien.idThanhToanTuKhoaCollect) và Lịch sử công nợ (lib/traNoTheoHoaDon) lấy ngày trả nợ từ đây.
+ * Đổi khuôn khoá là hai màn đó mất ngày trả nợ.
+ */
+export const khoaThuNoHoaDon = (receiptNumber: string, paymentId: string): string => `COLLECT-${receiptNumber}-${paymentId}`
+
 export interface NhomThu { code: '111' | '112'; name: string; tien: number }
 
 /**
