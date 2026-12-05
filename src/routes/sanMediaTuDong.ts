@@ -74,7 +74,9 @@ router.post('/tu-dong/nhan-viec', authMiddleware, SUA, async (req: AuthRequest, 
     try {
         const may = docMay(req.body)
         if (!may) { res.status(400).json({ success: false, error: 'Thiếu mã máy dựng' }); return }
-        res.json({ success: true, data: await nhanViec(req.storePrisma!, may) })
+        // Drive đầy thì khỏi giao việc (dựng xong cũng không tải lên được) — lib/dungLuongDrive, đệm 2–5 phút
+        const { kiemDriveChoMayDung } = await import('../lib/dungLuongDrive')
+        res.json({ success: true, data: await nhanViec(req.storePrisma!, may, Date.now(), { kiemDrive: () => kiemDriveChoMayDung(req.storePrisma) }) })
     } catch (e) { traLoi(res, e, 'POST /san-media/tu-dong/nhan-viec') }
 })
 

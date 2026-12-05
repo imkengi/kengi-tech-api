@@ -21,6 +21,7 @@
 // ═══════════════════════════════════════════════════════════════════════════════
 
 import { guiThan } from './khoiVideo'
+import { laLoiDriveDay } from './dungLuongDrive'
 
 /** 8MB — bội số của 256KB, dưới trần 32MB của Cloud Run. */
 export const KICH_THUOC_KHOI = 8 * 1024 * 1024
@@ -52,6 +53,8 @@ export async function moPhienResumable(
     })
     if (!r.ok) {
         const chiTiet = (await r.text().catch(() => '')).slice(0, 400)
+        // Hết dung lượng (05/12/2026): nói thẳng là ĐẦY, đừng đổ JSON thô — lib/dungLuongDrive.
+        if (laLoiDriveDay(chiTiet)) throw loiDriveDay(`mở phiên tải lên (HTTP ${r.status})`)
         throw new Error(`Google từ chối mở phiên tải lên (HTTP ${r.status}). ${chiTiet}`)
     }
     const url = r.headers.get('location')
@@ -102,5 +105,13 @@ export async function guiKhoiResumable(
         try { file = JSON.parse(r.text) } catch { /* Google đôi khi trả rỗng cho PATCH; với POST resumable thì có JSON */ }
         return { xong: true, status: r.status, file }
     }
+    if (laLoiDriveDay(r.text)) throw loiDriveDay(`nhận khối tại byte ${offset} (HTTP ${r.status})`)
     throw new Error(`Google từ chối khối (HTTP ${r.status}) tại byte ${offset}. ${r.text.slice(0, 400)}`)
+}
+
+/** Lỗi «Drive đầy» mang `code = 'DRIVE_DAY'` — route trả 507 kèm số đo, máy dựng / trạm quay hiểu là CHỜ chứ không phải hỏng. */
+export function loiDriveDay(buoc: string): Error & { code: 'DRIVE_DAY' } {
+    const e = new Error(`Google Drive đã hết dung lượng — Google từ chối ${buoc}, storageQuotaExceeded.`) as Error & { code: 'DRIVE_DAY' }
+    e.code = 'DRIVE_DAY'
+    return e
 }

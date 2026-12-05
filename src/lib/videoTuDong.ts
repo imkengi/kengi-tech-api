@@ -180,10 +180,15 @@ export type Viec = {
  * Máy dựng xin việc. Trả việc kế tiếp, hoặc lý do chưa có việc (tắt / chưa tới giờ / đủ chỉ tiêu / máy khác đang
  * làm / tạm dừng vì máy hỏng / hết mã). Lời xin việc cũng là nhịp của máy dựng.
  */
-export async function nhanViec(prisma: any, may: MayDung, now = Date.now()) {
+export async function nhanViec(
+    prisma: any, may: MayDung, now = Date.now(),
+    /** Drive còn chỗ không (lib/dungLuongDrive kiemDriveChoMayDung) — route cắm bản thật, bộ kiểm cắm bản giả. */
+    phu: { kiemDrive?: () => Promise<{ day: boolean; cau: string } | null> } = {},
+) {
     const td = await docTuDong(prisma)
     const tamDung = td.mayDung?.id === may.id && td.mayDung?.tamDungDen && Date.parse(td.mayDung.tamDungDen) > now ? td.mayDung.tamDungDen : null
-    await ghiMay(prisma, { ...may, luc: new Date(now).toISOString(), tamDungDen: tamDung, loiMay: tamDung ? td.mayDung?.loiMay ?? null : null })
+    // đang tạm dừng thì giữ nguyên dấu trạng thái máy chủ đã ghi (vd 'drive-day') — máy dựng không tự gửi dấu đó
+    await ghiMay(prisma, { ...may, luc: new Date(now).toISOString(), tamDungDen: tamDung, ...(tamDung ? { trangThai: td.mayDung?.trangThai } : {}), loiMay: tamDung ? td.mayDung?.loiMay ?? null : null })
     if (!td.bat) return { viec: null, lyDo: 'tat' as const }
     const ct = await chiTieuHomNay(prisma, td.cauHinh, td.nhatKy, now)
     if (!ct.denGio) return { viec: null, lyDo: 'chua-den-gio' as const, gioTao: ct.gioTao }
@@ -192,6 +197,15 @@ export async function nhanViec(prisma: any, may: MayDung, now = Date.now()) {
     if (!thieu.length) {
         await traCho(prisma, may.id)
         return { viec: null, lyDo: (ct.gian.length ? 'du-roi' : 'khong-co-gian') as 'du-roi' | 'khong-co-gian', gian: ct.gian }
+    }
+    /* DRIVE ĐẦY (05/12/2026): đo 04–05/12 máy dựng hỏng 27 lượt liền, lượt nào cũng dựng XONG cả video (AI soát + giọng +
+     * mã hoá) rồi mới bị Google từ chối ở bước tải lên. Đầy thì khỏi giao việc; máy hỏi lại sau ít phút, chủ shop dọn
+     * Drive xong là chạy tiếp. Không đọc được hạn mức ⇒ giao việc như cũ (đọc hỏng ≠ đầy). */
+    const drive = phu.kiemDrive ? await phu.kiemDrive().catch(() => null) : null
+    if (drive?.day) {
+        await ghiMay(prisma, { ...may, luc: new Date(now).toISOString(), tamDungDen: null, trangThai: 'drive-day', loiMay: drive.cau.slice(0, 300) })
+        await traCho(prisma, may.id)
+        return { viec: null, lyDo: 'drive-day' as const, loiMay: drive.cau }
     }
     if (!(await giuCho(prisma, may.id, now))) {
         return { viec: null, lyDo: 'may-khac' as const, mayKhac: td.mayDung && td.mayDung.id !== may.id ? td.mayDung.ten : null, den: td.giuChoDen }
@@ -228,7 +242,11 @@ export async function xongViec(prisma: any, may: MayDung, b: { loai: string; cha
     await ghiNhatKy(prisma, { loai, channelId: b.channelId, tenGian: b.tenGian, sku: b.sku, mediaId: b.mediaId, thongDiep: b.thongDiep }, now)
     const td = await docTuDong(prisma)
     if (loai === 'loi-may') {
-        await ghiMay(prisma, { ...may, luc: new Date(now).toISOString(), tamDungDen: new Date(now + 15 * 60_000).toISOString(), loiMay: String(b.thongDiep || '').slice(0, 300) })
+        // Google báo hết dung lượng ⇒ ghi nhận ngay (lượt xin việc sau khỏi giao việc kể cả khi đệm hạn mức còn cũ)
+        const { laLoiDriveDay, danhDauDriveDay } = await import('./dungLuongDrive')
+        const driveDay = laLoiDriveDay(b.thongDiep)
+        if (driveDay) danhDauDriveDay(prisma, now)
+        await ghiMay(prisma, { ...may, luc: new Date(now).toISOString(), tamDungDen: new Date(now + 15 * 60_000).toISOString(), ...(driveDay ? { trangThai: 'drive-day' } : {}), loiMay: String(b.thongDiep || '').slice(0, 300) })
         await traCho(prisma, may.id)
         return { henGio: null }
     }

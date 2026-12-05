@@ -8231,6 +8231,44 @@ router.post('/don-video-dong-hang', async (req: Request, res: Response) => {
  * được đơn (kèm dò: có phải mã đơn / mã gần giống không); trần 5.000 file có cắt video
  * cũ không; quét Drive mất bao lâu; đơn đã gửi mà thiếu mã vận đơn theo sàn.
  */
+/**
+ * ĐO DUNG LƯỢNG GOOGLE DRIVE — GET /admin/do-dung-luong-drive?storeCode=X (05/12/2026, CHỈ ĐỌC)
+ * Chủ shop gửi ảnh máy dựng «storage quota has been exceeded». Trả: hạn mức (about.get), Kengi đang để gì trong cây thư
+ * mục video (đóng hàng sống / bản trùng / thùng rác theo tuổi, video Media theo SanMedia.nguonId, chủ sở hữu tệp) và
+ * dung lượng video Media theo trạng thái trong sổ. Email đều CHE. Không xoá, không chuyển thùng rác.
+ */
+router.get('/do-dung-luong-drive', async (req: Request, res: Response) => {
+    try {
+        const storeCode = String(req.query.storeCode || 'KENGISTORE').trim()
+        const store = await prisma.store.findFirst({ where: { code: storeCode }, select: { schema: true, name: true } })
+        if (!store) { res.status(404).json({ success: false, error: 'store?' }); return }
+        const sp: any = getStorePrisma(store.schema)
+        const { docDungLuongDrive, phanTichDriveKengi, cheEmail, chuDungLuong } = await import('../lib/dungLuongDrive')
+        const q: any = await docDungLuongDrive(sp, { lamMoi: true })
+        if (q.docDuoc) q.email = cheEmail(q.email)
+        const pt: any = req.query.phanTich === '0' ? null : await phanTichDriveKengi(sp, { hanMs: 240_000 })
+        if (Array.isArray(pt?.nguoiSoHuu)) pt.nguoiSoHuu = pt.nguoiSoHuu.map((x: any) => ({ ...x, email: cheEmail(x.email) }))
+        const media = await sp.$queryRawUnsafe(`SELECT "trangThai", COUNT(*)::int AS so, COALESCE(SUM("bytes"), 0)::float8 AS bytes FROM "SanMedia" WHERE "nguon" = 'drive' GROUP BY 1 ORDER BY 1`).catch((e: any) => [{ loi: String(e?.message || e).slice(0, 120) }])
+        const chu = (n: any) => (n && typeof n === 'object' && 'bytes' in n ? { ...n, chu: chuDungLuong(n.bytes) } : n)
+        if (pt && !pt.loi) {
+            for (const k of ['song', 'trung', 'thungRac'] as const) pt.dongHang[k] = chu(pt.dongHang[k])
+            for (const k of Object.keys(pt.dongHang.theoTuoi)) pt.dongHang.theoTuoi[k] = chu(pt.dongHang.theoTuoi[k])
+            for (const g of ['media', 'khac'] as const) for (const k of ['song', 'thungRac'] as const) pt[g][k] = chu(pt[g][k])
+        }
+        res.json({
+            success: true,
+            data: {
+                cuaHang: store.name,
+                dungLuong: q.docDuoc ? { ...q, chu: { gioiHan: chuDungLuong(q.gioiHan), daDung: chuDungLuong(q.daDung), trongDrive: chuDungLuong(q.trongDrive), thungRac: chuDungLuong(q.thungRac), conTrong: chuDungLuong(q.conTrong) } } : q,
+                phanTich: pt,
+                mediaTrongSo: media,
+            },
+        })
+    } catch (err: any) {
+        res.status(500).json({ success: false, error: String(err?.message || err).slice(0, 300) })
+    }
+})
+
 router.get('/do-video-dong-hang', async (req: Request, res: Response) => {
     try {
         const storeCode = String(req.query.storeCode || 'KENGISTORE').trim()

@@ -400,6 +400,14 @@ router.post('/tai-len', authMiddleware, requirePermission('online_orders.edit', 
         try {
             duongTaiLen = await moPhienResumable(token, folderId, ten, mime, bytes)
         } catch (e: any) {
+            /* Drive HẾT DUNG LƯỢNG (05/12/2026): 507 + câu nói phải làm gì + số đo — không đổ JSON thô của Google. */
+            if (e?.code === 'DRIVE_DAY') {
+                const { danhDauDriveDay, docDungLuongDrive, cauDriveDay } = await import('../lib/dungLuongDrive')
+                await docDungLuongDrive(prisma, { lamMoi: true }).catch(() => null)   // số mới trước, rồi gộp «đầy»
+                const q = danhDauDriveDay(prisma)
+                res.status(507).json({ success: false, code: 'DRIVE_DAY', error: cauDriveDay(q), dungLuong: q })
+                return
+            }
             /* Lỗi của Google hiện NGUYÊN VĂN kèm ĐANG GHI BẰNG TÀI KHOẢN NÀO —
              * "thư mục không tồn tại" và "không có quyền ghi" là hai chuyện khác
              * nhau, và tài khoản hệ thống chưa được share thư mục cũng ra lỗi này. */
@@ -460,6 +468,12 @@ router.post('/tai-len/chunk',
             }
         } catch (err: any) {
             console.error('POST /san-media/tai-len/chunk lỗi:', err?.message || err)
+            if (err?.code === 'DRIVE_DAY') {
+                const { cauDriveDay, danhDauDriveDay } = await import('../lib/dungLuongDrive')
+                if (req.storePrisma) danhDauDriveDay(req.storePrisma)
+                res.status(507).json({ success: false, code: 'DRIVE_DAY', error: cauDriveDay(null) })
+                return
+            }
             res.status(502).json({ success: false, error: String(err?.message || err).slice(0, 400) })
         }
     })

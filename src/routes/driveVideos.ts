@@ -1187,6 +1187,28 @@ export function tenVideoDongHangHopLe(ten: unknown): ten is string {
 const TRAN_VIDEO_BYTE = 2 * 1024 * 1024 * 1024
 
 // POST /api/drive-videos/phien-tai-len { ten, co } → { uploadUrl }
+// GET /api/drive-videos/dung-luong[?lamMoi=1][&chiTiet=1] — hạn mức Google Drive của cửa hàng (05/12/2026: Drive đầy làm
+// tắc CẢ trạm quay video đóng hàng lẫn máy dựng video Media). Một lời gọi about.get, đệm 5 phút. `chiTiet=1` liệt kê cả
+// cây thư mục video (sống + thùng rác, ~vài chục giây, đệm 30 phút) để biết Kengi đang để gì trong đó. CHỈ ĐỌC.
+router.get('/dung-luong', authMiddleware, requirePermission('packing.view', 'online_orders.view', 'orders.view'), async (req: AuthRequest, res: Response) => {
+    try {
+        const { docDungLuongDrive, cauDriveDay, phanTichDriveCoDem, cheEmail } = await import('../lib/dungLuongDrive')
+        const lamMoi = req.query.lamMoi === '1'
+        const q = await docDungLuongDrive(req.storePrisma, { lamMoi })
+        const data: any = { ...q, cau: q.docDuoc && q.day ? cauDriveDay(q) : null }
+        if (req.query.chiTiet === '1') {
+            const pt: any = await phanTichDriveCoDem(req.storePrisma, { lamMoi })
+            // tài khoản đã kết nối là của chính cửa hàng ⇒ để nguyên; tài khoản khác (vd tài khoản chạy Apps Script) thì che
+            const cuaMinh = q.docDuoc ? q.email : null
+            if (Array.isArray(pt?.nguoiSoHuu)) pt.nguoiSoHuu = pt.nguoiSoHuu.map((x: any) => ({ ...x, email: x.email && x.email === cuaMinh ? x.email : cheEmail(x.email) }))
+            data.chiTiet = pt
+        }
+        res.json({ success: true, data })
+    } catch (err: any) {
+        res.status(500).json({ success: false, error: errMsg(err) })
+    }
+})
+
 router.post('/phien-tai-len', authMiddleware, requirePermission('packing.view', 'online_orders.view', 'orders.view'), async (req: AuthRequest, res: Response) => {
     try {
         const ten = req.body?.ten
@@ -1214,7 +1236,16 @@ router.post('/phien-tai-len', authMiddleware, requirePermission('packing.view', 
         })
         const uploadUrl = mo.headers.get('location')
         if (!mo.ok || !uploadUrl) {
-            console.error('[drive-videos] mở phiên tải lên hỏng:', mo.status, (await mo.text().catch(() => '')).slice(0, 300))
+            const chiTiet = (await mo.text().catch(() => '')).slice(0, 300)
+            console.error('[drive-videos] mở phiên tải lên hỏng:', mo.status, chiTiet)
+            /* HẾT DUNG LƯỢNG (05/12/2026): «kết nối lại Drive» là sai hướng — kết nối lại không thêm được byte nào. Trả 507
+             * + câu nói phải làm gì; trạm quay giữ video trong máy và thử lại sau. */
+            const { laLoiDriveDay, danhDauDriveDay, docDungLuongDrive, cauDriveDay } = await import('../lib/dungLuongDrive')
+            if (laLoiDriveDay(chiTiet)) {
+                await docDungLuongDrive(req.storePrisma, { lamMoi: true }).catch(() => null)
+                const dl = danhDauDriveDay(req.storePrisma)
+                return res.status(507).json({ success: false, code: 'DRIVE_DAY', error: cauDriveDay(dl), dungLuong: dl })
+            }
             return res.status(502).json({ success: false, error: `Google Drive từ chối mở phiên tải lên (HTTP ${mo.status}) — chủ shop thử kết nối lại Drive` })
         }
         res.json({ success: true, data: { uploadUrl } })

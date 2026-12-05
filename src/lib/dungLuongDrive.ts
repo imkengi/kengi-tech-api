@@ -1,0 +1,358 @@
+/**
+ * ═══════════════════════════════════════════════════════════════════════════════
+ *  DUNG LƯỢNG GOOGLE DRIVE CỦA CỬA HÀNG (05/12/2026)
+ *
+ *  Chủ shop gửi ảnh Media › Tự động: «Máy dựng tạm dừng … Google từ chối mở phiên tải lên (HTTP 403) …
+ *  The user's Drive storage quota has been exceeded». Drive nối bằng TÀI KHOẢN CHỦ SHOP (lib/driveOAuth) và là chỗ
+ *  chứa CHUNG của video đóng hàng (trạm quay) và video Media (máy dựng) — đầy thì cả hai cùng tắc. Đo 05/12: từ 08:08
+ *  ngày 04/12 máy dựng hỏng 27 lượt liền, lượt nào cũng dựng XONG cả video (AI soát + giọng + mã hoá) rồi mới hỏng
+ *  ở bước mở phiên tải lên.
+ *
+ *  Ở đây:
+ *   · docDungLuongDrive — đọc hạn mức (about.get storageQuota: MỘT lời gọi rẻ), đệm theo cửa hàng.
+ *   · laLoiDriveDay / cauDriveDay — nhận ra lỗi «hết dung lượng» của Google và nói cho chủ shop PHẢI LÀM GÌ
+ *     (bản cũ ở trạm quay bảo «kết nối lại Drive» — sai hướng, kết nối lại không thêm được byte nào).
+ *   · kiemDriveChoMayDung — máy dựng xin việc mà Drive đã đầy ⇒ khỏi giao việc (lib/videoTuDong nhanViec).
+ *   · phanTichDriveKengi — Kengi đang để gì trong Drive (video đóng hàng sống / bản trùng / thùng rác, video Media).
+ *
+ *  Ranh giới: CHỈ ĐỌC. Xoá hẳn / dọn thùng rác là việc CỦA CHỦ SHOP — cron dọn video cũ cố ý chỉ cho vào thùng rác
+ *  (Drive giữ 30 ngày, rác VẪN tính dung lượng), máy không tự xoá hẳn thay chủ shop.
+ *  Đọc hỏng ≠ đầy: không đọc được thì trả `docDuoc:false` và KHÔNG chặn gì ([[khong-buoc-toi-oan]]).
+ * ═══════════════════════════════════════════════════════════════════════════════
+ */
+
+/** Còn dưới mức này coi như đầy: một video Media 10–30MB, một video đóng hàng ~30MB — chừa đủ vài tệp. */
+export const CON_TOI_THIEU = 300 * 1024 * 1024
+/** Từ mức này báo «sắp đầy» (chuông một lần mỗi ngày). */
+export const NGUONG_SAP_DAY = 95
+const DEM_MS = 5 * 60_000
+/** Đang đầy thì hỏi lại sớm hơn — chủ shop dọn xong là máy chạy lại ngay, khỏi chờ đủ 5 phút. */
+const DEM_DAY_MS = 2 * 60_000
+
+export type DungLuongDrive =
+    | {
+        docDuoc: true
+        nguon: 'chu-shop' | 'service-account'
+        email: string | null
+        /** byte; null = tài khoản không giới hạn (Google không trả `limit`) */
+        gioiHan: number | null
+        /** tổng đã dùng trên MỌI dịch vụ của tài khoản (Drive + Gmail + Google Ảnh) */
+        daDung: number
+        /** tệp trong Drive (Google tính cả thùng rác) */
+        trongDrive: number
+        /** tệp đang nằm trong thùng rác Drive — vẫn tính dung lượng tới khi bị xoá hẳn */
+        thungRac: number
+        conTrong: number | null
+        phanTram: number | null
+        day: boolean
+        sapDay: boolean
+        docLuc: string
+    }
+    | { docDuoc: false; lyDo: string; docLuc: string }
+
+type KetNoiDrive = { drive: any; nguon: 'chu-shop' | 'service-account'; email?: string }
+type Dem = { luc: number; kq: DungLuongDrive }
+
+/** Đệm theo client cửa hàng (getStorePrisma giữ một client mỗi schema) — bị đẩy khỏi bộ nhớ thì đọc lại, không sao. */
+const DEM = new WeakMap<object, Dem>()
+
+const so = (x: unknown): number | null => {
+    if (x == null || x === '') return null
+    const n = Number(x)
+    return Number.isFinite(n) && n >= 0 ? n : null
+}
+
+/** Dựng kết quả từ `storageQuota` của Drive API (số dạng chuỗi int64). Thuần — bộ kiểm gọi thẳng. */
+export function tuStorageQuota(q: any, ketNoi: { nguon: 'chu-shop' | 'service-account'; email?: string | null }, now = Date.now()): DungLuongDrive {
+    const gioiHan = so(q?.limit)
+    const daDung = so(q?.usage) ?? 0
+    const conTrong = gioiHan != null ? Math.max(0, gioiHan - daDung) : null
+    const phanTram = gioiHan ? Math.min(100, Math.round((daDung / gioiHan) * 1000) / 10) : null
+    return {
+        docDuoc: true,
+        nguon: ketNoi.nguon,
+        email: ketNoi.email || null,
+        gioiHan,
+        daDung,
+        trongDrive: so(q?.usageInDrive) ?? 0,
+        thungRac: so(q?.usageInDriveTrash) ?? 0,
+        conTrong,
+        phanTram,
+        day: conTrong != null && conTrong < CON_TOI_THIEU,
+        sapDay: phanTram != null && phanTram >= NGUONG_SAP_DAY,
+        docLuc: new Date(now).toISOString(),
+    }
+}
+
+/**
+ * Đọc hạn mức Drive của cửa hàng (tài khoản chủ shop đã kết nối; chưa kết nối thì là service account — SA không có
+ * dung lượng riêng nên con số chỉ để tham khảo). `ketNoi` để bộ kiểm cắm Drive giả.
+ */
+export async function docDungLuongDrive(
+    storePrisma: any,
+    o: { lamMoi?: boolean; now?: number; ketNoi?: () => Promise<KetNoiDrive> } = {},
+): Promise<DungLuongDrive> {
+    const now = o.now ?? Date.now()
+    const dem = storePrisma && typeof storePrisma === 'object' ? DEM.get(storePrisma) : undefined
+    if (dem && !o.lamMoi) {
+        const tuoi = now - dem.luc
+        const han = dem.kq.docDuoc && dem.kq.day ? DEM_DAY_MS : DEM_MS
+        if (tuoi >= 0 && tuoi < han) return dem.kq
+    }
+    let kq: DungLuongDrive
+    try {
+        const kn = o.ketNoi ? await o.ketNoi() : await (await import('./driveOAuth')).getStoreDriveWriter(storePrisma)
+        const r = await kn.drive.about.get({ fields: 'storageQuota' }, { timeout: 20_000 })
+        kq = tuStorageQuota(r?.data?.storageQuota, kn, now)
+    } catch (e: any) {
+        kq = { docDuoc: false, lyDo: moTaLoiGoogle(e), docLuc: new Date(now).toISOString() }
+    }
+    if (storePrisma && typeof storePrisma === 'object') DEM.set(storePrisma, { luc: now, kq })
+    return kq
+}
+
+/**
+ * Vừa thấy Google từ chối vì hết dung lượng (máy dựng / trạm quay báo) ⇒ ghi nhận NGAY vào đệm để lượt xin việc sau
+ * khỏi giao việc, kể cả khi lượt đọc hạn mức (đọc TRƯỚC khi gọi hàm này, để lấy số mới) còn bảo «còn chỗ»: Google từ
+ * chối là chắc chắn, số hạn mức thì có thể trễ. Trả bản ghi đã gộp để route trả luôn cho trình duyệt.
+ */
+export function danhDauDriveDay(storePrisma: any, now = Date.now()): DungLuongDrive {
+    const cu = storePrisma && typeof storePrisma === 'object' ? DEM.get(storePrisma)?.kq : undefined
+    const kq: DungLuongDrive = cu?.docDuoc
+        ? { ...cu, day: true, sapDay: true, docLuc: new Date(now).toISOString() }
+        : {
+            docDuoc: true, nguon: 'chu-shop', email: null, gioiHan: null, daDung: 0, trongDrive: 0, thungRac: 0,
+            conTrong: 0, phanTram: null, day: true, sapDay: true, docLuc: new Date(now).toISOString(),
+        }
+    if (storePrisma && typeof storePrisma === 'object') DEM.set(storePrisma, { luc: now, kq })
+    return kq
+}
+
+/** Bộ kiểm dọn đệm giữa các ca. */
+export function _xoaDemDungLuong(storePrisma: any): void {
+    if (storePrisma && typeof storePrisma === 'object') DEM.delete(storePrisma)
+}
+
+/** Lỗi «hết dung lượng» của Google Drive (mở phiên tải lên / gửi khối / tạo tệp). Nhận chuỗi, Error, hay JSON lỗi. */
+export function laLoiDriveDay(x: unknown): boolean {
+    let s = ''
+    if (typeof x === 'string') s = x
+    else if (x && typeof x === 'object') {
+        const e: any = x
+        s = [e.message, e.code, e.reason, e?.errors?.[0]?.reason, e?.response?.data?.error?.message,
+            ...(e?.response?.data?.error?.errors || []).map((r: any) => r?.reason)].filter(Boolean).join(' ')
+        if (!s) { try { s = JSON.stringify(x) } catch { s = '' } }
+    } else s = String(x ?? '')
+    return /storageQuotaExceeded|storage quota has been exceeded|DRIVE_DAY|Drive[^.]{0,40}hết dung lượng/i.test(s)
+}
+
+/** Số byte ra chữ cho chủ shop: «1.995 GB», «850 MB». */
+export function chuDungLuong(b: number | null | undefined): string {
+    if (b == null || !Number.isFinite(b)) return '—'
+    const GB = 1024 ** 3, MB = 1024 ** 2
+    if (b >= 100 * GB) return `${Math.round(b / GB).toLocaleString('vi-VN')} GB`
+    if (b >= GB) return `${(Math.round((b / GB) * 10) / 10).toLocaleString('vi-VN')} GB`
+    return `${Math.max(0, Math.round(b / MB)).toLocaleString('vi-VN')} MB`
+}
+
+/**
+ * Câu cho chủ shop khi Drive đầy — nói PHẢI LÀM GÌ. Có số đo thì kèm số (đã dùng / giới hạn, thùng rác giữ bao nhiêu);
+ * thùng rác đáng kể thì chỉ thẳng vào đó vì đó là chỗ nhả dung lượng nhanh nhất.
+ */
+export function cauDriveDay(q?: DungLuongDrive | null): string {
+    const dau = 'Google Drive của cửa hàng đã hết dung lượng — Google không nhận thêm video'
+    const tk = q?.docDuoc && q.nguon === 'chu-shop' && q.email ? ` (tài khoản ${q.email})` : ''
+    if (!q || !q.docDuoc || q.gioiHan == null) {
+        return `${dau}${tk}. Dọn thùng rác Drive hoặc mua thêm dung lượng Google One; còn chỗ là máy tự chạy lại.`
+    }
+    const dung = `Đã dùng ${chuDungLuong(q.daDung)} / ${chuDungLuong(q.gioiHan)}`
+    const rac = q.thungRac >= 1024 ** 3
+        ? `, thùng rác Drive đang giữ ${chuDungLuong(q.thungRac)} — vào drive.google.com → Thùng rác → «Dọn sạch thùng rác» là có chỗ ngay`
+        : ''
+    return `${dau}${tk}. ${dung}${rac}. Hoặc mua thêm dung lượng Google One; còn chỗ là máy tự chạy lại.`
+}
+
+/**
+ * Máy dựng xin việc: Drive đã đầy thì trả câu báo (KHÔNG giao việc — dựng xong cũng không tải lên được). Không đọc được
+ * hạn mức ⇒ null (không chặn: đọc hỏng ≠ đầy).
+ */
+export async function kiemDriveChoMayDung(storePrisma: any, o: { now?: number; ketNoi?: () => Promise<KetNoiDrive> } = {}): Promise<{ day: true; cau: string; dungLuong: DungLuongDrive } | null> {
+    const q = await docDungLuongDrive(storePrisma, o).catch(() => null)
+    if (!q || !q.docDuoc || !q.day) return null
+    return { day: true, cau: cauDriveDay(q), dungLuong: q }
+}
+
+/** Lỗi Google ra một dòng ngắn (không kèm token / URL phiên). */
+export function moTaLoiGoogle(e: any): string {
+    const g = e?.response?.data?.error
+    const s = String(g?.message || e?.message || e || 'lỗi không rõ')
+    return s.replace(/https?:\/\/\S+/g, '<url>').slice(0, 200)
+}
+
+/** Che email khi in ra log / trả cho trang admin: «n***@gmail.com». */
+export function cheEmail(e: string | null | undefined): string | null {
+    if (!e) return null
+    const [ten, mien] = String(e).split('@')
+    return `${(ten || '').slice(0, 1)}***${mien ? '@' + mien : ''}`
+}
+
+/* ─── PHÂN TÍCH: KENGI ĐANG ĐỂ GÌ TRONG DRIVE ─────────────────────────────────────────────────────────────── */
+
+export type NhomDungLuong = { soTep: number; bytes: number }
+export type PhanTichDrive = {
+    thuMuc: number
+    dongHang: { song: NhomDungLuong; trung: NhomDungLuong; thungRac: NhomDungLuong; theoTuoi: Record<string, NhomDungLuong>; moiNhat: string | null }
+    media: { song: NhomDungLuong; thungRac: NhomDungLuong }
+    khac: { song: NhomDungLuong; thungRac: NhomDungLuong }
+    nguoiSoHuu: { email: string | null; soTep: number; bytes: number }[]
+    ms: number
+    biCatTran: boolean
+}
+
+const TEN_DONG_HANG = /^(DON|HOAN)_/i
+const MOC_TUOI: [string, number][] = [['0-7', 7], ['8-30', 30], ['31-45', 45], ['>45', Infinity]]
+
+const them = (n: NhomDungLuong, b: number) => { n.soTep++; n.bytes += b }
+const rong = (): NhomDungLuong => ({ soTep: 0, bytes: 0 })
+
+/**
+ * Thuần: phân loại danh sách tệp (sống + trong thùng rác) của cây thư mục video. `mediaIds` = fileId Drive của các
+ * video Media (SanMedia.nguonId) — biết đích danh, khỏi đoán theo tên.
+ */
+export function phanLoaiTep(
+    tep: { id: string; name?: string | null; size?: string | number | null; createdTime?: string | null; trashed?: boolean | null; ownerEmail?: string | null }[],
+    mediaIds: Set<string>,
+    now = Date.now(),
+): Omit<PhanTichDrive, 'thuMuc' | 'ms' | 'biCatTran'> {
+    const dongHang = { song: rong(), trung: rong(), thungRac: rong(), theoTuoi: Object.fromEntries(MOC_TUOI.map(([k]) => [k, rong()])) as Record<string, NhomDungLuong>, moiNhat: null as string | null }
+    const media = { song: rong(), thungRac: rong() }
+    const khac = { song: rong(), thungRac: rong() }
+    const chu = new Map<string, { soTep: number; bytes: number }>()
+    const daThay = new Set<string>()
+    // cũ trước ⇒ bản đầu tiên của một tên là bản giữ, bản sau là bản trùng
+    const xep = [...tep].sort((a, b) => String(a.createdTime || '').localeCompare(String(b.createdTime || '')))
+    for (const f of xep) {
+        const b = Number(f.size) || 0
+        const ten = String(f.name || '')
+        const k = String(f.ownerEmail || '')
+        const c = chu.get(k) || { soTep: 0, bytes: 0 }
+        c.soTep++; c.bytes += b; chu.set(k, c)
+        if (mediaIds.has(f.id)) { them(f.trashed ? media.thungRac : media.song, b); continue }
+        if (!TEN_DONG_HANG.test(ten)) { them(f.trashed ? khac.thungRac : khac.song, b); continue }
+        if (f.trashed) { them(dongHang.thungRac, b); continue }
+        them(dongHang.song, b)
+        if (daThay.has(ten)) them(dongHang.trung, b)
+        daThay.add(ten)
+        const t = Date.parse(String(f.createdTime || ''))
+        if (Number.isFinite(t)) {
+            const tuoi = (now - t) / 86400_000
+            const moc = MOC_TUOI.find(([, max]) => tuoi <= max)!
+            them(dongHang.theoTuoi[moc[0]], b)
+            if (!dongHang.moiNhat || String(f.createdTime) > dongHang.moiNhat) dongHang.moiNhat = String(f.createdTime)
+        }
+    }
+    const nguoiSoHuu = [...chu.entries()].map(([email, v]) => ({ email: email || null, ...v })).sort((a, b) => b.bytes - a.bytes)
+    return { dongHang, media, khac, nguoiSoHuu }
+}
+
+const DEM_PHAN_TICH = new WeakMap<object, { luc: number; kq?: PhanTichDrive | { loi: string }; dang?: Promise<PhanTichDrive | { loi: string }> }>()
+const PHAN_TICH_MS = 30 * 60_000
+
+/** phanTichDriveKengi có đệm 30 phút + gộp lượt gọi trùng (trang mở hai tab không liệt kê Drive hai lần). */
+export async function phanTichDriveCoDem(storePrisma: any, o: { lamMoi?: boolean } = {}): Promise<(PhanTichDrive | { loi: string }) & { docLuc: string }> {
+    const now = Date.now()
+    const dem = DEM_PHAN_TICH.get(storePrisma)
+    if (dem?.dang) { const kq = await dem.dang; return { ...kq, docLuc: new Date(dem.luc).toISOString() } }
+    if (dem?.kq && !o.lamMoi && now - dem.luc < PHAN_TICH_MS && !('loi' in dem.kq)) return { ...dem.kq, docLuc: new Date(dem.luc).toISOString() }
+    const dang = phanTichDriveKengi(storePrisma).catch((e: any) => ({ loi: moTaLoiGoogle(e) }))
+    DEM_PHAN_TICH.set(storePrisma, { luc: now, dang })
+    const kq = await dang
+    DEM_PHAN_TICH.set(storePrisma, { luc: now, kq })
+    return { ...kq, docLuc: new Date(now).toISOString() }
+}
+
+/* ─── CHUÔNG «DRIVE SẮP ĐẦY / ĐÃ ĐẦY» (nhịp ngoài /api/cron/tick, mỗi giờ) ─────────────────────────────────
+ * Đầy là tắc CẢ trạm quay video đóng hàng lẫn máy dựng — không nói thì chủ shop chỉ thấy khi đi tìm video khiếu nại.
+ * Chỉ cửa hàng đã kết nối Drive bằng tài khoản chủ shop (SA không có dung lượng riêng). Một tin mỗi mức mỗi ngày. */
+export async function nhipBaoDriveDay(now = Date.now()): Promise<string> {
+    const { registryPrisma, getStorePrisma, giuClient } = await import('./prisma')
+    const { baoChuong } = await import('./henGioDangVideo')
+    const ngay = new Date(now + 7 * 3600_000).toISOString().slice(0, 10)
+    const ra: string[] = []
+    const stores = await registryPrisma.store.findMany({ where: { status: 'active' }, select: { code: true, schema: true } }) as any[]
+    for (const st of stores) {
+        const schema = String(st.schema || '').replace(/[^A-Za-z0-9_]/g, '')
+        if (!schema) continue
+        let coKetNoi = false
+        try {
+            const r: any[] = await registryPrisma.$queryRawUnsafe(`SELECT ("driveOauthToken" IS NOT NULL AND "driveOauthToken" <> '') AS co FROM "${schema}"."StoreSettings" LIMIT 1`)
+            coKetNoi = !!r[0]?.co
+        } catch { continue }   // schema cũ chưa có cột ⇒ chưa kết nối
+        if (!coKetNoi) continue
+        const nha = giuClient(st.schema)
+        try {
+            const sp: any = getStorePrisma(st.schema)
+            const q = await docDungLuongDrive(sp, { lamMoi: true, now })
+            if (!q.docDuoc || !(q.day || q.sapDay)) { ra.push(`${st.code}: ${q.docDuoc ? `${q.phanTram ?? '?'}%` : 'khong-doc-duoc'}`); continue }
+            if (q.day) {
+                await baoChuong(sp, 'warning', 'Google Drive đã HẾT dung lượng — video không lên được',
+                    `${cauDriveDay(q)} Trạm quay video đóng hàng đang giữ video trong máy chờ Drive có chỗ — đừng xoá dữ liệu trình duyệt ở máy trạm.`,
+                    `[drive-day:${ngay}]`)
+            } else {
+                await baoChuong(sp, 'warning', `Google Drive sắp đầy (${q.phanTram}%)`,
+                    `Còn ${chuDungLuong(q.conTrong)} / ${chuDungLuong(q.gioiHan)}${q.thungRac >= 1024 ** 3 ? `; thùng rác Drive đang giữ ${chuDungLuong(q.thungRac)} — dọn thùng rác là nhả ra ngay` : ''}. Đầy rồi thì video đóng hàng và video Media đều không lên được.`,
+                    `[drive-sap-day:${ngay}]`)
+            }
+            ra.push(`${st.code}: bao ${q.day ? 'day' : 'sap-day'} ${q.phanTram ?? '?'}%`)
+        } catch (e: any) {
+            ra.push(`${st.code}: loi ${String(e?.message || e).slice(0, 80)}`)
+        } finally {
+            nha()
+        }
+    }
+    return ra.join('; ') || 'khong-co-cua-hang'
+}
+
+/** Liệt kê cả cây thư mục video của cửa hàng (sống + thùng rác) rồi phân loại. Chậm (~vài chục giây) — chỉ gọi khi cần. */
+export async function phanTichDriveKengi(storePrisma: any, o: { hanMs?: number; tranTep?: number } = {}): Promise<PhanTichDrive | { loi: string }> {
+    const batDau = Date.now()
+    const han = o.hanMs ?? 150_000
+    const tran = o.tranTep ?? 60_000
+    const st = await storePrisma.storeSettings.findFirst({ select: { driveFolderId: true } as any }).catch(() => null) as any
+    const goc = String(st?.driveFolderId || '').trim()
+    if (!goc) return { loi: 'Cửa hàng chưa khai thư mục Google Drive chứa video' }
+    let drive: any
+    try { drive = (await (await import('./driveOAuth')).getStoreDriveWriter(storePrisma)).drive } catch (e: any) { return { loi: moTaLoiGoogle(e) } }
+    const thuMuc: string[] = [goc]
+    for (let i = 0; i < thuMuc.length && i < 500; i++) {
+        let pageToken: string | undefined
+        do {
+            const r = await drive.files.list({
+                q: `'${thuMuc[i]}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`,
+                fields: 'nextPageToken, files(id)', pageSize: 200, pageToken,
+            }, { timeout: 60_000 })
+            for (const f of r.data.files || []) thuMuc.push(f.id)
+            pageToken = r.data.nextPageToken || undefined
+        } while (pageToken)
+    }
+    const media = await storePrisma.sanMedia.findMany({ where: { nguon: 'drive', nguonId: { not: null } }, select: { nguonId: true } }).catch(() => []) as any[]
+    const mediaIds = new Set<string>(media.map(m => String(m.nguonId)))
+    const tep: any[] = []
+    let biCatTran = false
+    outer:
+    for (const fid of thuMuc) {
+        let pageToken: string | undefined
+        do {
+            if (Date.now() - batDau > han || tep.length >= tran) { biCatTran = true; break outer }
+            const r = await drive.files.list({
+                // KHÔNG lọc trashed ⇒ lấy cả tệp trong thùng rác (vẫn giữ cha cũ)
+                q: `'${fid}' in parents and mimeType != 'application/vnd.google-apps.folder'`,
+                fields: 'nextPageToken, files(id, name, size, createdTime, trashed, owners(emailAddress))',
+                pageSize: 1000, pageToken,
+            }, { timeout: 60_000 })
+            for (const f of r.data.files || []) tep.push({ ...f, ownerEmail: f.owners?.[0]?.emailAddress || null })
+            pageToken = r.data.nextPageToken || undefined
+        } while (pageToken)
+    }
+    return { thuMuc: thuMuc.length, ...phanLoaiTep(tep, mediaIds), ms: Date.now() - batDau, biCatTran }
+}

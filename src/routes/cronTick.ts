@@ -72,6 +72,14 @@ router.post('/tick', async (req: Request, res: Response) => {
             ra.mayDungVideo = await nhipNhacMayDung()
         } catch (e: any) { ra.mayDungVideo = 'loi: ' + (e?.message || e) }
     }
+    /* Google Drive sắp đầy / đã đầy (05/12/2026): Drive chủ shop là chỗ chứa CHUNG của video đóng hàng và video Media —
+     * đầy là cả hai cùng tắc. Mỗi giờ đọc hạn mức (about.get, rẻ), chuông một lần mỗi mức mỗi ngày. lib/dungLuongDrive.ts */
+    if (new Date().getUTCMinutes() === 25) {
+        try {
+            const { nhipBaoDriveDay } = await import('../lib/dungLuongDrive')
+            ra.driveDay = await nhipBaoDriveDay()
+        } catch (e: any) { ra.driveDay = 'loi: ' + (e?.message || e) }
+    }
     /* Nhắc TikTok xác nhận đủ bằng chứng (09/10/2026) — mỗi 10 phút; mỗi giờ một tin / cửa hàng do dấu
      * trong thông báo lo. Chạy ở NHỊP NGOÀI để có CPU cả đêm (cpu-throttling). */
     /* Gửi tin Zalo cho khách (18/10/2026): hàng đợi ZaloDotGuiNhom, mỗi phút tối đa guiMoiPhut nhóm/cửa hàng —
