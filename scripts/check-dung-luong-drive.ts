@@ -6,11 +6,14 @@
  *   · số đo hạn mức ⇒ đầy / sắp đầy / không giới hạn; đọc hỏng ≠ đầy (không chặn),
  *   · máy dựng xin việc khi Drive đầy ⇒ 'drive-day', KHÔNG giữ chỗ, KHÔNG giao việc; còn chỗ / đọc hỏng ⇒ như cũ,
  *   · máy báo lỗi Drive đầy ⇒ đánh dấu ngay, tạm dừng giữ dấu,
- *   · phân loại tệp trong cây thư mục video (đóng hàng sống / bản trùng / thùng rác / Media). */
+ *   · phân loại tệp trong cây thư mục video (đóng hàng sống / bản trùng / thùng rác / Media),
+ *   · dọn Drive theo năm (lib/donDriveTheoNam): đúng năm theo giờ VN, mặc định chỉ video, xác nhận lệch ⇒ từ chối, chỉ
+ *     cho vào thùng rác — KHÔNG lời gọi xoá hẳn nào. */
 import {
     tuStorageQuota, laLoiDriveDay, cauDriveDay, chuDungLuong, docDungLuongDrive, danhDauDriveDay, kiemDriveChoMayDung,
     phanLoaiTep, cheEmail, _xoaDemDungLuong, CON_TOI_THIEU, kieuDriveDay, gopNgoaiCay,
 } from '../src/lib/dungLuongDrive'
+import { gopTheoNam, mocNamVN, lietKeTheoNam, boVaoThungRacTheoNam } from '../src/lib/donDriveTheoNam'
 import { loiDriveDay } from '../src/lib/driveChunkUpload'
 import { nhanViec, xongViec } from '../src/lib/videoTuDong'
 
@@ -227,6 +230,78 @@ async function main() {
         dung('Media nhận theo fileId (sống 18MB, rác 12MB), tệp lạ vào «khác»', r.media.song.bytes === 18 * MB && r.media.thungRac.bytes === 12 * MB && r.khac.song.soTep === 1)
         dung('mới nhất = tệp đóng hàng mới nhất', r.dongHang.moiNhat === t(2 - 0.001))
         dung('chủ sở hữu: tách theo tài khoản, nhiều byte trước', r.nguoiSoHuu[0].email === 'chu@x.y' && r.nguoiSoHuu.length === 2 && r.nguoiSoHuu[1].bytes === 20 * MB)
+    }
+
+    /* ── 6. Dọn Drive theo năm — đúng năm (giờ VN), mặc định chỉ video, xác nhận phải khớp, KHÔNG xoá hẳn ── */
+    {
+        const MB = 1024 * 1024
+        const m = mocNamVN(2025)
+        dung('mốc năm theo giờ VN: 00:00 01/01/2025 VN = 2024-12-31T17:00:00Z', m.tu === '2024-12-31T17:00:00Z' && m.den === '2025-12-31T17:00:00Z', JSON.stringify(m))
+        const TEP = [
+            { id: 'v1', name: 'quay-1.webm', size: String(200 * MB), mimeType: 'video/webm', parents: ['thu-muc-a'], createdTime: '2025-12-20T03:00:00.000Z' },
+            { id: 'v2', name: 'quay-2.mp4', size: String(100 * MB), mimeType: 'video/mp4', parents: ['thu-muc-b'], createdTime: '2025-08-30T05:00:00.000Z' },
+            { id: 'v3', name: 'dau-nam.mp4', size: String(10 * MB), mimeType: 'video/mp4', parents: [], createdTime: '2024-12-31T17:30:00.000Z' },   // 00:30 01/01/2025 VN ⇒ CÓ
+            { id: 'x1', name: 'giao-thua.mp4', size: String(10 * MB), mimeType: 'video/mp4', parents: ['thu-muc-a'], createdTime: '2025-12-31T17:30:00.000Z' },   // 00:30 01/01/2026 VN ⇒ KHÔNG
+            { id: 'x2', name: 'cu.mp4', size: String(10 * MB), mimeType: 'video/mp4', parents: ['thu-muc-a'], createdTime: '2024-12-31T16:59:59.000Z' },   // 23:59 31/12/2024 VN ⇒ KHÔNG
+            { id: 'x3', name: 'khong-ngay.mp4', size: String(10 * MB), mimeType: 'video/mp4', parents: ['thu-muc-a'] },   // thiếu ngày ⇒ KHÔNG đoán
+            { id: 'd1', name: 'so-sach.xlsx', size: String(1 * MB), mimeType: 'application/vnd.ms-excel', parents: ['tai-lieu'], createdTime: '2025-05-01T00:00:00.000Z' },
+            { id: 'a1', name: 'anh.jpg', size: String(2 * MB), mimeType: 'image/jpeg', parents: ['tai-lieu'], createdTime: '2025-05-01T00:00:00.000Z' },
+            { id: 'k1', name: 'DON_X_1.webm', size: String(30 * MB), mimeType: 'video/webm', parents: ['cay1'], createdTime: '2025-11-01T00:00:00.000Z' },
+        ]
+        const g = gopTheoNam(TEP, { ...m, chi: 'video', cay: new Set(['cay1']) })
+        dung('năm 2025: 6 tệp (bỏ ngoài: giao thừa sang 2026, cuối 2024, tệp thiếu ngày)', g.tong.soTep === 6 && !g.chon.some(f => f.id.startsWith('x')), JSON.stringify(g.tong))
+        dung('mặc định chỉ VIDEO: bỏ 4 video, GIỮ tài liệu + ảnh', g.seBo.soTep === 4 && g.chon.map(f => f.id).sort().join() === 'k1,v1,v2,v3'
+            && g.giuLai.soTep === 2 && g.theoLoai.khac.soTep === 1 && g.theoLoai.anh.soTep === 1, g.chon.map(f => f.id).join())
+        dung('xác nhận = «số tệp/số byte» của phần sẽ bỏ', g.xacNhan === `4/${340 * MB}`, g.xacNhan)
+        dung('thư mục: lớn trước, tệp ở gốc Drive có nhóm riêng, đánh dấu thư mục thuộc cây Kengi', g.thuMuc[0].id === 'thu-muc-a'
+            && g.thuMuc.some(t => t.id === '(gốc Drive)' && t.soTep === 1) && g.thuMuc.find(t => t.id === 'cay1')?.trongCayKengi === true && g.trongCayKengi.soTep === 1)
+        const g2 = gopTheoNam(TEP, { ...m, chi: 'tat-ca', cay: new Set(), boQua: new Set(['thu-muc-b']) })
+        dung('«tat-ca» + bỏ qua một thư mục: bỏ 5 tệp, giữ đúng thư mục bỏ qua', g2.seBo.soTep === 5 && !g2.chon.some(f => f.id === 'v2') && g2.giuLai.soTep === 1)
+
+        // Drive giả: ghi từng lời gọi; lời gọi xoá hẳn (delete / emptyTrash) mà xảy ra là SAI
+        const goi = { update: [] as string[], xoaHan: 0, cauHoi: [] as string[] }
+        let loiNhip = 1   // lần đầu bỏ v1 Google bảo chậm lại (403 userRateLimitExceeded) ⇒ phải đợi rồi thử lại
+        const driveGia = {
+            files: {
+                list: async ({ q }: any) => {
+                    goi.cauHoi.push(q)
+                    if (q.includes("mimeType = 'application/vnd.google-apps.folder'")) return { data: { files: [] } }
+                    return { data: { files: TEP } }   // Drive giả không lọc — hàm vẫn phải tự soát năm
+                },
+                get: async ({ fileId }: any) => ({ data: { name: 'TM-' + fileId, parents: [] } }),
+                update: async ({ fileId, requestBody }: any) => {
+                    if (requestBody?.trashed !== true) throw new Error('chỉ được cho vào thùng rác')
+                    if (fileId === 'v1' && loiNhip-- > 0) { const e: any = new Error('Rate limit'); e.code = 403; e.errors = [{ reason: 'userRateLimitExceeded' }]; throw e }
+                    goi.update.push(fileId)
+                    return { data: { id: fileId } }
+                },
+                delete: async () => { goi.xoaHan++; return {} },
+                emptyTrash: async () => { goi.xoaHan++; return {} },
+            },
+        }
+        const spGia = { storeSettings: { findFirst: async () => ({ driveFolderId: 'cay1' }) } }
+        const ketNoi = async () => ({ nguon: 'chu-shop' as const, drive: driveGia })
+        const xem: any = await lietKeTheoNam(spGia, { nam: 2025, ketNoi })
+        dung('xem trước: chỉ hỏi tệp CÒN SỐNG của chính tài khoản, đúng mốc năm', goi.cauHoi.some(q => q.includes("'me' in owners") && q.includes('trashed = false')
+            && q.includes(`createdTime >= '${m.tu}'`) && q.includes(`createdTime < '${m.den}'`)))
+        dung('xem trước: KHÔNG bỏ gì, có tên thư mục, cùng xác nhận', goi.update.length === 0 && xem.thuMuc?.[0]?.ten === 'TM-thu-muc-a' && xem.xacNhan === g.xacNhan, String(xem.loi || ''))
+        const sai: any = await boVaoThungRacTheoNam(spGia, { nam: 2025, ketNoi, xacNhan: '4/1' })
+        dung('xác nhận lệch ⇒ TỪ CHỐI, không bỏ tệp nào', !!sai.loi && sai.xacNhanMoi === g.xacNhan && goi.update.length === 0, sai.loi)
+        const bo: any = await boVaoThungRacTheoNam(spGia, { nam: 2025, ketNoi, xacNhan: g.xacNhan })
+        dung('xác nhận khớp ⇒ đúng 4 video vào thùng rác (đợi rồi thử lại khi Google bảo chậm), KHÔNG xoá hẳn', !bo.loi && bo.daBo?.soTep === 4
+            && goi.update.slice().sort().join() === 'k1,v1,v2,v3' && goi.xoaHan === 0 && bo.soLoi === 0 && bo.tepLoi?.length === 0 && bo.conLai === 0, JSON.stringify(bo))
+        // một tệp Google không cho bỏ (404) ⇒ ghi vào tepLoi, cả lượt vẫn là KẾT QUẢ (không có `loi` từ chối) — route soát `kq.loi`
+        const driveHong = { files: { ...driveGia.files, update: async ({ fileId }: any) => {
+            if (fileId === 'v2') { const e: any = new Error('File not found'); e.code = 404; throw e }
+            return { data: { id: fileId } }
+        } } }
+        const bo2: any = await boVaoThungRacTheoNam(spGia, { nam: 2025, ketNoi: async () => ({ nguon: 'chu-shop' as const, drive: driveHong }), xacNhan: g.xacNhan })
+        dung('một tệp lỗi ⇒ vẫn là kết quả (không «loi» từ chối), tepLoi ghi đúng tệp, còn lại 1', bo2.loi === undefined && bo2.soLoi === 1 && bo2.tepLoi?.[0]?.id === 'v2'
+            && bo2.daBo?.soTep === 3 && bo2.conLai === 1, JSON.stringify(bo2))
+        const sa: any = await lietKeTheoNam(spGia, { nam: 2025, ketNoi: async () => ({ nguon: 'service-account' as const, drive: driveGia }) })
+        dung('chưa nối Drive bằng tài khoản chủ shop ⇒ từ chối (không dọn Drive của máy chủ)', !!sa.loi)
+        const namSai: any = await lietKeTheoNam(spGia, { nam: Number.NaN, ketNoi })
+        dung('năm hỏng ⇒ từ chối', !!namSai.loi)
     }
 
     console.log(loi ? `\n✗ ${loi} ca SAI` : '\n✓ Tất cả ca đều đúng')

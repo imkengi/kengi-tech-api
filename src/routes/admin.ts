@@ -8285,6 +8285,74 @@ router.get('/do-dung-luong-drive', async (req: Request, res: Response) => {
     }
 })
 
+/**
+ * DỌN DRIVE THEO NĂM (05/12/2026 — chủ shop nhắn «dọn dẹp drive giùm, cái nào <năm> xoá hết»). lib/donDriveTheoNam.
+ *  · GET  /admin/drive-theo-nam?storeCode=X&nam=YYYY[&chi=video|tat-ca][&boQua=idThuMuc,…] — XEM TRƯỚC, chỉ đọc
+ *  · POST /admin/drive-theo-nam/bo-vao-thung-rac {storeCode, nam, chi, boQua, xacNhan} — CHỈ x-admin-key; xacNhan phải
+ *    khớp «số tệp/số byte» của lần xem trước. Chỉ CHO VÀO THÙNG RÁC (30 ngày lấy lại được), KHÔNG xoá hẳn.
+ * storeCode BẮT BUỘC (không mặc định cửa hàng nào).
+ */
+function thamSoDonTheoNam(src: any) {
+    return {
+        storeCode: String(src?.storeCode || '').trim(),
+        nam: Number(src?.nam),
+        chi: (src?.chi === 'tat-ca' ? 'tat-ca' : 'video') as 'video' | 'tat-ca',
+        boQua: (Array.isArray(src?.boQua) ? src.boQua : String(src?.boQua || '').split(',')).map((s: any) => String(s).trim()).filter(Boolean) as string[],
+    }
+}
+
+router.get('/drive-theo-nam', async (req: Request, res: Response) => {
+    try {
+        const t = thamSoDonTheoNam(req.query)
+        if (!t.storeCode) { res.status(400).json({ success: false, error: 'Thiếu storeCode' }); return }
+        const store = await prisma.store.findFirst({ where: { code: t.storeCode }, select: { schema: true, name: true } })
+        if (!store) { res.status(404).json({ success: false, error: 'store?' }); return }
+        const { lietKeTheoNam } = await import('../lib/donDriveTheoNam')
+        const { chuDungLuong } = await import('../lib/dungLuongDrive')
+        const kq: any = await lietKeTheoNam(getStorePrisma(store.schema), { nam: t.nam, chi: t.chi, boQua: t.boQua, hanMs: 240_000 })
+        if (typeof kq.loi === 'string') { res.status(422).json({ success: false, error: kq.loi }); return }
+        const chu = (n: any) => ({ ...n, chu: chuDungLuong(n.bytes) })
+        const { chon, ...con } = kq
+        res.json({
+            success: true,
+            data: {
+                cuaHang: store.name,
+                ...con,
+                tong: chu(kq.tong), seBo: chu(kq.seBo), giuLai: chu(kq.giuLai), trongCayKengi: chu(kq.trongCayKengi),
+                theoLoai: { video: chu(kq.theoLoai.video), anh: chu(kq.theoLoai.anh), khac: chu(kq.theoLoai.khac) },
+                thuMuc: kq.thuMuc.map((m: any) => ({ ...chu(m), seBo: chu(m.seBo) })),
+            },
+        })
+    } catch (err: any) {
+        res.status(500).json({ success: false, error: String(err?.message || err).slice(0, 300) })
+    }
+})
+
+router.post('/drive-theo-nam/bo-vao-thung-rac', async (req: Request, res: Response) => {
+    const key = req.headers['x-admin-key'] as string
+    if (!ADMIN_KEY || !key || !safeEqual(key, ADMIN_KEY)) {
+        res.status(403).json({ success: false, error: 'Chỉ chạy được bằng khoá quản trị (x-admin-key)' })
+        return
+    }
+    try {
+        const t = thamSoDonTheoNam({ ...(req.query || {}), ...(req.body || {}) })
+        const xacNhan = String(req.body?.xacNhan || req.query.xacNhan || '').trim()
+        if (!t.storeCode) { res.status(400).json({ success: false, error: 'Thiếu storeCode' }); return }
+        const store = await prisma.store.findFirst({ where: { code: t.storeCode }, select: { schema: true } })
+        if (!store) { res.status(404).json({ success: false, error: 'store?' }); return }
+        const { boVaoThungRacTheoNam } = await import('../lib/donDriveTheoNam')
+        const { chuDungLuong } = await import('../lib/dungLuongDrive')
+        const kq: any = await boVaoThungRacTheoNam(getStorePrisma(store.schema), { nam: t.nam, chi: t.chi, boQua: t.boQua, xacNhan })
+        // `kq.loi` (chuỗi) = cả lượt bị TỪ CHỐI; tệp lỗi lẻ nằm ở `kq.tepLoi`
+        console.log(`[drive-theo-nam] ${t.storeCode} nam=${t.nam} chi=${t.chi} boQua=${t.boQua.length}: ${typeof kq.loi === 'string'
+            ? `TU CHOI — ${kq.loi}` : `bo ${kq.daBo.soTep} tep / ${chuDungLuong(kq.daBo.bytes)}, loi ${kq.soLoi}, con ${kq.conLai}${kq.dungSom ? `, dung som ${kq.dungSom}` : ''}`}`)
+        if (typeof kq.loi === 'string') { res.status(409).json({ success: false, error: kq.loi, xacNhanMoi: kq.xacNhanMoi }); return }
+        res.json({ success: true, data: { ...kq, daBo: { ...kq.daBo, chu: chuDungLuong(kq.daBo.bytes) } } })
+    } catch (err: any) {
+        res.status(500).json({ success: false, error: String(err?.message || err).slice(0, 300) })
+    }
+})
+
 router.get('/do-video-dong-hang', async (req: Request, res: Response) => {
     try {
         const storeCode = String(req.query.storeCode || 'KENGISTORE').trim()

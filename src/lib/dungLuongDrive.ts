@@ -50,7 +50,7 @@ export type DungLuongDrive =
     }
     | { docDuoc: false; lyDo: string; docLuc: string }
 
-type KetNoiDrive = { drive: any; nguon: 'chu-shop' | 'service-account'; email?: string }
+export type KetNoiDrive = { drive: any; nguon: 'chu-shop' | 'service-account'; email?: string }
 type Dem = { luc: number; kq: DungLuongDrive }
 
 /** Đệm theo client cửa hàng (getStorePrisma giữ một client mỗi schema) — bị đẩy khỏi bộ nhớ thì đọc lại, không sao. */
@@ -375,7 +375,7 @@ export async function phanTichDriveKengi(storePrisma: any, o: { hanMs?: number; 
 }
 
 /** Cây thư mục video Kengi: thư mục gốc (StoreSettings.driveFolderId) + mọi thư mục con còn sống. */
-async function lietKeCay(drive: any, goc: string): Promise<string[]> {
+export async function lietKeCay(drive: any, goc: string): Promise<string[]> {
     const thuMuc: string[] = [goc]
     for (let i = 0; i < thuMuc.length && i < 500; i++) {
         let pageToken: string | undefined
@@ -408,7 +408,21 @@ export type PhanTichNgoaiCay = {
     biCatTran: boolean
 }
 
-const GOC_DRIVE = '(gốc Drive)'
+export const GOC_DRIVE = '(gốc Drive)'
+
+/** Tên thư mục kèm tên thư mục cha («Cha / Con») — tên trơn như «Video» dễ lẫn; hỏng thì null (không đoán). */
+export async function tenThuMucDrive(drive: any, id: string): Promise<string | null> {
+    if (id === GOC_DRIVE) return GOC_DRIVE
+    try {
+        const r = (await drive.files.get({ fileId: id, fields: 'name, parents' }, { timeout: 20_000 })).data || {}
+        const ten = String(r.name || '') || null
+        const cha = r.parents?.[0]
+        if (!ten || !cha) return ten
+        const tenCha = await drive.files.get({ fileId: cha, fields: 'name' }, { timeout: 20_000 }).then((x: any) => String(x.data?.name || ''), () => '')
+        return tenCha ? `${tenCha} / ${ten}` : ten
+    } catch { return null }
+}
+
 const rongNgay = (): NhomCoNgay => ({ soTep: 0, bytes: 0, cuNhat: null, moiNhat: null })
 function themNgay(n: NhomCoNgay, b: number, t: string | null) {
     them(n, b)
@@ -485,20 +499,8 @@ export async function phanTichNgoaiCayKengi(storePrisma: any, o: { hanMs?: numbe
         pageToken = r.data.nextPageToken || undefined
     } while (pageToken)
     const { thuMucDongHang, thuMucVideo, ...gop } = gopNgoaiCay(tep, cay)
-    /** «Cha / Con» — tên trơn như «Video» dễ lẫn; hỏng thì null (không đoán) */
-    const tenThuMuc = async (id: string): Promise<string | null> => {
-        if (id === GOC_DRIVE) return GOC_DRIVE
-        try {
-            const r = (await drive.files.get({ fileId: id, fields: 'name, parents' }, { timeout: 20_000 })).data || {}
-            const ten = String(r.name || '') || null
-            const cha = r.parents?.[0]
-            if (!ten || !cha) return ten
-            const tenCha = await drive.files.get({ fileId: cha, fields: 'name' }, { timeout: 20_000 }).then((x: any) => String(x.data?.name || ''), () => '')
-            return tenCha ? `${tenCha} / ${ten}` : ten
-        } catch { return null }
-    }
     const lonNhat = (m: Map<string, NhomCoNgay>) => [...m.entries()].sort((a, b) => b[1].bytes - a[1].bytes).slice(0, 8)
-    for (const [id, n] of lonNhat(thuMucDongHang)) gop.dongHang.thuMuc.push({ ten: await tenThuMuc(id), ...n })
-    for (const [id, n] of lonNhat(thuMucVideo)) gop.video.thuMuc.push({ ten: await tenThuMuc(id), ...n })
+    for (const [id, n] of lonNhat(thuMucDongHang)) gop.dongHang.thuMuc.push({ ten: await tenThuMucDrive(drive, id), ...n })
+    for (const [id, n] of lonNhat(thuMucVideo)) gop.video.thuMuc.push({ ten: await tenThuMucDrive(drive, id), ...n })
     return { ...gop, ms: Date.now() - batDau, biCatTran }
 }
