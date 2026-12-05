@@ -266,6 +266,8 @@ async function main() {
                 list: async ({ q }: any) => {
                     goi.cauHoi.push(q)
                     if (q.includes("mimeType = 'application/vnd.google-apps.folder'")) return { data: { files: [] } }
+                    // Drive thật lọc createdTime thì trả THIẾU (đo 05/12/2026) — giả y như vậy để ai thêm lại bộ lọc là ca đỏ
+                    if (q.includes('createdTime')) return { data: { files: TEP.slice(0, 2) } }
                     return { data: { files: TEP } }   // Drive giả không lọc — hàm vẫn phải tự soát năm
                 },
                 get: async ({ fileId }: any) => ({ data: { name: 'TM-' + fileId, parents: [] } }),
@@ -282,8 +284,9 @@ async function main() {
         const spGia = { storeSettings: { findFirst: async () => ({ driveFolderId: 'cay1' }) } }
         const ketNoi = async () => ({ nguon: 'chu-shop' as const, drive: driveGia })
         const xem: any = await lietKeTheoNam(spGia, { nam: 2025, ketNoi })
-        dung('xem trước: chỉ hỏi tệp CÒN SỐNG của chính tài khoản, đúng mốc năm', goi.cauHoi.some(q => q.includes("'me' in owners") && q.includes('trashed = false')
-            && q.includes(`createdTime >= '${m.tu}'`) && q.includes(`createdTime < '${m.den}'`)))
+        dung('xem trước: chỉ hỏi tệp CÒN SỐNG của chính tài khoản', goi.cauHoi.some(q => q.includes("'me' in owners") && q.includes('trashed = false')))
+        dung('xem trước: KHÔNG lọc createdTime trên câu hỏi Drive (Drive trả thiếu) — lọc năm tại chỗ, đủ 6 tệp năm 2025', !goi.cauHoi.some(q => q.includes('createdTime'))
+            && xem.tong?.soTep === 6, JSON.stringify(xem.tong))
         dung('xem trước: KHÔNG bỏ gì, có tên thư mục, cùng xác nhận', goi.update.length === 0 && xem.thuMuc?.[0]?.ten === 'TM-thu-muc-a' && xem.xacNhan === g.xacNhan, String(xem.loi || ''))
         const sai: any = await boVaoThungRacTheoNam(spGia, { nam: 2025, ketNoi, xacNhan: '4/1' })
         dung('xác nhận lệch ⇒ TỪ CHỐI, không bỏ tệp nào', !!sai.loi && sai.xacNhanMoi === g.xacNhan && goi.update.length === 0, sai.loi)

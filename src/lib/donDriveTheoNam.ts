@@ -131,10 +131,13 @@ async function docTheoNam(drive: any, storePrisma: any, o: TuyChon, coTen: boole
     const tep: TepDrive[] = []
     let biCatTran = false
     let pageToken: string | undefined
+    // KHÔNG lọc createdTime trên câu hỏi Drive: đo thật 05/12/2026, câu hỏi kèm `createdTime >= … and createdTime < …` trả
+    // THIẾU hàng trăm tệp mà createdTime (đọc về) nằm gọn trong năm — đọc không lọc thì thấy đủ. ⇒ đọc HẾT tệp còn sống
+    // của tài khoản rồi lọc năm tại chỗ (gopTheoNam soát [tu, den)). Cùng câu hỏi với phanTichNgoaiCayKengi (~35 giây).
     do {
         if (Date.now() - batDau > han || tep.length >= tran) { biCatTran = true; break }
         const r = await drive.files.list({
-            q: `'me' in owners and trashed = false and mimeType != 'application/vnd.google-apps.folder' and createdTime >= '${tu}' and createdTime < '${den}'`,
+            q: `'me' in owners and trashed = false and mimeType != 'application/vnd.google-apps.folder'`,
             fields: 'nextPageToken, files(id, name, size, mimeType, parents, createdTime)',
             pageSize: 1000, pageToken,
         }, { timeout: 60_000 })
