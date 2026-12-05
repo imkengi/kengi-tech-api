@@ -687,6 +687,11 @@ export async function buildDebtHistory(prisma: any, custId: string): Promise<{
             nguon?: 'kiotviet'
             /** Dòng này là một phiếu thu «Thu nợ» của Sổ quỹ (04/12/2026) — mã giống mã ở Sổ quỹ / Dòng tiền */
             soQuy?: true
+            /** id hoá đơn (Transaction) mà dòng này nằm TRỌN trên đó: bán hàng, trả cả phiếu, thu lúc bán, thu nợ theo
+             *  hoá đơn, phiếu thu / phiếu trả KiotViet chỉ thuộc một hoá đơn. Không có = không gắn đúng một hoá đơn nào
+             *  (phiếu thu chia nhiều hoá đơn, phiếu thu sổ quỹ, ghi nợ tay, dư đầu kỳ). App PC bấm dòng mở hoá đơn này
+             *  (05/12/2026) — đừng suy ngược từ mã PT…: mã tự đánh của dòng tay có thể trùng số với một hoá đơn. */
+            hoaDonId?: string
         }
 
         const history: DebtHistoryItem[] = []
@@ -706,7 +711,8 @@ export async function buildDebtHistory(prisma: any, custId: string): Promise<{
             }
         }
         const ngayKV = await docNgayPhieuThu(prisma, [...maKV])
-        const theoMaKV = new Map<string, { amount: number; date: string }>()
+        // phieu = các hoá đơn mang phần của mã đó — đúng MỘT hoá đơn thì dòng gom mới gắn hoaDonId
+        const theoMaKV = new Map<string, { amount: number; date: string; phieu: Set<string> }>()
 
         // Helper: generate PT code from receipt number or sequential
         const makePTCode = (receiptNumber?: string) => {
@@ -738,6 +744,7 @@ export async function buildDebtHistory(prisma: any, custId: string): Promise<{
                     label: 'Trả hàng',
                     amount: -t.total,
                     balance: 0,
+                    hoaDonId: t.id,
                 })
             }
 
@@ -751,6 +758,7 @@ export async function buildDebtHistory(prisma: any, custId: string): Promise<{
                     label: 'Bán hàng',
                     amount: t.total,
                     balance: 0,
+                    hoaDonId: t.id,
                 })
             }
 
@@ -765,8 +773,9 @@ export async function buildDebtHistory(prisma: any, custId: string): Promise<{
             for (const p of salePayments) {
                 const ngay = ngayKV.get(String(p.reference || ''))
                 if (!ngay) { conLaiLucBan.push(p); continue }
-                const g = theoMaKV.get(p.reference) ?? { amount: 0, date: ngay.toISOString() }
+                const g = theoMaKV.get(p.reference) ?? { amount: 0, date: ngay.toISOString(), phieu: new Set<string>() }
                 g.amount += p.amount
+                g.phieu.add(t.id)
                 theoMaKV.set(p.reference, g)
             }
             const saleReceived = conLaiLucBan.reduce((sum: number, p: any) => sum + p.amount, 0)
@@ -779,6 +788,7 @@ export async function buildDebtHistory(prisma: any, custId: string): Promise<{
                     label: 'Phiếu thu',
                     amount: -saleReceived,
                     balance: 0,
+                    hoaDonId: t.id,
                 })
             }
 
@@ -796,6 +806,7 @@ export async function buildDebtHistory(prisma: any, custId: string): Promise<{
                     label: 'Phiếu thu',
                     amount: -dp.amount,
                     balance: 0,
+                    hoaDonId: t.id,
                 })
             }
         }
@@ -820,6 +831,7 @@ export async function buildDebtHistory(prisma: any, custId: string): Promise<{
                 amount: -g.amount,
                 balance: 0,
                 nguon: 'kiotviet',
+                ...(g.phieu.size === 1 ? { hoaDonId: [...g.phieu][0] } : {}),
             })
         }
 
@@ -840,7 +852,7 @@ export async function buildDebtHistory(prisma: any, custId: string): Promise<{
                     ...(customer.name ? [{ transactionId: null, customerName: customer.name }] : []),
                 ],
             },
-            select: { id: true, code: true, totalRefund: true, refundAmount: true, createdAt: true },
+            select: { id: true, code: true, totalRefund: true, refundAmount: true, createdAt: true, transactionId: true },
         })
         for (const r of traKV) {
             const tong = Number(r.totalRefund) || 0
@@ -856,6 +868,7 @@ export async function buildDebtHistory(prisma: any, custId: string): Promise<{
                 amount: -truNo,
                 balance: 0,
                 nguon: 'kiotviet',
+                ...(r.transactionId ? { hoaDonId: String(r.transactionId) } : {}),
             })
         }
 
@@ -897,7 +910,8 @@ export async function buildDebtHistory(prisma: any, custId: string): Promise<{
                 /* Cùng phiếu đã có dòng gom các mẩu trên hoá đơn ⇒ đây là PHẦN KiotViet chia vào hoá đơn Kengi không
                  * giữ (18/11/2026, services/kiotvietSync.ts) — cộng vào chính dòng đó: một phiếu một dòng như KiotViet. */
                 const gop = history.find((h: any) => h.id === `kv-${maKVTraNo}`)
-                if (gop) { gop.amount -= e.amount; continue }
+                // có phần nằm NGOÀI mọi hoá đơn ⇒ dòng gom không còn nằm trọn trên một hoá đơn
+                if (gop) { gop.amount -= e.amount; delete gop.hoaDonId; continue }
                 entryCode = maKVTraNo
             }
 

@@ -207,6 +207,52 @@ async function main() {
     ok('24. chưa có ngày nào (bảng trống) → mọi phiếu TT hiện như cũ ở dòng PT, số dư cuối vẫn đúng',
         !lsCu.some((h: any) => h.code === 'TT100') && Math.round(lsCu[0].balance) === 300 && lsCu.some((h: any) => h.id === 'h1-receipt' && h.amount === -1000))
 
+    /* B2. hoaDonId (05/12/2026): app PC bấm một dòng sổ nợ để mở lại hoá đơn ⇒ dòng nào nằm TRỌN trên đúng một hoá đơn
+     * phải mang id hoá đơn đó; dòng không gắn đúng một hoá đơn thì KHÔNG mang (thà không mở còn hơn mở nhầm phiếu). */
+    console.log('— B2. Dòng sổ nợ thuộc hoá đơn nào (hoaDonId) —')
+    const phieuB2 = [
+        { id: 'g1', receiptNumber: 'HD201', customerId: 'k1', status: 'partial', total: 900, createdAt: t('2026-08-01T01:00:00Z') },
+        { id: 'g2', receiptNumber: 'HD202', customerId: 'k1', status: 'returned', total: 400, returnedAt: t('2026-08-03T01:00:00Z'), createdAt: t('2026-08-02T01:00:00Z') },
+        { id: 'g3', receiptNumber: 'HD203', customerId: 'k1', status: 'completed', total: 230, createdAt: t('2026-08-04T01:00:00Z') },
+    ]
+    const tienB2 = [
+        { id: 'q1', transactionId: 'g1', type: 'cash', amount: 100, reference: null },                       // trả trước lúc bán
+        { id: 'q2', transactionId: 'g1', type: 'transfer', amount: 300, reference: 'Thanh toán nợ HD201' },  // thu nợ theo hoá đơn
+        { id: 'q3', transactionId: 'g1', type: 'credit', amount: 500, reference: null },
+        { id: 'q4', transactionId: 'g1', type: 'cash', amount: 50, reference: 'TT900' },                     // TT900 chia HAI hoá đơn
+        { id: 'q5', transactionId: 'g3', type: 'cash', amount: 30, reference: 'TT900' },
+        { id: 'q6', transactionId: 'g3', type: 'cash', amount: 200, reference: 'TTHD203' },                  // KiotViet thu lúc bán
+        { id: 'q7', transactionId: 'g3', type: 'cash', amount: 5, reference: 'TT950' },                      // TT950: một hoá đơn + phần ngoài
+    ]
+    const dongNoB2 = [
+        { id: 'de8', customerId: 'k1', type: 'payment', amount: 20, description: 'Thu nợ khách', createdAt: t('2026-08-06T03:00:00Z') },
+        { id: 'de9', customerId: 'k1', type: 'payment', amount: 7, description: 'Trả nợ — phiếu thu TT950 (KiotViet)', createdAt: t('2026-08-07T03:00:00Z') },
+    ]
+    const traB2 = [
+        { id: 'r9', reason: 'Nhập từ KiotViet', status: 'refunded', transactionId: 'g3', customerName: 'Cửa hàng A', code: 'TH209', totalRefund: 15, refundAmount: 0, createdAt: t('2026-08-05T02:00:00Z') },
+        { id: 'r8', reason: 'Nhập từ KiotViet', status: 'refunded', transactionId: null, customerName: 'Cửa hàng A', code: 'TH208', totalRefund: 9, refundAmount: 0, createdAt: t('2026-08-05T03:00:00Z') },
+    ]
+    const { history: lsB2 } = await buildDebtHistory(khoGia({
+        khach: [{ ...KH, debt: 777 }], phieu: phieuB2, tien: tienB2, dongNo: dongNoB2, tra: traB2,
+        ngay: { TT900: '2026-08-20T03:00:00Z', TTHD203: '2026-08-04T01:00:00Z', TT950: '2026-08-07T03:00:00Z' },
+    }), 'k1')
+    const dongB2 = (id: string) => lsB2.find((h: any) => h.id === id)
+    const banB2 = lsB2.filter((h: any) => h.type === 'sale')
+    ok('24a. dòng bán hàng mang id CHÍNH hoá đơn (3/3)', banB2.length === 3 && banB2.every((h: any) => h.hoaDonId === h.id), banB2.map((h: any) => [h.id, h.hoaDonId]))
+    ok('24b. phiếu thu lúc bán (…-receipt) → hoá đơn của nó', dongB2('g1-receipt')?.hoaDonId === 'g1', dongB2('g1-receipt'))
+    ok('24c. thu nợ theo hoá đơn (id = Payment) → hoá đơn của nó', dongB2('q2')?.hoaDonId === 'g1' && dongB2('q2')?.code === 'PT201', dongB2('q2'))
+    ok('24d. trả cả phiếu (…-return) → hoá đơn đã trả', dongB2('g2-return')?.hoaDonId === 'g2', dongB2('g2-return'))
+    ok('24e. phiếu thu KiotViet nằm trên MỘT hoá đơn (TTHD203) → hoá đơn đó', dongB2('kv-TTHD203')?.hoaDonId === 'g3', dongB2('kv-TTHD203'))
+    ok('24f. phiếu thu KiotViet chia HAI hoá đơn (TT900) → không gắn hoá đơn nào', !!dongB2('kv-TT900') && dongB2('kv-TT900').hoaDonId === undefined, dongB2('kv-TT900'))
+    ok('24g. phiếu thu KiotViet có phần NGOÀI hoá đơn (TT950 = 5 trên HD203 + 7 trả nợ chung) → không gắn',
+        dongB2('kv-TT950')?.amount === -12 && dongB2('kv-TT950')?.hoaDonId === undefined, dongB2('kv-TT950'))
+    ok('24h. phiếu trả KiotViet có hoá đơn gốc → hoá đơn đó; không có hoá đơn gốc → không gắn',
+        dongB2('kv-tra-r9')?.hoaDonId === 'g3' && !!dongB2('kv-tra-r8') && dongB2('kv-tra-r8').hoaDonId === undefined, [dongB2('kv-tra-r9'), dongB2('kv-tra-r8')])
+    ok('24i. thu nợ tay (DebtEntry) + dư đầu kỳ → không gắn (mã PT tự đánh có thể trùng số với hoá đơn)',
+        !!dongB2('de8') && dongB2('de8').hoaDonId === undefined && !!dongB2('opening-balance') && dongB2('opening-balance').hoaDonId === undefined,
+        [dongB2('de8'), dongB2('opening-balance')])
+    ok('24j. thêm hoaDonId không đổi tiền: dòng mới nhất vẫn dư đúng nợ hiện tại', Math.round(lsB2[0].balance) === 777, lsB2[0])
+
     console.log('— C. Kéo phiếu thu khách —')
     const { keoPhieuThuKhach, newCounters } = await import('../src/services/kiotvietSync')
     const datPhieu = () => [
