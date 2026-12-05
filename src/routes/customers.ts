@@ -9,7 +9,8 @@ import { CreateCustomerSchema, UpdateCustomerSchema } from '../schemas'
 import { cacheDel } from '../lib/cache'
 import { nextCode } from '../lib/codeGenerator'
 import { khachNoTheoKiotViet, noTheoKiotViet } from '../lib/noKhachKiotViet'
-import { thuNoKhach, huyDongThuNo, loiThuNoChoHttp } from '../lib/thuNoKhach'
+import { thuNoKhach, huyDongThuNo, loiThuNoChoHttp, LoiThuNo } from '../lib/thuNoKhach'
+import { docDaoThuLucBan, docDaoThuNo, chanKhoaSoDaoThu, ghiDaoThu, khoaChuyenNoThuLucBan, type DaoThu } from '../lib/daoThuHoaDon'
 import { emitEntityEvent } from '../lib/webhookDispatch'
 import { tinhTronBo } from '../lib/diemSucKhoeKhach'
 import { COT_HOA_DON_KHACH } from '../lib/hoaDonKhach'
@@ -1092,6 +1093,10 @@ router.get('/:id/debt-history', authMiddleware, requirePermission('customers.vie
 //   - "<txId>-receipt" → sale-time receipt: drop non-credit payments (trừ các lần trả nợ theo hoá đơn), add credit, status=partial, debt+=amount
 //   - Payment.id ("Thanh toán nợ", hoặc tham chiếu gõ tay có bút toán COLLECT-<HĐ>-<payment>) → debt-payment receipt: delete payment, status=partial, debt+=amount
 //   - DebtEntry.id (type=payment) → manual payment: delete entry, debt+=amount
+// SỔ CÁI (05/12/2026, lib/daoThuHoaDon): hai nhánh đầu đảo bút toán thu trong CÙNG giao dịch — nhánh «-receipt» đảo khoá thu
+// LÚC BÁN (COLLECT-<HĐ>, -111, -112; thu đủ một loại tiền ⇒ COLLECT-<HĐ>-HUYTHU Nợ 131 / Có 111|112), nhánh Payment.id đảo
+// đúng COLLECT-<HĐ>-<payment.id>. Bản cũ để nguyên bút toán thu ⇒ sổ 131 thấp hơn nợ khách, 111/112 cao hơn thực tế.
+// Sổ ghi đã thu lúc bán NHIỀU hơn số huỷ / phiếu vừa đổi ở thao tác khác ⇒ 409; kỳ khoá ⇒ 423 — đều chưa huỷ gì.
 router.post('/:id/cancel-receipt', authMiddleware, requireRole('admin', 'manager', 'superadmin', 'owner'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
@@ -1128,6 +1133,8 @@ router.post('/:id/cancel-receipt', authMiddleware, requireRole('admin', 'manager
         let cancelledAmount = 0
         let cancelledCode = ''
         let scope: 'sale-receipt' | 'debt-payment' | 'manual' | 'cash-receipt' = 'sale-receipt'
+        // Bút toán sổ cái đã ghi cùng lượt huỷ (nhánh hoá đơn) — vào nhật ký hoạt động để lần ra về sau
+        let daoThu: DaoThu | null = null
 
         // ── Case 1: sale-time receipt ────────────────────────────────────────
         if (entryId.endsWith('-receipt')) {
@@ -1170,8 +1177,25 @@ router.post('/:id/cancel-receipt', authMiddleware, requireRole('admin', 'manager
                 res.status(400).json({ success: false, error: 'Không có phiếu thu để hủy' })
                 return
             }
+            /* Sổ cái: bút toán thu LÚC BÁN của hoá đơn phải đảo cùng lượt huỷ (lib/daoThuHoaDon). Đọc trước, ngoài giao dịch:
+             * sổ ghi đã thu nhiều hơn số đang huỷ ⇒ 409, kỳ khoá ⇒ 423, đọc hỏng ⇒ 500 — đều chưa huỷ gì. */
+            const dt = await docDaoThuLucBan(prisma, tx.receiptNumber, cancelledAmount)
+            await chanKhoaSoDaoThu(prisma, dt, tx.branchId ?? null)
+            daoThu = dt
 
             await prisma.$transaction(async (tx2) => {
+                /* Giành phiếu TRƯỚC mọi ghi chép: phiếu phải còn đúng như lúc đọc. Hai lượt huỷ cùng lúc (bấm đúp, hai máy), hay
+                 * huỷ đơn / thu nợ chen giữa ⇒ lượt sau 409 — không cộng nợ hai lần, không ghi sổ hai lần. */
+                const giu = await tx2.transaction.updateMany({
+                    where: { id: tx.id, status: tx.status, amountReceived: tx.amountReceived },
+                    data: {
+                        amountReceived: Math.max(0, (tx.amountReceived ?? 0) - cancelledAmount),
+                        status: 'partial',
+                    },
+                })
+                if (giu.count !== 1) {
+                    throw new LoiThuNo(409, `Phiếu ${tx.receiptNumber} vừa đổi ở thao tác khác (huỷ hoặc thu nợ ở máy khác) — tải lại sổ nợ; chưa huỷ gì`)
+                }
                 // Drop non-credit payments
                 await tx2.payment.deleteMany({
                     where: { id: { in: saleReceipts.map(p => p.id) } },
@@ -1193,14 +1217,6 @@ router.post('/:id/cancel-receipt', authMiddleware, requireRole('admin', 'manager
                         },
                     })
                 }
-                // Update tx: amountReceived down, status partial
-                await tx2.transaction.update({
-                    where: { id: tx.id },
-                    data: {
-                        amountReceived: Math.max(0, (tx.amountReceived ?? 0) - cancelledAmount),
-                        status: 'partial',
-                    },
-                })
                 // Customer debt up
                 await tx2.customer.update({
                     where: { id: customerId },
@@ -1218,6 +1234,8 @@ router.post('/:id/cancel-receipt', authMiddleware, requireRole('admin', 'manager
                         balance: Math.max(0, customer.debt) + cancelledAmount,
                     },
                 })
+                // Sổ cái — cùng giao dịch: ghi hỏng / thiếu bút toán đảo ⇒ cả lượt huỷ quay đầu
+                await ghiDaoThu(tx2, dt, { branchId: tx.branchId ?? null, userId: req.user?.userId ?? null, khach: customer.name })
             })
 
             cancelledCode = `PT${(tx.receiptNumber || '').replace(/\D/g, '')}`
@@ -1255,17 +1273,26 @@ router.post('/:id/cancel-receipt', authMiddleware, requireRole('admin', 'manager
             }
             cancelledAmount = payment.amount
             const tx = payment.transaction
+            // Sổ cái: đảo đúng bút toán của CHÍNH lần trả nợ này — COLLECT-<HĐ>-<payment.id> (lib/daoThuHoaDon)
+            const dt = await docDaoThuNo(prisma, tx.receiptNumber, payment.id)
+            await chanKhoaSoDaoThu(prisma, dt, tx.branchId ?? null)
+            daoThu = dt
 
             await prisma.$transaction(async (tx2) => {
-                await tx2.payment.delete({ where: { id: payment.id } })
+                // Giành đúng lần trả nợ này rồi đúng phiếu như lúc đọc — lượt huỷ / thu nợ chen giữa ⇒ 409, chưa huỷ gì
+                const xoa = await tx2.payment.deleteMany({ where: { id: payment.id } })
+                if (xoa.count !== 1) throw new LoiThuNo(409, 'Phiếu thu này vừa được huỷ ở thao tác khác — tải lại sổ nợ')
                 const newReceived = Math.max(0, (tx.amountReceived ?? 0) - cancelledAmount)
-                await tx2.transaction.update({
-                    where: { id: tx.id },
+                const giu = await tx2.transaction.updateMany({
+                    where: { id: tx.id, status: tx.status, amountReceived: tx.amountReceived },
                     data: {
                         amountReceived: newReceived,
                         status: newReceived < tx.total ? 'partial' : tx.status,
                     },
                 })
+                if (giu.count !== 1) {
+                    throw new LoiThuNo(409, `Phiếu ${tx.receiptNumber} vừa đổi ở thao tác khác (huỷ hoặc thu nợ ở máy khác) — tải lại sổ nợ; chưa huỷ gì`)
+                }
                 await tx2.customer.update({
                     where: { id: customerId },
                     data: { debt: { increment: cancelledAmount } },
@@ -1282,6 +1309,7 @@ router.post('/:id/cancel-receipt', authMiddleware, requireRole('admin', 'manager
                         balance: Math.max(0, customer.debt) + cancelledAmount,
                     },
                 })
+                await ghiDaoThu(tx2, dt, { branchId: tx.branchId ?? null, userId: req.user?.userId ?? null, khach: customer.name })
             })
 
             cancelledCode = `PT${(tx.receiptNumber || '').replace(/\D/g, '')}`
@@ -1338,7 +1366,15 @@ router.post('/:id/cancel-receipt', authMiddleware, requireRole('admin', 'manager
                     action: 'cancel_receipt',
                     entity: 'Customer',
                     entityId: customerId,
-                    details: JSON.stringify({ entryId, scope, amount: cancelledAmount, code: cancelledCode }),
+                    details: JSON.stringify({
+                        entryId, scope, amount: cancelledAmount, code: cancelledCode,
+                        ...(daoThu ? {
+                            butToan: [
+                                ...daoThu.khoaDao.map(k => `VOID-${k}`),
+                                ...(daoThu.chuyenNo ? [khoaChuyenNoThuLucBan(daoThu.soHoaDon)] : []),
+                            ],
+                        } : {}),
+                    }),
                 },
             })
         } catch { }
@@ -1353,6 +1389,12 @@ router.post('/:id/cancel-receipt', authMiddleware, requireRole('admin', 'manager
             data: { entryId, scope, amount: cancelledAmount, code: cancelledCode },
         })
     } catch (err) {
+        // Sổ ghi khác số đang huỷ / phiếu vừa đổi ở thao tác khác (409), kỳ khoá (423) — chưa huỷ gì; lỗi lạ ⇒ 500
+        const loi = loiThuNoChoHttp(err)
+        if (loi) {
+            res.status(loi.status).json({ success: false, error: loi.error, ...(loi.code ? { code: loi.code } : {}) })
+            return
+        }
         console.error('Cancel receipt error:', err)
         res.status(500).json({ success: false, error: 'Chưa huỷ được phiếu thu — thử lại sau ít phút' })
     }

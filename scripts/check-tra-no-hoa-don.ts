@@ -28,7 +28,7 @@ function khoGia(goc: { khach: any[]; phieu: any[]; tien: any[]; dongNo?: any[]; 
     let seq = 0
     const s = {
         khach: goc.khach.map(k => ({ ...k })), phieu: goc.phieu.map(p => ({ ...p })), tien: goc.tien.map(p => ({ ...p })),
-        dongNo: (goc.dongNo ?? []).map(e => ({ ...e })), but: goc.but ?? [], khoaDaHoi: [] as string[],
+        dongNo: (goc.dongNo ?? []).map(e => ({ ...e })), but: (goc.but ?? []).map(b => ({ ...b })), khoaDaHoi: [] as string[],
     }
     const kemThanhToan = (x: any) => ({ ...x, payments: s.tien.filter(p => p.transactionId === x.id).map(p => ({ ...p })) })
     const db: any = {
@@ -48,6 +48,14 @@ function khoGia(goc: { khach: any[]; phieu: any[]; tien: any[]; dongNo?: any[]; 
                 .sort((a, b) => a.createdAt - b.createdAt).map(kemThanhToan),
             findUnique: async ({ where }: any) => { const x = s.phieu.find(p => p.id === where.id); return x ? kemThanhToan(x) : null },
             update: async ({ where, data }: any) => { const x = s.phieu.find(p => p.id === where.id); Object.assign(x, data); return x },
+            // cancel-receipt giành phiếu bằng updateMany có điều kiện (05/12/2026)
+            updateMany: async ({ where, data }: any) => {
+                const x = s.phieu.find(p => p.id === where.id && (where.status === undefined || p.status === where.status)
+                    && (where.amountReceived === undefined || p.amountReceived === where.amountReceived))
+                if (!x) return { count: 0 }
+                Object.assign(x, data)
+                return { count: 1 }
+            },
         },
         payment: {
             findUnique: async ({ where, include }: any) => {
@@ -57,8 +65,9 @@ function khoGia(goc: { khach: any[]; phieu: any[]; tien: any[]; dongNo?: any[]; 
             },
             delete: async ({ where }: any) => { s.tien = s.tien.filter(p => p.id !== where.id) },
             deleteMany: async ({ where }: any) => {
+                const ids: string[] = typeof where.id === 'string' ? [where.id] : where.id.in
                 const n = s.tien.length
-                s.tien = s.tien.filter(p => !where.id.in.includes(p.id))
+                s.tien = s.tien.filter(p => !ids.includes(p.id))
                 return { count: n - s.tien.length }
             },
             update: async ({ where, data }: any) => { const p = s.tien.find(x => x.id === where.id); Object.assign(p, data); return p },
@@ -70,11 +79,19 @@ function khoGia(goc: { khach: any[]; phieu: any[]; tien: any[]; dongNo?: any[]; 
             create: async ({ data }: any) => { const e = { id: `de${++seq}`, createdAt: new Date(), ...data }; s.dongNo.push(e); return e },
         },
         journalEntry: {
+            // khoá đích danh: `reference: '<khoá>'` (reverseJournalByReference) hoặc `reference: { in: [...] }`
             findMany: async ({ where }: any) => {
                 if (goc.hongBut) throw Object.assign(new Error("Can't reach database server"), { code: 'P1001' })
-                const khoa: string[] = where.reference.in
+                const khoa: string[] = typeof where.reference === 'string' ? [where.reference] : where.reference.in
                 s.khoaDaHoi.push(...khoa)
-                return s.but.filter(b => khoa.includes(b.reference)).map(b => ({ reference: b.reference, createdAt: b.createdAt }))
+                return s.but.filter(b => khoa.includes(b.reference)).map(b => ({ ...b }))
+            },
+            // bút toán đảo của cancel-receipt (lib/daoThuHoaDon, 05/12/2026) — reference unique như CSDL thật
+            create: async ({ data }: any) => {
+                if (s.but.some(b => b.reference === data.reference)) throw Object.assign(new Error('Unique constraint failed on the fields: (`reference`)'), { code: 'P2002' })
+                const b = { id: `je${++seq}`, createdAt: new Date(), ...data }
+                s.but.push(b)
+                return b
             },
         },
         returnOrder: { findMany: async () => [] },
