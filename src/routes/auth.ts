@@ -965,9 +965,10 @@ router.post('/switch-branch', authMiddleware, async (req: AuthRequest, res: Resp
             return
         }
 
-        // 2. Determine which branches the user can access
+        // 2. Determine which branches the user can access — CÙNG danh sách vai trò với đăng nhập (lib/chiNhanhDangNhap) và
+        //    GET /auth/me (06/12/2026: bản cũ thiếu 'owner' ⇒ /me liệt kê mọi chi nhánh cho owner mà bấm đổi thì 403)
         const role = req.user!.role
-        const canAccessAll = role === 'admin' || role === 'manager' || role === 'superadmin'
+        const canAccessAll = VAI_TRO_MOI_CHI_NHANH.includes(String(role || '').toLowerCase())
 
         // Load the user's home branch assignment from the store schema
         const user = await storePrisma.user.findUnique({
@@ -1019,7 +1020,9 @@ router.post('/switch-branch', authMiddleware, async (req: AuthRequest, res: Resp
                 // địa chỉ / SĐT: hoá đơn in theo chi nhánh đang đăng nhập (06/12/2026 — FE lib/print/chiNhanhIn)
                 branch: { id: target.id, name: target.name, code: target.code, isMainBranch: target.isMainBranch, address: target.address ?? null, phone: target.phone ?? null },
                 accessibleBranches,
-                isCrossBranch: canAccessAll || accessibleBranches.length > 1,
+                // khớp GET /auth/me: quản trị / quản lý, hoặc đang ở chi nhánh CHÍNH của cửa hàng nhiều chi nhánh
+                isCrossBranch: canAccessAll
+                    || (target.isMainBranch === true && (await storePrisma.branch.count({ where: { status: { not: 'inactive' } } })) > 1),
             },
         })
     } catch (err: any) {

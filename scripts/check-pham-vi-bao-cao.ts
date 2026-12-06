@@ -149,6 +149,12 @@ async function main() {
     const gd = doc('src/routes/transactions.ts')
     ca('E9 Giao dịch: dieuKienLocGiaoDich + /stats + /by-salesperson theo phạm vi', /\{ \.\.\.locChiNhanhBaoCao\(req\) \}/.test(gd) && (gd.match(/napPhamViBaoCao/g) || []).length >= 4 && /AND: \[locChiNhanhBaoCao\(req\)\]/.test(gd))
     ca('E10 Chiến lược /opportunity truyền chi nhánh', /locChiNhanh: whereChiNhanh\(await phamViBaoCao\(req\)\)/.test(doc('src/routes/strategy.ts')))
+    const au = doc('src/routes/auth.ts')
+    const doiCn = au.slice(au.indexOf("router.post('/switch-branch'"), au.indexOf("router.post('/switch-branch'") + 6000)
+    ca('E12 đổi chi nhánh dùng CÙNG danh sách vai trò với đăng nhập + /me (owner không bị 403 khi /me đã liệt kê)',
+        /canAccessAll = VAI_TRO_MOI_CHI_NHANH\.includes\(String\(role \|\| ''\)\.toLowerCase\(\)\)/.test(doiCn)
+        && !/role === 'admin' \|\| role === 'manager'/.test(doiCn)
+        && /const canAccessAll = VAI_TRO_MOI_CHI_NHANH\.includes\(role\)/.test(au))
     const q = doc('src/lib/queries.ts')
     ca('E11 lib/queries: không còn lọc chặt kiểu cũ (rớt đơn sàn khi chọn chi nhánh chính)', !/::text IS NULL OR [a-z0-9]*\.?"branchId" = \$/.test(q) && (q.match(/sqlChiNhanh\(/g) || []).length >= 9)
 
