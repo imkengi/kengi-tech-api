@@ -7,6 +7,8 @@
  *  C. Mảnh SQL: sqlChiNhanh (NULL = cả cửa hàng; chi nhánh chính COALESCE dòng null), sqlTonChiNhanh (tồn của chi nhánh).
  *  D. Cỗ máy Chiến lược (coHoiTangTruong) nhận điều kiện chi nhánh mà không đè điều kiện ngày bán.
  *  E. Nối dây ở các route báo cáo (đọc mã nguồn): mỗi route lấy phạm vi từ lib/phamViBaoCao, khoá đệm mang phạm vi.
+ *  F. Trợ lý AI: nhân viên chi nhánh phụ bị ẩn công cụ đọc số cả cửa hàng (lib/quyenToolAi.TOOL_SO_CA_CUA_HANG) — cửa hậu
+ *     của luật ở phần A; chủ / quản lý / người chi nhánh chính như cũ.
  *
  * Phần ngữ nghĩa SQL (chạy thật trên Postgres) đã đo 06/12/2026 bằng Postgres nhúng với bảng sinh từ schema-store: 20/20
  * (doanh thu / biểu đồ / hàng bán chạy / Xuất–Nhập–Tồn / Tài chính cho cả cửa hàng, chi nhánh chính, hai chi nhánh phụ) — bộ
@@ -157,6 +159,83 @@ async function main() {
         && /const canAccessAll = VAI_TRO_MOI_CHI_NHANH\.includes\(role\)/.test(au))
     const q = doc('src/lib/queries.ts')
     ca('E11 lib/queries: không còn lọc chặt kiểu cũ (rớt đơn sàn khi chọn chi nhánh chính)', !/::text IS NULL OR [a-z0-9]*\.?"branchId" = \$/.test(q) && (q.match(/sqlChiNhanh\(/g) || []).length >= 9)
+
+    console.log('F. Trợ lý AI: nhân viên chi nhánh phụ không đọc hộ được số cả cửa hàng (lib/quyenToolAi)')
+    // Nạp muộn: bộ MCP kéo theo nhiều module, phần A–E không cần
+    const { TOOLS } = await import('../src/routes/mcp')
+    const { chonTool } = await import('../src/services/aiAgentRunner')
+    const { TOOL_SO_CA_CUA_HANG, toolAiBiChan } = await import('../src/lib/quyenToolAi')
+    const tenMcp = new Set(TOOLS.map((t) => t.name))
+    const lac = TOOL_SO_CA_CUA_HANG.filter((n) => !tenMcp.has(n))
+    ca('F1 mọi tên trong TOOL_SO_CA_CUA_HANG còn trong bộ MCP (đổi tên công cụ ⇒ sửa danh sách, kẻo khoá trượt âm thầm)', lac.length === 0, lac)
+    const ghi = TOOL_SO_CA_CUA_HANG.filter((n) => TOOLS.find((t) => t.name === n)?.write)
+    ca('F2 danh sách chỉ gồm công cụ ĐỌC (công cụ ghi đã theo vai trò ở /mcp-agent/chat)', ghi.length === 0, ghi)
+    const anCua = async (u: { role: string; branchId: string | null; isMainBranch: boolean }) =>
+        toolAiBiChan({ user: { userId: 'u', ...u }, storePrisma: { user: { findUnique: async () => ({ permissions: '[]' }) } } } as any)
+    const soCaCH = (s: Set<string>) => TOOL_SO_CA_CUA_HANG.filter((n) => s.has(n))
+    for (const [ten, u] of [['nhân viên B', nvB], ['thu ngân B', thuNganB]] as const) {
+        const g = soCaCH(await anCua(u))
+        ca(`F3 ${ten}: ẩn ĐỦ ${TOOL_SO_CA_CUA_HANG.length} công cụ số cả cửa hàng`, g.length === TOOL_SO_CA_CUA_HANG.length, g.length)
+    }
+    const khongGioiHan: [string, { role: string; branchId: string | null; isMainBranch: boolean }][] = [
+        ['chủ', chu], ['quản lý B', quanLyB], ['nhân viên chi nhánh chính', nvChinh], ['nhân viên chưa gán chi nhánh', chuaGan],
+        ['vai trò owner ở B', { role: 'owner', branchId: 'B', isMainBranch: false }],
+        ['vai trò "Admin" viết hoa ở B', { role: 'Admin', branchId: 'B', isMainBranch: false }],
+    ]
+    for (const [ten, u] of khongGioiHan) {
+        const g = soCaCH(await anCua(u))
+        ca(`F4 ${ten}: không bị ẩn công cụ số cả cửa hàng nào (như trước)`, g.length === 0, g)
+    }
+    const traCuu = ['search_products', 'get_product', 'search_customers', 'get_customer', 'get_transaction', 'stock_by_warehouse', 'list_promotions']
+    const anB = await anCua(nvB)
+    ca('F5 nhân viên B vẫn tra hàng, tra khách, xem một phiếu theo mã, tồn theo kho, khuyến mãi', traCuu.every((n) => tenMcp.has(n) && !anB.has(n)),
+        traCuu.filter((n) => !tenMcp.has(n) || anB.has(n)))
+    const guiAi = chonTool(false, undefined, true, [...anB]).dung.map((t) => t.name)
+    ca('F6 chonTool: bộ công cụ gửi AI của nhân viên B không còn số cả cửa hàng, còn tra hàng',
+        !guiAi.some((n) => TOOL_SO_CA_CUA_HANG.includes(n)) && guiAi.includes('search_products'), guiAi.filter((n) => TOOL_SO_CA_CUA_HANG.includes(n)))
+    const ag = doc('src/routes/mcpAgent.ts')
+    ca('F7 /mcp-agent/chat: bộ ẩn lấy từ toolAiBiChan(req) + prompt báo AI người hỏi là nhân viên chi nhánh phụ',
+        /const biChan = await toolAiBiChan\(req\)/.test(ag) && /const ghiChuChiNhanh = biGioiHanChiNhanh\(req\)/.test(ag)
+        && /\+ ghiChuQuyen \+ ghiChuChiNhanh,/.test(ag) && /boTool: \[\.\.\.biChan\]/.test(ag))
+
+    // /api/mcp gọi thẳng bằng phiên đăng nhập (không phải API key) — cùng luật. Gọi đúng hàm xử lý POST / (bỏ lớp xác thực),
+    // CSDL giả: bảng nào bị đụng ⇒ công cụ đã qua cổng và chạy thật.
+    const mcpMod: any = await import('../src/routes/mcp')
+    const lop = (mcpMod.default as any).stack.find((l: any) => l.route?.path === '/' && l.route?.methods?.post)
+    const xuLy = lop?.route?.stack?.[lop.route.stack.length - 1]?.handle
+    const daCham: string[] = []
+    const csdlGia = (): any => new Proxy({}, {
+        get: (_t, bang: any) => {
+            if (bang === 'then') return undefined
+            if (bang === 'user') return { findUnique: async () => ({ permissions: '[]' }) }
+            const ghi = (ham: string) => async () => { daCham.push(`${String(bang)}.${ham}`); throw new Error('CSDL giả') }
+            if (String(bang).startsWith('$')) return ghi('')
+            return new Proxy({}, { get: (_t2, ham: any) => ghi(String(ham)) })
+        },
+    })
+    const goiMcp = async (u: { role: string; branchId: string | null; isMainBranch: boolean }, apiKeyScopes?: string) => {
+        daCham.length = 0
+        const req: any = { user: { userId: 'u', ...u }, storePrisma: csdlGia(), headers: {}, body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'sales_report', arguments: {} } } }
+        if (apiKeyScopes !== undefined) req.apiKeyScopes = apiKeyScopes
+        const res: any = { status(c: number) { this.ma = c; return this }, json(b: any) { this.than = b; return this }, end() { return this } }
+        await xuLy(req, res, () => {})
+        const chu = JSON.stringify(res.than || {})
+        return { chan: /không được dùng công cụ/.test(chu), chay: daCham.length > 0 }
+    }
+    ca('F8 tìm được hàm xử lý POST /api/mcp', typeof xuLy === 'function')
+    if (typeof xuLy === 'function') {
+        const nvPhien = await goiMcp(nvB)
+        ca('F9 /api/mcp, phiên đăng nhập nhân viên B: sales_report bị chặn, KHÔNG chạm CSDL', nvPhien.chan && !nvPhien.chay, nvPhien)
+        const nvKhoa = await goiMcp(nvB, 'read')
+        ca('F10 /api/mcp bằng API key (chủ cấp): qua cổng như cũ', !nvKhoa.chan && nvKhoa.chay, nvKhoa)
+        const chuPhien = await goiMcp(chu)
+        ca('F11 /api/mcp, phiên đăng nhập của chủ: qua cổng như cũ', !chuPhien.chan && chuPhien.chay, chuPhien)
+        const nvChinhPhien = await goiMcp(nvChinh)
+        ca('F12 /api/mcp, phiên nhân viên chi nhánh chính: sales_report qua cổng như cũ', !nvChinhPhien.chan && nvChinhPhien.chay, nvChinhPhien)
+    }
+    const mcpSrc = doc('src/routes/mcp.ts')
+    ca('F13 /api/mcp tools/list cũng ẩn công cụ bị chặn với phiên đăng nhập', /const biAn = await toolBiAnVoiPhien\(req\)/.test(mcpSrc)
+        && /batTienIch\.includes\(t\.tienIch\)\) && !biAn\.has\(t\.name\)/.test(mcpSrc))
 
     console.log(`\n${hong ? '✗' : '✓'} ${dat} đạt, ${hong} hỏng`)
     process.exit(hong ? 1 : 0)

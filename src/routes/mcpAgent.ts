@@ -5,6 +5,7 @@ import { chayAgent } from '../services/aiAgentRunner'
 import { layKeyAi } from '../lib/keyAi'
 import { TEN_TOOL_THUE } from './mcpTaxTools'
 import { QUYEN_TOOL_AI, toolAiBiChan } from '../lib/quyenToolAi'
+import { biGioiHanChiNhanh } from '../lib/phamViBaoCao'
 
 /**
  * TRỢ LÝ AI trong dashboard — POST /api/mcp-agent/chat
@@ -136,6 +137,13 @@ router.post('/chat', authMiddleware, async (req: AuthRequest, res: Response) => 
           'Được hỏi tới thuế, tờ khai, hoá đơn điện tử, sổ sách kế toán hay quyết toán thuế TNCN mà không còn công cụ tương ứng ' +
           'thì nói rõ họ cần được chủ cửa hàng cấp quyền — TUYỆT ĐỐI không ước đoán hay bịa số.'
         : ''
+    /* Nhân viên chi nhánh phụ bị ẩn công cụ đọc số cả cửa hàng (lib/quyenToolAi.TOOL_SO_CA_CUA_HANG) ⇒ nói cho model biết vì sao,
+     * để nó chỉ sang trang Báo cáo (đã theo chi nhánh) thay vì ước đoán. */
+    const ghiChuChiNhanh = biGioiHanChiNhanh(req)
+        ? ' Người đang hỏi là nhân viên CHI NHÁNH PHỤ: các công cụ đọc số CẢ cửa hàng (doanh thu, đơn bán, lãi lỗ, chi phí, ' +
+          'công nợ khách / nhà cung cấp, sao kê, giá trị tồn kho, phân tích) đã bị ẩn. Được hỏi tới các số đó thì nói rõ ' +
+          'người này xem số của chi nhánh mình ở trang Báo cáo — TUYỆT ĐỐI không ước đoán hay bịa số.'
+        : ''
 
     try {
         // Dùng CHUNG vòng lặp với trợ lý tự động (services/aiAgentRunner) — trước
@@ -145,7 +153,7 @@ router.post('/chat', authMiddleware, async (req: AuthRequest, res: Response) => 
         const kq = await chayAgent({
             apiKey,
             deepseekKey: key.deepseek,
-            systemPrompt: (thue ? SYSTEM_PROMPT_THUE : SYSTEM_PROMPT) + ghiChuQuyen,
+            systemPrompt: (thue ? SYSTEM_PROMPT_THUE : SYSTEM_PROMPT) + ghiChuQuyen + ghiChuChiNhanh,
             ctx,
             message,
             history,

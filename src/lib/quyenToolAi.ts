@@ -14,6 +14,7 @@
  */
 import type { AuthRequest } from '../middleware/auth'
 import { coQuyen } from '../middleware/permissionMiddleware'
+import { biGioiHanChiNhanh } from './phamViBaoCao'
 
 const XEM_THUE = ['tax.view'] as const
 
@@ -46,6 +47,27 @@ export const QUYEN_TOOL_AI: Readonly<Record<string, readonly string[]>> = {
     tax_pit: ['payroll.view', 'tax.view'],
 }
 
+/**
+ * SỐ CẢ CỬA HÀNG (06/12/2026, đa chi nhánh). Trang báo cáo chỉ cho nhân viên CHI NHÁNH PHỤ xem số chi nhánh mình
+ * (lib/phamViBaoCao.biGioiHanChiNhanh), nhưng các công cụ dưới đây đọc sổ CẢ cửa hàng, chưa tách chi nhánh ⇒ trợ lý AI là cửa
+ * hậu: hỏi "tháng này lãi bao nhiêu" là biết số cả cửa hàng. Người đó bị ẩn các công cụ này; vẫn tra hàng, tra khách, xem
+ * một phiếu theo mã, tồn theo kho, khuyến mãi. Chủ / quản lý (VAI_TRO_MOI_CHI_NHANH) và người chi nhánh chính như cũ.
+ * Thuế / sổ sách theo hộ kinh doanh nên vẫn theo quyền tax.view ở trên. Thêm công cụ đọc số cả cửa hàng mới ⇒ khai
+ * vào đây — scripts/check-pham-vi-bao-cao.ts (phần F) đỏ nếu một tên không còn trong bộ MCP.
+ */
+export const TOOL_SO_CA_CUA_HANG: readonly string[] = [
+    // doanh thu / đơn bán / khách mua nhiều / giá trị tồn (routes/mcp)
+    'get_store_overview', 'sales_report', 'revenue_by_day', 'sales_by_salesperson', 'online_orders_by_day',
+    'list_recent_orders', 'list_online_orders', 'top_customers', 'inventory_value',
+    // phân tích (mcpReportTools)
+    'growth_opportunity', 'reorder_plan', 'cash_forecast', 'swot_data',
+    // lãi lỗ, chi phí, nợ nhà cung cấp, phiếu nhập (mcpFinanceTools)
+    'profit_report', 'expense_report', 'supplier_debt', 'list_import_receipts', 'data_health_check',
+    // việc cần làm của chủ, công nợ, danh sách đơn, sao kê, phiếu chi (mcpOpsTools)
+    'viec_can_lam', 'list_suppliers', 'list_payment_due', 'list_customer_debts', 'list_transactions',
+    'list_bank_transactions', 'list_expenses',
+]
+
 /** Công cụ AI mà người đang hỏi KHÔNG được dùng. Đọc quyền hỏng ⇒ coi như không có (chặn, không lộ). */
 export async function toolAiBiChan(req: AuthRequest): Promise<Set<string>> {
     // Mỗi bộ khoá chỉ hỏi CSDL một lần, TUẦN TỰ (pool prod 1 kết nối — đừng Promise.all)
@@ -56,5 +78,7 @@ export async function toolAiBiChan(req: AuthRequest): Promise<Set<string>> {
         if (!theoBo.has(k)) theoBo.set(k, await coQuyen(req, ...khoa))
         if (!theoBo.get(k)) biChan.add(ten)
     }
+    // Nhân viên chi nhánh phụ không đọc hộ được số cả cửa hàng (xem TOOL_SO_CA_CUA_HANG)
+    if (biGioiHanChiNhanh(req)) for (const ten of TOOL_SO_CA_CUA_HANG) biChan.add(ten)
     return biChan
 }

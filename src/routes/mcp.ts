@@ -15,6 +15,7 @@ import { OPS_TOOLS } from './mcpOpsTools'
 import { TAX_TOOLS } from './mcpTaxTools'
 import { SHOPEE_TOOLS } from './mcpShopeeTools'
 import { tienIchCuaHang } from '../lib/tienIchCuaHang'
+import { toolAiBiChan } from '../lib/quyenToolAi'
 
 // Re-export để mcpAgent.ts (và code cũ) vẫn `import { ToolError, ToolCtx } from './mcp'`
 export { ToolError }
@@ -106,6 +107,15 @@ async function mcpAuth(req: AuthRequest, res: Response, next: NextFunction): Pro
         return
     }
     authMiddleware(req, res, next)
+}
+
+/** Công cụ bị ẩn với người gọi /api/mcp. PHIÊN NGƯỜI DÙNG (JWT đăng nhập dashboard — không phải X-API-Key, JWT đổi từ API key
+ *  hay khoá quản trị: ba đường đó đều có apiKeyScopes) theo ĐÚNG luật trợ lý chat (lib/quyenToolAi: thuế / sổ sách / lương
+ *  theo quyền; nhân viên chi nhánh phụ không đọc số cả cửa hàng). Trước 06/12/2026 phiên người dùng gọi thẳng được MỌI công
+ *  cụ đọc — web không gọi đường này, chỉ người tự soạn yêu cầu mới đi được. API key do chủ cấp giữ như cũ. */
+export async function toolBiAnVoiPhien(req: AuthRequest): Promise<Set<string>> {
+    if ((req as any).apiKeyScopes !== undefined) return new Set()
+    return toolAiBiChan(req)
 }
 
 // ─── JSON-RPC helpers ────────────────────────────────────────────────────────
@@ -987,6 +997,7 @@ router.post('/', mcpAuth, async (req: AuthRequest, res: Response) => {
         return
     }
     const scopes = String((req as any).apiKeyScopes || 'read')
+    const biAn = await toolBiAnVoiPhien(req)
     const storeCode = String((req as any).mcpStoreCode || req.user?.storeCode || '')
     const ctx: ToolCtx = {
         prisma, scopes, storeCode,
@@ -1030,7 +1041,7 @@ router.post('/', mcpAuth, async (req: AuthRequest, res: Response) => {
                      * gọi vẫn bị run chặn; ẩn ở đây để AI khỏi thử. Đọc registry hỏng ⇒ ẩn luôn. */
                     const batTienIch = await tienIchCuaHang(storeCode).catch(() => [] as string[])
                     responses.push(rpcResult(msg.id, {
-                        tools: TOOLS.filter(t => !t.tienIch || batTienIch.includes(t.tienIch))
+                        tools: TOOLS.filter(t => (!t.tienIch || batTienIch.includes(t.tienIch)) && !biAn.has(t.name))
                             .map(t => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })),
                     }))
                     break
@@ -1040,6 +1051,11 @@ router.post('/', mcpAuth, async (req: AuthRequest, res: Response) => {
                     const tool = TOOLS.find(t => t.name === name)
                     if (!tool) {
                         responses.push(rpcError(msg.id, -32602, `Tool không tồn tại: ${name}`))
+                        break
+                    }
+                    if (biAn.has(name)) {
+                        responses.push(rpcResult(msg.id, errContent(
+                            `Tài khoản này không được dùng công cụ "${name}" — thiếu quyền xem phần số liệu đó, hoặc là nhân viên chi nhánh phụ (số cả cửa hàng).`)))
                         break
                     }
                     if (tool.write && !/write|admin/.test(scopes)) {
