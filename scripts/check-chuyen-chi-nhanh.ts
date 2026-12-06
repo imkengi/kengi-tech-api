@@ -613,6 +613,12 @@ async function main() {
         ca('D29 lọc hướng: ĐẾN B chỉ phiếu A → B; ĐI từ B chỉ phiếu B → A',
             den.than?.data?.items?.map((x: any) => x.id).join() === id1 && di.than?.data?.items?.map((x: any) => x.id).join() === id2,
             { den: den.than?.data?.items?.map((x: any) => x.code), di: di.than?.data?.items?.map((x: any) => x.code) })
+        {
+            const daNhanThieu = den.than?.data?.items?.[0], dangDi = di.than?.data?.items?.[0]
+            ca('D29a danh sách báo phiếu nhận THIẾU (nhận 3, thiếu 1) mà không kèm dòng hàng; phiếu đang chuyển: thiếu = null',
+                daNhanThieu?.tongNhan === 3 && daNhanThieu?.thieu === 1 && daNhanThieu?.items === undefined
+                && dangDi?.thieu === null && dangDi?.items === undefined, { daNhanThieu, dangDi })
+        }
         const tuNhan = await goi('nvB', 'POST', `/${id2}/nhan`)
         ca('D30a chi nhánh GỬI (phụ) tự bấm nhận phiếu của mình ⇒ 403 (chỉ chi nhánh nhận), kho A không cộng',
             tuNhan.ma === 403 && /chi nhánh nhận/.test(tuNhan.than?.error || '') && dongKho(pH, 'wA', 'p5') === 4, tuNhan.than)

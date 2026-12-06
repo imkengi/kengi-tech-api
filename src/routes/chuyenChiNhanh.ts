@@ -75,7 +75,8 @@ async function bangTenChiNhanh(prisma: any): Promise<TenCn> {
 
 function dangPhieu(p: any, tenCn: TenCn, coDong: boolean) {
     const items: any[] = p.items || []
-    const daNhan = p.status === TT_DA_NHAN && coDong
+    // Danh sách cũng nạp hai cột số của từng dòng (gửi / thực nhận) ⇒ phiếu nhận THIẾU hiện ngay trên danh sách, không phải mở từng phiếu
+    const daNhan = p.status === TT_DA_NHAN && items.length > 0
     const tongNhan = daNhan ? items.reduce((t, i) => t + (i.receivedQuantity ?? i.quantity), 0) : null
     return {
         id: p.id,
@@ -179,6 +180,7 @@ router.get('/', authMiddleware, XEM, async (req: AuthRequest, res: Response) => 
                 fromWarehouse: { select: { branchId: true } },
                 toWarehouse: { select: { branchId: true } },
                 _count: { select: { items: true } },
+                items: { select: { quantity: true, receivedQuantity: true } },
             },
             orderBy: { createdAt: 'desc' },
             skip: (trang - 1) * soDong,
