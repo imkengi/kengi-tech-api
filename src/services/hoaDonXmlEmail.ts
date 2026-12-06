@@ -24,7 +24,7 @@
  *  Đường quay lại: phiếu chi chờ duyệt tạo nhầm → "Chuyển sang nhập hàng" huỷ
  *  phiếu chi (chỉ khi còn chờ duyệt) và đưa hoá đơn về hàng đợi.
  * ═══════════════════════════════════════════════════════════════════════════════ */
-import { loadMailboxCfg, withImap } from '../lib/hopThuImap'
+import { loadMailboxAccounts, withImap, moTaLoiHopThu, type HopThu } from '../lib/hopThuImap'
 import {
     parseVnEInvoiceXml, laXmlHoaDon, khopSanPhamHoaDon, hoaDonDaCo, mstCuaHang,
     chuanMst, chuanSoHoaDon, type HoaDonXml, type ParsedInvoiceItem,
@@ -94,6 +94,8 @@ export async function damBaoBang(prisma: any): Promise<void> {
             "boQua" INTEGER NOT NULL DEFAULT 0, "loi" INTEGER NOT NULL DEFAULT 0,
             "ketQua" TEXT
         )`,
+        // 06/12/2026 — nhiều hộp thư: {<id hộp>: 'xong' | 'loi'} của lượt ⇒ mốc quét riêng từng hộp (mocQuetCuaHopThu)
+        `ALTER TABLE ${BANG_LUOT} ADD COLUMN IF NOT EXISTS "taiKhoan" TEXT`,
     ]
     for (const c of cau) {
         try { await prisma.$executeRawUnsafe(c) }
@@ -209,6 +211,8 @@ function coTepHoaDon(node: any): boolean {
 
 // ─── QUÉT ────────────────────────────────────────────────────────────────────
 export type CheDoQuet = 'tu-dong' | 'tay' | 'chay-thu'
+/** Một hộp thư trong lượt quét (06/12/2026 — cửa hàng gắn được nhiều hộp thư). */
+export interface HopTrongLuot { id: string; email: string; tuNgay: string; soThu: number; soTep: number; loi?: string }
 export interface KetQuaQuet {
     cheDo: CheDoQuet
     tuNgay: string
@@ -224,32 +228,61 @@ export interface KetQuaQuet {
     /** MST của chính cửa hàng dùng để lọc hoá đơn bán ra — rỗng = CHƯA khai, không lọc được */
     mstCuaHang: string[]
     mau: Array<{ ncc: string; mst: string; mua: string; so: string; ngay: string; tong: number; loai: string; lyDo: string; ketQua: string; canhBao: string }>
+    /** Từng hộp thư: quét từ ngày nào, bao nhiêu thư / tệp, lỗi gì. Hộp lỗi không làm hỏng lượt — nhưng mốc của nó đứng yên. */
+    hopThu: HopTrongLuot[]
 }
 
-export async function quetHoaDonXmlEmail(prisma: any, opts: { cheDo: CheDoQuet; soNgay?: number }): Promise<KetQuaQuet> {
-    const cfg = await loadMailboxCfg(prisma)
-    if (!cfg) throw new Error('Chưa gắn hộp thư (Hộp Thư → Kết nối Gmail)')
+/**
+ * MỐC QUÉT CỦA TỪNG HỘP THƯ (thuần — scripts/check-hop-thu-nhieu.ts). `luot` = các lượt 'xong' không phải chạy thử,
+ * MỚI → CŨ; cột "taiKhoan" = {<id hộp>: 'xong' | 'loi'} (lượt trước 06/12/2026: NULL).
+ * Hộp X lấy lượt gần nhất mà X đọc ĐƯỢC. Lượt NULL chỉ tính cho hộp dạng cũ (addedAt null — hộp duy nhất của thời đó);
+ * hộp mới gắn chưa từng được quét ⇒ 30 ngày như lần đầu. Có mốc ⇒ lùi 1 ngày (IMAP SINCE tính theo NGÀY, thư có thể tới
+ * trễ — trùng lặp đã có khoá chống). Kẹp trần TOI_DA_NGAY. Hộp hỏng đăng nhập nhiều ngày: lượt vẫn 'xong' nhờ hộp khác
+ * nhưng mốc của hộp hỏng ĐỨNG YÊN ⇒ kết nối lại là lượt sau quét bù đúng khoảng bị lỡ.
+ */
+export function mocQuetCuaHopThu(
+    hop: { id: string; addedAt: string | null },
+    luot: Array<{ batDau: Date | string; taiKhoan?: string | null }>,
+    bayGio: number = Date.now(),
+): Date {
+    let moc: number | null = null
+    for (const l of luot) {
+        let doc = false
+        if (l.taiKhoan == null || l.taiKhoan === '') doc = hop.addedAt == null
+        else { try { doc = JSON.parse(l.taiKhoan)?.[hop.id] === 'xong' } catch { doc = false } }
+        const t = new Date(l.batDau).getTime()
+        if (doc && Number.isFinite(t)) { moc = t; break }
+    }
+    const tu = moc != null ? moc - 86400_000 : bayGio - 30 * 86400_000
+    return new Date(Math.max(tu, bayGio - TOI_DA_NGAY * 86400_000))
+}
+
+export async function quetHoaDonXmlEmail(prisma: any, opts: { cheDo: CheDoQuet; soNgay?: number; accountId?: string }): Promise<KetQuaQuet> {
+    const tatCa = await loadMailboxAccounts(prisma)
+    if (!tatCa.length) throw new Error('Chưa gắn hộp thư (Hộp Thư → Thêm hộp thư)')
+    const hop = opts.accountId && opts.accountId !== 'all' ? tatCa.filter(h => h.id === opts.accountId) : tatCa
+    if (!hop.length) throw Object.assign(new Error('Không thấy hộp thư đã chọn — tải lại trang'), { status: 404 })
     const ghi = opts.cheDo !== 'chay-thu'
     if (ghi) await damBaoBang(prisma)
     const daCoBang = ghi || await coBang(prisma)
 
-    /* MỐC: lần quét thành công gần nhất lùi 1 ngày (IMAP SINCE tính theo NGÀY, và
-     * thư có thể tới trễ) — trùng lặp đã có khoá chống. Chưa quét bao giờ → 30 ngày:
+    /* MỐC: từng hộp thư một — mocQuetCuaHopThu. Chưa quét bao giờ → 30 ngày:
      * đo 26/09 hộp thư KENGISTORE có hoá đơn mua vào từ 16/09 chưa nhập, lùi 7 ngày là
-     * bỏ sót; hoá đơn đã nhập rồi thì hoaDonDaCo tự nhận ra, không mời nhập lại. */
-    let tuNgay: Date
-    if (opts.soNgay) {
-        tuNgay = new Date(Date.now() - Math.min(TOI_DA_NGAY, Math.max(1, opts.soNgay)) * 86400_000)
-    } else {
-        const cuoi: any[] = daCoBang ? await prisma.$queryRawUnsafe(
-            `SELECT "batDau" FROM ${BANG_LUOT} WHERE "trangThai" = 'xong' AND "cheDo" <> 'chay-thu' ORDER BY "batDau" DESC LIMIT 1`) : []
-        const moc = cuoi[0]?.batDau ? new Date(cuoi[0].batDau).getTime() - 86400_000 : Date.now() - 30 * 86400_000
-        tuNgay = new Date(Math.max(moc, Date.now() - TOI_DA_NGAY * 86400_000))
-    }
+     * bỏ sót; hoá đơn đã nhập rồi thì hoaDonDaCo tự nhận ra, không mời nhập lại.
+     * `to_jsonb(l)->>'taiKhoan'`: bảng tạo trước 06/12 mà chưa có lượt GHI nào chạy damBaoBang (chỉ chạy thử) thì chưa
+     * có cột — đọc kiểu này ra NULL thay vì lỗi "column does not exist". */
+    const bayGio = Date.now()
+    const luotCu: any[] = !opts.soNgay && daCoBang ? await prisma.$queryRawUnsafe(
+        `SELECT l."batDau", to_jsonb(l)->>'taiKhoan' AS "taiKhoan" FROM ${BANG_LUOT} l
+          WHERE l."trangThai" = 'xong' AND l."cheDo" <> 'chay-thu' ORDER BY l."batDau" DESC LIMIT 500`) : []
+    const tuNgayCua = new Map<string, Date>(hop.map(h => [h.id, opts.soNgay
+        ? new Date(bayGio - Math.min(TOI_DA_NGAY, Math.max(1, opts.soNgay)) * 86400_000)
+        : mocQuetCuaHopThu(h, luotCu, bayGio)]))
+    const tuNgay = new Date(Math.min(...[...tuNgayCua.values()].map(d => d.getTime())))
 
     const kq: KetQuaQuet = {
         cheDo: opts.cheDo, tuNgay: tuNgay.toISOString(), soThu: 0, soTep: 0,
-        moiHang: 0, moiChiPhi: 0, moiChuaRo: 0, daCo: 0, boQua: 0, loi: [], ghiChu: [], mstCuaHang: [], mau: [],
+        moiHang: 0, moiChiPhi: 0, moiChuaRo: 0, daCo: 0, boQua: 0, loi: [], ghiChu: [], mstCuaHang: [], mau: [], hopThu: [],
     }
     let luotId: string | null = null
     if (ghi) {
@@ -259,76 +292,82 @@ export async function quetHoaDonXmlEmail(prisma: any, opts: { cheDo: CheDoQuet; 
     }
 
     try {
-        // ── 1–2. Đọc hộp thư: gom XML vào bộ nhớ rồi ĐÓNG kết nối IMAP trước khi đụng DB ──
-        const tep: TepXml[] = []
         const { simpleParser } = require('mailparser') as typeof import('mailparser')
-        await withImap(cfg, async (client) => {
-            const lock = await client.getMailboxLock('INBOX', { readOnly: true })
-            try {
-                const uids = (await client.search({ since: tuNgay }, { uid: true }) as number[]) || []
-                const xet = uids.slice(-TOI_DA_THU_XET)
-                if (uids.length > xet.length) kq.ghiChu.push(`Hộp thư có ${uids.length} thư từ mốc quét — chỉ xét ${xet.length} thư mới nhất`)
-                const canTai: number[] = []
-                if (xet.length) {
-                    for await (const m of client.fetch(xet.join(','), { uid: true, bodyStructure: true, size: true }, { uid: true })) {
-                        if (Number(m.size) > TOI_DA_BYTE_THU) continue
-                        if (coTepHoaDon(m.bodyStructure)) canTai.push(Number(m.uid))
-                    }
-                }
-                const tai = canTai.slice(-TOI_DA_THU_TAI)
-                if (canTai.length > tai.length) kq.ghiChu.push(`${canTai.length} thư có tệp — lượt này chỉ đọc ${tai.length} thư mới nhất, lượt sau đọc tiếp`)
-                let tongByte = 0
-                for (const uid of tai) {
-                    if (tongByte > TOI_DA_TONG_BYTE) { kq.ghiChu.push('Chạm trần dung lượng một lượt — phần còn lại để lượt sau'); break }
-                    const msg = await client.fetchOne(String(uid), { source: true }, { uid: true })
-                    if (!msg?.source) continue
-                    kq.soThu++
-                    const mail = await simpleParser(msg.source)
-                    const meta = {
-                        emailFrom: String(mail.from?.text || '').slice(0, 300),
-                        emailSubject: String(mail.subject || '').slice(0, 500),
-                        emailDate: mail.date instanceof Date ? mail.date : null,
-                    }
-                    for (const a of mail.attachments || []) {
-                        const ten = String(a.filename || '').trim()
-                        const noiDung: Buffer | undefined = a.content
-                        if (!noiDung?.length) continue
-                        if (/\.zip$/i.test(ten) || /zip/i.test(String(a.contentType || ''))) {
-                            for (const z of layXmlTrongZip(noiDung)) {
-                                if (z.noiDung.length > TOI_DA_BYTE_XML) continue
-                                tongByte += z.noiDung.length
-                                tep.push({ ten: `${ten} › ${z.ten}`, xml: z.noiDung.toString('utf8'), ...meta })
-                            }
-                        } else if (/\.xml$/i.test(ten) || /xml/i.test(String(a.contentType || ''))) {
-                            if (noiDung.length > TOI_DA_BYTE_XML) continue
-                            tongByte += noiDung.length
-                            tep.push({ ten, xml: noiDung.toString('utf8'), ...meta })
+
+        // ── 1–2. Đọc MỘT hộp thư: gom XML vào bộ nhớ rồi ĐÓNG kết nối IMAP trước khi đụng DB ──
+        // Trần thư / dung lượng tính theo TỪNG hộp; hộp nào đọc xong xử lý luôn ⇒ bộ nhớ chỉ giữ XML của một hộp.
+        const docHop = async (h: HopThu, tuNgayH: Date, muc: HopTrongLuot): Promise<TepXml[]> => {
+            const tep: TepXml[] = []
+            const nhan = hop.length > 1 ? `${h.user}: ` : ''
+            await withImap(h, async (client) => {
+                const lock = await client.getMailboxLock('INBOX', { readOnly: true })
+                try {
+                    const uids = (await client.search({ since: tuNgayH }, { uid: true }) as number[]) || []
+                    const xet = uids.slice(-TOI_DA_THU_XET)
+                    if (uids.length > xet.length) kq.ghiChu.push(`${nhan}Hộp thư có ${uids.length} thư từ mốc quét — chỉ xét ${xet.length} thư mới nhất`)
+                    const canTai: number[] = []
+                    if (xet.length) {
+                        for await (const m of client.fetch(xet.join(','), { uid: true, bodyStructure: true, size: true }, { uid: true })) {
+                            if (Number(m.size) > TOI_DA_BYTE_THU) continue
+                            if (coTepHoaDon(m.bodyStructure)) canTai.push(Number(m.uid))
                         }
                     }
-                }
-            } finally { lock.release() }
-        })
-        kq.soTep = tep.length
+                    const tai = canTai.slice(-TOI_DA_THU_TAI)
+                    if (canTai.length > tai.length) kq.ghiChu.push(`${nhan}${canTai.length} thư có tệp — lượt này chỉ đọc ${tai.length} thư mới nhất, lượt sau đọc tiếp`)
+                    let tongByte = 0
+                    for (const uid of tai) {
+                        if (tongByte > TOI_DA_TONG_BYTE) { kq.ghiChu.push(`${nhan}Chạm trần dung lượng một lượt — phần còn lại để lượt sau`); break }
+                        const msg = await client.fetchOne(String(uid), { source: true }, { uid: true })
+                        if (!msg?.source) continue
+                        kq.soThu++
+                        muc.soThu++
+                        const mail = await simpleParser(msg.source)
+                        const meta = {
+                            emailFrom: String(mail.from?.text || '').slice(0, 300),
+                            emailSubject: String(mail.subject || '').slice(0, 500),
+                            emailDate: mail.date instanceof Date ? mail.date : null,
+                        }
+                        for (const a of mail.attachments || []) {
+                            const ten = String(a.filename || '').trim()
+                            const noiDung: Buffer | undefined = a.content
+                            if (!noiDung?.length) continue
+                            if (/\.zip$/i.test(ten) || /zip/i.test(String(a.contentType || ''))) {
+                                for (const z of layXmlTrongZip(noiDung)) {
+                                    if (z.noiDung.length > TOI_DA_BYTE_XML) continue
+                                    tongByte += z.noiDung.length
+                                    tep.push({ ten: `${ten} › ${z.ten}`, xml: z.noiDung.toString('utf8'), ...meta })
+                                }
+                            } else if (/\.xml$/i.test(ten) || /xml/i.test(String(a.contentType || ''))) {
+                                if (noiDung.length > TOI_DA_BYTE_XML) continue
+                                tongByte += noiDung.length
+                                tep.push({ ten, xml: noiDung.toString('utf8'), ...meta })
+                            }
+                        }
+                    }
+                } finally { lock.release() }
+            })
+            return tep
+        }
 
         // ── 3–6. Xử lý TUẦN TỰ (pool 1 kết nối — không Promise.all) ──
         const mstMinh = await mstCuaHang(prisma)
         kq.mstCuaHang = mstMinh
         if (!mstMinh.length) kq.ghiChu.push('Cửa hàng CHƯA khai mã số thuế (Cài đặt / HĐĐT) — không lọc được hoá đơn BÁN RA của chính mình')
-        const daXuLy = new Set<string>()
-        for (const t of tep) {
+        const daXuLy = new Set<string>()      // cùng hoá đơn gửi 2 lần / nằm ở 2 hộp thư trong cùng lượt
+        const xuLy = async (t: TepXml): Promise<void> => {
             try {
-                if (!laXmlHoaDon(t.xml)) { kq.boQua++; continue }      // tờ khai thuế, XML lạ…
+                if (!laXmlHoaDon(t.xml)) { kq.boQua++; return }      // tờ khai thuế, XML lạ…
                 const hd = parseVnEInvoiceXml(t.xml)
-                if (!hd.invoiceNumber || hd.items.length === 0) { kq.boQua++; continue }
+                if (!hd.invoiceNumber || hd.items.length === 0) { kq.boQua++; return }
                 const mstBan = chuanMst(hd.sellerTaxCode)
-                if (mstBan && mstMinh.includes(mstBan)) { kq.boQua++; continue }   // hoá đơn BÁN RA của mình
+                if (mstBan && mstMinh.includes(mstBan)) { kq.boQua++; return }   // hoá đơn BÁN RA của mình
                 const khoa = khoaHoaDon(hd)
-                if (daXuLy.has(khoa)) continue                               // cùng hoá đơn gửi 2 lần trong lượt
+                if (daXuLy.has(khoa)) return                                // cùng hoá đơn gửi 2 lần trong lượt
                 daXuLy.add(khoa)
 
                 if (daCoBang) {
                     const tonTai: any[] = await prisma.$queryRawUnsafe(`SELECT 1 FROM ${BANG} WHERE "khoa" = $1 LIMIT 1`, khoa)
-                    if (tonTai.length) { kq.daCo++; continue }             // lượt trước đã lấy
+                    if (tonTai.length) { kq.daCo++; return }               // lượt trước đã lấy
                 }
 
                 const ngay = ngayHd(hd.invoiceDate)
@@ -366,7 +405,7 @@ export async function quetHoaDonXmlEmail(prisma: any, opts: { cheDo: CheDoQuet; 
                 else if (tuChiPhi) kq.moiChiPhi++
                 else if (pl.loai === 'hang') kq.moiHang++
                 else kq.moiChuaRo++
-                if (!ghi) continue
+                if (!ghi) return
 
                 let expenseId: string | null = null
                 if (tuChiPhi) expenseId = await taoPhieuChiCho(prisma, hd, khoa)
@@ -389,12 +428,40 @@ export async function quetHoaDonXmlEmail(prisma: any, opts: { cheDo: CheDoQuet; 
             }
         }
 
+        // Từng hộp: đọc (hỏng ⇒ ghi lỗi, mốc hộp đó đứng yên, sang hộp sau) rồi xử lý luôn
+        const taiKhoan: Record<string, 'xong' | 'loi'> = {}
+        for (const h of hop) {
+            const tuNgayH = tuNgayCua.get(h.id)!
+            const muc: HopTrongLuot = { id: h.id, email: h.user, tuNgay: tuNgayH.toISOString(), soThu: 0, soTep: 0 }
+            kq.hopThu.push(muc)
+            let tep: TepXml[]
+            try {
+                tep = await docHop(h, tuNgayH, muc)
+            } catch (e) {
+                muc.loi = moTaLoiHopThu(e, h)
+                taiKhoan[h.id] = 'loi'
+                kq.ghiChu.push(`Hộp thư ${h.user} không đọc được: ${muc.loi}`)
+                continue
+            }
+            muc.soTep = tep.length
+            kq.soTep += tep.length
+            for (const t of tep) await xuLy(t)
+            taiKhoan[h.id] = 'xong'
+        }
+        if (kq.hopThu.every(m => m.loi)) {
+            // Không hộp nào đọc được ⇒ lượt 'loi' (mọi mốc đứng yên); cron đọc `hopThu` để báo người dùng
+            throw Object.assign(new Error(hop.length === 1
+                ? String(kq.hopThu[0].loi)
+                : `Không đọc được hộp thư nào — ${kq.hopThu.map(m => `${m.email}: ${m.loi}`).join('; ')}`), { hopThu: kq.hopThu })
+        }
+
         if (luotId) await prisma.$executeRawUnsafe(
             `UPDATE ${BANG_LUOT} SET "trangThai" = 'xong', "xong" = now(), "soThu" = $2, "soTep" = $3,
-                "moiHang" = $4, "moiChiPhi" = $5, "moiChuaRo" = $6, "daCo" = $7, "boQua" = $8, "loi" = $9, "ketQua" = $10
+                "moiHang" = $4, "moiChiPhi" = $5, "moiChuaRo" = $6, "daCo" = $7, "boQua" = $8, "loi" = $9, "ketQua" = $10,
+                "taiKhoan" = $11
               WHERE "id" = $1`,
             luotId, kq.soThu, kq.soTep, kq.moiHang, kq.moiChiPhi, kq.moiChuaRo, kq.daCo, kq.boQua, kq.loi.length,
-            [...kq.ghiChu, ...kq.loi.slice(0, 10)].join('\n').slice(0, 4000) || null)
+            [...kq.ghiChu, ...kq.loi.slice(0, 10)].join('\n').slice(0, 4000) || null, JSON.stringify(taiKhoan))
         return kq
     } catch (e) {
         if (luotId) await prisma.$executeRawUnsafe(
@@ -410,7 +477,7 @@ const COT_DS = `"id", "sellerTaxCode", "sellerName", "mauSo", "kyHieu", "invoice
     "tinhChat", "canhBao", "daCoO", "tenTep", "emailSubject", "emailDate", "expenseId", "importReceiptId", "createdAt"`
 
 export async function danhSachHoaDonXml(prisma: any): Promise<{ cho: any[]; chiPhiGanDay: any[]; luotCuoi: any | null; daGanHopThu: boolean }> {
-    const daGanHopThu = !!(await loadMailboxCfg(prisma))
+    const daGanHopThu = (await loadMailboxAccounts(prisma)).length > 0
     if (!(await coBang(prisma))) return { cho: [], chiPhiGanDay: [], luotCuoi: null, daGanHopThu }
 
     /* Dọn trước khi liệt kê: hoá đơn đang chờ mà người dùng đã nhập TAY bằng file

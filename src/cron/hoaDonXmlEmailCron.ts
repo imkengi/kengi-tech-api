@@ -34,6 +34,15 @@ async function schemaCoHopThu(): Promise<string[]> {
     return out
 }
 
+/** Thông báo web + đẩy về máy của cửa hàng; hỏng thì thôi (không làm hỏng lượt quét). */
+async function baoTin(sp: any, tieuDe: string, noiDung: string): Promise<void> {
+    const tin = await sp.notification.create({ data: { type: 'info', title: tieuDe, message: noiDung } }).catch(() => null)
+    try {
+        const { sendPushToStore } = await import('../routes/notifications')
+        sendPushToStore(sp, tieuDe, noiDung, { id: tin?.id, type: 'info' }).catch(() => { })
+    } catch { /* thông báo web vẫn có */ }
+}
+
 export async function chayLuotHoaDonXml(): Promise<void> {
     if (dangChay) return
     dangChay = true
@@ -51,22 +60,37 @@ export async function chayLuotHoaDonXml(): Promise<void> {
                     `SELECT 1 FROM "HoaDonEmailLuotQuet" WHERE "cheDo" = 'tu-dong' AND "trangThai" = 'xong'
                         AND "batDau" > now() - interval '20 hours' LIMIT 1`)
                 if (gan.length) continue
-                const kq = await quetHoaDonXmlEmail(sp, { cheDo: 'tu-dong' })
+                let kq
+                try {
+                    kq = await quetHoaDonXmlEmail(sp, { cheDo: 'tu-dong' })
+                } catch (e: any) {
+                    /* KHÔNG hộp thư nào đăng nhập được (06/12/2026): trước chỉ ghi log ⇒ hộp thư hỏng mật khẩu thì hoá
+                     * đơn XML ngừng vào hàng đợi mà không ai biết. Giờ báo một tin / lượt (lượt chạy mỗi ngày một lần). */
+                    const hong: Array<{ email: string }> = Array.isArray(e?.hopThu) ? e.hopThu : []
+                    if (hong.length) {
+                        // Lượt LỖI không chặn chạy bù (máy mới bật sau 23:00 chạy lại) ⇒ chỉ báo khi đây là lượt lỗi ĐẦU trong 20 giờ
+                        const r: any[] = await sp.$queryRawUnsafe(
+                            `SELECT count(*)::int AS n FROM "HoaDonEmailLuotQuet" WHERE "cheDo" = 'tu-dong' AND "trangThai" = 'loi'
+                                AND "batDau" > now() - interval '20 hours'`).catch(() => [{ n: 1 }])
+                        if (Number(r[0]?.n) <= 1) await baoTin(sp, '⚠ Không đọc được hộp thư',
+                            `${hong.map(h => h.email).join(', ')} — hoá đơn XML trong thư chưa được đọc. Vào Hộp Thư → Kết nối lại.`)
+                    }
+                    throw e
+                }
                 const moi = kq.moiHang + kq.moiChuaRo + kq.moiChiPhi
-                console.log(`[HĐ XML email] ${st.code}: ${kq.soThu} thư có tệp, ${kq.soTep} tệp XML → ` +
+                const hongHop = kq.hopThu.filter(h => h.loi)
+                console.log(`[HĐ XML email] ${st.code}: ${kq.hopThu.length} hộp thư${hongHop.length ? ` (${hongHop.length} hỏng)` : ''}, ${kq.soThu} thư có tệp, ${kq.soTep} tệp XML → ` +
                     `${kq.moiHang + kq.moiChuaRo} chờ nhập hàng, ${kq.moiChiPhi} phiếu chi chờ duyệt, ${kq.daCo} đã có, ${kq.boQua} bỏ qua, ${kq.loi.length} lỗi`)
-                if (moi > 0 || kq.loi.length) {
-                    const tieuDe = moi > 0 ? `📄 ${moi} hoá đơn XML mới từ email` : '⚠ Đọc hoá đơn XML từ email có lỗi'
+                if (moi > 0 || kq.loi.length || hongHop.length) {
+                    const tieuDe = moi > 0 ? `📄 ${moi} hoá đơn XML mới từ email`
+                        : hongHop.length ? '⚠ Có hộp thư không đọc được' : '⚠ Đọc hoá đơn XML từ email có lỗi'
                     const noiDung = [
                         kq.moiHang + kq.moiChuaRo ? `${kq.moiHang + kq.moiChuaRo} chờ nhập hàng (trang Nhập Hàng)` : '',
                         kq.moiChiPhi ? `${kq.moiChiPhi} phiếu chi chờ duyệt (trang Chi phí)` : '',
                         kq.loi.length ? `${kq.loi.length} tệp đọc lỗi — xem Hộp Thư` : '',
+                        hongHop.length ? `chưa đọc được ${hongHop.map(h => h.email).join(', ')} — Hộp Thư → Kết nối lại` : '',
                     ].filter(Boolean).join(' · ')
-                    const tin = await sp.notification.create({ data: { type: 'info', title: tieuDe, message: noiDung } }).catch(() => null)
-                    try {
-                        const { sendPushToStore } = await import('../routes/notifications')
-                        sendPushToStore(sp, tieuDe, noiDung, { id: tin?.id, type: 'info' }).catch(() => { })
-                    } catch { /* thông báo web vẫn có */ }
+                    await baoTin(sp, tieuDe, noiDung)
                 }
             } catch (e) {
                 console.error(`[HĐ XML email] ${st.code}: ${moTaLoi(e)}`)
