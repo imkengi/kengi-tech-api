@@ -85,6 +85,7 @@ import supplierGroupRoutes from './routes/supplierGroups'
 import damagedWarehouseRoutes from './routes/damagedWarehouse'
 import eventRoutes from './routes/events'
 import warehouseRoutes from './routes/warehouses'
+import chuyenChiNhanhRoutes from './routes/chuyenChiNhanh'
 import salesTripRoutes from './routes/salesTrips'
 import cashReceiptRoutes from './routes/cashReceipts'
 import dongTienRoutes from './routes/dongTien'
@@ -383,6 +384,8 @@ app.use('/api/supplier-groups', supplierGroupRoutes)
 app.use('/api/damaged-warehouse', damagedWarehouseRoutes)
 app.use('/api/webhook-endpoints', webhookEndpointRoutes)
 app.use('/api/warehouses', warehouseRoutes)
+// Chuyển hàng giữa chi nhánh (phương án A 06/12/2026): gửi ⇒ đang đi đường ⇒ chi nhánh đích bấm nhận
+app.use('/api/chuyen-chi-nhanh', chuyenChiNhanhRoutes)
 app.use('/api/sales-trips', salesTripRoutes)
 app.use('/api/cash-receipts', cashReceiptRoutes)
 app.use('/api/cash-flow', dongTienRoutes)   // trang Dòng Tiền — lib/dongTien.ts

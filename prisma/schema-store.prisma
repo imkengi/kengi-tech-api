@@ -2551,19 +2551,23 @@ model WarehouseStock {
 }
 
 model StockTransfer {
-  id              String   @id @default(cuid())
-  code            String   @unique
+  id              String    @id @default(cuid())
+  code            String    @unique
   fromWarehouseId String? // null = imported from main product stock
   toWarehouseId   String? // null = exported back to main product stock
-  status          String   @default("completed") // draft | completed | cancelled
-  reason          String? // damage | warranty_received | warranty_returned | restock | other
+  status          String    @default("completed") // draft | completed | cancelled | in_transit (chuyển chi nhánh: đang đi đường)
+  reason          String? // damage | warranty_received | warranty_returned | restock | other | branch_transfer
   notes           String?
   branchId        String?
   userId          String?
   userName        String?
-  totalQuantity   Int      @default(0)
-  createdAt       DateTime @default(now())
-  updatedAt       DateTime @updatedAt
+  totalQuantity   Int       @default(0)
+  // Chuyển chi nhánh (reason branch_transfer) — người nhận bấm "Đã nhận" ở chi nhánh đích
+  receivedAt      DateTime?
+  receivedById    String?
+  receivedByName  String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
 
   fromWarehouse Warehouse?          @relation("TransferFrom", fields: [fromWarehouseId], references: [id])
   toWarehouse   Warehouse?          @relation("TransferTo", fields: [toWarehouseId], references: [id])
@@ -2576,13 +2580,14 @@ model StockTransfer {
 }
 
 model StockTransferItem {
-  id          String  @id @default(cuid())
-  transferId  String
-  productId   String
-  productName String
-  productSku  String?
-  quantity    Int
-  notes       String?
+  id               String  @id @default(cuid())
+  transferId       String
+  productId        String
+  productName      String
+  productSku       String?
+  quantity         Int
+  receivedQuantity Int? // chuyển chi nhánh: số chi nhánh đích thực nhận (thiếu thì phần còn lại trả về chi nhánh gửi)
+  notes            String?
 
   transfer StockTransfer @relation(fields: [transferId], references: [id], onDelete: Cascade)
 
