@@ -388,6 +388,7 @@ router.post('/', authMiddleware, requirePermission('returns.create'), validate(C
                             reason: `Nhập lại kho hàng trả ${returnCode} (${soHD})`,
                             referenceId: returnCode, referenceType: 'sale_return',
                             unitPrice: it.unitPrice || 0,
+                            branchId: branchId ?? null,
                             userId: req.user?.userId || 'system', userName: nguoi?.name || 'Trả hàng (tự nhập kho)',
                         },
                     })
@@ -579,6 +580,7 @@ router.post('/:id/restock', authMiddleware, requirePermission('returns.edit', 'r
                         reason: `Nhập lại kho hàng trả ${r.code} (${r.originalInvoice})`,
                         referenceId: r.code, referenceType: 'sale_return',
                         unitPrice: it.unitPrice || 0, costPriceAfter: Number(sp?.costPrice) || 0,
+                        branchId: branchId ?? null,
                         userId: req.user!.userId, userName: nguoi?.name || 'Trả hàng',
                     },
                 })
@@ -641,6 +643,7 @@ router.post('/:id/dispose', authMiddleware, requirePermission('returns.edit', 'r
                             reason: `Huỷ hàng trả không dùng lại được — phiếu ${r.code}${reason ? ` (${String(reason).slice(0, 120)})` : ''}`,
                             referenceId: r.code, referenceType: 'sale_return_dispose',
                             unitPrice: it.unitPrice || 0,
+                            branchId: r.branchId ?? null,
                             userId: req.user!.userId, userName: nguoi?.name || 'Trả hàng',
                         },
                     })

@@ -4629,6 +4629,16 @@ router.post('/migrate', async (_req: Request, res: Response) => {
                 } catch (e: any) {
                     storeResults.push(`${store.name}: Transaction index — ${e.message}`)
                 }
+                /* CHUYỂN HÀNG GIỮA CHI NHÁNH (06/12/2026, phương án A — routes/chuyenChiNhanh.ts): phiếu chuyển HAI BƯỚC gửi → nhận.
+                 * Số THỰC NHẬN từng dòng + ai nhận / lúc nào. Bọc riêng như Quotation. */
+                try {
+                    await (sp as any).$executeRawUnsafe(`ALTER TABLE "StockTransfer" ADD COLUMN IF NOT EXISTS "receivedAt" TIMESTAMP(3)`)
+                    await (sp as any).$executeRawUnsafe(`ALTER TABLE "StockTransfer" ADD COLUMN IF NOT EXISTS "receivedById" TEXT`)
+                    await (sp as any).$executeRawUnsafe(`ALTER TABLE "StockTransfer" ADD COLUMN IF NOT EXISTS "receivedByName" TEXT`)
+                    await (sp as any).$executeRawUnsafe(`ALTER TABLE "StockTransferItem" ADD COLUMN IF NOT EXISTS "receivedQuantity" INTEGER`)
+                } catch (e: any) {
+                    storeResults.push(`${store.name}: StockTransfer — ${e.message}`)
+                }
 
                 /**
                  * GỠ INDEX HÀM đã thử ngày 18/08/2026 — CHÚNG LÀM CHẬM HẲN.

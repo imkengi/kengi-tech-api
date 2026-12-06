@@ -51,7 +51,7 @@ console.log('\n2. Chốt trong route còn nguyên')
 
     const tx = doc('src/routes/transactions.ts')
     ok('POS: kho gửi kèm phải thuộc chi nhánh ghi phiếu', /const dungChiNhanh = !branchId \|\| chon\?\.branchId === branchId/.test(tx)
-        && /chon\.isActive !== false && dungChiNhanh\) defaultWarehouseId = chon\.id/.test(tx))
+        && /chon\.isActive !== false && dungChiNhanh\) \{\s*defaultWarehouseId = chon\.id/.test(tx))
 
     const so = doc('src/routes/accountingReports.ts')
     for (const d of ['/trial-balance', '/general-journal', '/general-ledger/:accountCode', '/sub-ledger/:type/:id', '/cash-book', '/bank-book']) {

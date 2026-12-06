@@ -40,6 +40,7 @@ import { getPlatformService } from '../services/platforms'
 import { LazadaService } from '../services/platforms/lazada'
 import { tonSanPham } from './flashSaleKiemGia'
 import type { KhoMe } from './khoMe'
+import { tonOChiNhanhPhu, tonChiNhanhChinh } from './daChiNhanh'
 
 export interface ThamSoDayTon {
     dryRun?: boolean
@@ -370,6 +371,23 @@ export async function dayTonLenSan(prisma: any, channelId: string, ts: ThamSoDay
     const boQuaKhoMe: string[] = []
     if (khoMe) console.log(`[push-stock] ${channel.name}: lấy tồn từ kho mẹ ${khoMe.ma}, trừ ${donTreo.size} mã có đơn treo`)
 
+    /* ĐA CHI NHÁNH — PHƯƠNG ÁN A (chủ shop chốt 06/12/2026): đơn sàn ĐÓNG ở CHI NHÁNH CHÍNH ⇒ cửa hàng có từ hai chi nhánh
+     * đang hoạt động thì đẩy TỒN CỦA CHI NHÁNH CHÍNH = Product.stock − hàng đang nằm ở kho các chi nhánh phụ (daChiNhanh.ts
+     * giải thích vì sao trừ thay vì đọc thẳng kho). Hàng đã chuyển sang chi nhánh khác mà vẫn đẩy lên sàn là nhận đơn cho hàng
+     * không nằm ở kho đóng đơn. Mã chưa từng chuyển đi giữ đúng số cũ. Cửa hàng một chi nhánh: null ⇒ Product.stock như cũ.
+     * Đọc hỏng ⇒ KHÔNG đẩy, nói lý do. */
+    let oChiNhanhPhu: Map<string, number> | null = null
+    if (!khoMe) {
+        try {
+            oChiNhanhPhu = await tonOChiNhanhPhu(prisma)
+        } catch (e: any) {
+            console.error(`[push-stock] ${channel.name}: không đọc được tồn các chi nhánh phụ:`, e?.message || e)
+            return { http: 500, ok: false, loi: `Cửa hàng nhiều chi nhánh: không đọc được tồn các chi nhánh phụ — chưa đẩy gì lên sàn: ${e?.message || e}` }
+        }
+        if (oChiNhanhPhu) console.log(`[push-stock] ${channel.name}: cửa hàng nhiều chi nhánh — tồn chi nhánh chính = tồn tổng − hàng ở chi nhánh phụ (${oChiNhanhPhu.size} mã đang có ở chi nhánh phụ)`)
+    }
+    const nguonTonCnChinh = oChiNhanhPhu ? { nguonTon: 'Tồn của CHI NHÁNH CHÍNH = tồn tổng − hàng đang ở các chi nhánh phụ (cửa hàng nhiều chi nhánh — đơn sàn đóng ở chi nhánh chính)' } : {}
+
     /* Token làm mới TRƯỚC lượt 0 (đệm 5 phút) — lượt 0 đọc sàn bằng chính token này. CHỈ chạy thật: chạy thử không ghi gì,
      * kể cả token ⇒ token sắp hết thì chạy thử khỏi đọc sàn (bảng đi cách cũ, nói rõ trong docSan); lượt thật làm mới rồi đọc,
      * khác số về 0 thì cầu dao 409 bắt xem lại như mọi lần tồn đổi giữa hai lượt. */
@@ -405,7 +423,7 @@ export async function dayTonLenSan(prisma: any, channelId: string, ts: ThamSoDay
      *  này (chủ shop chốt 10/09/2026). null = không tra ra hàng bên mẹ ⇒ BỎ QUA, KHÔNG rơi về tồn kho con: tồn con ở cửa
      *  hàng mượn kho là 0/âm, đẩy lên là khoá sạch hàng đang bán. */
     const tonNguonCua = async (local: any): Promise<{ ton: number; treo: number } | null> => {
-        if (!khoMe) return { ton: local.stock || 0, treo: 0 }
+        if (!khoMe) return { ton: oChiNhanhPhu ? tonChiNhanhChinh(local.stock, oChiNhanhPhu.get(String(local.id))) : (local.stock || 0), treo: 0 }
         const hangMe = await timHangMeFn(khoMe.sp, local.sku)
         if (!hangMe) return null
         const treo = donTreo.get(chuanSku(local.sku)) || 0
@@ -526,6 +544,7 @@ export async function dayTonLenSan(prisma: any, channelId: string, ts: ThamSoDay
                 chayThu: true,
                 seDay: keHoach.length - keHoach.filter(k => k.dong.boQua).length, seBoQua: skipped,
                 ...(khoMe ? { khoMe: khoMe.ma, boQuaViKhongCoOKhoMe: boQuaKhoMe.length, viDuBoQua: boQuaKhoMe.slice(0, 10) } : {}),
+                ...nguonTonCnChinh,
                 ...chiTietCauDao,
                 ...thongTinPhanLoai,
                 ...thongTinDocSan,
@@ -607,6 +626,7 @@ export async function dayTonLenSan(prisma: any, channelId: string, ts: ThamSoDay
             status: failed > 0 ? 'partial' : 'success',
             details: `Pushed: ${pushed}, skipped: ${skipped}, failed: ${failed}`
                 + (khoMe ? ` | kho mẹ ${khoMe.ma}, bỏ qua ${boQuaKhoMe.length} mã không có bên đó` : '')
+                + (oChiNhanhPhu ? ' | nhiều chi nhánh: tồn chi nhánh chính = tồn tổng − hàng ở chi nhánh phụ' : '')
                 + (soListingPhanLoai ? ` | phân loại: ${phanLoaiDaDay} dòng cần đẩy / ${soListingPhanLoai} listing, bỏ qua ${boQuaPhanLoai.length} phân loại chưa khớp mã kho` : '')
                 + (docSan.ghiChu.length ? ` | đọc sàn: ${docSan.ghiChu.join(' ')}`.slice(0, 400) : '')
                 // vượt cầu dao phải để lại dấu — sau này hỏi "ai cho đẩy về 0" thì sổ đồng bộ trả lời được
@@ -620,6 +640,7 @@ export async function dayTonLenSan(prisma: any, channelId: string, ts: ThamSoDay
         http: 200, ok: true,
         data: {
             pushed, skipped, failed, errors,
+            ...nguonTonCnChinh,
             // số mã đang có hàng trên sàn được đẩy về 0 — người bấm biết lượt vừa rồi khoá bao nhiêu mã
             veKhong: chiTietCauDao.veKhong,
             ...(vuotCauDao ? { cauDao } : {}),

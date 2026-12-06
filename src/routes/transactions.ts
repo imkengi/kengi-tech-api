@@ -9,6 +9,7 @@ import { publishEvent } from '../lib/pubsub'
 import { createJournalEntriesForTransaction, postDebtCollectionJournal, reverseJournalEntriesForTransaction, tienGiamGiaPhieu, khoaThuNoHoaDon } from '../lib/autoJournal'
 import { nextCode } from '../lib/codeGenerator'
 import { getOrCreateDefaultWarehouse, updateWarehouseStock, adjustSellableStock, laDichVu } from '../lib/warehouseHelper'
+import { laNguoiChiNhanhPhu, demChiNhanhHoatDong } from '../lib/daChiNhanh'
 import { chuyenDangMoCuaDon, maChuyenTuHeader, maDichVuTrongDon, traHangLenXe, truSoBanChuyen, CHUYEN_DANG_BAN, nhanTrangThaiChuyen, tienMatCuaThanhToan, type DongLenXe } from '../lib/donBanTrenXe'
 import { nguonCuaPhieu, nguonThatCuaPhieu, nguonThatCuaCacPhieu, lyDoChanPhieu, lyDoChanTheoNguon, viecDuocLam, dieuKienNguon, NHAN_NGUON, gioVN, docDauHuy, mocNgayVN } from '../lib/nguonPhieu'
 import { ngayButToan } from '../lib/vnTime'
@@ -1025,6 +1026,15 @@ router.post('/', authMiddleware, requirePermission('pos.create_order'), validate
         // lock-step with Product.stock. Resolve it up front (an explicit body
         // warehouseId wins). Van sales decrement the vehicle warehouse instead.
         let defaultWarehouseId: string | null = null
+        /* Phiếu của CHI NHÁNH PHỤ (06/12/2026, phương án A): mã chưa từng có dòng tồn ở kho chi nhánh = chưa nhận hàng ⇒ tồn 0,
+         * chặn bán (xem vòng trừ kho). Chi nhánh chính / người chưa gán chi nhánh: giữ luật cũ. Chỉ áp khi cửa hàng THẬT SỰ có
+         * từ hai chi nhánh đang hoạt động (soát ngay dưới khối chọn kho). */
+        let laChiNhanhPhu = laNguoiChiNhanhPhu(req.user)
+        /* Chi nhánh GHI TRÊN PHIẾU = chi nhánh có kho bị trừ. Thường = chi nhánh của token; người KHÔNG gán chi nhánh
+         * (chủ shop) chọn kho chính của chi nhánh B ở POS ⇒ phiếu thuộc B (06/12/2026). Huỷ / trả / sửa phiếu hoàn kho
+         * theo chi nhánh TRÊN PHIẾU: phiếu ghi chi nhánh chính mà hàng trừ ở B thì hoàn nhầm về chi nhánh chính — B hụt
+         * mãi, chi nhánh chính dư. Thẻ kho, bút toán, webhook tồn dùng cùng giá trị này. */
+        let chiNhanhPhieu: string | null = branchId || null
         if (!isVanSale) {
             /* Kho gửi kèm CHỈ được nhận khi là kho BÁN ĐƯỢC (type 'main') — 09/10/2026.
              * POS web chọn mặc định kho ĐẦU TIÊN có cờ isDefault, mà GET /warehouses xếp theo
@@ -1041,13 +1051,24 @@ router.post('/', authMiddleware, requirePermission('pos.create_order'), validate
                  * thu vào A, hàng trừ ở B, tồn hai chi nhánh cùng sai. Nay kho khác chi nhánh ⇒ trừ kho chính của chi nhánh
                  * trên phiếu. Token không mang chi nhánh ⇒ giữ luật cũ (kho chính nào cũng nhận). */
                 const dungChiNhanh = !branchId || chon?.branchId === branchId
-                if (chon && chon.type === 'main' && chon.isActive !== false && dungChiNhanh) defaultWarehouseId = chon.id
+                if (chon && chon.type === 'main' && chon.isActive !== false && dungChiNhanh) {
+                    defaultWarehouseId = chon.id
+                    if (!branchId && chon.branchId) {
+                        chiNhanhPhieu = String(chon.branchId)
+                        // Kho của chi nhánh PHỤ ⇒ cùng luật chặn như nhân viên chi nhánh phụ (mã chưa có dòng tồn = chưa nhận hàng)
+                        const cnKho = await (prisma as any).branch.findUnique({ where: { id: chiNhanhPhieu }, select: { isMainBranch: true } }).catch(() => null)
+                        if (cnKho && cnKho.isMainBranch !== true) laChiNhanhPhu = true
+                    }
+                }
                 else console.warn(`[transactions] bỏ qua warehouseId ${txData.warehouseId} (loại ${chon?.type ?? 'không thấy'}${chon && !dungChiNhanh ? ', thuộc chi nhánh khác phiếu' : ''}) — trừ kho chính của chi nhánh`)
             }
             if (!defaultWarehouseId) {
                 const wh = await getOrCreateDefaultWarehouse(prisma as any, branchId || null)
                 defaultWarehouseId = wh?.id || null
             }
+            /* Cửa hàng một chi nhánh mà chi nhánh duy nhất chưa bật cờ "chính" (dữ liệu cũ) ⇒ token trông như chi nhánh phụ; không
+             * được vì thế mà chặn bán mã chưa có dòng tồn. Chỉ đếm khi cần (người ở chi nhánh chính không tốn thêm câu hỏi). */
+            if (laChiNhanhPhu && (await demChiNhanhHoatDong(prisma)) < 2) laChiNhanhPhu = false
         } else if (itemsWithConversion.some((i: any) => laDichVu(productMap.get(i.productId)))) {
             /* Đơn bán trên xe CÓ DỊCH VỤ: dòng dịch vụ đi đường quầy (xem vòng trừ kho bên dưới) ⇒ cần kho chính của
              * chi nhánh. KHÔNG dùng warehouseId gửi kèm: POS gửi đúng kho XE ở đó. */
@@ -1085,7 +1106,7 @@ router.post('/', authMiddleware, requirePermission('pos.create_order'), validate
             transactionDate: revisionSource
                 ? (revisionSource.transactionDate || revisionSource.createdAt || null)
                 : (txData.transactionDate ? new Date(txData.transactionDate) : null),
-            branchId: branchId || null,
+            branchId: chiNhanhPhieu,
             appliedPromotionIds: promoIds.length > 0 ? JSON.stringify(promoIds) : null,
             channel: isVanSale ? 'van' : (txData.channel || 'direct'),
             // Nối phiếu mới về phiếu gốc ngay khi tạo — bước 5 của /:id/revise làm việc này, nhưng từ 13/08/2026 nó
@@ -1212,6 +1233,7 @@ router.post('/', authMiddleware, requirePermission('pos.create_order'), validate
                                             referenceId: revisionSource.receiptNumber,
                                             referenceType: 'revision',
                                             unitPrice: dong.unitPrice || 0,
+                                            branchId: revisionSource.branchId || null,
                                             userId: req.user!.userId,
                                             userName: user?.name || 'Admin',
                                         },
@@ -1237,6 +1259,7 @@ router.post('/', authMiddleware, requirePermission('pos.create_order'), validate
                                         referenceId: revisionSource.receiptNumber,
                                         referenceType: 'revision',
                                         unitPrice: dong.unitPrice || 0,
+                                        branchId: revisionSource.branchId || null,
                                         userId: req.user!.userId,
                                         userName: user?.name || 'Admin',
                                     },
@@ -1318,6 +1341,11 @@ router.post('/', authMiddleware, requirePermission('pos.create_order'), validate
                                     if (row) {
                                         throw new StockConflictError(`Sản phẩm "${item.productName}" chỉ còn ${row.quantity} trong kho (cần ${item.baseQuantity})`)
                                     }
+                                    /* CHI NHÁNH PHỤ (06/12/2026, phương án A): chưa có dòng tồn = CHƯA TỪNG nhận mã này ⇒ tồn 0. Trước đây
+                                     * rơi xuống nhánh dưới (chỉ chặn theo tồn TỔNG cửa hàng) ⇒ bán hàng chưa chuyển tới, kho chi nhánh âm. */
+                                    if (laChiNhanhPhu) {
+                                        throw new StockConflictError(`Sản phẩm "${item.productName}" chưa có hàng ở chi nhánh này (cần ${item.baseQuantity}) — chuyển hàng sang chi nhánh trước khi bán`)
+                                    }
                                     // Row chưa tồn tại (dữ liệu cũ chưa reindex) — Product.stock đã guard ở trên,
                                     // upsert theo hành vi cũ để kho bắt đầu được theo dõi.
                                     await updateWarehouseStock(tx as any, defaultWarehouseId, item.productId, -item.baseQuantity)
@@ -1339,6 +1367,7 @@ router.post('/', authMiddleware, requirePermission('pos.create_order'), validate
                                 referenceType: 'sale',
                                 unitPrice: item.unitPrice || 0,
                                 costPriceAfter: productAfter?.costPrice || 0,
+                                branchId: chiNhanhPhieu,
                                 userId: req.user!.userId,
                                 userName: user?.name || 'Admin',
                             },
@@ -1464,7 +1493,7 @@ router.post('/', authMiddleware, requirePermission('pos.create_order'), validate
                     // Helper tự bỏ qua ref đã tồn tại (idempotent theo SALE-/VAT-/COGS-...).
                     if (settings?.autoCreateJournalEntries !== false) {
                         await createJournalEntriesForTransaction(tx, created as any, {
-                            branchId: branchId || null,
+                            branchId: chiNhanhPhieu,
                             userId: req.user!.userId,
                             skipDupCheck: false,
                         })
@@ -1570,7 +1599,7 @@ router.post('/', authMiddleware, requirePermission('pos.create_order'), validate
             customerName: transaction.customerName || 'Khách lẻ',
             itemCount: items.length,
             createdAt: transaction.createdAt.toISOString(),
-        }, branchId).catch(() => { })
+        }, chiNhanhPhieu || branchId).catch(() => { })
 
         // TRẢ KẾT QUẢ BÁN HÀNG TRƯỚC — webhook chạy sau, TUYỆT ĐỐI không chặn/chậm POS.
         res.status(201).json({
@@ -1612,7 +1641,7 @@ router.post('/', authMiddleware, requirePermission('pos.create_order'), validate
                         const r: any = byId.get(pid)
                         emitStockChanged(prisma, {
                             productId: pid, sku: r?.sku ?? agg.sku, name: r?.name ?? agg.name,
-                            branchId: branchId ?? null, delta: -agg.delta, stock: r?.stock ?? 0, reason: 'sale',
+                            branchId: chiNhanhPhieu, delta: -agg.delta, stock: r?.stock ?? 0, reason: 'sale',
                         }, req.user?.storeSchema).catch(() => { })
                     }
                 }
@@ -1745,6 +1774,7 @@ router.put('/:id/void', authMiddleware, requirePermission('pos.create_order'), a
                             reason: `Hủy đơn - ${existing.receiptNumber}`, note: `Hàng lên lại xe (chuyến ${chuyenXe.code}) do hủy giao dịch ${existing.receiptNumber}`,
                             referenceId: existing.receiptNumber, referenceType: 'void',
                             unitPrice: item.unitPrice || 0, costPriceAfter: sp?.costPrice ?? 0,
+                            branchId: existing.branchId || null,
                             userId: req.user!.userId, userName: user?.name || 'Admin',
                         },
                     })
@@ -1763,6 +1793,7 @@ router.put('/:id/void', authMiddleware, requirePermission('pos.create_order'), a
                         reason: `Hủy đơn - ${existing.receiptNumber}`, note: `Hoàn kho do hủy giao dịch ${existing.receiptNumber}`,
                         referenceId: existing.receiptNumber, referenceType: 'void',
                         unitPrice: item.unitPrice || 0, costPriceAfter: updatedProduct.costPrice,
+                        branchId: existing.branchId || null,
                         userId: req.user!.userId, userName: user?.name || 'Admin',
                     },
                 })
@@ -2379,6 +2410,7 @@ router.put('/:id/return', authMiddleware, requirePermission('pos.create_order'),
                         referenceType: 'return',
                         unitPrice: item.unitPrice || 0,
                         costPriceAfter: giaVonDv,
+                        branchId: existing.branchId || null,
                         userId: req.user!.userId,
                         userName: user?.name || 'Admin',
                     },
@@ -2768,6 +2800,7 @@ router.post('/:id/revise', authMiddleware, requirePermission('pos.create_order')
                                 note: `Hàng lên lại xe (chuyến ${chuyenXe.code}) do cập nhật giao dịch ${existing.receiptNumber}`,
                                 referenceId: existing.receiptNumber, referenceType: 'revision',
                                 unitPrice: item.unitPrice || 0,
+                                branchId: existing.branchId || null,
                                 userId: req.user!.userId, userName: user?.name || 'Admin',
                             },
                         })
@@ -2787,6 +2820,7 @@ router.post('/:id/revise', authMiddleware, requirePermission('pos.create_order')
                             note: `Hoàn kho do cập nhật giao dịch ${existing.receiptNumber}`,
                             referenceId: existing.receiptNumber, referenceType: 'revision',
                             unitPrice: item.unitPrice || 0, costPriceAfter: (updatedProduct as any).costPrice,
+                            branchId: existing.branchId || null,
                             userId: req.user!.userId, userName: user?.name || 'Admin',
                         },
                     })

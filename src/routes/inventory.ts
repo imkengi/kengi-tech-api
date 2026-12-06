@@ -1,6 +1,7 @@
 import { Router, Response } from 'express'
 import { errorDetail } from '../lib/errorResponse'
-import { authMiddleware, AuthRequest, getBranchFilter, getBranchId } from '../middleware/auth'
+import { authMiddleware, AuthRequest, getBranchFilter, getBranchId, canAccessBranch } from '../middleware/auth'
+import { locTheKhoTheoChiNhanh, tonOChiNhanhPhu, tonChiNhanhChinh } from '../lib/daChiNhanh'
 import { chayTheoDot } from '../lib/poolGuard'
 import { requireRole } from '../middleware/roleMiddleware'
 import { requirePermission } from '../middleware/permissionMiddleware'
@@ -63,7 +64,10 @@ router.post('/reindex', authMiddleware, requireRole('admin'), async (req: AuthRe
         // Because the per-branch sums add up to the global per-product sum, Product.stock
         // (set above) stays equal to the SUM of all WarehouseStock quantities.
         const productInfo = new Map(allProducts.map(p => [p.id, { name: p.name, sku: p.sku }]))
-        const fallbackBranchId = getBranchId(req) || null
+        /* Dòng thẻ kho KHÔNG gắn chi nhánh (đơn sàn, KiotViet, dữ liệu cũ) thuộc CHI NHÁNH CHÍNH — getOrCreateDefaultWarehouse(null)
+         * trả kho chính chi nhánh chính. Bản cũ dồn chúng vào chi nhánh của NGƯỜI BẤM: quản trị viên ở chi nhánh phụ bấm
+         * reindex là toàn bộ tồn cũ chạy sang chi nhánh phụ (06/12/2026). */
+        const fallbackBranchId: string | null = null
 
         const branchSums = await prisma.inventoryTransaction.groupBy({
             by: ['productId', 'branchId'],
@@ -638,8 +642,12 @@ router.post('/receipts', authMiddleware, requirePermission('import.view'), async
         // stock, keeping WarehouseStock in sync with Product.stock. An explicit
         // warehouseId in the body wins; otherwise use the branch's default warehouse.
         let defaultWarehouseId: string | null = null
+        // Thẻ kho ghi chi nhánh CỦA KHO nhận hàng (06/12/2026): chọn kho chi nhánh khác thì dòng thẻ kho theo kho đó
+        let chiNhanhNhap: string | null = getBranchId(req) || null
         if (warehouseId) {
             defaultWarehouseId = String(warehouseId)
+            const khoNhan = await (prisma as any).warehouse.findUnique({ where: { id: defaultWarehouseId }, select: { branchId: true } }).catch(() => null)
+            if (khoNhan) chiNhanhNhap = khoNhan.branchId ?? null
         } else {
             const defaultWarehouse = await getOrCreateDefaultWarehouse(prisma as any, getBranchId(req) || null)
             defaultWarehouseId = defaultWarehouse?.id || null
@@ -665,13 +673,14 @@ router.post('/receipts', authMiddleware, requirePermission('import.view'), async
                         referenceType: 'import_receipt',
                         unitPrice: item.costPrice || 0, costPriceAfter: item.costPrice || 0,
                         supplierId: receiptData.supplierId, supplierName: receiptData.supplierName,
+                        branchId: chiNhanhNhap,
                         userId: req.user!.userId, userName: receiptData.userName || 'Admin',
                     },
                 })
             }
         })
         for (const s of stockEmits) {
-            emitStockChanged(prisma as any, { ...s, branchId: getBranchId(req) ?? null, reason: 'import' }, req.user?.storeSchema).catch(() => { })
+            emitStockChanged(prisma as any, { ...s, branchId: chiNhanhNhap, reason: 'import' }, req.user?.storeSchema).catch(() => { })
         }
 
         res.status(201).json({
@@ -702,6 +711,7 @@ router.post('/adjustments', authMiddleware, requirePermission('inventory.view'),
                 data: {
                     type: 'adjustment',
                     productId, productName, productSku, quantity, reason, note,
+                    branchId: getBranchId(req) || null,
                     userId: req.user!.userId, userName: userName || 'Admin',
                 },
             })
@@ -858,6 +868,7 @@ router.post('/free-return', authMiddleware, requirePermission('import.view'), as
                         unitPrice,
                         supplierId: supplierId || null,
                         supplierName: supplierName || null,
+                        branchId: getBranchId(req) || null,
                         userId: user.userId || (user as any).id,
                         userName,
                     },
@@ -899,6 +910,13 @@ function getDocumentType(referenceType: string | null, type: string, quantity: n
     if (referenceType === 'sales_trip_damaged') {
         return { label: 'Chuyển kho hư hỏng', shortLabel: 'CKH', direction: 'out' }
     }
+    // Chuyển hàng giữa chi nhánh (06/12/2026, phương án A — routes/chuyenChiNhanh.ts)
+    if (referenceType === 'branch_transfer') {
+        if (type === 'transfer_in') return { label: 'Nhận hàng từ chi nhánh', shortLabel: 'NHC', direction: 'in' }
+        return quantity >= 0
+            ? { label: 'Hàng chuyển trả về', shortLabel: 'CTV', direction: 'in' }
+            : { label: 'Chuyển hàng đi chi nhánh', shortLabel: 'CHD', direction: 'out' }
+    }
     if (type === 'adjustment') {
         return quantity >= 0
             ? { label: 'Điều chỉnh tăng', shortLabel: 'DCT', direction: 'in' }
@@ -932,12 +950,49 @@ router.get('/stock-card/:productId', authMiddleware, async (req: AuthRequest, re
             if (endDate) where.createdAt.lte = new Date(endDate as string)
         }
 
+        /* THẺ KHO THEO CHI NHÁNH (06/12/2026, phương án A). Web gửi ?branchId= theo ô phạm vi; người ở chi nhánh phụ không gửi
+         * thì rơi về chi nhánh của mình (chiNhanhXemTon). Chỉ dòng của chi nhánh đó, số dư chạy theo chi nhánh, "tồn hiện tại" =
+         * tồn của chi nhánh đó (chi nhánh phụ: kho của nó; chi nhánh chính: tồn tổng − hàng ở chi nhánh phụ). Chi nhánh CHÍNH gồm cả dòng không gắn chi nhánh (đơn sàn, KiotViet, dữ liệu cũ). Người ở chi
+         * nhánh chính không chọn chi nhánh ⇒ cả cửa hàng như trước. */
+        let tonHienTai: number = product.stock
+        let chiNhanhXem: { id: string; name: string; isMainBranch: boolean } | null = null
+        const cnXem = chiNhanhXemTon(req)
+        if (cnXem) {
+            const br = await (prisma as any).branch.findUnique({ where: { id: cnXem }, select: { id: true, name: true, isMainBranch: true } })
+            if (!br) { res.status(404).json({ success: false, error: 'Không tìm thấy chi nhánh' }); return }
+            if (!canAccessBranch(req, br.id)) { res.status(403).json({ success: false, error: 'Bạn không xem được thẻ kho của chi nhánh này' }); return }
+            Object.assign(where, locTheKhoTheoChiNhanh(br.id, br.isMainBranch))
+            chiNhanhXem = br
+            if (br.isMainBranch) {
+                // Chi nhánh chính = tồn tổng − hàng đang ở chi nhánh phụ — đúng số đẩy lên sàn (lib/daChiNhanh.ts giải thích vì sao trừ)
+                const phu = await tonOChiNhanhPhu(prisma, [String(productId)])
+                tonHienTai = phu ? tonChiNhanhChinh(product.stock, phu.get(String(productId))) : product.stock
+            } else {
+                const kho = await (prisma as any).warehouse.findFirst({ where: { type: 'main', isDefault: true, branchId: br.id }, select: { id: true } })
+                const dongTon = kho?.id
+                    ? await (prisma as any).warehouseStock.findUnique({ where: { warehouseId_productId: { warehouseId: kho.id, productId: String(productId) } }, select: { quantity: true } })
+                    : null
+                tonHienTai = Number(dongTon?.quantity ?? 0)
+            }
+        }
+
         const transactions = await prisma.inventoryTransaction.findMany({
             where,
             orderBy: { createdAt: 'asc' }, // oldest first for running balance
         })
 
-        let runningBalance = 0
+        /* Số dư ĐẦU KỲ khi lọc từ ngày = tổng các dòng TRƯỚC ngày bắt đầu, cùng bộ lọc sản phẩm / chi nhánh. Bản cũ cho số dư
+         * chạy bắt đầu từ 0 ⇒ thẻ kho lọc theo kỳ luôn báo đầu kỳ 0, số dư từng dòng lệch đúng phần trước kỳ (06/12/2026). */
+        let dauKy = 0
+        if (startDate) {
+            const { createdAt: _boNgay, ...dieuKienKhac } = where
+            const truocKy = await prisma.inventoryTransaction.aggregate({
+                where: { ...dieuKienKhac, createdAt: { lt: new Date(startDate as string) } },
+                _sum: { quantity: true },
+            })
+            dauKy = Number(truocKy._sum.quantity) || 0
+        }
+        let runningBalance = dauKy
         let totalIn = 0
         let totalOut = 0
 
@@ -986,12 +1041,14 @@ router.get('/stock-card/:productId', authMiddleware, async (req: AuthRequest, re
                     id: product.id,
                     name: product.name,
                     sku: product.sku,
-                    currentStock: product.stock,
+                    currentStock: tonHienTai,
                     costPrice: product.costPrice,
                 },
+                // chi nhánh đang xem (null = cả cửa hàng) — tồn hiện tại & số dư chạy theo chi nhánh này
+                chiNhanh: chiNhanhXem ? { id: chiNhanhXem.id, name: chiNhanhXem.name, laChiNhanhChinh: chiNhanhXem.isMainBranch } : null,
                 totalIn,
                 totalOut,
-                openingBalance: runningBalance - (transactions.reduce((s, t) => s + t.quantity, 0)),
+                openingBalance: dauKy,
                 closingBalance: runningBalance,
                 entries: entries.reverse(), // newest first for display
             },

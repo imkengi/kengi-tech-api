@@ -196,6 +196,7 @@ export async function nhapKhoCacDong(tx: any, p: {
                 costPriceAfter: newCostPrice,
                 supplierId: p.supplierId,
                 supplierName: p.supplierName,
+                branchId: p.branchId,
                 userId: p.userId,
                 userName: p.userName,
             },
@@ -1607,7 +1608,7 @@ router.put('/:id/return', authMiddleware, async (req: AuthRequest, res: Response
             where: { id: String(req.params.id) },
             include: { items: true },
         })
-        if (!receipt) { res.status(404).json({ success: false, error: 'Not found' }); return }
+        if (!receipt || !canAccessBranch(req, receipt.branchId)) { res.status(404).json({ success: false, error: 'Không tìm thấy phiếu nhập — có thể đã bị xoá' }); return }
         if (receipt.status !== 'completed' && receipt.status !== 'partial_return') {
             res.status(400).json({ success: false, error: 'Chỉ có thể trả hàng phiếu đã hoàn thành' }); return
         }
@@ -1681,6 +1682,7 @@ router.put('/:id/return', authMiddleware, async (req: AuthRequest, res: Response
                     unitPrice: receiptItem.costPrice,
                     supplierId: receipt.supplierId,
                     supplierName: receipt.supplierName,
+                    branchId: receipt.branchId ?? null,
                     userId: user.userId || user.id,
                     userName,
                 },
@@ -1728,7 +1730,7 @@ router.get('/:id/return-history', authMiddleware, async (req: AuthRequest, res: 
             where: { id: String(req.params.id) },
             include: { items: true },
         })
-        if (!receipt) { res.status(404).json({ success: false, error: 'Not found' }); return }
+        if (!receipt || !canAccessBranch(req, receipt.branchId)) { res.status(404).json({ success: false, error: 'Không tìm thấy phiếu nhập — có thể đã bị xoá' }); return }
 
         // Get all return transactions, grouped by batchId (stored in note field)
         const txns = await prisma.inventoryTransaction.findMany({
@@ -1783,7 +1785,7 @@ router.delete('/:id/return/:batchId', authMiddleware, async (req: AuthRequest, r
             where: { id: String(req.params.id) },
             include: { items: true },
         })
-        if (!receipt) { res.status(404).json({ success: false, error: 'Not found' }); return }
+        if (!receipt || !canAccessBranch(req, receipt.branchId)) { res.status(404).json({ success: false, error: 'Không tìm thấy phiếu nhập — có thể đã bị xoá' }); return }
 
         // Find only this batch's transactions (note = batchId)
         const batchTxns = await prisma.inventoryTransaction.findMany({

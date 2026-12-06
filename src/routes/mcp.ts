@@ -688,6 +688,7 @@ export const TOOLS: Tool[] = [
                             reason: `Bán hàng - ${receiptNumber}`, note: `Trợ lý AI tạo đơn ${receiptNumber}`,
                             referenceId: receiptNumber, referenceType: 'sale', unitPrice: l.unitPrice,
                             costPriceAfter: l.product.costPrice || 0, userId: actor.id, userName: actor.name,
+                            branchId: actor.branchId || null,
                         },
                     })
                 }
