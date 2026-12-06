@@ -16,9 +16,10 @@
 import fs from 'fs'
 import path from 'path'
 import {
-    demChiNhanhHoatDong, tonOChiNhanhPhu, tonChiNhanhChinh, locTheKhoTheoChiNhanh, laNguoiChiNhanhPhu,
+    demChiNhanhHoatDong, tonOChiNhanhPhu, tonChiNhanhChinh, locTheKhoTheoChiNhanh, laNguoiChiNhanhPhu, apTonBanOnline, apTonBanOnlineMot,
 } from '../src/lib/daChiNhanh'
 import { dayTonLenSan } from '../src/lib/dayTonLenSan'
+import { tonBanDuoc } from '../src/lib/shopeeTuQuan'
 
 let dat = 0, hong = 0
 function ca(ten: string, dung: boolean, them = '') {
@@ -256,6 +257,54 @@ async function main() {
     ca('C12 đẩy tồn: đọc hàng ở chi nhánh phụ TRƯỚC khi đọc sàn; hỏng ⇒ trả 500 ngay',
         dt.indexOf('oChiNhanhPhu = await tonOChiNhanhPhu(prisma)') > 0
         && dt.indexOf('oChiNhanhPhu = await tonOChiNhanhPhu(prisma)') < dt.indexOf('Token làm mới TRƯỚC lượt 0'))
+
+    console.log('\nD. Bán online tự động (Pilot sàn, Facebook Pilot, Ads Pilot) xét tồn chi nhánh chính — 06/12/2026 «ok làm hết đi»')
+    {
+        const pz = taoPrismaCN({ branches: [CN[0], CN[2]], warehouses: KHO, stocks: TON })
+        const ds = [{ id: 'p1', stock: 66 }]
+        const ra = await apTonBanOnline(pz, ds)
+        ca('D1 MỘT chi nhánh đang hoạt động ⇒ trả NGUYÊN mảng (Product.stock), không đọc kho', ra === ds && !pz.goi.some(g => g.startsWith('warehouse')), pz.goi.join())
+    }
+    {
+        const pz = taoPrismaCN({ branches: CN, warehouses: KHO, stocks: TON })
+        const ra = await apTonBanOnline(pz, [{ id: 'p1', stock: 66, sku: 'A' }, { id: 'p9', stock: 4 }, { sku: 'khong-id', stock: 3 } as any])
+        ca('D2 HAI chi nhánh: p1 66 − 7 ở chi nhánh phụ = 59; mã chưa từng chuyển giữ nguyên; dòng không id giữ nguyên; trường khác giữ',
+            ra[0].stock === 59 && (ra[0] as any).sku === 'A' && ra[1].stock === 4 && ra[2].stock === 3, JSON.stringify(ra))
+        ca('D3 đọc kho chi nhánh phụ MỘT lần cho cả lô', pz.goi.filter(g => g === 'warehouseStock.findMany').length === 1, pz.goi.join())
+        const mot = await apTonBanOnlineMot(pz, { id: 'p1', stock: 10 })
+        ca('D4 một dòng: 10 − 7 = 3; null ⇒ null', mot?.stock === 3 && (await apTonBanOnlineMot(pz, null)) === null, JSON.stringify(mot))
+    }
+    {
+        const pz = taoPrismaCN({ branches: CN.map(b => ({ ...b, isMainBranch: false })), warehouses: KHO, stocks: TON })
+        let loi = ''
+        try { await apTonBanOnline(pz, [{ id: 'p1', stock: 5 }]) } catch (e: any) { loi = e.message }
+        ca('D5 không chi nhánh nào mang cờ "chính" ⇒ NÉM, không đoán', /không chi nhánh nào được đánh dấu là chi nhánh chính/.test(loi), loi)
+    }
+    {
+        const motCN = taoPrismaCN({ branches: [CN[0]], warehouses: KHO, stocks: TON })
+        const a = await tonBanDuoc(motCN, { id: 'p1', sku: 'A', stock: 12 }, null)
+        ca('D6 tonBanDuoc (Shopee Pilot) MỘT chi nhánh ⇒ Product.stock, nguồn "kho cửa hàng"', a.ton === 12 && a.nguon === 'kho cửa hàng', JSON.stringify(a))
+        const haiCN = taoPrismaCN({ branches: CN, warehouses: KHO, stocks: TON })
+        const b = await tonBanDuoc(haiCN, { id: 'p1', sku: 'A', stock: 12 }, null)
+        const c = await tonBanDuoc(haiCN, { id: 'p1', sku: 'A', stock: 5 }, null)
+        ca('D7 tonBanDuoc HAI chi nhánh ⇒ 12 − 7 = 5, nguồn "kho chi nhánh chính"; chi nhánh phụ giữ nhiều hơn ⇒ 0 (không âm)',
+            b.ton === 5 && b.nguon === 'kho chi nhánh chính' && c.ton === 0, JSON.stringify({ b, c }))
+        const pz = taoPrismaCN({ branches: CN, warehouses: KHO, stocks: TON })
+        const d = await tonBanDuoc(pz, { id: 'p1', sku: 'A', stock: 12 }, null, new Map([['p1', 2]]))
+        ca('D8 tonBanDuoc nhận bảng chi nhánh phụ đọc sẵn của cả lô ⇒ không đọc lại CSDL', d.ton === 10 && pz.goi.length === 0, JSON.stringify({ d, goi: pz.goi }))
+        const e = await tonBanDuoc(pz, { id: 'p1', sku: 'A', stock: 12 }, null, null)
+        ca('D9 tonBanDuoc bảng = null (lô đã biết là một chi nhánh) ⇒ Product.stock', e.ton === 12 && e.nguon === 'kho cửa hàng', JSON.stringify(e))
+    }
+    const tt = doc('src/lib/shopeeThaoTac.ts')
+    ca('D10 timUngVien (Shopee/TikTok/Lazada Pilot chọn hàng lên sàn): đọc hàng ở chi nhánh phụ MỘT lần trước vòng, truyền vào tonBanDuoc; mượn kho mẹ ⇒ không đọc',
+        /const oPhu = moKho \? null : await tonOChiNhanhPhu\(prisma, ds\.map/.test(tt) && /tonBanDuoc\(prisma, p, moKho, oPhu\)/.test(tt)
+        && tt.indexOf('const oPhu = moKho') < tt.indexOf('tonBanDuoc(prisma, p, moKho, oPhu)'))
+    const fb = doc('src/lib/facebookPilot.ts')
+    ca('D11 Facebook Pilot: chọn hàng lên bài, form lên bài, lúc đăng, trả lời giá/còn hàng, sửa giá bài, tìm hàng, bài hẹn — đều qua apTonBanOnline',
+        (fb.match(/apTonBanOnline(Mot)?\(/g) || []).length >= 7, String((fb.match(/apTonBanOnline(Mot)?\(/g) || []).length))
+    ca('D12 Facebook Pilot: câu đọc lọc theo tồn TỔNG chỉ là vòng ngoài ⇒ soát lại ngưỡng minStock trên tồn chi nhánh chính',
+        /\.filter\(r => Number\(r\.stock\) >= pol\.minStock\)/.test(fb))
+    ca('D13 Ads Pilot: hàng đang quảng cáo xét tồn chi nhánh chính', /apTonBanOnline\(ctx\.prisma, await ctx\.prisma\.product\.findMany\(\{\s*where: \{ id: \{ in: maSp \} \}/.test(doc('src/lib/facebookAdsPilot.ts')))
 
     console.log(`\n${hong ? '✗' : '✓'} ${dat} đạt, ${hong} hỏng`)
     if (hong) process.exit(1)

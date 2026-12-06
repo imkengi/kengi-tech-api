@@ -5,7 +5,7 @@ import jwt from 'jsonwebtoken'
 import crypto from 'crypto'
 import { execSync } from 'child_process'
 import { registryPrisma, getStorePrisma, branchIdToSchema, createBranchSchema, dropBranchSchema } from '../lib/prisma'
-import { lyDoChanChiNhanhDangNhap, docChiNhanhGuiLen } from '../lib/chiNhanhDangNhap'
+import { lyDoChanChiNhanhDangNhap, docChiNhanhGuiLen, VAI_TRO_MOI_CHI_NHANH } from '../lib/chiNhanhDangNhap'
 import { authMiddleware, AuthRequest, AuthPayload, registerSseRefresh } from '../middleware/auth'
 import { requireRole } from '../middleware/roleMiddleware'
 import { generateOtpCode, saveOtp, verifyOtp, consumeOtp, canSendOtp, OTP_CONFIG } from '../lib/otp'
@@ -636,7 +636,7 @@ router.post('/login', async (req: Request, res: Response) => {
         if (effectiveBranchId) {
             branch = await branchPrisma.branch.findUnique({
                 where: { id: effectiveBranchId },
-                select: { id: true, name: true, code: true, address: true, isMainBranch: true },
+                select: { id: true, name: true, code: true, address: true, phone: true, isMainBranch: true },
             })
         }
 
@@ -958,7 +958,7 @@ router.post('/switch-branch', authMiddleware, async (req: AuthRequest, res: Resp
         // 1. Validate the target branch exists in this store
         const target = await storePrisma.branch.findUnique({
             where: { id: branchId },
-            select: { id: true, name: true, code: true, isMainBranch: true, status: true },
+            select: { id: true, name: true, code: true, isMainBranch: true, status: true, address: true, phone: true },
         })
         if (!target || target.status !== 'active') {
             res.status(404).json({ success: false, error: 'Chi nhánh không tồn tại' })
@@ -1016,7 +1016,8 @@ router.post('/switch-branch', authMiddleware, async (req: AuthRequest, res: Resp
             data: {
                 token: accessToken,
                 refreshToken,
-                branch: { id: target.id, name: target.name, code: target.code, isMainBranch: target.isMainBranch },
+                // địa chỉ / SĐT: hoá đơn in theo chi nhánh đang đăng nhập (06/12/2026 — FE lib/print/chiNhanhIn)
+                branch: { id: target.id, name: target.name, code: target.code, isMainBranch: target.isMainBranch, address: target.address ?? null, phone: target.phone ?? null },
                 accessibleBranches,
                 isCrossBranch: canAccessAll || accessibleBranches.length > 1,
             },
@@ -1047,18 +1048,26 @@ router.get('/me', authMiddleware, async (req: AuthRequest, res: Response) => {
         if (effectiveBranchId) {
             branch = await storePrisma.branch.findUnique({
                 where: { id: effectiveBranchId },
-                select: { id: true, name: true, code: true, address: true, isMainBranch: true },
+                select: { id: true, name: true, code: true, address: true, phone: true, isMainBranch: true },
             })
         }
 
         // Build accessible branches + isCrossBranch for the frontend
-        const role = req.user?.role || user.role
-        const canAccessAll = role === 'admin' || role === 'manager' || role === 'superadmin'
+        const role = String(req.user?.role || user.role || '').toLowerCase()
+        const canAccessAll = VAI_TRO_MOI_CHI_NHANH.includes(role)
         const allBranches = await storePrisma.branch.findMany({
             where: { status: { not: 'inactive' } },
             select: { id: true, name: true, code: true, isMainBranch: true },
             orderBy: [{ isMainBranch: 'desc' }, { name: 'asc' }],
         })
+        /* 06/12/2026: bản cũ trả MỌI chi nhánh cho cả nhân viên và bật isCrossBranch cho mọi người ở cửa hàng nhiều chi nhánh ⇒
+         * nút đổi chi nhánh (web, app) liệt kê chi nhánh người đó không vào được (POST /switch-branch trả 403), và nhân viên chi
+         * nhánh phụ thấy ô "Chi nhánh" mà chọn gì máy chủ cũng chỉ trả chi nhánh của họ (lib/phamViBaoCao). Nay khớp
+         * POST /switch-branch + canAccessBranch:
+         *   - accessibleBranches (đổi sang được): quản trị / quản lý ⇒ mọi chi nhánh; người khác ⇒ chỉ chi nhánh gốc của mình;
+         *   - isCrossBranch (xem số chi nhánh khác): quản trị / quản lý, người ở chi nhánh chính, người chưa gán chi nhánh. */
+        const doiDuocSang = canAccessAll ? allBranches : allBranches.filter(b => b.id === user.branchId)
+        const xemCheo = canAccessAll || (allBranches.length > 1 && (!branch || branch.isMainBranch === true))
 
         const settings = await storePrisma.storeSettings.findUnique({ where: { id: 'default' } })
 
@@ -1081,8 +1090,8 @@ router.get('/me', authMiddleware, async (req: AuthRequest, res: Response) => {
                 store: store ? { ...store, logo: settings?.logo, address: settings?.address || store.address, phone: settings?.phone || store.phone } : null,
                 branch,
                 currentBranch: branch,
-                accessibleBranches: allBranches,
-                isCrossBranch: canAccessAll || allBranches.length > 1,
+                accessibleBranches: doiDuocSang,
+                isCrossBranch: xemCheo,
             },
         })
     } catch (err) {

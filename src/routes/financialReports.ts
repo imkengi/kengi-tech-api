@@ -4,6 +4,7 @@ import { chayTheoDot } from '../lib/poolGuard'
 import { requirePermission } from '../middleware/permissionMiddleware'
 import { isBigQueryEnabled, queryBQ } from '../lib/bigquery'
 import { cacheGet, cacheSet } from '../lib/cache'
+import { phamViBaoCao, khoaPhamVi, whereChiNhanh, sqlChiNhanh, sqlTonChiNhanh, CA_CUA_HANG, PhamViBaoCao } from '../lib/phamViBaoCao'
 
 const router = Router()
 
@@ -16,7 +17,10 @@ router.get('/', authMiddleware, requirePermission('reports.view'), async (req: A
         const schema = req.user?.storeSchema || 'default'
         const period = (req.query.period as string) || 'thisMonth'
 
-        const cacheKey = `${schema}:reports:financial:${period}`
+        /* Ô "Chi nhánh" (06/12/2026, lib/phamViBaoCao). Khoá đệm mang phạm vi: trước đây mọi người cùng cửa hàng dùng CHUNG một
+         * bản đệm ⇒ nhân viên chi nhánh phụ có thể nhận số cả cửa hàng do người khác vừa xem. */
+        const pv = await phamViBaoCao(req)
+        const cacheKey = `${schema}:reports:financial:${khoaPhamVi(pv)}:${period}`
         const cached = await cacheGet(cacheKey)
         if (cached) return res.json(cached)
 
@@ -55,7 +59,8 @@ router.get('/', authMiddleware, requirePermission('reports.view'), async (req: A
         const startISO = startDate.toISOString()
         const endISO = endDate.toISOString()
 
-        if (isBigQueryEnabled()) {
+        // Bảng BigQuery không mang chi nhánh ⇒ chọn một chi nhánh thì đọc thẳng CSDL
+        if (isBigQueryEnabled() && !pv.id) {
             try {
                 const data = await buildReportFromBigQuery(startISO, endISO, period)
                 return res.json({ success: true, data, source: 'bigquery' })
@@ -64,7 +69,7 @@ router.get('/', authMiddleware, requirePermission('reports.view'), async (req: A
             }
         }
 
-        const data = await buildReportFromPrisma(prisma, startDate, endDate, period)
+        const data = await buildReportFromPrisma(prisma, startDate, endDate, period, pv)
         const response = { success: true, data, source: 'prisma' }
         await cacheSet(cacheKey, response, 300)
         res.json(response)
@@ -155,7 +160,17 @@ async function buildReportFromBigQuery(startISO: string, endISO: string, period:
 // transactions+items into the API. Daily granularity for short windows,
 // monthly granularity for windows > 90 days (yearly view).
 // ═══════════════════════════════════════════════════════════════════════════════
-async function buildReportFromPrisma(prisma: any, startDate: Date, endDate: Date, period: string) {
+async function buildReportFromPrisma(prisma: any, startDate: Date, endDate: Date, period: string, pv: PhamViBaoCao = CA_CUA_HANG) {
+    /* THEO CHI NHÁNH (06/12/2026): $3 = id chi nhánh (NULL = cả cửa hàng) cho mọi câu có kỳ — Transaction, Expense, và
+     * TransactionItem / Payment đi qua Transaction; chi nhánh chính gồm dòng không gắn chi nhánh (sqlChiNhanh). Tồn kho = tồn
+     * CỦA chi nhánh (sqlTonChiNhanh, cùng định nghĩa thẻ kho). Phải trả NCC theo phiếu nhập của chi nhánh (nhập tập trung ⇒
+     * nằm ở chi nhánh chính). Công nợ KHÁCH (DebtEntry) không mang chi nhánh ⇒ chọn một chi nhánh thì trả null và kê trong
+     * phamVi.chungCaCuaHang — không mượn số cả cửa hàng, cũng không ghi 0 như thể không ai nợ. */
+    const cn = pv.id
+    const coCn = !!cn
+    const tonCn = sqlTonChiNhanh(pv, '$1', 'p')
+    // chi nhánh phụ: chỉ mã đã có dòng tồn ở kho của nó (mã chưa từng chuyển tới không tính là "sắp hết")
+    const chiMaCoDong = cn && !pv.laChinh ? 'AND tcn."productId" IS NOT NULL' : ''
     const duration = endDate.getTime() - startDate.getTime()
     const prevStart = new Date(startDate.getTime() - duration)
     const prevEnd = new Date(startDate.getTime() - 1)
@@ -190,20 +205,31 @@ async function buildReportFromPrisma(prisma: any, startDate: Date, endDate: Date
                     JOIN \"Transaction\" t2 ON t2.id = ti.\"transactionId\"
                     LEFT JOIN \"Product\" p ON p.id = ti.\"productId\"
                     WHERE t2.\"createdAt\" >= $1 AND t2.\"createdAt\" <= $2 AND t2.status <> 'voided'
+                      AND ${sqlChiNhanh('t2."branchId"', '$3')}
                 ), 0) AS total_cogs
              FROM \"Transaction\" t
-             WHERE t.\"createdAt\" >= $1 AND t.\"createdAt\" <= $2 AND t.status <> 'voided'`,
-            startDate, endDate,
+             WHERE t.\"createdAt\" >= $1 AND t.\"createdAt\" <= $2 AND t.status <> 'voided'
+               AND ${sqlChiNhanh('t."branchId"', '$3')}`,
+            startDate, endDate, cn,
         ),
         () => prisma.$queryRawUnsafe(
             `SELECT category, COALESCE(SUM(amount), 0) AS total
              FROM \"Expense\"
-             WHERE date >= $1 AND date <= $2
+             WHERE date >= $1 AND date <= $2 AND ${sqlChiNhanh('"branchId"', '$3')}
              GROUP BY category`,
-            startDate, endDate,
+            startDate, endDate, cn,
         ),
         // Inventory totals: cost+retail value, SKU count
-        () => prisma.$queryRawUnsafe(
+        () => coCn ? prisma.$queryRawUnsafe(
+            `SELECT
+                COALESCE(SUM(p.\"costPrice\" * ${tonCn.ton}), 0) AS inventory_cost,
+                COALESCE(SUM(p.\"sellingPrice\" * ${tonCn.ton}), 0) AS inventory_retail,
+                COUNT(*) AS total_skus
+             FROM \"Product\" p
+             ${tonCn.noi}
+             WHERE (p.\"productType\" <> 'service' OR p.\"productType\" IS NULL) ${chiMaCoDong}`,
+            cn,
+        ) : prisma.$queryRawUnsafe(
             `SELECT
                 COALESCE(SUM(\"costPrice\" * stock), 0) AS inventory_cost,
                 COALESCE(SUM(\"sellingPrice\" * stock), 0) AS inventory_retail,
@@ -212,13 +238,21 @@ async function buildReportFromPrisma(prisma: any, startDate: Date, endDate: Date
              WHERE \"productType\" <> 'service' OR \"productType\" IS NULL`,
         ),
         // Low-stock count (separate so the WHERE doesn't blow away the totals)
-        () => prisma.$queryRawUnsafe(
+        () => coCn ? prisma.$queryRawUnsafe(
+            `SELECT COUNT(*) AS low_stock_count
+             FROM \"Product\" p
+             ${tonCn.noi}
+             WHERE (p.\"productType\" <> 'service' OR p.\"productType\" IS NULL) ${chiMaCoDong}
+               AND ${tonCn.ton} >= 0 AND ${tonCn.ton} <= 10`,
+            cn,
+        ) : prisma.$queryRawUnsafe(
             `SELECT COUNT(*) AS low_stock_count
              FROM \"Product\"
              WHERE (\"productType\" <> 'service' OR \"productType\" IS NULL)
                AND stock >= 0 AND stock <= 10`,
         ),
-        () => prisma.$queryRawUnsafe(
+        // Công nợ khách: DebtEntry không mang chi nhánh ⇒ chỉ đọc khi xem cả cửa hàng
+        () => coCn ? Promise.resolve(null) : prisma.$queryRawUnsafe(
             `SELECT type, COALESCE(SUM(amount), 0) AS total
              FROM \"DebtEntry\"
              WHERE \"createdAt\" >= $1 AND \"createdAt\" <= $2
@@ -228,12 +262,13 @@ async function buildReportFromPrisma(prisma: any, startDate: Date, endDate: Date
         () => prisma.$queryRawUnsafe(
             `SELECT COALESCE(SUM(total), 0) AS revenue
              FROM \"Transaction\"
-             WHERE \"createdAt\" >= $1 AND \"createdAt\" <= $2 AND status <> 'voided'`,
-            prevStart, prevEnd,
+             WHERE \"createdAt\" >= $1 AND \"createdAt\" <= $2 AND status <> 'voided'
+               AND ${sqlChiNhanh('"branchId"', '$3')}`,
+            prevStart, prevEnd, cn,
         ),
         // Accounts payable: unpaid import receipts (all time up to endDate)
         () => prisma.importReceipt.findMany({
-            where: { createdAt: { lte: endDate } },
+            where: { createdAt: { lte: endDate }, AND: [whereChiNhanh(pv)] },
             select: { totalCost: true, status: true },
         }).catch(() => [] as any[]),
         // Daily/monthly transaction buckets — revenue + orders + COGS.
@@ -253,6 +288,7 @@ async function buildReportFromPrisma(prisma: any, startDate: Date, endDate: Date
                        COUNT(*) AS orders
                 FROM \"Transaction\" t
                 WHERE t.\"createdAt\" >= $1 AND t.\"createdAt\" <= $2 AND t.status <> 'voided'
+                  AND ${sqlChiNhanh('t."branchId"', '$3')}
                 GROUP BY 1
              ) d
              LEFT JOIN (
@@ -262,20 +298,21 @@ async function buildReportFromPrisma(prisma: any, startDate: Date, endDate: Date
                 JOIN \"Transaction\" t2 ON t2.id = ti.\"transactionId\"
                 LEFT JOIN \"Product\" p ON p.id = ti.\"productId\"
                 WHERE t2.\"createdAt\" >= $1 AND t2.\"createdAt\" <= $2 AND t2.status <> 'voided'
+                  AND ${sqlChiNhanh('t2."branchId"', '$3')}
                 GROUP BY 1
              ) c ON c.bucket = d.bucket
              ORDER BY 1`,
-            startDate, endDate,
+            startDate, endDate, cn,
         ),
         () => prisma.$queryRawUnsafe(
             `SELECT
                 to_char(date_trunc('${bucketUnit}', date + interval '7 hours'), 'YYYY-MM-DD') AS bucket,
                 COALESCE(SUM(amount), 0) AS expense
              FROM \"Expense\"
-             WHERE date >= $1 AND date <= $2
+             WHERE date >= $1 AND date <= $2 AND ${sqlChiNhanh('"branchId"', '$3')}
              GROUP BY 1
              ORDER BY 1`,
-            startDate, endDate,
+            startDate, endDate, cn,
         ),
         // Payment breakdown — group by payment.type
         () => prisma.$queryRawUnsafe(
@@ -283,8 +320,9 @@ async function buildReportFromPrisma(prisma: any, startDate: Date, endDate: Date
              FROM \"Payment\" pm
              JOIN \"Transaction\" t ON t.id = pm.\"transactionId\"
              WHERE t.\"createdAt\" >= $1 AND t.\"createdAt\" <= $2 AND t.status <> 'voided'
+               AND ${sqlChiNhanh('t."branchId"', '$3')}
              GROUP BY pm.type`,
-            startDate, endDate,
+            startDate, endDate, cn,
         ),
         // Top products — already aggregate-only, top 10
         () => prisma.$queryRawUnsafe(
@@ -298,10 +336,11 @@ async function buildReportFromPrisma(prisma: any, startDate: Date, endDate: Date
              JOIN \"Transaction\" t ON t.id = ti.\"transactionId\"
              LEFT JOIN \"Product\" p ON p.id = ti.\"productId\"
              WHERE t.\"createdAt\" >= $1 AND t.\"createdAt\" <= $2 AND t.status <> 'voided'
+               AND ${sqlChiNhanh('t."branchId"', '$3')}
              GROUP BY ti.\"productId\"
              ORDER BY revenue DESC
              LIMIT 10`,
-            startDate, endDate,
+            startDate, endDate, cn,
         ),
     ])
 
@@ -373,13 +412,15 @@ async function buildReportFromPrisma(prisma: any, startDate: Date, endDate: Date
     const totalSKUs = num(productAgg.total_skus)
     const lowStockCount = num(((productLowStockRows as any[])[0] || {}).low_stock_count)
 
+    // debtRows null = đang xem một chi nhánh (công nợ khách không tách được) ⇒ hai số null, tổng không cộng chúng
     const debtMap: Record<string, number> = {}
-    for (const row of debtRows as any[]) debtMap[row.type] = num(row.total)
+    for (const row of (debtRows as any[] | null) || []) debtMap[row.type] = num(row.total)
+    const coCongNo = debtRows != null
     const totalAR = debtMap['debt'] || 0
-    const totalARPaid = debtMap['payment'] || 0
-    const netReceivable = Math.max(0, totalAR - totalARPaid)
-    const cashBalance = Math.max(0, totalRevenue + totalARPaid - totalExpenses)
-    const totalAssets = cashBalance + inventoryCostValue + netReceivable
+    const totalARPaid: number | null = coCongNo ? (debtMap['payment'] || 0) : null
+    const netReceivable: number | null = coCongNo ? Math.max(0, totalAR - (totalARPaid || 0)) : null
+    const cashBalance = Math.max(0, totalRevenue + (totalARPaid || 0) - totalExpenses)
+    const totalAssets = cashBalance + inventoryCostValue + (netReceivable || 0)
 
     // LIABILITIES: phải trả NCC = tổng giá trị đơn nhập chưa hoàn tất
     const accountsPayable = (importReceipts as any[]).reduce((s, r) => {
@@ -406,8 +447,8 @@ async function buildReportFromPrisma(prisma: any, startDate: Date, endDate: Date
             equity: { retainedEarnings, inventoryCapital: contributedCapital, total: totalEquity },
         },
         cashflow: {
-            inflow: totalRevenue + totalARPaid, outflow: totalExpenses + totalCOGS,
-            net: (totalRevenue + totalARPaid) - (totalExpenses + totalCOGS),
+            inflow: totalRevenue + (totalARPaid || 0), outflow: totalExpenses + totalCOGS,
+            net: (totalRevenue + (totalARPaid || 0)) - (totalExpenses + totalCOGS),
             byActivity: { operating: { inflow: totalRevenue, outflow: totalCOGS }, expenses: { inflow: 0, outflow: totalExpenses }, financing: { inflow: totalARPaid, outflow: 0 } },
         },
         kpis: {
@@ -418,6 +459,13 @@ async function buildReportFromPrisma(prisma: any, startDate: Date, endDate: Date
             lowStockCount,
         },
         dailyData, paymentBreakdown, topProducts,
+        phamVi: {
+            chiNhanhId: pv.id,
+            tenChiNhanh: pv.ten,
+            laChiNhanhChinh: pv.laChinh,
+            // số KHÔNG tách theo chi nhánh được (null trong báo cáo) — giao diện ghi "tính chung cả cửa hàng"
+            chungCaCuaHang: coCongNo ? [] : ['accountsReceivable', 'debtCollected'],
+        },
     }
 }
 

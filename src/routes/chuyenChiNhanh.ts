@@ -21,6 +21,7 @@ import { errorDetail } from '../lib/errorResponse'
 import { cacheDel } from '../lib/cache'
 import { getOrCreateDefaultWarehouse } from '../lib/warehouseHelper'
 import { laNguoiChiNhanhPhu } from '../lib/daChiNhanh'
+import { baoPhieuChuyen } from '../lib/baoChuyenChiNhanh'
 import {
     guiHang, nhanHang, huyPhieu, taiPhieu, docSoNhan, gopDongChuyen, tonTaiChiNhanh, LoiChuyenChiNhanh,
     LY_DO_CHUYEN_CHI_NHANH, TT_DANG_CHUYEN, TT_DA_NHAN, TT_DA_HUY,
@@ -108,7 +109,7 @@ router.get('/chi-nhanh', authMiddleware, XEM, async (req: AuthRequest, res: Resp
     try {
         const prisma = req.storePrisma! as any
         const ds: any[] = await prisma.branch.findMany({
-            select: { id: true, name: true, code: true, isMainBranch: true, status: true },
+            select: { id: true, name: true, code: true, isMainBranch: true, status: true, address: true, phone: true },
             orderBy: [{ isMainBranch: 'desc' }, { name: 'asc' }],
         })
         const hoatDong = ds.filter(b => b.status === 'active')
@@ -117,6 +118,8 @@ router.get('/chi-nhanh', authMiddleware, XEM, async (req: AuthRequest, res: Resp
             data: {
                 chiNhanh: hoatDong.map(b => ({
                     id: b.id, name: b.name, code: b.code, laChiNhanhChinh: b.isMainBranch === true,
+                    // in phiếu chuyển (06/12/2026): ô "Từ / Đến" ghi địa chỉ, SĐT chi nhánh
+                    diaChi: b.address ?? null, dienThoai: b.phone ?? null,
                     guiTuDuoc: canAccessBranch(req, b.id),
                 })),
                 chiNhanhCuaToi: req.user?.branchId || ds.find(b => b.isMainBranch)?.id || null,
@@ -246,6 +249,10 @@ router.post('/', authMiddleware, GUI, async (req: AuthRequest, res: Response) =>
         console.log(`[chuyen-chi-nhanh] ${phieu.code}: ${gonTu.name} → ${gonDen.name}, ${phieu.totalQuantity} sp / ${phieu.items?.length ?? 0} mã — ${nguoi.ten}`)
         const t = await taiPhieu(prisma, phieu.id)
         res.status(201).json({ success: true, data: dangPhieu(t ? t.phieu : phieu, await bangTenChiNhanh(prisma), true) })
+        // Báo chi nhánh nhận (tin + push tới máy người làm ở đó) — SAU khi trả lời, không bao giờ ném (lib/baoChuyenChiNhanh)
+        void baoPhieuChuyen(prisma, 'gui', {
+            code: phieu.code, tu: gonTu, den: gonDen, soMa: phieu.items?.length ?? 0, tongSl: Number(phieu.totalQuantity) || 0, nguoi: nguoi.ten,
+        }, req.user?.userId)
     } catch (e) { baoLoi(res, e, 'gửi hàng') }
 })
 
@@ -273,6 +280,13 @@ router.post('/:id/nhan', authMiddleware, NHAN, async (req: AuthRequest, res: Res
         console.log(`[chuyen-chi-nhanh] ${t.phieu.code}: ${t.den.name} nhận ${kq.nhan}${kq.thieu ? `, thiếu ${kq.thieu} trả về ${t.tu.name}` : ''} — ${nguoi.ten}`)
         const sau = await taiPhieu(prisma, t.phieu.id)
         res.json({ success: true, data: { ...dangPhieu(sau ? sau.phieu : t.phieu, await bangTenChiNhanh(prisma), true), ketQua: kq } })
+        // Nhận THIẾU ⇒ báo chi nhánh gửi: phần thiếu đã tự về lại kho của họ, cần soát hàng thực tế
+        if (Number(kq.thieu) > 0) {
+            void baoPhieuChuyen(prisma, 'nhan_thieu', {
+                code: t.phieu.code, tu: t.tu, den: t.den, soMa: t.phieu.items?.length ?? 0,
+                tongSl: Number(t.phieu.totalQuantity) || 0, thieu: Number(kq.thieu) || 0, nguoi: nguoi.ten,
+            }, req.user?.userId)
+        }
     } catch (e) { baoLoi(res, e, 'nhận hàng') }
 })
 
@@ -299,6 +313,10 @@ router.post('/:id/huy', authMiddleware, GUI, async (req: AuthRequest, res: Respo
         console.log(`[chuyen-chi-nhanh] ${t.phieu.code}: huỷ, ${tra} sp về lại ${t.tu.name} — ${nguoi.ten}`)
         const sau = await taiPhieu(prisma, t.phieu.id)
         res.json({ success: true, data: dangPhieu(sau ? sau.phieu : t.phieu, await bangTenChiNhanh(prisma), true) })
+        // Huỷ ⇒ báo chi nhánh nhận khỏi chờ
+        void baoPhieuChuyen(prisma, 'huy', {
+            code: t.phieu.code, tu: t.tu, den: t.den, soMa: t.phieu.items?.length ?? 0, tongSl: Number(t.phieu.totalQuantity) || 0, nguoi: nguoi.ten,
+        }, req.user?.userId)
     } catch (e) { baoLoi(res, e, 'huỷ phiếu chuyển') }
 })
 

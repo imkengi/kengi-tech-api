@@ -39,6 +39,7 @@ import {
 import { baoChuShop, ketQuaDeBao } from './pilotBaoChuShop'
 import { ghiDoiCauHinh, NHAN_SHOPEE } from './pilotDoiCauHinh'
 import { cauDaoTon } from './dayTonLenSan'
+import { apTonBanOnline } from './daChiNhanh'
 import {
     chuanHoaDsLaiRieng, chuanHoaLaiRieng, polCua, khoaListing, khoaPhanLoai, khoaHangKho, moTaLaiRieng, TRAN_LAI_RIENG, type LaiRieng,
 } from './laiRiengPilot'
@@ -2515,7 +2516,8 @@ export async function timHangChoHoSo(ctx: NgCanh, b: { keyword: string }): Promi
     const tk = String(b?.keyword || '').trim()
     if (!tk) return { products: [] }
     const { cfg, ch } = await docCauHinh(ctx)
-    const ds: any[] = await ctx.prisma.product.findMany({
+    // tồn hiện ra = tồn bán lên sàn được: nhiều chi nhánh ⇒ tồn CHI NHÁNH CHÍNH (lib/daChiNhanh.apTonBanOnline)
+    const ds: any[] = await apTonBanOnline(ctx.prisma, await ctx.prisma.product.findMany({
         where: {
             productType: 'goods', mergedIntoId: null, bundleId: null,
             OR: [{ name: { contains: tk, mode: 'insensitive' } }, { sku: { contains: tk, mode: 'insensitive' } }, { barcode: tk }],
@@ -2523,7 +2525,7 @@ export async function timHangChoHoSo(ctx: NgCanh, b: { keyword: string }): Promi
         select: { id: true, sku: true, name: true, stock: true, costPrice: true, category: { select: { name: true } }, _count: { select: { images: true } } },
         orderBy: [{ stock: 'desc' }, { updatedAt: 'desc' }],
         take: 30,
-    })
+    }))
     const daCo: any[] = ch ? await ctx.prisma.onlineProduct.findMany({ where: { channelId: ch.id }, select: { localProductId: true, sku: true } }).catch(() => []) : []
     const daCoId = new Set(daCo.map(l => l.localProductId).filter(Boolean))
     const daCoSku = new Set(daCo.map(l => String(l.sku || '').trim().toLowerCase()).filter(Boolean))

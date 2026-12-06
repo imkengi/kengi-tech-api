@@ -42,6 +42,7 @@ import { FacebookService, isRateLimitError, loaiLoiFb, quyenThieuFb, type Schedu
 import { baoChuShop, ketQuaDeBao, NHOM_PILOT, duongPilotCuaTieuDe } from './pilotBaoChuShop'
 import { ghiDoiCauHinh, NHAN_FACEBOOK } from './pilotDoiCauHinh'
 import { docChanMayCuaHang, khoDoiCua, type KhoDoi } from './pilotDoi'
+import { apTonBanOnline, apTonBanOnlineMot } from './daChiNhanh'
 
 // ─── Tiện ích nhỏ ───────────────────────────────────────────────────────────────
 
@@ -812,7 +813,10 @@ export async function timUngVienFb(ctx: NgCanhFb, pol: ChinhSachFbPilot, o: { li
     const dieuKien = { ...DIEU_KIEN_HANG, stock: { gte: pol.minStock }, sellingPrice: { gt: 0 } }
     const banChay: any[] = daBan.size ? await ctx.prisma.product.findMany({ where: { ...dieuKien, id: { in: [...daBan.keys()] } }, select: chon }) : []
     const tonNhieu: any[] = await ctx.prisma.product.findMany({ where: dieuKien, select: chon, orderBy: { stock: 'desc' }, take: 300 })
-    const rows = [...banChay, ...tonNhieu.filter(r => !daBan.has(r.id))]
+    // Nhiều chi nhánh: xét tồn CHI NHÁNH CHÍNH (nơi đóng đơn online — lib/daChiNhanh.apTonBanOnline); câu đọc lọc theo tồn tổng
+    // chỉ là vòng ngoài ⇒ soát lại ngưỡng trên số đã thay.
+    const rows = (await apTonBanOnline(ctx.prisma, [...banChay, ...tonNhieu.filter(r => !daBan.has(r.id))]))
+        .filter(r => Number(r.stock) >= pol.minStock)
     const daDang = await maDaDangGanDay(ctx, pol, now)
     const neMa = o.neMa || (await keHoachCanNe(ctx, now)).maHang
     const loaiTru: LoaiTruFb = { thieuAnh: 0, anhKhongDung: 0, daDangGanDay: 0, tuCam: 0, dangCoKeHoach: 0 }
@@ -837,10 +841,10 @@ export async function timUngVienFb(ctx: NgCanhFb, pol: ChinhSachFbPilot, o: { li
 async function motHang(ctx: NgCanhFb, sku: string): Promise<any | null> {
     const ma = String(sku || '').trim()
     if (!ma) throw new ToolError('Nhập mã hàng')
-    return ctx.prisma.product.findFirst({
+    return apTonBanOnlineMot(ctx.prisma, await ctx.prisma.product.findFirst({
         where: { sku: { equals: ma, mode: 'insensitive' } },
         select: { id: true, sku: true, name: true, description: true, sellingPrice: true, stock: true, productType: true, mergedIntoId: true, bundleId: true, images: { select: { url: true, isPrimary: true } } },
-    })
+    }))
 }
 
 function lyDoKhongDang(sp: any, pol: ChinhSachFbPilot): string | null {
@@ -1215,7 +1219,7 @@ async function dangBai(ctx: NgCanhFb, plan: KeHoachFb, page: any, fb: DichVuFb, 
     const now = luc(ctx)
     const d = plan.data || {}
     // Soát lại với kho HIỆN TẠI — kế hoạch có thể lập từ hôm trước
-    const sp = await ctx.prisma.product.findUnique({ where: { id: String(d.productId || '') }, select: { id: true, sku: true, sellingPrice: true, stock: true, mergedIntoId: true } })
+    const sp = await apTonBanOnlineMot(ctx.prisma, await ctx.prisma.product.findUnique({ where: { id: String(d.productId || '') }, select: { id: true, sku: true, sellingPrice: true, stock: true, mergedIntoId: true } }))
     if (!sp) throw new ToolError('Mã hàng không còn trong kho — không lên bài.')
     if (sp.mergedIntoId) throw new ToolError('Mã đã gộp vào mã khác từ lúc lập kế hoạch — lập lại bằng mã đích.')
     if (!(Number(sp.stock) >= pol.minStock)) throw new ToolError(`Tồn kho còn ${Number(sp.stock) || 0} — dưới mức ${pol.minStock} của chính sách, không lên bài.`)
@@ -1555,10 +1559,10 @@ export async function docBinhLuan(ctx: NgCanhFb, o: { soBai?: number } = {}): Pr
     }
     const tenDau = [...new Set(posts.filter(p => !theoBai.has(String(p.id))).map(p => dongDau(p.message)).filter(t => t.length >= 4))]
     const idCan = [...new Set([...theoBai.values()])]
-    const spDs: any[] = (idCan.length || tenDau.length) ? await ctx.prisma.product.findMany({
+    const spDs: any[] = (idCan.length || tenDau.length) ? await apTonBanOnline(ctx.prisma, await ctx.prisma.product.findMany({
         where: { OR: [...(idCan.length ? [{ id: { in: idCan } }] : []), ...(tenDau.length ? [{ name: { in: tenDau } }] : [])], ...DIEU_KIEN_HANG },
         select: { id: true, sku: true, name: true, sellingPrice: true, stock: true },
-    }) : []
+    })) : []
     const spTheoId = new Map(spDs.map(s => [String(s.id), s]))
     /* FB-08 (10/11/2026): tên → mã CHỈ khi đúng MỘT mã mang tên đó. Cùng tên nhiều mã (khác size / màu…) trước đây lấy mã ĐỌC SAU
      * CÙNG ⇒ máy tự trả lời giá của mã khác. Chỉ xét tên có trong tenDau (đã đọc ĐỦ mọi mã mang tên đó); bài ngắn < 4 chữ không nối. */
@@ -1743,7 +1747,7 @@ async function suaGiaBaiDaLen(ctx: NgCanhFb, o: {
     if (!dsBai.size) return
 
     const ids = [...new Set([...dsBai.values()].map(x => String(x.k.data.productId)))]
-    const spDs: any[] = await ctx.prisma.product.findMany({ where: { id: { in: ids } }, select: { id: true, sku: true, name: true, sellingPrice: true, stock: true, mergedIntoId: true } })
+    const spDs: any[] = await apTonBanOnline(ctx.prisma, await ctx.prisma.product.findMany({ where: { id: { in: ids } }, select: { id: true, sku: true, name: true, sellingPrice: true, stock: true, mergedIntoId: true } }))
     const spTheoId = new Map(spDs.map(s => [String(s.id), s]))
     const suaTheoBai = new Map<string, KeHoachFb[]>()
     for (const e of await ctx.kho.dsKeHoachSuaBai([...dsBai.keys()])) {
@@ -2164,11 +2168,11 @@ export async function timHangFb(ctx: NgCanhFb, b: { keyword: string }): Promise<
     const tu = String(b?.keyword || '').trim().slice(0, 80)
     if (tu.length < 2) return { products: [] }
     const { cfg } = await docCauHinhFb(ctx)
-    const rows: any[] = await ctx.prisma.product.findMany({
+    const rows: any[] = await apTonBanOnline(ctx.prisma, await ctx.prisma.product.findMany({
         where: { ...DIEU_KIEN_HANG, OR: [{ name: { contains: tu, mode: 'insensitive' } }, { sku: { contains: tu, mode: 'insensitive' } }] },
         select: { id: true, sku: true, name: true, sellingPrice: true, stock: true, productType: true, mergedIntoId: true, bundleId: true, images: { select: { url: true, isPrimary: true } } },
         orderBy: { stock: 'desc' }, take: 30,
-    })
+    }))
     const daDang = await maDaDangGanDay(ctx, cfg.policy, luc(ctx))
     return {
         products: rows.map(r => ({
@@ -2566,7 +2570,7 @@ export async function soatBaiHenSapLen(prisma: any, kho?: KhoFbPilot, ngoai: Par
 /** Hàng của bài hẹn, đọc SỐNG (đủ trường lyDoRutBai cần + sku cho tin báo). */
 async function docHangBaiHen(prisma: any, id: string): Promise<{ id: string; sku: string; sellingPrice: any; stock: any; mergedIntoId: string | null } | null> {
     if (!id) return null
-    return prisma.product.findUnique({ where: { id }, select: { id: true, sku: true, sellingPrice: true, stock: true, mergedIntoId: true } })
+    return apTonBanOnlineMot(prisma, await prisma.product.findUnique({ where: { id }, select: { id: true, sku: true, sellingPrice: true, stock: true, mergedIntoId: true } }))
 }
 
 export const HUONG_DAN_FB_PILOT = `FACEBOOK PILOT TRÊN KENGI

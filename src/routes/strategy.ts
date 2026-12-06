@@ -3,6 +3,7 @@ import { authMiddleware, AuthRequest } from '../middleware/auth'
 import { coHoiTangTruong } from '../lib/growthOpportunity'
 import { keHoachDatHang } from '../lib/reorderPlan'
 import { duBaoDongTien } from '../lib/cashForecast'
+import { phamViBaoCao, whereChiNhanh } from '../lib/phamViBaoCao'
 
 const router = express.Router()
 
@@ -45,6 +46,8 @@ router.get('/opportunity', authMiddleware, async (req: AuthRequest, res: Respons
             {
                 tyLeChuyenDoi: q.tyLeChuyenDoi !== undefined ? Number(q.tyLeChuyenDoi) : undefined,
                 nguongSoLuongSi: q.nguongSoLuongSi !== undefined ? Number(q.nguongSoLuongSi) : undefined,
+                // ô "Chi nhánh" (06/12/2026, lib/phamViBaoCao): đơn của chi nhánh đang xem; chi nhánh chính gồm đơn sàn
+                locChiNhanh: whereChiNhanh(await phamViBaoCao(req)),
             },
         )
         res.json({ success: true, data: kq })

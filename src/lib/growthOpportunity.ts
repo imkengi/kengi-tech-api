@@ -196,7 +196,11 @@ function phanVi(xs: number[], p: number): number {
 export async function coHoiTangTruong(
     prisma: any,
     ky: KyPhanTich,
-    tuyChon?: { tyLeChuyenDoi?: number; nguongSoLuongSi?: number; tranDon?: number },
+    tuyChon?: {
+        tyLeChuyenDoi?: number; nguongSoLuongSi?: number; tranDon?: number
+        /** Điều kiện Prisma chi nhánh trên Transaction (lib/phamViBaoCao whereChiNhanh) — trống/không truyền = cả cửa hàng */
+        locChiNhanh?: Record<string, any>
+    },
 ): Promise<KetQuaCoHoi> {
     const thieu: string[] = []
     const ghiChu: string[] = []
@@ -227,6 +231,8 @@ export async function coHoiTangTruong(
                 { transactionDate: { gte: ky.tu, lte: ky.den } },
                 { transactionDate: null, createdAt: { gte: ky.tu, lte: ky.den } },
             ],
+            // ô "Chi nhánh" của trang Chiến lược (06/12/2026) — trong AND để OR chi nhánh chính không đè OR ngày bán
+            ...(tuyChon?.locChiNhanh && Object.keys(tuyChon.locChiNhanh).length ? { AND: [tuyChon.locChiNhanh] } : {}),
         },
             select: {
                 id: true, createdAt: true, transactionDate: true, total: true, customerId: true,

@@ -59,6 +59,8 @@ function taoCuaHang(seed: { branches: any[]; warehouses: any[]; products: any[];
         items: [] as any[],
         the: [] as any[],
         users: (seed.users || []).map(x => ({ ...x })),
+        tin: [] as any[],      // bảng Notification (lib/baoChuyenChiNhanh)
+        dauPush: [] as any[],  // mỗi lần sendPushToStore đọc DeviceToken: người được nhắm tới
     }
     const seq = { n: 0, called: false }   // nextval KHÔNG hoàn tác theo giao dịch — như Postgres
     let dem = 0
@@ -125,9 +127,12 @@ function taoCuaHang(seed: { branches: any[]; warehouses: any[]; products: any[];
         },
         $executeRawUnsafe: async (sql: string) => {
             if (/CREATE SEQUENCE|setval/.test(sql)) return 0
+            if (/CREATE TABLE IF NOT EXISTS "DeviceToken"/.test(sql)) return 0
             throw new Error('bộ giả: SQL lạ ' + sql)
         },
-        $queryRawUnsafe: async (sql: string) => {
+        $queryRawUnsafe: async (sql: string, ...thamSo: any[]) => {
+            // push: ghi lại AI được nhắm tới, trả KHÔNG máy nào (không gọi mạng FCM)
+            if (/SELECT token FROM "DeviceToken"/.test(sql)) { st.dauPush.push(/ANY\(\$1/.test(sql) ? [...thamSo[0]].sort() : 'MOI_MAY'); return [] }
             if (/SELECT is_called/.test(sql)) return [{ is_called: seq.called }]
             if (/COALESCE\(MAX/.test(sql)) return [{ m: 0 }]
             if (/nextval/.test(sql)) { seq.n++; seq.called = true; return [{ n: seq.n }] }
@@ -245,6 +250,13 @@ function taoCuaHang(seed: { branches: any[]; warehouses: any[]; products: any[];
         },
         user: {
             findUnique: async ({ where, select }: any) => chon(st.users.find((u: any) => u.id === where.id), select),
+            // chỉ dạng lib/baoChuyenChiNhanh dùng: OR [role in, branchId =, branchId null]
+            findMany: async ({ where, select }: any) => st.users.filter((u: any) => (where?.OR || []).some((dk: any) =>
+                (dk.role?.in && dk.role.in.includes(u.role)) || ('branchId' in dk && (dk.branchId === null ? u.branchId == null : u.branchId === dk.branchId))))
+                .map((u: any) => chon(u, select)),
+        },
+        notification: {
+            create: async ({ data }: any) => { const t = { id: moiId('tin'), read: false, createdAt: new Date(), ...data }; st.tin.push(t); return t },
         },
     }
     return pz
@@ -313,6 +325,11 @@ async function huy(pz: any, id: string, lyDo?: string, nguoi = NV_A) {
     return pz.$transaction((tx: any) => huyPhieu(tx, { phieu: t.phieu, tu: t.tu, nguoi, lyDo }))
 }
 const itemCua = (pz: any, phieuId: string, p: string) => pz.st.items.find((i: any) => i.transferId === phieuId && i.productId === p)
+
+/** Báo phiếu chuyển chạy SAU khi trả lời (void) ⇒ chờ tới khi đủ `n` tin, tối đa ~2 giây. */
+async function choBao(pz: any, n: number) {
+    for (let i = 0; i < 200 && (pz.st.tin.length < n || pz.st.dauPush.length < n); i++) await new Promise(ok => setTimeout(ok, 10))
+}
 
 async function main() {
     // ═══ A. Hàm thuần ═══════════════════════════════════════════════════════════════════════════════════════════════
@@ -573,6 +590,15 @@ async function main() {
             && g1.than.data.tuChiNhanh?.id === 'cnA' && g1.than.data.denChiNhanh?.name === 'Chi nhánh B'
             && g1.than.data.items?.length === 1 && g1.than.data.notes === 'Hàng tuần 49' && ton(pH, 'p1') === 6, g1.than)
 
+        await choBao(pH, 1)
+        {
+            const tin = pH.st.tin[0]
+            ca('D12a gửi ⇒ MỘT tin bền type chuyen_chi_nhanh "📦 Hàng đang tới Chi nhánh B: CCN-…", nói chi nhánh gửi, người gửi, số mã / số lượng',
+                pH.st.tin.length === 1 && tin?.type === 'chuyen_chi_nhanh' && /^📦 Hàng đang tới Chi nhánh B: CCN-\d{5}$/.test(tin?.title || '')
+                && /^Chi nhánh A \(Thủ kho A\) gửi 1 mã, 4 sản phẩm\./.test(tin?.message || ''), tin)
+            ca('D12b push CHỈ tới người mở được trang chuyển hàng ở chi nhánh NHẬN + chủ shop; không tới người bấm, thu ngân B, chi nhánh C',
+                JSON.stringify(pH.st.dauPush) === JSON.stringify([['chu', 'nhanB', 'nvB', 'xemB']]), pH.st.dauPush)
+        }
         ca('D13 chi nhánh không dính phiếu (C) xem chi tiết ⇒ 404', (await goi('nvC', 'GET', `/${id1}`)).ma === 404)
         const xem = await goi('xemB', 'GET', `/${id1}`)
         ca('D14 chi nhánh nhận (B, chỉ quyền xem) xem được chi tiết + dòng', xem.ma === 200 && xem.than.data.items?.[0]?.quantity === 4, xem.than)
@@ -595,6 +621,15 @@ async function main() {
             nh.ma === 200 && nh.than.data.status === 'completed' && nh.than.data.ketQua?.nhan === 3 && nh.than.data.ketQua?.thieu === 1
             && nh.than.data.receivedByName === 'Nhận hàng B' && nh.than.data.tongNhan === 3 && nh.than.data.thieu === 1, nh.than)
         ca('D23 kho B +3, phần thiếu 1 về kho A, tồn tổng về 10', dongKho(pH, 'wB', 'p1') === 3 && dongKho(pH, 'wA', 'p1') === 7 && ton(pH, 'p1') === 10)
+        await choBao(pH, 2)
+        {
+            const tin = pH.st.tin[1]
+            ca('D23a nhận THIẾU ⇒ tin "⚠️ CCN-…: Chi nhánh B nhận thiếu 1", nói phần thiếu đã về kho A',
+                pH.st.tin.length === 2 && /^⚠️ CCN-\d{5}: Chi nhánh B nhận thiếu 1$/.test(tin?.title || '')
+                && /chỉ nhận 3\/4 sản phẩm/.test(tin?.message || '') && /đã tự cộng lại kho Chi nhánh A/.test(tin?.message || ''), tin)
+            ca('D23b push tới chi nhánh GỬI (A chính: thủ kho A + chủ shop không gán chi nhánh), không tới người bấm nhận',
+                JSON.stringify(pH.st.dauPush[1]) === JSON.stringify(['chu', 'nvA']), pH.st.dauPush)
+        }
         const nh2 = await goi('nhanB', 'POST', `/${id1}/nhan`)
         ca('D24 nhận lần hai ⇒ 409 "đã nhận"', nh2.ma === 409 && /đã nhận/.test(nh2.than?.error || ''), nh2.than)
         ca('D25 huỷ phiếu đã nhận ⇒ 409', (await goi('nvA', 'POST', `/${id1}/huy`)).ma === 409)
@@ -625,6 +660,14 @@ async function main() {
         const hu = await goi('nvB', 'POST', `/${id2}/huy`, { lyDo: 'Gửi nhầm' })
         ca('D30 chi nhánh gửi huỷ phiếu đang chuyển ⇒ 200, hàng về kho B, ghi lý do', hu.ma === 200 && hu.than.data.status === 'cancelled'
             && dongKho(pH, 'wB', 'p5') === 6 && ton(pH, 'p5') === 10 && /Gửi nhầm/.test(hu.than.data.notes || ''), hu.than)
+        await choBao(pH, 4)
+        {
+            const tin = pH.st.tin[3]
+            ca('D30b gửi B → A rồi huỷ ⇒ tin thứ 3 "hàng đang tới Chi nhánh A", tin thứ 4 "↩️ … đã huỷ" báo chi nhánh NHẬN (A) khỏi chờ',
+                /^📦 Hàng đang tới Chi nhánh A:/.test(pH.st.tin[2]?.title || '') && /^↩️ CCN-\d{5} đã huỷ — không phải chờ nhận$/.test(tin?.title || '')
+                && /2 sản phẩm đã về lại kho Chi nhánh B/.test(tin?.message || ''), pH.st.tin.slice(2))
+            ca('D30c push huỷ tới chi nhánh NHẬN (A): thủ kho A + chủ shop', JSON.stringify(pH.st.dauPush[3]) === JSON.stringify(['chu', 'nvA']), pH.st.dauPush)
+        }
 
         const g3 = await goi('chu', 'POST', '/', { denChiNhanhId: 'cnC', items: [{ productId: 'p1', quantity: 1 }] })
         ca('D31 chủ shop (không gắn chi nhánh) gửi không chọn nơi gửi ⇒ lấy chi nhánh CHÍNH', g3.ma === 201 && g3.than.data.tuChiNhanh?.id === 'cnA', g3.than)
@@ -632,6 +675,11 @@ async function main() {
         ca('D32 C thấy 1 phiếu chờ nhận', dsC2.than?.data?.choNhan === 1, dsC2.than?.data)
         const nhC = await goi('nvC', 'POST', `/${g3.than?.data?.id}/nhan`, {})
         ca('D33 C nhận không gửi dòng ⇒ nhận đủ', nhC.ma === 200 && nhC.than.data.ketQua?.nhan === 1 && dongKho(pH, 'wC', 'p1') === 1, nhC.than)
+        await choBao(pH, 5)
+        await new Promise(ok => setTimeout(ok, 50))
+        ca('D33a nhận ĐỦ ⇒ KHÔNG báo gì thêm (chỉ tin "hàng đang tới C" lúc gửi); chủ shop tự gửi thì không push cho chính mình',
+            pH.st.tin.length === 5 && /^📦 Hàng đang tới Chi nhánh C:/.test(pH.st.tin[4]?.title || '')
+            && JSON.stringify(pH.st.dauPush[4]) === JSON.stringify(['nvC']), { tin: pH.st.tin.length, push: pH.st.dauPush[4] })
         ca('D34 bất biến cuối: Σ kho bán được = tồn tổng (áo, quần)', tongKhoBan(pH, 'p1') === ton(pH, 'p1') && tongKhoBan(pH, 'p5') === ton(pH, 'p5'))
         const sai404 = await goi('chu', 'GET', '/khong-co-phieu-nay')
         ca('D35 phiếu không tồn tại ⇒ 404', sai404.ma === 404)

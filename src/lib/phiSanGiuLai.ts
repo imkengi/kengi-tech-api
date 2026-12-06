@@ -16,6 +16,7 @@
  */
 
 import { sqlNgayChungTu } from './kyTongQuan'
+import { sqlChiNhanh } from './sqlChiNhanh'
 
 /** Phần prisma mà file này dùng — để bộ kiểm thay bằng bản giả. */
 export interface DbThuan {
@@ -185,7 +186,7 @@ export function sqlPhiSanKy(coBangGiu: boolean): string {
                AND t.status NOT IN ('voided', 'returned')
                -- NGÀY CHỨNG TỪ, cùng cách cắt với doanh thu của thẻ (lib/kyTongQuan): phiếu kéo từ KiotViet mang createdAt = lúc đồng bộ
                AND ${sqlNgayChungTu('t', '$1', '$2')}
-               AND ($3::text IS NULL OR t."branchId" = $3)`
+               AND ${sqlChiNhanh('t."branchId"', '$3')}`
 }
 
 /** Lỗi "bảng PhiSanDon chưa có" (Postgres 42P01) — phân biệt với mọi lỗi khác. */

@@ -34,6 +34,7 @@ import { FacebookService, GRAPH_ADS, thamSoChienDichDayBai, thamSoNhomDayBai, la
 import { baoChuShop, ketQuaDeBao, baoMayTangChi, guiTinPilot, type GuiDayPilot } from './pilotBaoChuShop'
 import { ghiDoiCauHinh, NHAN_ADS } from './pilotDoiCauHinh'
 import { docCauHinhFb, khoSqlFb, dauNgayVN, ngayGioVN, vnd, type KhoFbPilot } from './facebookPilot'
+import { apTonBanOnline } from './daChiNhanh'
 
 // ─── Tiện ích nhỏ ───────────────────────────────────────────────────────────────
 
@@ -801,9 +802,10 @@ export async function docQuangCaoPilot(ctx: NgCanhAds, svc: DichVuAds, now: numb
         }
     }
     const maSp = [...new Set(boost.map(k => String(k.data?.productId || '')).filter(Boolean))]
-    const spDs: any[] = maSp.length ? await ctx.prisma.product.findMany({
+    // Nhiều chi nhánh: hàng quảng cáo xét tồn CHI NHÁNH CHÍNH, nơi đóng đơn online (lib/daChiNhanh.apTonBanOnline)
+    const spDs: any[] = maSp.length ? await apTonBanOnline(ctx.prisma, await ctx.prisma.product.findMany({
         where: { id: { in: maSp } }, select: { id: true, sellingPrice: true, stock: true, costPrice: true, mergedIntoId: true },
-    }) : []
+    })) : []
     const spTheoId = new Map(spDs.map(s => [String(s.id), s]))
 
     const ads: QuangCaoPilot[] = []

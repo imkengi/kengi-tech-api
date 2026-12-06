@@ -6,6 +6,7 @@ import { laKyHopLe } from '../lib/kyTongQuan'
 import { tinhViecCanLam, type KetQuaViecCanLam } from '../lib/viecCanLam'
 import { tinhSoDoQuyTrinh, kySoDo } from '../lib/soDoQuyTrinh'
 import { phepDemHangDoiHoaDon } from '../lib/demHoaDonDienTu'
+import { phamViBaoCao, khoaPhamVi, locSqlChiNhanh } from '../lib/phamViBaoCao'
 
 const router = Router()
 
@@ -70,10 +71,11 @@ router.get('/stats', authMiddleware, async (req: AuthRequest, res: Response) => 
     try {
         const prisma = req.storePrisma!
         const schema = req.user?.storeSchema || 'unknown'
-        const branchFilter = getBranchFilter(req)
-        // Cache key derived from JWT, never client headers — prevents cross-branch
-        // cache poisoning by clients that spoof x-branch-id.
-        const cacheBranch = req.user?.isMainBranch ? 'all' : (req.user?.branchId || 'none')
+        /* Chi nhánh theo ô "Chi nhánh" trên trang (06/12/2026, lib/phamViBaoCao): người chi nhánh phụ vẫn chỉ chi nhánh mình
+         * (tham số bị bỏ qua); chủ / quản lý chọn được từng chi nhánh hoặc cả cửa hàng. Khoá đệm theo PHẠM VI ĐÃ KIỂM. */
+        const pv = await phamViBaoCao(req)
+        const branchFilter = locSqlChiNhanh(pv)
+        const cacheBranch = khoaPhamVi(pv)
         const period = (VALID_PERIODS.includes(req.query.period as DashboardPeriod)
             ? req.query.period : 'thisMonth') as DashboardPeriod
 
@@ -101,8 +103,9 @@ router.get('/revenue', authMiddleware, async (req: AuthRequest, res: Response) =
     try {
         const prisma = req.storePrisma!
         const schema = req.user?.storeSchema || 'unknown'
-        const branchFilter = getBranchFilter(req)
-        const cacheBranch = req.user?.isMainBranch ? 'all' : (req.user?.branchId || 'none')
+        const pv = await phamViBaoCao(req) // ô "Chi nhánh" (lib/phamViBaoCao) — như /stats
+        const branchFilter = locSqlChiNhanh(pv)
+        const cacheBranch = khoaPhamVi(pv)
         if (laKyHopLe(req.query.ky)) {
             const khoaKy = `${schema}:${cacheBranch}:dashboard:revenue-ky:${req.query.ky}`
             const daDem = req.query.fresh === '1' ? null : await cacheGet(khoaKy)
@@ -137,12 +140,13 @@ router.get('/top-products', authMiddleware, async (req: AuthRequest, res: Respon
         const prisma = req.storePrisma!
         const schema = req.user?.storeSchema || 'unknown'
         if (laKyHopLe(req.query.ky)) {
-            const cacheBranch = req.user?.isMainBranch ? 'all' : (req.user?.branchId || 'none')
+            const pv = await phamViBaoCao(req) // ô "Chi nhánh" (lib/phamViBaoCao) — như /stats
+            const cacheBranch = khoaPhamVi(pv)
             const khoaKy = `${schema}:${cacheBranch}:dashboard:top-products-ky:${req.query.ky}`
             // `ky` đi kèm để web nhận ra máy chủ bản cũ (bỏ qua ?ky= và trả bảng MỌI THỜI GIAN) mà không vẽ nhầm dưới nhãn kỳ
             const daDem = req.query.fresh === '1' ? null : await cacheGet(khoaKy)
             if (daDem) return res.json({ success: true, ky: req.query.ky, data: daDem, source: 'cache' })
-            const theoKy = await getTopProductsKy(prisma, req.query.ky, getBranchFilter(req))
+            const theoKy = await getTopProductsKy(prisma, req.query.ky, locSqlChiNhanh(pv))
             await cacheSet(khoaKy, theoKy, 300)
             return res.json({ success: true, ky: req.query.ky, data: theoKy, source: 'prisma' })
         }

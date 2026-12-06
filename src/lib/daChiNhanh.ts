@@ -65,6 +65,31 @@ export function tonChiNhanhChinh(stock: number | null | undefined, oChiNhanhPhu:
 }
 
 /**
+ * TỒN BÁN ONLINE cho các dòng hàng đã đọc (06/12/2026, chủ shop «ok làm hết đi»): mọi việc bán online TỰ ĐỘNG — Pilot sàn
+ * (chọn hàng lên sàn, số khai khi đăng), Facebook Pilot (lên bài, trả lời giá/còn hàng, rút bài), Ads Pilot — xét hàng ở CHI
+ * NHÁNH CHÍNH, nơi đóng đơn online (phương án A), như dayTonLenSan. Thay `stock` của từng dòng bằng tồn chi nhánh chính khi
+ * cửa hàng có từ hai chi nhánh đang hoạt động; một chi nhánh ⇒ trả NGUYÊN mảng (vẫn Product.stock). Dòng không có `id` giữ
+ * nguyên. Đọc hỏng / không chi nhánh nào mang cờ chính ⇒ NÉM — người gọi dừng việc, đừng đoán.
+ *
+ * Lọc sẵn trong câu đọc theo Product.stock (`stock: { gte: n }`) vẫn dùng được làm vòng NGOÀI (tồn chi nhánh chính ≤ tồn tổng);
+ * người gọi phải soát lại ngưỡng trên số đã thay.
+ */
+export async function apTonBanOnline<T extends { id?: any; stock?: any }>(prisma: any, ds: T[]): Promise<T[]> {
+    if (!ds.length) return ds
+    const ids = [...new Set(ds.map(d => d?.id).filter(Boolean).map(String))]
+    if (!ids.length) return ds
+    const oPhu = await tonOChiNhanhPhu(prisma, ids)
+    if (!oPhu) return ds
+    return ds.map(d => (d?.id ? { ...d, stock: tonChiNhanhChinh(d.stock, oPhu.get(String(d.id))) } : d))
+}
+
+/** apTonBanOnline cho MỘT dòng (null giữ null). */
+export async function apTonBanOnlineMot<T extends { id?: any; stock?: any }>(prisma: any, d: T | null | undefined): Promise<T | null> {
+    if (!d) return null
+    return (await apTonBanOnline(prisma, [d]))[0]
+}
+
+/**
  * Lọc thẻ kho (InventoryTransaction) theo MỘT chi nhánh. Chi nhánh CHÍNH gồm cả dòng KHÔNG gắn chi nhánh: đơn sàn,
  * KiotViet và mọi dòng ghi trước 06/12/2026 — quy ước "không gắn chi nhánh = chi nhánh chính" của cả hệ thống.
  */

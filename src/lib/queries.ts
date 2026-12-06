@@ -9,6 +9,7 @@ import { PrismaClient as StorePrisma } from '../generated/store-client'
 import { chayTheoDot } from './poolGuard'
 import { moTaLoi } from './gomLoi'
 import { sqlPhiSanKy, laLoiThieuBangGiu } from './phiSanGiuLai'
+import { sqlChiNhanh } from './sqlChiNhanh'
 import {
     cuaSoKy, NGAY_CHUNG_TU, sqlNgayChungTu, sqlKhoaDiem, cacODiem, donViDiemCuaKy,
     type DashboardPeriod, type DonViDiem,
@@ -106,7 +107,7 @@ export async function getDashboardStats(
                 COALESCE(SUM(t.total) FILTER (WHERE ${NB} >= $10 AND ${NB} <= $11), 0) AS yesterday_same_revenue
              FROM "Transaction" t
              WHERE t.status NOT IN ('voided', 'returned')
-               AND ($12::text IS NULL OR t."branchId" = $12)`,
+               AND ${sqlChiNhanh('t."branchId"', '$12')}`,
             homNay.tu, homNay.den, thangNay.tu, thangNay.tuTruoc, thangNay.denTruoc,
             ky.tu, ky.den, ky.tuTruoc, ky.denTruoc, homNay.tuTruoc, homNay.denTruoc, branchId,
         ),
@@ -141,7 +142,7 @@ export async function getDashboardStats(
                 COALESCE(SUM(amount) FILTER (WHERE date >= $6 AND date <= $7), 0) AS period_expenses
              FROM "Expense"
              WHERE status = 'active' AND category <> 'supplier_payment'
-               AND ($5::text IS NULL OR "branchId" = $5)`,
+               AND ${sqlChiNhanh('"branchId"', '$5')}`,
             thangNay.tu, thangNay.den, thangNay.tuTruoc, thangNay.denTruoc, branchId, ky.tu, ky.den,
         ),
         /* COGS theo kỳ (+ kỳ so sánh) — giá vốn hiện tại, số lượng theo ĐƠN VỊ
@@ -160,7 +161,7 @@ export async function getDashboardStats(
              LEFT JOIN "Product" p ON p.id = ti."productId"
              WHERE t.status NOT IN ('voided', 'returned')
                AND ${sqlNgayChungTu('t', 'LEAST($1, $3)', 'GREATEST($2, $4)')}
-               AND ($5::text IS NULL OR t."branchId" = $5)`,
+               AND ${sqlChiNhanh('t."branchId"', '$5')}`,
             ky.tu, ky.den, ky.tuTruoc, ky.denTruoc, branchId,
         ),
         /* PHÍ SÀN của kỳ: phiếu đơn sàn ('ONLINE-' + orderNumber) ghi doanh thu theo
@@ -192,7 +193,7 @@ export async function getDashboardStats(
              FROM "Transaction" t
              WHERE t.status NOT IN ('voided', 'returned')
                AND ${sqlNgayChungTu('t', '$1', '$2')}
-               AND ($3::text IS NULL OR t."branchId" = $3)
+               AND ${sqlChiNhanh('t."branchId"', '$3')}
              GROUP BY 1`,
             ky.tu, ky.den, branchId,
         ).catch((e: any) => {
@@ -360,7 +361,7 @@ export async function getRevenueByDays(prisma: StorePrisma, days: number = 7, br
             FROM "Transaction" t
             WHERE t."createdAt" >= $1
               AND t.status NOT IN ('voided', 'returned')
-              AND ($2::text IS NULL OR t."branchId" = $2)
+              AND ${sqlChiNhanh('t."branchId"', '$2')}
             GROUP BY 1
          ) d
          LEFT JOIN (
@@ -371,7 +372,7 @@ export async function getRevenueByDays(prisma: StorePrisma, days: number = 7, br
             LEFT JOIN "Product" p ON p.id = ti."productId"
             WHERE t2."createdAt" >= $1
               AND t2.status NOT IN ('voided', 'returned')
-              AND ($2::text IS NULL OR t2."branchId" = $2)
+              AND ${sqlChiNhanh('t2."branchId"', '$2')}
             GROUP BY 1
          ) c ON c.ngay = d.ngay
          ORDER BY d.ngay`,
@@ -472,7 +473,7 @@ export async function getRevenueByKy(
             FROM "Transaction" t
             WHERE t.status NOT IN ('voided', 'returned')
               AND ${sqlNgayChungTu('t', '$1', '$2')}
-              AND ($3::text IS NULL OR t."branchId" = $3)
+              AND ${sqlChiNhanh('t."branchId"', '$3')}
             GROUP BY 1
          ) d
          LEFT JOIN (
@@ -483,7 +484,7 @@ export async function getRevenueByKy(
             LEFT JOIN "Product" p ON p.id = ti."productId"
             WHERE t2.status NOT IN ('voided', 'returned')
               AND ${sqlNgayChungTu('t2', '$1', '$2')}
-              AND ($3::text IS NULL OR t2."branchId" = $3)
+              AND ${sqlChiNhanh('t2."branchId"', '$3')}
             GROUP BY 1
          ) c ON c.khoa = d.khoa`,
         ky.tu, ky.den, branchId,
@@ -534,7 +535,7 @@ export async function getTopProductsKy(
          LEFT JOIN "Product" p ON p.id = ti."productId"
          WHERE t.status NOT IN ('voided', 'returned')
            AND ${sqlNgayChungTu('t', '$1', '$2')}
-           AND ($3::text IS NULL OR t."branchId" = $3)
+           AND ${sqlChiNhanh('t."branchId"', '$3')}
          GROUP BY 1
          ORDER BY doanh_thu DESC
          LIMIT ${Math.max(1, Math.min(50, Math.floor(limit)))}`,

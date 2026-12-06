@@ -106,7 +106,11 @@ export async function goTokenKhoiCuaHangKhac(
  *  - `web` (X-06): đường trang WEB ('/pilot-shopee'…) cho tin mà app chưa có màn — app ≥ 1.0.47 bấm vào mở trình duyệt
  *    https://kengi.vn<web>. KHÔNG nhét vào `route`: app cũ gặp route lạ thì navigate hỏng, bấm không mở gì.
  *  App cũ chỉ đọc title/message — khoá thêm vô hại. */
-export interface PushExtra { id?: string; type?: string; route?: string; nhom?: string; web?: string }
+/**
+ * `chiNguoi` (06/12/2026, phiếu chuyển chi nhánh): CHỈ bắn tới máy của các người dùng này (DeviceToken.userId) — mảng rỗng ⇒
+ * không bắn máy nào. Bỏ trống ⇒ mọi máy của cửa hàng như trước. KHÔNG vào phần `data` của tin (duLieuPush chỉ lấy khoá đã khai).
+ */
+export interface PushExtra { id?: string; type?: string; route?: string; nhom?: string; web?: string; chiNguoi?: string[] }
 
 /** Phần `data` của tin FCM (data-only — xem chú thích trong sendPushToStore). Tách riêng để bộ kiểm soi đủ khoá. */
 export function duLieuPush(title: string, body: string, extra: PushExtra = {}): Record<string, string> {
@@ -126,8 +130,13 @@ export function duLieuPush(title: string, body: string, extra: PushExtra = {}): 
 export async function sendPushToStore(prisma: any, title: string, body: string, extra: PushExtra = {}): Promise<number> {
     try {
         await ensureDeviceTokenTable(prisma)
-        const rows: any[] = await prisma.$queryRawUnsafe(
-            `SELECT token FROM "DeviceToken" ORDER BY "updatedAt" DESC LIMIT 100`)
+        const chiNguoi = Array.isArray(extra.chiNguoi) ? [...new Set(extra.chiNguoi.filter(Boolean).map(String))] : null
+        if (chiNguoi && !chiNguoi.length) return 0
+        const rows: any[] = chiNguoi
+            ? await prisma.$queryRawUnsafe(
+                `SELECT token FROM "DeviceToken" WHERE "userId" = ANY($1::text[]) ORDER BY "updatedAt" DESC LIMIT 100`, chiNguoi)
+            : await prisma.$queryRawUnsafe(
+                `SELECT token FROM "DeviceToken" ORDER BY "updatedAt" DESC LIMIT 100`)
         if (!rows.length) return 0
         const access = await getFcmAccessToken()
         if (!access) return 0
@@ -212,6 +221,14 @@ router.get('/stream', (_req: Request, res: Response) => {
 /** NHÓM + MÀN ĐÍCH của một thông báo (06/10/2026) — app Android lọc theo nhóm, chọn kênh
  *  thông báo, bấm vào mở đúng màn. Trước đây app chỉ biết low_stock/payment_due, mọi loại
  *  khác (hoá đơn, đơn mới…) hiện chung nhãn "HỆ THỐNG". Thêm trường, KHÔNG đổi trường cũ. */
+/** Tiêu đề tin "hàng đang tới" của phiếu chuyển chi nhánh (lib/baoChuyenChiNhanh) — bấm mở sẵn lọc phiếu chờ nhận. */
+export const DAU_TIN_HANG_DANG_TOI = '📦 Hàng đang tới'
+
+/** Trang web của tin phiếu chuyển chi nhánh theo tiêu đề: hàng đang tới ⇒ lọc phiếu chờ nhận; nhận thiếu / huỷ ⇒ danh sách. */
+export function webTinChuyenChiNhanh(title = ''): string {
+    return String(title || '').startsWith(DAU_TIN_HANG_DANG_TOI) ? '/dashboard-chuyen-chi-nhanh?cho-nhan=1' : '/dashboard-chuyen-chi-nhanh'
+}
+
 export function phanNhomThongBao(type: string, title = ''): { nhom: string; route: string | null; web?: string } {
     switch (type) {
         case 'return_request':
@@ -228,6 +245,9 @@ export function phanNhomThongBao(type: string, title = ''): { nhom: string; rout
         case 'tax-reconcile': return { nhom: 'thue', route: 'tax' }
         // Kengi Vault (20/10/2026): giấy tờ sắp hết hạn — app chưa có màn kho tài liệu ⇒ không route
         case 'tai_lieu_het_han': return { nhom: 'he_thong', route: null }
+        // 06/12/2026: phiếu chuyển chi nhánh — hàng đang tới / nhận thiếu / bị huỷ (lib/baoChuyenChiNhanh). App ≥ 1.0.62 có màn
+        // chuyen-chi-nhanh; web theo tiêu đề: tin "hàng đang tới" mở sẵn lọc phiếu chờ nhận.
+        case 'chuyen_chi_nhanh': return { nhom: 'kho', route: 'chuyen-chi-nhanh', web: webTinChuyenChiNhanh(title) }
     }
     // X-06 (10/11/2026): tin "Pilot cần người" (lib/pilotBaoChuShop) — type 'warning' như tin duyệt chi nhánh nên nhận theo TIÊU ĐỀ
     // (cùng bảng chuông web dùng). Nhóm riêng 'pilot' = kênh có chuông trên app; app chưa có màn Pilot ⇒ `web` = trang Pilot trên

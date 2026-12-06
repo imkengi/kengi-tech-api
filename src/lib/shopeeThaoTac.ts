@@ -15,6 +15,7 @@
 import { ToolError } from './mcpTypes'
 import { tinhGiaDeXuat, chanGiaDuoiSan, danhGiaGia, lyDoPhiChuaDuTin, type ThamSoGia } from './giaShopee'
 import { CHON_NHOM_CAY, COT_NHOM_SQL, nhomChaTuDong } from './laiRiengPilot'
+import { tonOChiNhanhPhu } from './daChiNhanh'
 import {
     chonKenhShopee, moDichVuShopee, docMauPhiSanPham, timHangKho, lyDoKhongDangDuoc, tonBanDuoc,
     listingDaCo, taiAnh, thuTuAnh, chonKenhVanChuyen, dungThanAddItem, type ThuocTinhVao,
@@ -233,11 +234,14 @@ export async function timUngVien(prisma: any, channelId: string, o: { query?: st
         orderBy: [{ stock: 'desc' }, { updatedAt: 'desc' }],
         take: TRAN_QUET,
     })
+    // Cửa hàng nhiều chi nhánh: hàng ở chi nhánh phụ đọc MỘT lần cho cả lô (tonBanDuoc trừ ra ⇒ tồn chi nhánh chính); một
+    // chi nhánh / mượn kho mẹ ⇒ null (giữ luật cũ). Không chi nhánh nào mang cờ chính ⇒ ném, không đoán kho đóng đơn sàn.
+    const oPhu = moKho ? null : await tonOChiNhanhPhu(prisma, ds.map((p: any) => String(p.id)))
     const ra: UngVien[] = []
     for (const p of ds) {
         if (ra.length >= lim) break
         if (daCoId.has(p.id) || daCoSku.has(String(p.sku).toLowerCase())) continue
-        const ton = await tonBanDuoc(prisma, p, moKho)
+        const ton = await tonBanDuoc(prisma, p, moKho, oPhu)
         if (ton.ton <= 0) continue
         const doDaiMoTa = String(p.description || '').trim().length
         const thieu: string[] = []

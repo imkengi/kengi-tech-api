@@ -1,5 +1,6 @@
 import { Router, Request, Response } from 'express'
-import { authMiddleware, AuthRequest, getBranchFilter, getBranchId, canAccessBranch } from '../middleware/auth'
+import { authMiddleware, AuthRequest, getBranchId, canAccessBranch } from '../middleware/auth'
+import { napPhamViBaoCao, phamViBaoCao, locChiNhanhBaoCao, khoaPhamVi } from '../lib/phamViBaoCao'
 import { thongTinHoaDonTuKhach } from '../lib/zaloNhom'
 import { requirePermission } from '../middleware/permissionMiddleware'
 import { validate } from '../middleware/validate'
@@ -111,7 +112,9 @@ function resolveConversionRate(
  * ngày khác. Xem [[ngay-ban-vs-ngay-tao-dong]].
  */
 function dieuKienLocGiaoDich(req: AuthRequest, q: any, tuyChon: { boNguon?: boolean; boNgay?: boolean; boTrangThai?: boolean } = {}): any[] {
-    const ds: any[] = [{ ...getBranchFilter(req as any) }]
+    // Chi nhánh theo ô "Chi nhánh" trên trang (06/12/2026, lib/phamViBaoCao — route phải chạy napPhamViBaoCao); route chưa nạp
+    // thì như cũ (getBranchFilter). Bọc trong mảng AND nên điều kiện OR của chi nhánh chính không đè OR tìm kiếm / ngày.
+    const ds: any[] = [{ ...locChiNhanhBaoCao(req) }]
     const search = String(q.search || '').trim()
     if (search) {
         ds.push({
@@ -173,7 +176,7 @@ function thongTinHoaDonPhieu(t: any, khach: any): any {
 }
 
 // GET /api/transactions
-router.get('/', authMiddleware, requirePermission('pos.view'), async (req: AuthRequest, res: Response) => {
+router.get('/', authMiddleware, requirePermission('pos.view'), napPhamViBaoCao, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const branchId = getBranchId(req)
@@ -400,12 +403,12 @@ router.get('/', authMiddleware, requirePermission('pos.view'), async (req: AuthR
  *  - Không tải cả nghìn phiếu kèm dòng hàng + thanh toán vào bộ nhớ để cộng: số tổng dùng groupBy / aggregate (đúng
  *    tuyệt đối mọi khoảng ngày). Chỉ biểu đồ + chip nguồn đọc từng phiếu (chỉ vài cột), có trần và NÓI RA khi chạm trần.
  *  - Bộ nhớ đệm 30 giây theo trọn bộ lọc (bản cũ 300 giây, khoá chỉ theo ngày). */
-router.get('/stats', authMiddleware, requirePermission('pos.view'), async (req: AuthRequest, res: Response) => {
+router.get('/stats', authMiddleware, requirePermission('pos.view'), napPhamViBaoCao, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const schema = req.user?.storeSchema || 'default'
         const q: any = { ...req.query }
-        const branchFilter = getBranchFilter(req as any)
+        const pv = await phamViBaoCao(req) // đã nạp ở napPhamViBaoCao — dùng cho khoá đệm
 
         const now = new Date()
         const VN_MS = 7 * 3600_000
@@ -427,7 +430,7 @@ router.get('/stats', authMiddleware, requirePermission('pos.view'), async (req: 
 
         // Khoá phải khớp pattern invalidate `${schema}:*:transactions:*`, tách theo chi nhánh + TRỌN bộ lọc
         const khoaLoc = Object.keys(q).filter(k => q[k] !== undefined && q[k] !== '').sort().map(k => `${k}=${String(q[k])}`).join('&')
-        const statsCacheKey = `${schema}:${branchFilter.branchId || 'all'}:transactions:stats2:${khoaLoc}`
+        const statsCacheKey = `${schema}:${khoaPhamVi(pv)}:transactions:stats2:${khoaLoc}`
         const cachedStats = await cacheGet(statsCacheKey)
         if (cachedStats) return res.json(cachedStats)
 
@@ -653,7 +656,7 @@ router.get('/stats', authMiddleware, requirePermission('pos.view'), async (req: 
  * bỏ đi thì tổng các dòng KHÔNG bằng doanh thu thật, người xem cộng lại thấy
  * thiếu mà không hiểu vì sao. Toàn bộ dữ liệu trước hôm nay đều nằm ở dòng đó.
  */
-router.get('/by-salesperson', authMiddleware, requirePermission('pos.view'), async (req: AuthRequest, res: Response) => {
+router.get('/by-salesperson', authMiddleware, requirePermission('pos.view'), napPhamViBaoCao, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const { from, to } = req.query as any
@@ -671,7 +674,8 @@ router.get('/by-salesperson', authMiddleware, requirePermission('pos.view'), asy
          * phần mềm cũ có `createdAt` là lúc chạy nhập, cắt theo nó thì doanh số
          * dồn hết vào sai kỳ. Xem [[ngay-ban-vs-ngay-tao-dong]]. */
         const where: any = {
-            ...getBranchFilter(req as any),
+            // ô "Chi nhánh" (lib/phamViBaoCao) — trong AND: chi nhánh chính là một OR, không được đè OR ngày bên dưới
+            AND: [locChiNhanhBaoCao(req)],
             // Đơn ghi nợ là 'partial' — lọc mỗi 'completed' là hụt doanh thu.
             status: { in: ['completed', 'partial'] },
             OR: [

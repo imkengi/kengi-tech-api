@@ -19,6 +19,7 @@ import { docBieuPhi, bieuPhiDungDuoc, kichDoBieuPhiNen, mauPhiCongThuc, phiNganh
 import { daQuyetToanSql } from './phiSanGiuLai'
 import { nhanDangAnh } from './anhSanPham'
 import { CHON_NHOM_CAY } from './laiRiengPilot'
+import { tonOChiNhanhPhu, tonChiNhanhChinh } from './daChiNhanh'
 import type { PlatformProduct } from '../services/platforms/base'
 
 // ─── Chọn gian + mở dịch vụ ─────────────────────────────────────────────────────
@@ -456,15 +457,25 @@ export function lyDoKhongDangDuoc(p: any): string | null {
  * Tồn bán được để khai lên sàn — cùng luật với dayTonLenSan: cửa hàng mượn KHO MẸ
  * thì lấy tồn mẹ − đơn treo; không tra ra hàng bên mẹ ⇒ 0 (không rơi về tồn con, vốn
  * 0/âm ở cửa hàng mượn kho).
+ *
+ * Cửa hàng từ HAI chi nhánh đang hoạt động (06/12/2026, phương án A): đơn sàn đóng ở chi nhánh chính ⇒ tồn CHI NHÁNH CHÍNH
+ * (lib/daChiNhanh), không phải Product.stock. `oPhu`: bảng hàng ở chi nhánh phụ đọc sẵn cho cả lô (tonOChiNhanhPhu);
+ * `undefined` ⇒ tự đọc cho mã này; `null` ⇒ cửa hàng một chi nhánh. Không có chi nhánh chính ⇒ NÉM (như dayTonLenSan).
  */
-export async function tonBanDuoc(prisma: any, p: { sku: string; stock: number }, khoMeSan?: { khoMe: any; donTreo: Map<string, number> } | null): Promise<{ ton: number; nguon: string }> {
+export async function tonBanDuoc(prisma: any, p: { id?: string; sku: string; stock: number }, khoMeSan?: { khoMe: any; donTreo: Map<string, number> } | null, oPhu?: Map<string, number> | null): Promise<{ ton: number; nguon: string }> {
     let mo = khoMeSan
     if (mo === undefined) {
         const { moKhoMe, donTreoTheoSku } = await import('./khoMe')
         const khoMe = await moKhoMe(prisma)
         mo = khoMe ? { khoMe, donTreo: await donTreoTheoSku(prisma) } : null
     }
-    if (!mo) return { ton: Math.max(0, Math.floor(Number(p.stock) || 0)), nguon: 'kho cửa hàng' }
+    if (!mo) {
+        const phu = oPhu !== undefined ? oPhu : p.id ? await tonOChiNhanhPhu(prisma, [String(p.id)]) : null
+        if (phu && p.id) {
+            return { ton: Math.max(0, Math.floor(tonChiNhanhChinh(p.stock, phu.get(String(p.id))))), nguon: 'kho chi nhánh chính' }
+        }
+        return { ton: Math.max(0, Math.floor(Number(p.stock) || 0)), nguon: 'kho cửa hàng' }
+    }
     const { timHangMe } = await import('./khoMe')
     const hang = await timHangMe(mo.khoMe.sp, p.sku)
     if (!hang) return { ton: 0, nguon: `kho mẹ ${mo.khoMe.ma}: không tra ra SKU` }

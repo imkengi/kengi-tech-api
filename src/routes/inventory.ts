@@ -2,6 +2,7 @@ import { Router, Response } from 'express'
 import { errorDetail } from '../lib/errorResponse'
 import { authMiddleware, AuthRequest, getBranchFilter, getBranchId, canAccessBranch } from '../middleware/auth'
 import { locTheKhoTheoChiNhanh, tonOChiNhanhPhu, tonChiNhanhChinh } from '../lib/daChiNhanh'
+import { phamViBaoCao, whereChiNhanh, sqlChiNhanh, sqlTonChiNhanh } from '../lib/phamViBaoCao'
 import { chayTheoDot } from '../lib/poolGuard'
 import { requireRole } from '../middleware/roleMiddleware'
 import { requirePermission } from '../middleware/permissionMiddleware'
@@ -341,6 +342,11 @@ router.get('/transactions', authMiddleware, async (req: AuthRequest, res: Respon
             if (startDate) where.createdAt.gte = new Date(startDate as string)
             if (endDate) where.createdAt.lte = new Date(endDate as string)
         }
+        /* Ô "Chi nhánh" (06/12/2026, lib/phamViBaoCao): dòng thẻ kho của chi nhánh đang xem — chi nhánh chính gồm dòng không gắn
+         * chi nhánh. Người chi nhánh phụ trước đây đọc được thẻ kho MỌI chi nhánh ở đây; nay chỉ chi nhánh mình (như trang Tồn kho).
+         * Trong AND: điều kiện OR của chi nhánh chính không đè OR tìm kiếm ở trên. */
+        const locCn = whereChiNhanh(await phamViBaoCao(req))
+        if (Object.keys(locCn).length) where.AND = [...(Array.isArray(where.AND) ? where.AND : []), locCn]
 
         const pageNum = Math.max(1, parseInt(page as string))
         const size = Math.max(1, Math.min(100, parseInt(pageSize as string)))
@@ -507,6 +513,16 @@ router.get('/io-report', authMiddleware, async (req: AuthRequest, res: Response)
         const start = new Date(startDate as string)
         const end = new Date(endDate as string)
 
+        /* XUẤT – NHẬP – TỒN THEO CHI NHÁNH (06/12/2026, ô "Chi nhánh" — lib/phamViBaoCao). Cả cửa hàng: như cũ (tồn = Product.stock).
+         * Một chi nhánh: nhập / xuất / phát sinh sau kỳ chỉ dòng thẻ kho của chi nhánh đó (chi nhánh chính gồm dòng không gắn chi
+         * nhánh), tồn hiện tại = tồn CỦA chi nhánh, cùng định nghĩa với thẻ kho và lib/daChiNhanh:
+         *   - chi nhánh phụ: hàng trong kho bán được (type 'main') của nó;
+         *   - chi nhánh chính: Product.stock − hàng dương đang nằm ở kho bán được của các chi nhánh phụ. */
+        const pv = await phamViBaoCao(req)
+        const thamSo: any[] = pv.id ? [start, end, pv.id] : [start, end]
+        const locIt = pv.id ? sqlChiNhanh('"branchId"', '$3') : 'TRUE'
+        const { noi: noiTon, ton: tonHienTai } = sqlTonChiNhanh(pv, '$3')
+
         // Single SQL query: join product with inward/outward/later movement
         // aggregates, compute opening from current stock minus later movement,
         // and exclude products with zero activity AND zero opening/closing.
@@ -516,41 +532,42 @@ router.get('/io-report', authMiddleware, async (req: AuthRequest, res: Response)
             `WITH later AS (
                 SELECT "productId", COALESCE(SUM(quantity), 0) AS net_later
                 FROM "InventoryTransaction"
-                WHERE "createdAt" > $2
+                WHERE "createdAt" > $2 AND ${locIt}
                 GROUP BY "productId"
             ),
             inward AS (
                 SELECT "productId", COALESCE(SUM(quantity), 0) AS qty_in
                 FROM "InventoryTransaction"
-                WHERE "createdAt" >= $1 AND "createdAt" <= $2 AND quantity > 0
+                WHERE "createdAt" >= $1 AND "createdAt" <= $2 AND quantity > 0 AND ${locIt}
                 GROUP BY "productId"
             ),
             outward AS (
                 SELECT "productId", COALESCE(SUM(quantity), 0) AS qty_out
                 FROM "InventoryTransaction"
-                WHERE "createdAt" >= $1 AND "createdAt" <= $2 AND quantity < 0
+                WHERE "createdAt" >= $1 AND "createdAt" <= $2 AND quantity < 0 AND ${locIt}
                 GROUP BY "productId"
             )
             SELECT
                 p.id, p.sku, p.name, COALESCE(p."costPrice", 0) AS cost_price,
-                p.stock - COALESCE(later.net_later, 0) AS closing_qty,
+                ${tonHienTai} - COALESCE(later.net_later, 0) AS closing_qty,
                 COALESCE(inward.qty_in, 0) AS qty_in,
                 COALESCE(outward.qty_out, 0) AS qty_out
             FROM "Product" p
             LEFT JOIN later ON later."productId" = p.id
             LEFT JOIN inward ON inward."productId" = p.id
             LEFT JOIN outward ON outward."productId" = p.id
+            ${noiTon}
             WHERE (p."productType" <> 'service' OR p."productType" IS NULL)
               AND (
                   COALESCE(inward.qty_in, 0) <> 0
                   OR COALESCE(outward.qty_out, 0) <> 0
-                  OR p.stock - COALESCE(later.net_later, 0) <> 0
-                  OR p.stock - COALESCE(later.net_later, 0)
+                  OR ${tonHienTai} - COALESCE(later.net_later, 0) <> 0
+                  OR ${tonHienTai} - COALESCE(later.net_later, 0)
                      - COALESCE(inward.qty_in, 0)
                      - COALESCE(outward.qty_out, 0) <> 0
               )
             ORDER BY p.name ASC`,
-            start, end,
+            ...thamSo,
         )
 
         const num = (v: unknown): number => Number(v ?? 0)
