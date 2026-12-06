@@ -156,7 +156,9 @@ router.get('/', authMiddleware, requirePermission('products.view'), async (req: 
                                 quantity: seedQty,
                             },
                         })
-                        branchStockMap!.set(p.id, p.stock ?? 0)
+                        /* Hiện ĐÚNG số vừa ghi (06/12/2026): bản cũ ghi 0 cho chi nhánh phụ nhưng trả p.stock (tồn TOÀN
+                         * cửa hàng) ⇒ lần xem đầu tiên ở chi nhánh phụ thấy hàng "có sẵn" mà kho chi nhánh trống. */
+                        branchStockMap!.set(p.id, seedQty)
                     } catch (err) {
                         console.error('[products] WarehouseStock auto-heal failed for', p.id, err)
                     }

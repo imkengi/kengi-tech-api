@@ -3,6 +3,7 @@ import { errorDetail } from '../lib/errorResponse'
 import { authMiddleware, AuthRequest, getBranchFilter, getBranchId } from '../middleware/auth'
 import { chayTheoDot } from '../lib/poolGuard'
 import { requireRole } from '../middleware/roleMiddleware'
+import { requirePermission } from '../middleware/permissionMiddleware'
 import { cacheDel } from '../lib/cache'
 import { docDemTheoTon, ghiDemTheoTon } from '../lib/phienBanTon'
 import { nextCode } from '../lib/codeGenerator'
@@ -374,12 +375,21 @@ router.get('/transactions', authMiddleware, async (req: AuthRequest, res: Respon
 // danh sách với pageSize=9999 rồi tự cộng ở trình duyệt — backend chặn trần 1000
 // nên mọi chỉ số (giá trị kho, hết hàng, top 5…) chỉ tính trên 1000/3273 mã và
 // KHÔNG báo gì. Tính ở đây vừa đúng vừa nhẹ (trả vài chục số thay vì nghìn bản ghi).
+/* Chi nhánh mặc định của trang Tồn kho (06/12/2026): web để phạm vi "chi nhánh hiện tại" thì KHÔNG gửi ?branchId ⇒
+ * người đang ở CHI NHÁNH PHỤ nhận tồn TOÀN CỬA HÀNG dưới nhãn "Tồn kho chi nhánh". Nay rơi về chi nhánh trong token.
+ * Chi nhánh chính / người chưa gán chi nhánh: giữ nguyên (toàn cửa hàng — cửa hàng một chi nhánh không đổi gì). */
+function chiNhanhXemTon(req: AuthRequest): string {
+    const guiLen = String(req.query.branchId || '').trim()
+    if (guiLen) return guiLen
+    return !req.user?.isMainBranch && req.user?.branchId ? req.user.branchId : ''
+}
+
 router.get('/overview', authMiddleware, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
         // THEO CHI NHÁNH: cộng theo tồn của kho chính thuộc chi nhánh (WarehouseStock)
         // thay vì tồn tổng của sản phẩm. Không có thì tính toàn cửa hàng như cũ.
-        const branchId = String(req.query.branchId || '').trim()
+        const branchId = chiNhanhXemTon(req)
         let whId = ''
         if (branchId) {
             /* Đọc hỏng ⇒ whId rỗng ⇒ mọi truy vấn bên dưới lặng lẽ đổi từ TỒN CHI NHÁNH sang
@@ -457,7 +467,7 @@ router.get('/ton-kho', authMiddleware, async (req: AuthRequest, res: Response) =
     try {
         const prisma = req.storePrisma! as any
         const ts = docThamSoTonKho(req.query as Record<string, any>)
-        const branchId = String(req.query.branchId || '').trim()
+        const branchId = chiNhanhXemTon(req)
         if (!ts.khoId && branchId) {
             const w = await prisma.warehouse.findFirst({ where: { type: 'main', isDefault: true, branchId }, select: { id: true } })
             ts.khoChiNhanhId = w?.id || null
@@ -588,7 +598,10 @@ router.get('/receipts', authMiddleware, async (req: AuthRequest, res: Response) 
 })
 
 // POST /api/inventory/receipts
-router.post('/receipts', authMiddleware, async (req: AuthRequest, res: Response) => {
+/* Ba tuyến GHI TỒN dưới đây (06/12/2026) trước chỉ cần đăng nhập — thu ngân / nhân viên gọi thẳng API là đổi được tồn
+ * kho (kèm bút toán). Nay đòi đúng quyền của trang web gọi chúng: nhập nhanh + trả NCC tự do nằm ở trang Nhập Hàng
+ * (import.view), sửa tồn một mã nằm ở trang Tồn Kho (inventory.view). Quản lý có sẵn cả hai module, chủ có '*'. */
+router.post('/receipts', authMiddleware, requirePermission('import.view'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         // warehouseId is pulled out separately so it isn't spread into the
@@ -674,7 +687,7 @@ router.post('/receipts', authMiddleware, async (req: AuthRequest, res: Response)
 })
 
 // POST /api/inventory/adjustments
-router.post('/adjustments', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/adjustments', authMiddleware, requirePermission('inventory.view'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         // userId lấy từ JWT — không nhận từ body để tránh mạo danh audit log
@@ -791,7 +804,7 @@ router.post('/migrate-references', authMiddleware, requireRole('admin'), async (
 // ─── POST /api/inventory/free-return ─────────────────────────────────────────
 // Trả hàng nhập tự do (không gắn với phiếu nhập cụ thể)
 // Dùng cho: thanh lý, vét kho, trả hàng không rõ nguồn gốc phiếu
-router.post('/free-return', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/free-return', authMiddleware, requirePermission('import.view'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const user = req.user!

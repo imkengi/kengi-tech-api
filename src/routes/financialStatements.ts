@@ -15,6 +15,11 @@
 
 import { Router, Response } from 'express'
 import { authMiddleware, AuthRequest } from '../middleware/auth'
+import { requirePermission } from '../middleware/permissionMiddleware'
+
+/* Báo cáo tài chính B01/B02/B03 (06/12/2026): trước đây chỉ cần đăng nhập. Web mở các trang này (Kế toán, Thuế) cho
+ * quyền tax.view ⇒ máy chủ đòi đúng quyền đó — xem routes/accountingReports.ts. */
+const XEM_BAO_CAO = requirePermission('tax.view')
 import { errMsg } from '../lib/errorResponse'
 import { tinhB01, tinhB02, tinhB03, luiNam, type DongB01, type SoB02 } from '../lib/baoCaoTaiChinh'
 
@@ -37,7 +42,7 @@ const raDong = (r: DongB01) => ({
 //  GET /api/reports/balance-sheet?date=YYYY-MM-DD&comparePreviousYear=true
 // ═════════════════════════════════════════════════════════════════════════════
 
-router.get('/balance-sheet', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/balance-sheet', authMiddleware, XEM_BAO_CAO, async (req: AuthRequest, res: Response) => {
     try {
         const reportDate = ngayCua(req.query.date, homNay())
         const compare = laThat(req.query.comparePreviousYear)
@@ -138,7 +143,7 @@ const raSummary = (s: SoB02) => ({
     netProfit: s.loiNhuanSauThue,
 })
 
-router.get('/income-statement', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/income-statement', authMiddleware, XEM_BAO_CAO, async (req: AuthRequest, res: Response) => {
     try {
         const nam = new Date().getFullYear()
         const from = ngayCua(req.query.from, `${nam}-01-01`)
@@ -183,7 +188,7 @@ router.get('/income-statement', authMiddleware, async (req: AuthRequest, res: Re
 //  GET /api/reports/cash-flow?from=&to=
 // ═════════════════════════════════════════════════════════════════════════════
 
-router.get('/cash-flow', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/cash-flow', authMiddleware, XEM_BAO_CAO, async (req: AuthRequest, res: Response) => {
     try {
         const nam = new Date().getFullYear()
         const from = ngayCua(req.query.from, `${nam}-01-01`)

@@ -14,6 +14,12 @@
 
 import { Router, Response } from 'express'
 import { authMiddleware, AuthRequest } from '../middleware/auth'
+import { requirePermission } from '../middleware/permissionMiddleware'
+
+/* Sổ sách cả cửa hàng (06/12/2026): trước đây mọi tuyến ở đây chỉ cần ĐĂNG NHẬP — thu ngân, nhân viên, kể cả nhân
+ * viên chi nhánh phụ đọc được nhật ký chung, sổ cái, sổ quỹ, sổ tiền gửi của MỌI chi nhánh. Web chỉ mở các trang này
+ * cho quyền tax.view (menu Kế toán/Thuế) ⇒ máy chủ đòi đúng quyền đó: quản lý có sẵn (module 'tax'), chủ có '*'. */
+const XEM_SO = requirePermission('tax.view')
 import { errMsg } from '../lib/errorResponse'
 import { accountName } from '../lib/chartOfAccounts'
 
@@ -51,7 +57,7 @@ function rangeFromQuery(q: any): { gte: string; lte: string; dayBefore: string; 
 
 // ─── Trial Balance (Bảng cân đối phát sinh) ──────────────────────────────────
 // Opening balance + period movements + closing balance for every account.
-router.get('/trial-balance', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/trial-balance', authMiddleware, XEM_SO, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const { gte, lte, dayBefore, label } = rangeFromQuery(req.query)
@@ -118,7 +124,7 @@ router.get('/trial-balance', authMiddleware, async (req: AuthRequest, res: Respo
 })
 
 // ─── General Journal (Sổ nhật ký chung) ──────────────────────────────────────
-router.get('/general-journal', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/general-journal', authMiddleware, XEM_SO, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         // Hỗ trợ cả ?from=YYYY-MM-DD&to=... (FE gửi) lẫn ?year/&month/&quarter
@@ -151,7 +157,7 @@ router.get('/general-journal', authMiddleware, async (req: AuthRequest, res: Res
 })
 
 // ─── General Ledger for a single account (Sổ cái) ────────────────────────────
-router.get('/general-ledger/:accountCode', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/general-ledger/:accountCode', authMiddleware, XEM_SO, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const account = Array.isArray(req.params.accountCode) ? req.params.accountCode[0] : req.params.accountCode
@@ -204,7 +210,7 @@ router.get('/general-ledger/:accountCode', authMiddleware, async (req: AuthReque
 })
 
 // ─── Sub-ledger by object (Sổ chi tiết — customer | supplier) ─────────────────
-router.get('/sub-ledger/:type/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/sub-ledger/:type/:id', authMiddleware, XEM_SO, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const type = String(req.params.type)
@@ -318,7 +324,7 @@ async function buildCashBook(prisma: any, q: any, accountPrefix: string) {
 }
 
 // GET /api/reports/cash-book
-router.get('/cash-book', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/cash-book', authMiddleware, XEM_SO, async (req: AuthRequest, res: Response) => {
     try {
         const data = await buildCashBook(req.storePrisma!, req.query, '111')
         res.json({ success: true, data })
@@ -329,7 +335,7 @@ router.get('/cash-book', authMiddleware, async (req: AuthRequest, res: Response)
 })
 
 // GET /api/reports/bank-book
-router.get('/bank-book', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/bank-book', authMiddleware, XEM_SO, async (req: AuthRequest, res: Response) => {
     try {
         const data = await buildCashBook(req.storePrisma!, req.query, '112')
         res.json({ success: true, data })

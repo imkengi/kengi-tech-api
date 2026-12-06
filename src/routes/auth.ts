@@ -5,6 +5,7 @@ import jwt from 'jsonwebtoken'
 import crypto from 'crypto'
 import { execSync } from 'child_process'
 import { registryPrisma, getStorePrisma, branchIdToSchema, createBranchSchema, dropBranchSchema } from '../lib/prisma'
+import { lyDoChanChiNhanhDangNhap, docChiNhanhGuiLen } from '../lib/chiNhanhDangNhap'
 import { authMiddleware, AuthRequest, AuthPayload, registerSseRefresh } from '../middleware/auth'
 import { requireRole } from '../middleware/roleMiddleware'
 import { generateOtpCode, saveOtp, verifyOtp, consumeOtp, canSendOtp, OTP_CONFIG } from '../lib/otp'
@@ -572,7 +573,7 @@ router.post('/login', async (req: Request, res: Response) => {
 
         // 2. Use store.schema for all branches (branches share one schema per store)
         const branchSchema = store.schema
-        const targetBranchId: string | null = branchId || null
+        const targetBranchId: string | null = docChiNhanhGuiLen(branchId)
 
         // 3. Authenticate user in the store schema
         /* Đăng nhập Google: danh tính là EMAIL TRONG TOKEN đã xác minh — bỏ qua
@@ -615,6 +616,18 @@ router.post('/login', async (req: Request, res: Response) => {
         if (!quaGoogle) {
             const valid = await bcrypt.compare(password, user.password)
             if (!valid) { res.status(401).json({ success: false, error: 'Email hoặc mật khẩu không đúng' }); return }
+        }
+
+        /* Chi nhánh chọn ở trang đăng nhập phải là chi nhánh người này được vào (06/12/2026 — lib/chiNhanhDangNhap.ts).
+         * Soát SAU khi đã xác thực: người chưa đăng nhập không dò được ai thuộc chi nhánh nào. Cùng cổng cho mật khẩu,
+         * Google và 2FA (lần chờ 2FA mang theo đúng chi nhánh đã soát ở đây). */
+        if (targetBranchId) {
+            const chiNhanhChon = await branchPrisma.branch.findUnique({
+                where: { id: targetBranchId },
+                select: { id: true, status: true },
+            })
+            const lyDoChan = lyDoChanChiNhanhDangNhap({ role: user.role, chiNhanhGoc: user.branchId, chiNhanhChon })
+            if (lyDoChan) { res.status(403).json({ success: false, error: lyDoChan }); return }
         }
 
         // 4. Get branch info

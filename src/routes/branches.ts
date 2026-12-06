@@ -29,7 +29,11 @@ router.get('/stats', authMiddleware, async (req: AuthRequest, res: Response) => 
 router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
     try {
         const schema = req.user?.storeSchema || 'default'
-        const cacheKey = `${schema}:branches:${JSON.stringify(req.query)}`
+        /* Khoá đệm PHẢI mang phạm vi người gọi (06/12/2026): CN phụ chỉ được thấy chi nhánh của mình (lọc ngay dưới).
+         * Khoá cũ không có phạm vi ⇒ ai hỏi trước 300 giây quyết danh sách cho cả cửa hàng: thu ngân CN phụ hỏi trước
+         * thì chủ cửa hàng chỉ thấy MỘT chi nhánh; chủ hỏi trước thì CN phụ thấy hết. */
+        const phamVi = req.user?.isMainBranch ? 'all' : (req.user?.branchId || 'none')
+        const cacheKey = `${schema}:branches:${phamVi}:${JSON.stringify(req.query)}`
         const cached = await cacheGet(cacheKey)
         if (cached) return res.json(cached)
         const prisma = req.storePrisma!
@@ -222,6 +226,11 @@ router.get('/:id/detail', authMiddleware, async (req: AuthRequest, res: Response
         const thirtyDaysAgo = new Date()
         thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30)
 
+        /* Phiếu KHÔNG gắn chi nhánh (đơn sàn ONLINE-, hoá đơn KiotViet đồng bộ, chi phí cũ…) thuộc CHI NHÁNH CHÍNH — cùng
+         * quy ước getOrCreateDefaultWarehouse(null) ⇒ kho chi nhánh chính. Trước đây chi tiết chi nhánh chính chỉ đếm
+         * phiếu gắn đúng id: cửa hàng bán qua KiotViet / sàn thấy vài phiếu thay vì hàng nghìn (đo 06/12/2026). */
+        const locCN: any = branch.isMainBranch ? { OR: [{ branchId }, { branchId: null }] } : { branchId }
+
         // Parallel queries for stats
         const [
             employeeCount,
@@ -234,25 +243,25 @@ router.get('/:id/detail', authMiddleware, async (req: AuthRequest, res: Response
             () => prisma.user.count({ where: { branchId } }).catch(() => 0),
             // Transaction stats (30 days)
             () => prisma.transaction.aggregate({
-                where: { branchId, createdAt: { gte: thirtyDaysAgo }, status: { not: 'voided' } },
+                where: { ...locCN, createdAt: { gte: thirtyDaysAgo }, status: { not: 'voided' } },
                 _count: true,
                 _sum: { total: true },
             }).catch(() => ({ _count: 0, _sum: { total: 0 } })),
             // Expense stats (30 days)
             () => prisma.expense.aggregate({
-                where: { branchId, date: { gte: thirtyDaysAgo } },
+                where: { ...locCN, date: { gte: thirtyDaysAgo } },
                 _count: true,
                 _sum: { amount: true },
             }).catch(() => ({ _count: 0, _sum: { amount: 0 } })),
-            // Unique customers who bought at this branch
-            () => prisma.transaction.findMany({
-                where: { branchId, customerId: { not: null } },
-                select: { customerId: true },
-                distinct: ['customerId'],
-            }).then((r: any[]) => r.length).catch(() => 0),
+            // Unique customers who bought at this branch — COUNT(DISTINCT) trong SQL: `distinct` của Prisma lọc trùng
+            // TRONG BỘ NHỚ, mà chi nhánh chính nay gồm cả đơn sàn/KiotViet (hàng chục nghìn phiếu)
+            () => (branch.isMainBranch
+                ? prisma.$queryRawUnsafe(`SELECT COUNT(DISTINCT "customerId")::int AS n FROM "Transaction" WHERE "customerId" IS NOT NULL AND ("branchId" = $1 OR "branchId" IS NULL)`, branchId)
+                : prisma.$queryRawUnsafe(`SELECT COUNT(DISTINCT "customerId")::int AS n FROM "Transaction" WHERE "customerId" IS NOT NULL AND "branchId" = $1`, branchId)
+            ).then((r: any[]) => Number(r?.[0]?.n) || 0).catch((e: any) => { console.error('Branch detail customerCount:', e?.message || e); return 0 }),
             // Recent 10 transactions
             () => prisma.transaction.findMany({
-                where: { branchId },
+                where: locCN,
                 orderBy: { createdAt: 'desc' },
                 take: 10,
                 select: {

@@ -680,17 +680,47 @@ router.put('/branch-delete-requests/:id/approve', async (req: Request, res: Resp
                 const rows: any[] = await (sp as any).$queryRawUnsafe(`SELECT * FROM "BranchDeleteRequest" WHERE "id" = $1`, id)
                 if (rows.length > 0) {
                     const request = rows[0]
-                    await (sp as any).$executeRawUnsafe(`UPDATE "BranchDeleteRequest" SET "status" = 'approved', "updatedAt" = NOW() WHERE "id" = $1`, id)
-                    // Actually delete the branch
+                    /* KHÔNG XOÁ CỨNG nữa (06/12/2026). Bản cũ `branch.delete` rồi nuốt lỗi, đánh dấu "đã duyệt" dù xoá hỏng:
+                     *   - kho + tồn của chi nhánh bị bỏ lại (Warehouse không có khoá ngoại tới Branch) — tồn vẫn nằm trong
+                     *     Product.stock, đẩy lên sàn, nhưng không ai bán / chuyển / kiểm được nữa;
+                     *   - nhân viên của chi nhánh mất gán (khoá ngoại User.branchId) ⇒ thành người "chưa gán chi nhánh" ⇒
+                     *     getBranchFilter trả {} ⇒ THẤY DỮ LIỆU MỌI CHI NHÁNH.
+                     * Nay: còn tồn hoặc còn nhân viên ⇒ từ chối, nói rõ còn gì; sạch ⇒ chuyển 'inactive' (ẩn khỏi mọi danh
+                     * sách, phiếu cũ vẫn trỏ đúng chi nhánh). Đọc hỏng ⇒ KHÔNG duyệt (không đọc được ≠ không còn gì). */
+                    const cnId = request.branchId ? String(request.branchId) : ''
                     try {
-                        if (request.branchId) await sp.branch.delete({ where: { id: String(request.branchId) } })
-                    } catch { /* branch might already be deleted */ }
+                        if (cnId) {
+                            const cn = await sp.branch.findUnique({ where: { id: cnId }, select: { id: true, isMainBranch: true } })
+                            if (cn?.isMainBranch) return res.status(409).json({ success: false, error: 'Không xoá được chi nhánh chính' })
+                            if (cn) {
+                                const ton: any[] = await (sp as any).$queryRawUnsafe(
+                                    `SELECT COUNT(*)::int AS n FROM "WarehouseStock" ws JOIN "Warehouse" w ON w.id = ws."warehouseId" WHERE w."branchId" = $1 AND ws.quantity <> 0`,
+                                    cnId,
+                                )
+                                const soMa = Number(ton?.[0]?.n) || 0
+                                const soNguoi = await sp.user.count({ where: { branchId: cnId } })
+                                if (soMa > 0 || soNguoi > 0) {
+                                    const conLai = [
+                                        soMa > 0 ? `${soMa} mã hàng còn tồn trong kho của chi nhánh (đưa tồn về 0 trước)` : '',
+                                        soNguoi > 0 ? `${soNguoi} nhân viên còn gán chi nhánh này (chuyển sang chi nhánh khác trước)` : '',
+                                    ].filter(Boolean).join('; ')
+                                    return res.status(409).json({ success: false, error: `Chưa xoá được chi nhánh: ${conLai}` })
+                                }
+                                await sp.branch.update({ where: { id: cnId }, data: { status: 'inactive' } })
+                                await (sp as any).warehouse.updateMany({ where: { branchId: cnId }, data: { isActive: false } })
+                            }
+                        }
+                    } catch (e: any) {
+                        console.error('Admin approve branch delete — soát/ngừng chi nhánh hỏng:', e?.message || e)
+                        return res.status(500).json({ success: false, error: 'Không soát được tồn kho / nhân viên của chi nhánh — CHƯA duyệt, thử lại sau' })
+                    }
+                    await (sp as any).$executeRawUnsafe(`UPDATE "BranchDeleteRequest" SET "status" = 'approved', "updatedAt" = NOW() WHERE "id" = $1`, id)
                     try {
                         await sp.notification.create({
-                            data: { title: '✅ Yêu cầu xóa chi nhánh đã được duyệt', message: `Chi nhánh "${request.branchName || ''}" đã được xóa.`, type: 'success' },
+                            data: { title: '✅ Yêu cầu xóa chi nhánh đã được duyệt', message: `Chi nhánh "${request.branchName || ''}" đã ngừng hoạt động (lịch sử phiếu giữ nguyên).`, type: 'success' },
                         })
                     } catch { /* skip */ }
-                    return res.json({ success: true, message: 'Đã duyệt xóa chi nhánh' })
+                    return res.json({ success: true, message: 'Đã duyệt — chi nhánh chuyển sang ngừng hoạt động, lịch sử phiếu giữ nguyên' })
                 }
             } catch { /* skip */ }
         }

@@ -1034,10 +1034,15 @@ router.post('/', authMiddleware, requirePermission('pos.create_order'), validate
              * trừ Product.stock lúc chất hàng) — rơi về kho chính của chi nhánh. */
             if (txData.warehouseId) {
                 const chon = await (prisma as any).warehouse
-                    .findUnique({ where: { id: String(txData.warehouseId) }, select: { id: true, type: true, isActive: true } })
+                    .findUnique({ where: { id: String(txData.warehouseId) }, select: { id: true, type: true, isActive: true, branchId: true } })
                     .catch(() => null)
-                if (chon && chon.type === 'main' && chon.isActive !== false) defaultWarehouseId = chon.id
-                else console.warn(`[transactions] bỏ qua warehouseId ${txData.warehouseId} (loại ${chon?.type ?? 'không thấy'}) — trừ kho chính của chi nhánh`)
+                /* …và phải thuộc CHÍNH chi nhánh ghi phiếu (06/12/2026). Ô "Chi nhánh" ở POS web chỉ đổi phạm vi XEM, không
+                 * đổi token ⇒ chọn chi nhánh B thì POS gửi kho chính của B trong khi phiếu ghi chi nhánh A (token): doanh
+                 * thu vào A, hàng trừ ở B, tồn hai chi nhánh cùng sai. Nay kho khác chi nhánh ⇒ trừ kho chính của chi nhánh
+                 * trên phiếu. Token không mang chi nhánh ⇒ giữ luật cũ (kho chính nào cũng nhận). */
+                const dungChiNhanh = !branchId || chon?.branchId === branchId
+                if (chon && chon.type === 'main' && chon.isActive !== false && dungChiNhanh) defaultWarehouseId = chon.id
+                else console.warn(`[transactions] bỏ qua warehouseId ${txData.warehouseId} (loại ${chon?.type ?? 'không thấy'}${chon && !dungChiNhanh ? ', thuộc chi nhánh khác phiếu' : ''}) — trừ kho chính của chi nhánh`)
             }
             if (!defaultWarehouseId) {
                 const wh = await getOrCreateDefaultWarehouse(prisma as any, branchId || null)
