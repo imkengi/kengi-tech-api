@@ -4,7 +4,8 @@
  *   1. Đăng nhập chọn chi nhánh (lib/chiNhanhDangNhap.ts): ca PHẢI CHẶN lẫn ca PHẢI CHO.
  *   2. Các chốt đã vá trong route vẫn còn (soát văn bản): đăng nhập gọi luật trên SAU khi xác thực; khoá đệm
  *      danh sách chi nhánh mang phạm vi; POS bỏ kho khác chi nhánh; sổ sách đòi tax.view; ghi tồn đòi quyền;
- *      duyệt xoá chi nhánh không xoá cứng; chi tiết chi nhánh chính đếm cả phiếu không gắn chi nhánh.
+ *      duyệt xoá chi nhánh không xoá cứng; chi tiết chi nhánh chính đếm cả phiếu không gắn chi nhánh;
+ *      khoá API đi thẳng mang cờ chi nhánh chính như lúc đăng nhập.
  */
 import fs from 'fs'
 import path from 'path'
@@ -74,6 +75,16 @@ console.log('\n2. Chốt trong route còn nguyên')
     ok('duyệt xoá chi nhánh KHÔNG xoá cứng', doanDuyet.length > 0 && !/branch\.delete\(/.test(doanDuyet))
     ok('duyệt xoá chi nhánh: còn tồn / còn nhân viên ⇒ từ chối; sạch ⇒ inactive', /soMa > 0 \|\| soNguoi > 0/.test(doanDuyet) && /data: \{ status: 'inactive' \}/.test(doanDuyet))
     ok('duyệt xoá chi nhánh: đánh dấu "approved" SAU khi ngừng chi nhánh', doanDuyet.indexOf("data: { status: 'inactive' }") < doanDuyet.indexOf(`SET "status" = 'approved'`))
+    /* Khoá API đi thẳng (X-API-Key) phải mang isMainBranch như lúc đăng nhập — thiếu thì getBranchFilter lọc theo chi nhánh
+     * của chủ khoá ⇒ khoá của người ở chi nhánh chính mất mọi phiếu branchId NULL (đơn sàn, hoá đơn KiotViet). */
+    const au = doc('src/middleware/auth.ts')
+    const iKhoa = au.indexOf('async function tryApiKeyAuth')
+    const doanKhoa = iKhoa > 0 ? au.slice(iKhoa, au.indexOf('export const authMiddleware', iKhoa)) : ''
+    ok('khoá API: tra cờ chi nhánh chính của chủ khoá rồi gắn vào req.user', /laChiNhanhChinh = cn\?\.isMainBranch === true/.test(doanKhoa)
+        && /isMainBranch: laChiNhanhChinh,/.test(doanKhoa))
+    ok('khoá API: đọc chi nhánh hỏng ⇒ mặc định false (giữ lọc, không lộ thêm) + có log', /let laChiNhanhChinh = false/.test(doanKhoa)
+        && /console\.error\('\[auth\] khoá API/.test(doanKhoa))
+    ok('khoá API đổi lấy token (POST /auth/token) vẫn là chi nhánh chính', /isMainBranch: true,\s*apiKeyScopes: scope/.test(doc('src/routes/auth.ts')))
 }
 
 console.log(`\n${hong ? '✗' : '✓'} ${dat} đạt, ${hong} hỏng`)

@@ -100,6 +100,20 @@ async function tryApiKeyAuth(req: AuthRequest): Promise<boolean> {
                     ;(req as any).apiKeyBiChan = lyDoChan
                     return false
                 }
+                /* Chi nhánh chính của chủ khoá (06/12/2026). TRƯỚC ĐÂY nhánh X-API-Key không đặt isMainBranch ⇒ getBranchFilter
+                 * lọc {branchId: chi nhánh của chủ khoá} ⇒ khoá của người ở chi nhánh chính chỉ thấy phiếu CÓ gắn chi nhánh,
+                 * mất hết đơn sàn / hoá đơn KiotViet (branchId NULL — ở cửa hàng bán online là gần như mọi phiếu). Cùng khoá đó
+                 * đổi qua POST /auth/token thì lại được isMainBranch: true ⇒ hai đường ra hai con số. Nay đặt giống lúc đăng
+                 * nhập (`branch?.isMainBranch || false`). Đọc hỏng ⇒ false = giữ lọc theo chi nhánh (hẹp hơn, không lộ thêm). */
+                let laChiNhanhChinh = false
+                if (key.user.branchId) {
+                    try {
+                        const cn = await storePrisma.branch.findUnique({ where: { id: key.user.branchId }, select: { isMainBranch: true } })
+                        laChiNhanhChinh = cn?.isMainBranch === true
+                    } catch (e: any) {
+                        console.error('[auth] khoá API: tra chi nhánh của chủ khoá lỗi — giữ lọc theo chi nhánh:', e?.message || e)
+                    }
+                }
                 req.user = {
                     userId: key.user.id,
                     email: key.user.email,
@@ -109,6 +123,7 @@ async function tryApiKeyAuth(req: AuthRequest): Promise<boolean> {
                     branchId: key.user.branchId || undefined,
                     branchSchema: schema,
                     storeSchema: schema,  // alias
+                    isMainBranch: laChiNhanhChinh,
                 }
                 req.storePrisma = storePrisma
                 ;(req as any).viaApiKey = true
