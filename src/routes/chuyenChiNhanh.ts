@@ -15,12 +15,11 @@
  * gửi TỪ và huỷ phiếu CỦA chi nhánh mình, chỉ nhận phiếu gửi ĐẾN chi nhánh mình, chỉ thấy phiếu có chi nhánh mình ở một đầu.
  */
 import { Router, Response } from 'express'
-import { authMiddleware, AuthRequest, canAccessBranch } from '../middleware/auth'
+import { authMiddleware, AuthRequest, canAccessBranch, diDuocMoiChiNhanh } from '../middleware/auth'
 import { requirePermission } from '../middleware/permissionMiddleware'
 import { errorDetail } from '../lib/errorResponse'
 import { cacheDel } from '../lib/cache'
 import { getOrCreateDefaultWarehouse } from '../lib/warehouseHelper'
-import { laNguoiChiNhanhPhu } from '../lib/daChiNhanh'
 import { baoPhieuChuyen } from '../lib/baoChuyenChiNhanh'
 import {
     guiHang, nhanHang, huyPhieu, taiPhieu, docSoNhan, gopDongChuyen, tonTaiChiNhanh, LoiChuyenChiNhanh,
@@ -150,7 +149,10 @@ router.get('/', authMiddleware, XEM, async (req: AuthRequest, res: Response) => 
     try {
         const prisma = req.storePrisma! as any
         const q = req.query
-        const cnNguoi = laNguoiChiNhanhPhu(req.user) ? String(req.user!.branchId) : ''
+        /* chiNhanhId rỗng = ô «Tất cả chi nhánh». Web/app chỉ hiện ô đó cho người đi được mọi chi nhánh, nên chỉ người CHỈ đi
+         * được chi nhánh mình mới bị ép về chi nhánh đang đứng. Trước 06/12 chiều cả chủ shop đã ĐỔI sang chi nhánh phụ cũng bị
+         * ép ⇒ ô ghi «Tất cả chi nhánh» mà danh sách chỉ có phiếu của chi nhánh đang đứng. */
+        const cnNguoi = diDuocMoiChiNhanh(req) ? '' : String(req.user?.branchId || '')
         const cn = String(q.chiNhanhId || '').trim() || cnNguoi
         if (cn && !canAccessBranch(req, cn)) {
             return res.status(403).json({ success: false, error: 'Bạn không xem được phiếu chuyển của chi nhánh này' })

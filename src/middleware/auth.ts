@@ -269,12 +269,17 @@ export function getBranchFilter(req: AuthRequest): Record<string, any> {
 //   - everyone else may only access records belonging to their own branch
 // Returns true when access is allowed.
 export function canAccessBranch(req: AuthRequest, recordBranchId: string | null | undefined): boolean {
+    if (diDuocMoiChiNhanh(req)) return true
+    return recordBranchId === req.user?.branchId
+}
+
+/** Ba ý đầu của canAccessBranch: người đi được MỌI chi nhánh — chủ shop / quản lý / superadmin, người ở chi nhánh chính,
+ *  người chưa gắn chi nhánh. Ô lọc «Tất cả chi nhánh» chỉ thật sự là tất cả với những người này. */
+export function diDuocMoiChiNhanh(req: AuthRequest): boolean {
     const role = req.user?.role
     if (role === 'admin' || role === 'manager' || role === 'superadmin') return true
     if (req.user?.isMainBranch) return true
-    const userBranchId = req.user?.branchId
-    if (!userBranchId) return true
-    return recordBranchId === userBranchId
+    return !req.user?.branchId
 }
 
 // ─── SSE Auth: auto-refresh for long-lived streaming connections ────────────

@@ -22,7 +22,7 @@ import {
     gopDongChuyen, docSoNhan, guiHang, nhanHang, huyPhieu, taiPhieu, tonTaiChiNhanh, LoiChuyenChiNhanh,
 } from '../src/lib/chuyenChiNhanh'
 import router, { ngayVN } from '../src/routes/chuyenChiNhanh'
-import { authMiddleware } from '../src/middleware/auth'
+import { authMiddleware, canAccessBranch, diDuocMoiChiNhanh } from '../src/middleware/auth'
 
 let dat = 0, hong = 0
 function ca(ten: string, dung: boolean, them: any = '') {
@@ -300,6 +300,12 @@ const NGUOI = [
     { id: 'nvC', name: 'Thủ kho C', role: 'staff', branchId: 'cnC', isMainBranch: false, permissions: '["inventory.transfer","inventory.receive"]' },
     { id: 'banB', name: 'Thu ngân B', role: 'staff', branchId: 'cnB', isMainBranch: false, permissions: '["pos.sell"]' },
 ]
+/** Người CHỈ dùng để gọi API, KHÔNG nạp vào bảng User giả (nạp vào thì đổi danh sách nhận push ở D12/D23b/D30c/D33a):
+ *  chủ shop / quản lý đã ĐỔI sang đứng ở chi nhánh phụ B (token branchId = cnB, isMainBranch = false). */
+const NGUOI_DUNG_O_PHU = [
+    { id: 'chuDungB', name: 'Chủ shop đứng ở B', role: 'admin', branchId: 'cnB', isMainBranch: false, permissions: '[]' },
+    { id: 'qlDungB', name: 'Quản lý đứng ở B', role: 'manager', branchId: 'cnB', isMainBranch: false, permissions: '[]' },
+]
 const moi = () => taoCuaHang({ branches: CN, warehouses: KHO, products: SP, stocks: TON, users: NGUOI })
 const gon = (id: string) => { const b = CN.find(x => x.id === id)!; return { id: b.id, name: b.name, laChiNhanhChinh: b.isMainBranch } }
 const NV_A = { id: 'nvA', ten: 'Thủ kho A' }
@@ -534,7 +540,7 @@ async function main() {
 
     const pH = moi()
     const authGia = (req: any, res: any, next: any) => {
-        const u = NGUOI.find(x => x.id === String(req.headers['x-thu-ai'] || '')) as any
+        const u = [...NGUOI, ...NGUOI_DUNG_O_PHU].find(x => x.id === String(req.headers['x-thu-ai'] || '')) as any
         if (!u) return res.status(401).json({ success: false, error: 'chưa đăng nhập (bộ soát)' })
         req.user = { userId: u.id, email: `${u.id}@thu.local`, role: u.role, branchId: u.branchId, isMainBranch: u.isMainBranch, storeSchema: 'thu_chuyen_cn' }
         req.storePrisma = pH
@@ -680,6 +686,31 @@ async function main() {
         ca('D33a nhận ĐỦ ⇒ KHÔNG báo gì thêm (chỉ tin "hàng đang tới C" lúc gửi); chủ shop tự gửi thì không push cho chính mình',
             pH.st.tin.length === 5 && /^📦 Hàng đang tới Chi nhánh C:/.test(pH.st.tin[4]?.title || '')
             && JSON.stringify(pH.st.dauPush[4]) === JSON.stringify(['nvC']), { tin: pH.st.tin.length, push: pH.st.dauPush[4] })
+        {
+            // Ô «Tất cả chi nhánh» = chiNhanhId rỗng. Lúc này có 3 phiếu: A → B, B → A (đã huỷ), A → C (không dính B).
+            const maDs = (r: any) => (r.than?.data?.items || []).map((x: any) => x.id).sort().join()
+            const id3 = g3.than?.data?.id
+            const goc = await goi('chu', 'GET', '/')
+            const tatCa = maDs(goc)
+            const dinhB = (goc.than?.data?.items || []).filter((x: any) => x.tuChiNhanh?.id === 'cnB' || x.denChiNhanh?.id === 'cnB')
+                .map((x: any) => x.id).sort().join()
+            ca('D33b mốc: chủ shop không gắn chi nhánh thấy cả phiếu A → C; phiếu dính B ít hơn tất cả',
+                !!id3 && tatCa.split(',').includes(id3) && !dinhB.split(',').includes(id3) && dinhB.split(',').length >= 2, { tatCa, dinhB })
+            const chuB = await goi('chuDungB', 'GET', '/')
+            ca('D33c chủ shop ĐÃ ĐỔI sang đứng ở B, chọn «Tất cả chi nhánh» ⇒ thấy đủ mọi phiếu (cả A → C), chiNhanhXem = null',
+                chuB.ma === 200 && maDs(chuB) === tatCa && chuB.than.data.chiNhanhXem === null,
+                { ma: chuB.ma, ds: maDs(chuB), xem: chuB.than?.data?.chiNhanhXem })
+            const qlB = await goi('qlDungB', 'GET', '/')
+            ca('D33d quản lý đứng ở B chọn «Tất cả» ⇒ cũng thấy đủ mọi phiếu', qlB.ma === 200 && maDs(qlB) === tatCa, { ma: qlB.ma, ds: maDs(qlB) })
+            const chuBloc = await goi('chuDungB', 'GET', '/?chiNhanhId=cnB')
+            ca('D33e chủ shop đứng ở B chọn đúng dòng B ⇒ chỉ phiếu dính B', chuBloc.ma === 200 && maDs(chuBloc) === dinhB
+                && chuBloc.than.data.chiNhanhXem?.id === 'cnB', { ds: maDs(chuBloc) })
+            const nvBtatCa = await goi('nvB', 'GET', '/')
+            ca('D33f thủ kho B (chỉ đi được B, web/app không có ô «Tất cả») ⇒ máy chủ vẫn ép về B: không thấy phiếu A → C',
+                nvBtatCa.ma === 200 && maDs(nvBtatCa) === dinhB && nvBtatCa.than.data.chiNhanhXem?.id === 'cnB', { ds: maDs(nvBtatCa) })
+            const nvBlen = await goi('nvB', 'GET', '/?chiNhanhId=cnC')
+            ca('D33g thủ kho B tự gõ chiNhanhId=cnC ⇒ 403', nvBlen.ma === 403)
+        }
         ca('D34 bất biến cuối: Σ kho bán được = tồn tổng (áo, quần)', tongKhoBan(pH, 'p1') === ton(pH, 'p1') && tongKhoBan(pH, 'p5') === ton(pH, 'p5'))
         const sai404 = await goi('chu', 'GET', '/khong-co-phieu-nay')
         ca('D35 phiếu không tồn tại ⇒ 404', sai404.ma === 404)
@@ -718,6 +749,21 @@ async function main() {
     ca('E8 schema-store có đủ 4 cột (cửa hàng MỚI tạo bảng từ schema)', /receivedAt\s+DateTime\?/.test(mST) && /receivedById\s+String\?/.test(mST)
         && /receivedByName\s+String\?/.test(mST) && /receivedQuantity\s+Int\?/.test(mSTI))
     const pk = JSON.parse(doc('package.json'))
+    {
+        // «Tất cả chi nhánh» thật sự là tất cả ⇔ canAccessBranch đúng với MỌI chi nhánh (kể cả mã lạ) — một nguồn, không trôi
+        const thu = [...NGUOI, ...NGUOI_DUNG_O_PHU, { id: 'khongCn', role: 'staff' },
+            { id: 'saB', role: 'superadmin', branchId: 'cnB', isMainBranch: false },
+            { id: 'AdminHoa', role: 'Admin', branchId: 'cnB', isMainBranch: false }] as any[]
+        const lech: string[] = []
+        for (const u of thu) {
+            const req: any = { user: { userId: u.id, role: u.role, branchId: u.branchId, isMainBranch: u.isMainBranch } }
+            const moiCn = [...CN.map(b => b.id), 'cn-la', null].every(b => canAccessBranch(req, b))
+            if (diDuocMoiChiNhanh(req) !== moiCn) lech.push(u.id)
+        }
+        const soMoi = thu.filter(u => diDuocMoiChiNhanh({ user: { role: u.role, branchId: u.branchId, isMainBranch: u.isMainBranch } } as any)).map(u => u.id)
+        ca('E10 diDuocMoiChiNhanh khớp canAccessBranch trên mọi chi nhánh; đi được mọi CN = chu, nvA, chuDungB, qlDungB, khongCn, saB',
+            lech.length === 0 && soMoi.join() === 'chu,nvA,chuDungB,qlDungB,khongCn,saB', { lech, soMoi })
+    }
     ca('E9 nằm trong check:all', /check:chuyen-chi-nhanh/.test(pk.scripts?.['check:all-goc'] || '') && !!pk.scripts?.['check:chuyen-chi-nhanh'])
 
     console.log(`\n${hong ? '✗' : '✓'} check-chuyen-chi-nhanh: ${dat}/${dat + hong} ca đạt${hong ? ` — ${hong} ca HỎNG` : ''}`)
