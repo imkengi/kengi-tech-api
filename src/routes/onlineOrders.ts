@@ -5068,9 +5068,18 @@ async function timVuTheoVanDon(prisma: any, ma: string) {
         where: { notes: { contains: `Tracking: ${ma}`, mode: 'insensitive' } },
         include: { items: true }, orderBy: { createdAt: 'desc' },
     })
-    const don = phieu
+    let don = phieu
         ? await prisma.onlineOrder.findFirst({ where: { OR: [{ orderNumber: phieu.originalInvoice }, { externalOrderId: phieu.originalInvoice }] }, select: chonDon })
         : await prisma.onlineOrder.findFirst({ where: { trackingNumber: { equals: ma, mode: 'insensitive' } }, select: chonDon, orderBy: { createdAt: 'desc' } })
+    /* Shopee MII (07/12/2026): S-Retail không có phiếu trả trong Kengi — mã vận đơn TRẢ nằm ở tab «5. Trả hàng hoàn tiền» của
+     * tệp (bảng MiiTraHang, services/miiShopee.ts). Kiện mang mã gửi đi thì đã khớp trackingNumber ở trên. */
+    if (!phieu && !don) {
+        try {
+            const { timDonMiiTheoVanDonTra } = await import('../services/miiShopee')
+            const maDon = await timDonMiiTheoVanDonTra(prisma, ma)
+            if (maDon) don = await prisma.onlineOrder.findFirst({ where: { orderNumber: maDon }, select: chonDon })
+        } catch (e: any) { console.error('[Trạm quay] tra vận đơn trả Shopee MII:', e?.message || e) }
+    }
     if (!phieu && don) {
         phieu = await prisma.returnOrder.findFirst({
             where: { OR: [{ originalInvoice: don.orderNumber }, ...(don.externalOrderId ? [{ originalInvoice: don.externalOrderId }] : [])] },
@@ -5078,6 +5087,38 @@ async function timVuTheoVanDon(prisma: any, ma: string) {
         })
     }
     return { phieu, don }
+}
+
+/** Trạm quay hiện vụ trả Shopee MII như phiếu trả sàn (cùng khuôn `phieu` trạm đang vẽ) — từ khiếu nại đã lưu của đơn. */
+async function phieuTraMiiChoTram(prisma: any, don: any) {
+    if (!don || don.platform !== M_MII) return null
+    try {
+        const { vuTraMiiCuaDon } = await import('../services/miiShopee')
+        const x = await vuTraMiiCuaDon(prisma, don.orderNumber)
+        if (!x) return null
+        const { laLoiKyThuat } = await import('../lib/lyDoTraHang')
+        const dong: any[] = await prisma.onlineOrderItem.findMany({ where: { onlineOrderId: don.id }, select: { productName: true, sku: true, quantity: true } }).catch(() => [])
+        const v = x.vu
+        return {
+            code: `${don.orderNumber} · khiếu nại ${v.maKhieuNai}`,
+            returnSn: v.maKhieuNai,
+            san: 'Shopee MII (S-Retail)',
+            trangThai: v.trangThaiGoc,
+            lyDo: v.lyDo,
+            lyDoViet: [v.lyDo, v.ghiChuKhach && `khách ghi: ${v.ghiChuKhach}`].filter(Boolean).join(' — ') || v.trangThaiGoc || null,
+            benLoi: null,
+            loiKyThuat: laLoiKyThuat(v.lyDo) || laLoiKyThuat(v.ghiChuKhach),
+            canGuiLai: v.phuongAn !== 'HOAN_TIEN',
+            // tiền S-Retail hoàn NGƯỜI MUA theo giá bán lẻ — không phải tiền của mình, trạm quay không hiện
+            soTien: 0,
+            sanPham: dong.map(i => ({ ten: i.productName, sku: i.sku || null, sl: i.quantity })),
+            daNhan: daNhanHangHoan(don.internalNote),
+            khieuNai: null,
+        }
+    } catch (e: any) {
+        console.error('[Trạm quay] vụ trả Shopee MII:', e?.message || e)
+        return null
+    }
 }
 
 /** Lần nhận hàng hoàn GẦN NHẤT ghi trong ghi chú — "[Nhận hàng hoàn] giờ — tình trạng — …". */
@@ -5096,12 +5137,13 @@ router.get('/returns/theo-van-don', authMiddleware, async (req: AuthRequest, res
         const { dichLyDoTraHang, laLoiKyThuat, benLoiTraHang } = await import('../lib/lyDoTraHang')
         const { ketQuaKhieuNai } = await import('../lib/viecVuTra')
         const huy = !!don && /^(CANCELLED|IN_CANCEL|cancelled)$/.test(String(don.status || '')) && !!don.shippedAt
+        const phieuMii = phieu ? null : await phieuTraMiiChoTram(prisma, don)
         res.json({
             success: true,
             data: {
                 timThay: !!(phieu || don),
-                loai: phieu ? 'tra_hang' : huy ? 'giao_that_bai' : don ? 'don_thuong' : null,
-                phieu: phieu ? {
+                loai: phieu || phieuMii ? 'tra_hang' : huy ? 'giao_that_bai' : don ? 'don_thuong' : null,
+                phieu: phieuMii || (phieu ? {
                     code: phieu.code,
                     returnSn: String(phieu.code || '').replace(/^RTN-(TT|SH)-/, ''),
                     san: /^RTN-TT-/.test(phieu.code) ? 'TikTok' : /^RTN-SH-/.test(phieu.code) ? 'Shopee' : 'Online',
@@ -5115,7 +5157,7 @@ router.get('/returns/theo-van-don', authMiddleware, async (req: AuthRequest, res
                     sanPham: (phieu.items || []).map((i: any) => ({ ten: i.productName, sku: i.sku || null, sl: i.quantity })),
                     daNhan: daNhanHangHoan(phieu.notes),
                     khieuNai: ketQuaKhieuNai(phieu.notes),
-                } : null,
+                } : null),
                 don: don ? {
                     orderNumber: don.orderNumber, san: don.platform, trangThai: don.status, tongTien: don.total,
                     khach: don.customerName || null, daNhan: daNhanHangHoan(don.internalNote),
@@ -5211,13 +5253,29 @@ router.post('/returns/nhan-hang-hoan', authMiddleware, async (req: AuthRequest, 
         const ghiMoi = `${don.internalNote ? don.internalNote + '\n' : ''}${dong}`
         await prisma.onlineOrder.update({ where: { id: don.id }, data: { internalNote: ghiMoi } })
         const khoHoanDon = await congKhoNeuCho(don.orderNumber || null)
+        /* Shopee MII (07/12/2026): kiện TRẢ của S-Retail — quyết lại ngay theo khiếu nại đã lưu (tab 5 của tệp): nguyên vẹn +
+         * «Trả hàng & Hoàn tiền» ⇒ huỷ phiếu, xoá nợ S-Retail, cộng kho; không nguyên vẹn mà S-Retail đã hoàn tiền ⇒ huỷ phiếu,
+         * xoá nợ, không cộng kho bán. Chạy SAU khi đã ghi dòng «[Nhận hàng hoàn]» (hàm đọc lại chính dòng đó). Không bao giờ ném. */
+        const laMii = don.platform === M_MII
+        let traMii: any = null
+        if (laMii) {
+            const { xuLyTraMiiSauTram } = await import('../services/miiShopee')
+            traMii = await xuLyTraMiiSauTram(prisma, don.orderNumber)
+        }
         // Giao thất bại: không có phiếu trả nên hệ thống không đọc được kết quả khiếu nại — luôn chờ người bấm
         const choKhieuNaiDon = !nguyenVen && !daVaoKhoHu(ghiMoi)
         if (choKhieuNaiDon) {
-            await baoHangHoanHu(prisma, `⚖️ Cần khiếu nại: hàng hoàn ${nhanTT} — đơn ${don.orderNumber}`,
-                `Kiện giao thất bại về shop với tình trạng "${nhanTT}". Khiếu nại với sàn / đơn vị vận chuyển kèm video mở hàng${tenVideo ? ` ${tenVideo}` : ''}; xong thì bấm "Đưa vào kho hư hỏng" ở Việc cần làm.`)
+            if (laMii) {
+                await baoHangHoanHu(prisma, `⚖️ Cần khiếu nại S-Retail: hàng trả ${nhanTT} — đơn ${don.orderNumber}`,
+                    `Kiện trả Shopee MII về với tình trạng "${nhanTT}". Hướng dẫn của S-Retail: khiếu nại trong 2 NGÀY kể từ lúc nhận kiện, kèm video mở hàng${tenVideo ? ` ${tenVideo}` : ''}; xong thì bấm "Đưa vào kho hư hỏng" ở Việc cần làm.`)
+            } else {
+                await baoHangHoanHu(prisma, `⚖️ Cần khiếu nại: hàng hoàn ${nhanTT} — đơn ${don.orderNumber}`,
+                    `Kiện giao thất bại về shop với tình trạng "${nhanTT}". Khiếu nại với sàn / đơn vị vận chuyển kèm video mở hàng${tenVideo ? ` ${tenVideo}` : ''}; xong thì bấm "Đưa vào kho hư hỏng" ở Việc cần làm.`)
+            }
         }
-        res.json({ success: true, data: { ghiVao: 'don', ma: don.orderNumber, tinhTrang: nhanTT, choKhieuNai: choKhieuNaiDon, khoHu: null, khoHoan: khoHoanDon } })
+        // trạm quay in `ma` vào dòng «Đã ghi tình trạng … vào <ma>» — kèm việc sổ đã làm cho đơn MII để người quay thấy ngay
+        const maHien = traMii?.daLam ? `${don.orderNumber} (${traMii.lyDo})` : don.orderNumber
+        res.json({ success: true, data: { ghiVao: 'don', ma: maHien, tinhTrang: nhanTT, choKhieuNai: choKhieuNaiDon, khoHu: null, khoHoan: khoHoanDon, traMii } })
     } catch (e: any) {
         res.status(500).json({ success: false, error: String(e?.message || e).slice(0, 300) })
     }

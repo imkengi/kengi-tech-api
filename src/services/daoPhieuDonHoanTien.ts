@@ -114,7 +114,8 @@ async function congKhoTheoTheKho(sp: Sp, soPhieu: string, maTra: string[], ghiCh
 }
 
 /** Đảo các bút toán gốc chưa đảo của phiếu. */
-async function daoButToan(sp: Sp, ma: string, soPhieu: string, o: { daoDoanhThu: boolean; daoGiaVon: boolean; homNay: string; viSao: string }): Promise<number> {
+/** Đảo bút toán phiếu bán đơn sàn (REV-<ref>, P2002 = đã đảo). Shopee MII trả hàng (services/miiShopee.ts) dùng chung. */
+export async function daoButToan(sp: Sp, ma: string, soPhieu: string, o: { daoDoanhThu: boolean; daoGiaVon: boolean; homNay: string; viSao: string }): Promise<number> {
     const goc = [...TIEN_TO_DOANH_THU, TIEN_TO_GIA_VON].map(t => `${t}${soPhieu}`)
     const coSan: any[] = await sp.journalEntry.findMany({ where: { reference: { in: [...goc, ...goc.map(r => `REV-${r}`)] } } })
     const theoRef = new Map(coSan.map(e => [e.reference, e]))

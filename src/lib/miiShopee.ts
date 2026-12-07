@@ -5,7 +5,7 @@
  * gian của họ. Cửa hàng đóng gói, bàn giao cho ĐVVC. Đơn KHÔNG đi qua API sàn — S-Retail gửi một Google Sheet:
  *   · tab "1. Danh sách sản phẩm": bảng giá nhập theo mã phân loại (model_id) của S-Retail;
  *   · tab "4. Danh sách đơn hàng": đơn 7 ngày gần nhất, mỗi dòng một mặt hàng, cập nhật 2 lần/ngày;
- *   · tab "5. Trả hàng hoàn tiền": vụ trả (GIAI ĐOẠN SAU — chưa đọc ở đây).
+ *   · tab "5. Trả hàng hoàn tiền": vụ trả theo MÃ KHIẾU NẠI (đọc từ 07/12/2026 — mục cuối tệp: docBangTraHang, quyetDinhTraMii).
  * Kengi đọc tệp mỗi giờ (services/miiShopee.ts). Đơn sang «Đang giao» trở đi ⇒ phiếu bán CHỊU cho khách «Shopee (S-Retail)»
  * theo giá nhập + trừ kho; «Chờ giao hàng» chỉ hiện để đóng gói — CÓ mã vận đơn = «Đã gói» (PROCESSED), chưa có = «Chưa gói»
  * (READY_TO_SHIP); «Chờ xác nhận» (UNPAID) là bước trước đó, cũng chưa ghi; huỷ sau khi đã ghi ⇒ huỷ phiếu, trả tồn, xoá nợ.
@@ -148,6 +148,9 @@ export function trangThaiMii(goc: unknown): TrangThaiMii | null {
     // "Người mua xác nhận đã nhận được hàng, tuy nhiên Người mua vẫn có thể gửi yêu cầu Trả hàng/Hoàn tiền tới ngày …"
     if (k.startsWith('người mua xác nhận đã nhận')) return 'COMPLETED'
     if (k === 'hoàn thành') return 'COMPLETED'
+    // Đo 07/12/2026 (1 đơn, ô «Thời gian hoàn thành đơn hàng» CÓ giờ — đơn từng ở «Người mua xác nhận…»): trước đó rơi vào
+    // chữ lạ ⇒ không cập nhật gì. Cùng nhóm đã nhận hàng như «Người mua xác nhận…».
+    if (k === 'đã nhận được hàng') return 'COMPLETED'
     if (k === 'đã hủy') return 'CANCELLED'
     return null
 }
@@ -703,3 +706,233 @@ export function ghiChuDonMii(don: DonMii): string {
     if (don.ghiChu) p.push(`NCC ghi chú: ${don.ghiChu}`)
     return p.join(' · ').slice(0, 1000)
 }
+
+// ─── Tab "5. Trả hàng hoàn tiền" ─────────────────────────────────────────────────
+
+/**
+ * Đo trên tệp thật 07/12/2026 (6 dòng = 6 khiếu nại / 5 đơn): dòng tiêu đề ở dòng 2, khoá là «Mã số khiếu nại» — MỘT đơn có
+ * thể có nhiều khiếu nại (khách huỷ yêu cầu rồi mở lại). «Tổng số tiền Hoàn trả» là tiền S-Retail hoàn cho NGƯỜI MUA theo
+ * giá bán lẻ, KHÔNG phải tiền của mình (sổ mình đi theo giá nhập trên phiếu) — vụ «Hoàn tiền ngay» ghi 0. Cột «Trạng thái
+ * trả hàng» luôn ghi «Không» ⇒ không đọc.
+ * Hướng dẫn vận hành của S-Retail (tab đầu tệp): kiện trả / giao thất bại được ĐVVC hoàn về NHÀ CUNG CẤP (kho mình); hàng
+ * hư, sai, thiếu, rỗng thì nhà cung cấp khiếu nại S-Retail trong 2 NGÀY kể từ lúc nhận kiện.
+ */
+export const COT_TRA = {
+    maKhieuNai: 'Mã số khiếu nại',
+    sn: 'Mã đơn hàng',
+    ngayDat: 'Ngày đặt hàng',
+    ten: 'Tên sản phẩm',
+    phanLoai: 'Phân loại hàng',
+    donGia: 'Đơn Giá',
+    khieuNaiLuc: 'Thời gian khiếu nại',
+    trangThai: 'Trạng thái Trả hàng/Hoàn tiền',
+    toanBo: 'Trả hàng/Hoàn tiền toàn bộ Đơn Hàng?',
+    soLuong: 'Số lượng Hoàn',
+    phuongAn: 'Phương án',
+    lyDo: 'Lí do Trả hàng/Hoàn tiền',
+    ghiChuKhach: 'Ghi chú của Người mua khi trả hàng',
+    tienHoan: 'Tổng số tiền Hoàn trả',
+    hoanTienLuc: 'Thời gian hoàn tiền',
+    dvvcTra: 'Đơn vị vận chuyển trả hàng',
+    vanDonTra: 'Mã vận đơn trả hàng',
+    hangVeLuc: 'Thời gian hoàn trả hàng thành công',
+    hanPhanHoi: 'Người Bán cần phản hồi trước',
+    lyDoKhieuNai: 'Lí Do Khiếu Nại',
+    vanDonGiao: 'Mã vận đơn giao hàng',
+    xuLyKhieuNai: 'Trạng thái xử lý khiếu nại',
+    ghiChu: 'NCC ghi chú',
+} as const
+export const BAT_BUOC_TRA = [COT_TRA.maKhieuNai, COT_TRA.sn, COT_TRA.trangThai] as const
+
+/** Hạn khiếu nại S-Retail kể từ lúc kiện trả về tới kho (hướng dẫn vận hành của S-Retail). */
+export const HAN_KHIEU_NAI_MII_MS = 2 * 86_400_000
+
+/**
+ * DANG_TRA «Người mua đang trả hàng» · HANG_DA_VE «Chờ bạn xác nhận hàng trả về» (ĐVVC đã giao kiện trả) · DA_HOAN_TIEN «Đã
+ * hoàn tiền cho Người mua» · DA_HUY «Yêu cầu của Người mua đã hủy». Chữ lạ ⇒ KHAC: hiện nguyên văn, KHÔNG đụng sổ.
+ */
+export type TrangThaiTraMii = 'DANG_TRA' | 'HANG_DA_VE' | 'DA_HOAN_TIEN' | 'DA_HUY' | 'KHAC'
+export function trangThaiTraMii(goc: unknown): TrangThaiTraMii {
+    const k = khoaChu(goc)
+    if (k === 'người mua đang trả hàng') return 'DANG_TRA'
+    if (k === 'chờ bạn xác nhận hàng trả về') return 'HANG_DA_VE'
+    if (k === 'đã hoàn tiền cho người mua') return 'DA_HOAN_TIEN'
+    if (k === 'yêu cầu của người mua đã hủy') return 'DA_HUY'
+    return 'KHAC'
+}
+
+/** TRA_HANG «Trả hàng & Hoàn tiền» (kiện về kho mình) · HOAN_TIEN «Hoàn tiền ngay» (khách GIỮ hàng). Chữ lạ ⇒ null. */
+export type PhuongAnTraMii = 'TRA_HANG' | 'HOAN_TIEN'
+export function phuongAnTraMii(goc: unknown): PhuongAnTraMii | null {
+    const k = khoaChu(goc).replace(/\s*(&|và)\s*/g, ' & ')
+    if (k === 'trả hàng & hoàn tiền') return 'TRA_HANG'
+    if (k === 'hoàn tiền ngay') return 'HOAN_TIEN'
+    return null
+}
+
+export interface VuTraMii {
+    soDong: number
+    maKhieuNai: string
+    sn: string
+    ngayDat: Date | null
+    ten: string
+    phanLoai: string
+    /** giá bán lẻ một cái của S-Retail — chỉ để xem */
+    donGia: number | null
+    khieuNaiLuc: Date | null
+    trangThaiGoc: string
+    trangThai: TrangThaiTraMii
+    /** «Toàn bộ đơn hàng» ⇒ true; chữ khác ⇒ false; ô trống ⇒ null */
+    toanBo: boolean | null
+    toanBoGoc: string
+    soLuong: number | null
+    phuongAnGoc: string
+    phuongAn: PhuongAnTraMii | null
+    lyDo: string | null
+    ghiChuKhach: string | null
+    /** tiền S-Retail hoàn NGƯỜI MUA — không phải tiền của mình */
+    tienHoan: number | null
+    hoanTienLuc: Date | null
+    dvvcTra: string | null
+    /** chỉ mã thật (`laMaVanDon`) */
+    vanDonTra: string | null
+    /** lúc ĐVVC giao kiện trả về kho mình */
+    hangVeLuc: Date | null
+    hanPhanHoi: Date | null
+    lyDoKhieuNai: string | null
+    vanDonGiao: string | null
+    xuLyKhieuNai: string | null
+    ghiChu: string | null
+}
+
+const maVanDonThat = (v: unknown) => (laMaVanDon(v) ? sach(v).replace(/\s+/g, '').toUpperCase() : null)
+
+/** Đọc tab trả hàng. Mã khiếu nại trùng (dán lại dòng) ⇒ giữ dòng SAU CÙNG — tệp cập nhật bằng cách chép đè. */
+export function docBangTraHang(t: BangDaTim): { vu: VuTraMii[]; boQua: string[] } {
+    const boQua: string[] = []
+    const theoMa = new Map<string, VuTraMii>()
+    for (let r = t.tieuDe + 1; r < t.dong.length; r++) {
+        const hang = t.dong[r] || []
+        const soDong = t.dongDau + r
+        const maKhieuNai = sach(o(t, hang, COT_TRA.maKhieuNai)).toUpperCase()
+        const sn = sach(o(t, hang, COT_TRA.sn)).toUpperCase()
+        if (!maKhieuNai && !sn) continue
+        if (!/^[0-9A-Z]{8,32}$/.test(maKhieuNai)) { boQua.push(`Tab "${t.ten}" dòng ${soDong}: mã khiếu nại "${maKhieuNai.slice(0, 30)}" không đúng dạng`); continue }
+        if (!/^[0-9A-Z]{8,32}$/.test(sn)) { boQua.push(`Tab "${t.ten}" dòng ${soDong}: mã đơn "${sn.slice(0, 30)}" không đúng dạng mã đơn Shopee`); continue }
+        const trangThaiGoc = sach(o(t, hang, COT_TRA.trangThai))
+        const toanBoGoc = sach(o(t, hang, COT_TRA.toanBo))
+        const phuongAnGoc = sach(o(t, hang, COT_TRA.phuongAn))
+        const vu: VuTraMii = {
+            soDong, maKhieuNai, sn,
+            ngayDat: docNgayVN(o(t, hang, COT_TRA.ngayDat)),
+            ten: sach(o(t, hang, COT_TRA.ten)),
+            phanLoai: sach(o(t, hang, COT_TRA.phanLoai)),
+            donGia: docTien(o(t, hang, COT_TRA.donGia)),
+            khieuNaiLuc: docNgayVN(o(t, hang, COT_TRA.khieuNaiLuc)),
+            trangThaiGoc,
+            trangThai: trangThaiTraMii(trangThaiGoc),
+            toanBo: toanBoGoc ? khoaChu(toanBoGoc) === 'toàn bộ đơn hàng' : null,
+            toanBoGoc,
+            soLuong: docSoLuong(o(t, hang, COT_TRA.soLuong)),
+            phuongAnGoc,
+            phuongAn: phuongAnTraMii(phuongAnGoc),
+            lyDo: rongThanhNull(o(t, hang, COT_TRA.lyDo)),
+            ghiChuKhach: rongThanhNull(o(t, hang, COT_TRA.ghiChuKhach)),
+            tienHoan: docTien(o(t, hang, COT_TRA.tienHoan)),
+            hoanTienLuc: docNgayVN(o(t, hang, COT_TRA.hoanTienLuc)),
+            dvvcTra: rongThanhNull(o(t, hang, COT_TRA.dvvcTra)),
+            vanDonTra: maVanDonThat(o(t, hang, COT_TRA.vanDonTra)),
+            hangVeLuc: docNgayVN(o(t, hang, COT_TRA.hangVeLuc)),
+            hanPhanHoi: docNgayVN(o(t, hang, COT_TRA.hanPhanHoi)),
+            lyDoKhieuNai: rongThanhNull(o(t, hang, COT_TRA.lyDoKhieuNai)),
+            vanDonGiao: maVanDonThat(o(t, hang, COT_TRA.vanDonGiao)),
+            xuLyKhieuNai: rongThanhNull(o(t, hang, COT_TRA.xuLyKhieuNai)),
+            ghiChu: rongThanhNull(o(t, hang, COT_TRA.ghiChu)),
+        }
+        if (theoMa.has(maKhieuNai)) boQua.push(`Tab "${t.ten}" dòng ${soDong}: mã khiếu nại trùng dòng ${theoMa.get(maKhieuNai)!.soDong} — lấy dòng sau`)
+        theoMa.set(maKhieuNai, vu)
+    }
+    return { vu: [...theoMa.values()], boQua }
+}
+
+/**
+ * Khiếu nại ĐẠI DIỆN cho một đơn: bỏ khiếu nại khách đã huỷ nếu còn cái khác; trong số còn lại lấy cái MỞ SAU CÙNG (giờ
+ * khiếu nại, rồi thứ tự dòng). Đo 07/12/2026: một đơn có khiếu nại đầu «đã hủy», khiếu nại sau «Người mua đang trả hàng».
+ */
+export function vuDaiDien(ds: VuTraMii[]): VuTraMii | null {
+    if (!ds.length) return null
+    const conMo = ds.filter(v => v.trangThai !== 'DA_HUY')
+    const nhom = conMo.length ? conMo : ds
+    return [...nhom].sort((a, b) =>
+        ((a.khieuNaiLuc?.getTime() ?? 0) - (b.khieuNaiLuc?.getTime() ?? 0)) || (a.soDong - b.soDong)).pop()!
+}
+
+/**
+ * Tình trạng phiếu bán của đơn, đọc từ sổ:
+ *  - 'song'        phiếu còn hiệu lực (S-Retail đang nợ theo giá nhập)
+ *  - 'cho-hang'    đường này đã huỷ phiếu vì S-Retail hoàn tiền, kiện CHƯA ghi về nguyên vẹn (dấu chờ hàng về)
+ *  - 'da-tra'      đường này đã huỷ phiếu và đã cộng kho
+ *  - 'huy-khac'    phiếu bị huỷ bởi đường khác (đơn «Đã hủy», huỷ tay…) — không đụng
+ *  - 'khong-co'    đơn chưa lên phiếu
+ */
+export type PhieuTraMii = 'song' | 'cho-hang' | 'da-tra' | 'huy-khac' | 'khong-co'
+
+export interface BoiCanhTraMii {
+    phieu: PhieuTraMii
+    /** lần trạm quay ghi nhận kiện hoàn của đơn (lib/donHoanTienSan hangVeTuGhiChu): 'chua' = chưa ghi */
+    hangVe: 'nguyen-ven' | 'khac' | 'kho-hu' | 'chua'
+    /** tổng số lượng các dòng của đơn (đơn đã lưu) — đối chiếu «Số lượng Hoàn» */
+    soLuongDon: number
+}
+
+/**
+ * Việc với sổ của MỘT đơn có vụ trả (chỉ dựa vào khiếu nại đại diện):
+ *  - 'dao-cong-kho' huỷ phiếu + xoá nợ + đảo doanh thu VÀ giá vốn + cộng kho — kiện trả đã về NGUYÊN VẸN (sự thật ở kho)
+ *  - 'dao-cho-hang' huỷ phiếu + xoá nợ + đảo doanh thu, GIỮ giá vốn, chờ kiện về nguyên vẹn mới cộng kho — S-Retail đã hoàn
+ *                   tiền người mua cho vụ TRẢ HÀNG (luật «cộng kho khi hàng hoàn về» chủ shop chọn 02/12/2026)
+ *  - 'cong-kho-cho' phiếu đã ở 'cho-hang' và trạm quay vừa ghi kiện về nguyên vẹn ⇒ cộng kho + đảo giá vốn (lưới đỡ — trạm
+ *                   quay tự làm việc này lúc bấm, lượt đọc chỉ làm nốt nếu lần đó hỏng)
+ *  - 'cho-chu-shop' Kengi KHÔNG tự quyết: «Hoàn tiền ngay» (khách giữ hàng — chưa rõ S-Retail có trừ tiền đơn này không),
+ *                   trả một phần, chữ lạ
+ *  - 'khong'        chưa tới lúc / không có gì để làm
+ */
+export type ViecTraMii = 'dao-cong-kho' | 'dao-cho-hang' | 'cong-kho-cho' | 'cho-chu-shop' | 'khong'
+
+export function quyetDinhTraMii(vu: VuTraMii, bc: BoiCanhTraMii): { viec: ViecTraMii; lyDo: string } {
+    const v = (viec: ViecTraMii, lyDo: string) => ({ viec, lyDo })
+    if (bc.phieu === 'khong-co') return v('khong', 'đơn chưa lên phiếu bán — không có gì để đảo')
+    if (bc.phieu === 'huy-khac') return v('khong', 'phiếu bán đã bị huỷ bởi đường khác')
+    if (bc.phieu === 'da-tra') return v('khong', 'đã nhận hàng trả, đã cộng kho')
+    if (bc.phieu === 'cho-hang') {
+        return bc.hangVe === 'nguyen-ven'
+            ? v('cong-kho-cho', 'kiện trả đã về nguyên vẹn — cộng kho + đảo giá vốn')
+            : v('khong', bc.hangVe === 'chua' ? 'đã huỷ phiếu, chờ kiện trả về' : 'kiện trả về không nguyên vẹn — không cộng kho bán')
+    }
+    // phiếu còn sống
+    if (vu.trangThai === 'DA_HUY') return v('khong', 'người mua đã huỷ yêu cầu trả hàng')
+    if (vu.phuongAn === null) return v('cho-chu-shop', `phương án "${vu.phuongAnGoc || '(trống)'}" chưa từng gặp — xem tay`)
+    if (vu.toanBo !== true) return v('cho-chu-shop', `trả MỘT PHẦN đơn ("${vu.toanBoGoc || '(trống)'}") — xử lý tay`)
+    if (vu.soLuong !== null && bc.soLuongDon > 0 && vu.soLuong < bc.soLuongDon) {
+        return v('cho-chu-shop', `hoàn ${vu.soLuong}/${bc.soLuongDon} cái dù ghi «toàn bộ đơn» — xử lý tay`)
+    }
+    if (vu.phuongAn === 'HOAN_TIEN') {
+        return v('cho-chu-shop', vu.trangThai === 'DA_HOAN_TIEN'
+            ? 'S-Retail đã hoàn tiền, khách GIỮ hàng — chưa rõ S-Retail có trừ tiền đơn này của mình không (đối chiếu email đối soát tuần)'
+            : 'yêu cầu hoàn tiền không trả hàng — chờ kết quả')
+    }
+    // Trả hàng & Hoàn tiền: kiện về kho mình
+    if (bc.hangVe === 'nguyen-ven') return v('dao-cong-kho', 'kiện trả đã về nguyên vẹn — nhập lại kho, huỷ phiếu, xoá nợ S-Retail')
+    if (vu.trangThai === 'DA_HOAN_TIEN') {
+        return v('dao-cho-hang', bc.hangVe === 'chua'
+            ? 'S-Retail đã hoàn tiền người mua — huỷ phiếu, xoá nợ; kiện về nguyên vẹn mới cộng kho'
+            : 'S-Retail đã hoàn tiền người mua — huỷ phiếu, xoá nợ; kiện về không nguyên vẹn nên không cộng kho bán')
+    }
+    if (vu.trangThai === 'KHAC') return v('khong', `trạng thái "${vu.trangThaiGoc}" chưa từng gặp — chưa đụng sổ`)
+    // trạm quay đã kiểm kiện (dù tệp còn ghi «đang trả») — nói đúng kết quả kiểm, đừng bảo «chờ trạm quay»
+    if (bc.hangVe === 'khac') return v('khong', 'kiện trả về KHÔNG nguyên vẹn — khiếu nại S-Retail (2 ngày); S-Retail hoàn tiền người mua thì huỷ phiếu, không cộng kho bán')
+    if (bc.hangVe === 'kho-hu') return v('khong', 'hàng trả đã vào Kho Hư Hỏng — S-Retail hoàn tiền người mua thì huỷ phiếu')
+    return v('khong', vu.trangThai === 'HANG_DA_VE' ? 'kiện trả đã về theo ĐVVC — chờ trạm quay kiểm hàng' : 'người mua đang gửi trả — chờ kiện về')
+}
+
+/** Hạn khiếu nại S-Retail (2 ngày kể từ lúc kiện về) — null khi chưa biết giờ kiện về. */
+export const hanKhieuNaiMii = (hangVeLuc: Date | null | undefined) => (hangVeLuc ? new Date(hangVeLuc.getTime() + HAN_KHIEU_NAI_MII_MS) : null)

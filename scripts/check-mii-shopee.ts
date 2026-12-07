@@ -6,6 +6,11 @@
  *        + trừ kho + ghi nợ → chạy lại không ghi trùng → tệp báo huỷ thì trả kho + xoá nợ ĐÚNG MỘT lần → đơn đã ghi mà tệp đổi
  *        dòng / lùi trạng thái thì CHỈ BÁO → P2002 / lỗi giữa chừng cuộn lại cả giao dịch; mọi lệnh ghi lúc lên/huỷ phiếu đi qua
  *        client giao dịch.
+ *   G    tab «5. Trả hàng hoàn tiền» (07/12/2026), phần THUẦN: trạng thái/phương án, tiêu đề ở dòng 2, khiếu nại trùng/hỏng,
+ *        chọn khiếu nại đại diện của đơn, BẢNG QUYẾT ĐỊNH (phải làm / để chủ shop / phải im), hạn khiếu nại S-Retail 2 ngày.
+ *   H    trả hàng trên prisma giả: đọc thử không ghi → lưu bảng + báo yêu cầu mới → S-Retail đã hoàn tiền vụ trả hàng thì
+ *        huỷ phiếu + xoá nợ + đảo doanh thu, GIỮ giá vốn, chờ kiện → trạm quay ghi nguyên vẹn thì cộng kho đúng MỘT lần →
+ *        «Hoàn tiền ngay» / trả một phần KHÔNG tự làm → khoá sổ, đọc khoá sổ hỏng, công tắc tắt, kênh tắt ⇒ không ghi.
  *   Z    dây chặn: các đường chung (bút toán 131-SAN, phí sàn, HĐĐT người mua, kiểm lại đơn, thuế, dọn đơn, đổi trạng thái tay,
  *        đảo đơn, lập phiếu đơn sàn) phải chừa đơn MII — thiếu một chỗ là doanh thu/nợ/kho bị ghi hai lần hoặc sai tài khoản.
  *
@@ -15,9 +20,12 @@
 import fs from 'fs'
 import path from 'path'
 import * as M from '../src/lib/miiShopee'
-import { chayLuotMii, gianhLuotMii, huyDonMii, type PhuThuocMii } from '../src/services/miiShopee'
+import {
+    chayLuotMii, gianhLuotMii, huyDonMii, docTraHangMii, phieuTraMiiTu, timDonMiiTheoVanDonTra, traHangMii, xuLyTraMiiSauTram, type PhuThuocMii,
+} from '../src/services/miiShopee'
 import { detectOnlinePlatform } from '../src/lib/autoJournal'
 import { sanCuaDon } from '../src/lib/ghiSoDongBo'
+import { DAU_CHO_HANG_VE, DAU_DA_CONG_KHO, DAU_DAO_HOAN_TIEN } from '../src/lib/donHoanTienSan'
 
 let dat = 0, hong = 0
 function ca(ten: string, dung: boolean, them = '') { if (dung) dat++; else { hong++; console.log(`  ✗ ${ten}${them ? ` — ${them}` : ''}`) } }
@@ -344,10 +352,22 @@ const clone = <T>(x: T): T => structuredClone(x)
 interface KhoGia {
     don: Map<string, any>; phieu: any[]; khach: any[]; no: any[]; the: any[]
     coBang: boolean; miiSp: any[]; exec: string[]; kenh: Map<string, any>
+    /** bảng MiiTraHang (tab 5) — tạo ở lượt LƯU đầu tiên */
+    tra: Map<string, any>; coBangTra: boolean
+    /** kênh MII bật «Tự lên phiếu» (trạm quay đọc) */
+    kenhGhiSo: boolean
 }
 
+/** Cột của MiiTraHang theo thứ tự tham số SQL_GHI_TRA ($1…$26) */
+const COT_BANG_TRA = ['maKhieuNai', 'sn', 'trangThai', 'trangThaiGoc', 'phuongAn', 'phuongAnGoc', 'toanBo', 'toanBoGoc', 'soLuong', 'ten', 'phanLoai',
+    'lyDo', 'ghiChuKhach', 'tienHoan', 'khieuNaiLuc', 'hoanTienLuc', 'dvvcTra', 'vanDonTra', 'hangVeLuc', 'hanPhanHoi', 'lyDoKhieuNai', 'vanDonGiao',
+    'xuLyKhieuNai', 'ghiChu', 'soDong', 'dau']
+
 function taoKho(o: { anhXa?: any[]; miiSp?: any[]; p2002?: string[]; coBang?: boolean } = {}) {
-    const st: KhoGia = { don: new Map(), phieu: [], khach: [], no: [], the: [], coBang: o.coBang ?? true, miiSp: o.miiSp || [], exec: [], kenh: new Map() }
+    const st: KhoGia = {
+        don: new Map(), phieu: [], khach: [], no: [], the: [], coBang: o.coBang ?? true, miiSp: o.miiSp || [], exec: [], kenh: new Map(),
+        tra: new Map(), coBangTra: false, kenhGhiSo: true,
+    }
     const ghi: string[] = []
     const ngoaiGD: string[] = []
     let dangGD = false
@@ -362,6 +382,7 @@ function taoKho(o: { anhXa?: any[]; miiSp?: any[]; p2002?: string[]; coBang?: bo
         skuMapping: { findMany: a => anhXa.filter(x => !a?.where?.platform || x.platform === a.where.platform).map(x => ({ ...x })) },
         user: { findFirst: () => ({ id: 'u1' }) },
         onlineChannel: {
+            findFirst: () => ({ syncEnabled: st.kenhGhiSo }),
             updateMany: a => {
                 const k = st.kenh.get(a.where.id)
                 const a1 = k?.lastSyncAt ? new Date(k.lastSyncAt).getTime() : null
@@ -393,7 +414,8 @@ function taoKho(o: { anhXa?: any[]; miiSp?: any[]; p2002?: string[]; coBang?: bo
             },
         },
         transaction: {
-            findMany: a => st.phieu.filter(p => a.where.receiptNumber.in.includes(p.receiptNumber)).map(p => ({ id: p.id, receiptNumber: p.receiptNumber, status: p.status })),
+            findMany: a => st.phieu.filter(p => a.where.receiptNumber.in.includes(p.receiptNumber))
+                .map(p => ({ id: p.id, receiptNumber: p.receiptNumber, status: p.status, notes: p.notes ?? null, transactionDate: p.transactionDate, ...(a.select?.total ? { total: p.total } : {}) })),
             findUnique: a => { const p = st.phieu.find(x => x.receiptNumber === a.where.receiptNumber); return p ? clone(p) : null },
             create: a => {
                 if (p2002.has(a.data.receiptNumber) || st.phieu.some(p => p.receiptNumber === a.data.receiptNumber)) throw Object.assign(new Error('Unique constraint failed on receiptNumber'), { code: 'P2002' })
@@ -439,15 +461,38 @@ function taoKho(o: { anhXa?: any[]; miiSp?: any[]; p2002?: string[]; coBang?: bo
                     throw e
                 } finally { dangGD = false }
             }
-            if (p === '$queryRawUnsafe') return async (sql: string) => {
+            if (p === '$queryRawUnsafe') return async (sql: string, ...a: any[]) => {
+                if (/to_regclass\('"MiiTraHang"'\)/.test(sql)) return [{ co: st.coBangTra }]
                 if (/to_regclass/.test(sql)) return [{ co: st.coBang }]
                 if (/FROM "MiiSanPham"/.test(sql)) return st.coBang ? st.miiSp.map(clone) : []
+                if (/FROM "MiiTraHang"/.test(sql)) {
+                    if (!st.coBangTra) throw new Error('relation "MiiTraHang" does not exist')
+                    const ds = [...st.tra.values()]
+                    if (/"maKhieuNai" = ANY\(\$1/.test(sql)) return ds.filter(r => a[0].includes(r.maKhieuNai)).map(clone)
+                    if (/WHERE "sn" = \$1/.test(sql)) return ds.filter(r => r.sn === a[0]).map(clone)
+                    if (/upper\("vanDonTra"\) = \$1/.test(sql)) return ds.filter(r => String(r.vanDonTra || '').toUpperCase() === a[0]).map(r => ({ sn: r.sn }))
+                    if (/^SELECT \* FROM "MiiTraHang" ORDER BY/.test(sql.trim())) return ds.map(clone)
+                }
                 throw new Error('SQL đọc lạ: ' + sql.slice(0, 60))
             }
-            if (p === '$executeRawUnsafe') return async (sql: string) => {
+            if (p === '$executeRawUnsafe') return async (sql: string, ...a: any[]) => {
                 ghi.push('exec')
                 if (dangGD && !laTx) ngoaiGD.push('exec')
-                if (/CREATE TABLE/.test(sql)) st.coBang = true
+                if (/CREATE TABLE IF NOT EXISTS "MiiTraHang"/.test(sql)) st.coBangTra = true
+                else if (/CREATE TABLE/.test(sql)) st.coBang = true
+                if (/INSERT INTO "MiiTraHang"/.test(sql)) {
+                    if (!st.coBangTra) throw new Error('relation "MiiTraHang" does not exist')
+                    const moi: any = Object.fromEntries(COT_BANG_TRA.map((c, i) => [c, a[i] ?? null]))
+                    // giờ đi qua CSDL dạng chuỗi ISO không có Z (cột timestamp) — đọc lại phải ra đúng thời điểm
+                    for (const c of ['khieuNaiLuc', 'hoanTienLuc', 'hangVeLuc', 'hanPhanHoi']) moi[c] = moi[c] ? new Date(`${moi[c]}Z`) : null
+                    const cu = st.tra.get(moi.maKhieuNai)
+                    const lichSu = !cu ? [{ luc: a[26], trangThai: moi.trangThaiGoc }]
+                        : cu.trangThaiGoc !== moi.trangThaiGoc ? [...cu.lichSu, { luc: a[26], trangThai: moi.trangThaiGoc }] : cu.lichSu
+                    st.tra.set(moi.maKhieuNai, { ...(cu || {}), ...moi, coTrongTep: true, lichSu })
+                }
+                if (/UPDATE "MiiTraHang" SET "coTrongTep" = false/.test(sql)) {
+                    for (const r of st.tra.values()) if (r.coTrongTep && !a[0].includes(r.maKhieuNai)) r.coTrongTep = false
+                }
                 st.exec.push(sql.replace(/\s+/g, ' ').slice(0, 80))
                 return 0
             }
@@ -465,9 +510,10 @@ function taoKho(o: { anhXa?: any[]; miiSp?: any[]; p2002?: string[]; coBang?: bo
     return { sp: client(false), st, ghi, ngoaiGD }
 }
 
-function taoPhu(lay: () => M.BangTho[], o: { tonHong?: string } = {}) {
+function taoPhu(lay: () => M.BangTho[], o: { tonHong?: string; st?: KhoGia; khoaSo?: string | null; khoaSoHong?: boolean; tatDao?: boolean } = {}) {
     const ton: { id: string; delta: number; ly: string }[] = []
     const but: string[] = [], dao: string[] = [], tru: string[] = [], hoan: string[] = [], bao: string[] = []
+    const daoTra: [string, string, boolean, boolean][] = [], congCho: string[] = [], baoTra: string[] = []
     const phu: PhuThuocMii = {
         taiTep: async () => ({ ten: 'Tệp thử', suaLuc: null, taiKhoan: { nguon: 'chu-shop', email: null }, bang: lay() }),
         chinhTon: async (_c, productId, _b, delta, reason) => {
@@ -478,8 +524,23 @@ function taoPhu(lay: () => M.BangTho[], o: { tonHong?: string } = {}) {
         daoButToan: async (_sp, soPhieu) => { dao.push(soPhieu) },
         khoMe: { tru: async (_sp, _id, maDon) => { tru.push(maDon) }, hoan: async (_sp, _id, maDon) => { hoan.push(maDon) } },
         baoDonMoi: async (_sp, tieuDe) => { bao.push(tieuDe) },
+        daoButToanTra: async (_sp, maDon, soPhieu, x) => { daoTra.push([maDon, soPhieu, x.daoDoanhThu, x.daoGiaVon]); return 1 },
+        // y khuôn congKhoKhiHangVeNguyenVen: chỉ phiếu ĐÃ HUỶ mang dấu chờ, chưa dấu đã cộng; cộng đúng thẻ kho xuất của phiếu
+        congKhoCho: async (_sp, maDon) => {
+            congCho.push(maDon)
+            const t = o.st?.phieu.find(p => p.receiptNumber === `ONLINE-${maDon}`)
+            const g = String(t?.notes ?? '')
+            if (!t || t.status !== 'voided' || !g.includes(DAU_CHO_HANG_VE) || g.includes(DAU_DA_CONG_KHO)) return null
+            t.notes = `${g} ${DAU_DA_CONG_KHO}`
+            let n = 0
+            for (const x of o.st!.the.filter(x => x.referenceId === t.receiptNumber && x.type === 'out')) { ton.push({ id: x.productId, delta: -x.quantity, ly: 'hoan-tien-san' }); n += -x.quantity }
+            return { congKho: n, boQua: [] }
+        },
+        docKhoaSo: async () => { if (o.khoaSoHong) throw new Error('khoá sổ đọc hỏng'); return o.khoaSo ?? null },
+        choPhepDaoTra: () => !o.tatDao,
+        baoTraHang: async (_sp, tieuDe, noiDung) => { baoTra.push(`${tieuDe} | ${noiDung}`) },
     }
-    return { phu, ton, but, dao, tru, hoan, bao }
+    return { phu, ton, but, dao, tru, hoan, bao, daoTra, congCho, baoTra }
 }
 
 const KENH = { id: 'k1', name: M.TEN_KENH_MII, shopId: 'TepThuMiiKhongCo0123456789', syncEnabled: true, lastSyncAt: null }
@@ -721,6 +782,286 @@ async function phanF() {
     }
 }
 
+// ─── G. Tab «5. Trả hàng hoàn tiền» — phần thuần (07/12/2026) ────────────────────
+const TIEU_DE_TRA = ['NCC ghi chú', 'Kho hàng', 'Mã số khiếu nại', 'Mã đơn hàng', 'Ngày đặt hàng', 'Người Mua', 'Tên sản phẩm', 'Phân loại hàng',
+    'Đơn Giá', 'Thời gian khiếu nại', 'Trạng thái Trả hàng/Hoàn tiền', 'Trả hàng/Hoàn tiền toàn bộ Đơn Hàng?', 'Số lượng Hoàn', 'Phương án',
+    'Lí do Trả hàng/Hoàn tiền', 'Ghi chú của Người mua khi trả hàng', 'Tổng số tiền Hoàn trả', 'Thời gian hoàn tiền', 'Đơn vị vận chuyển trả hàng',
+    'Mã vận đơn trả hàng', 'Trạng thái trả hàng', 'Thời gian hoàn trả hàng thành công', 'Người Bán cần phản hồi trước', 'Lí Do Khiếu Nại',
+    'Đơn vị vận chuyển giao hàng', 'Mã vận đơn giao hàng', 'Tổng Giá Trị', 'Trạng thái xử lý khiếu nại']
+interface TuyTra { luc?: string; toanBo?: string; sl?: unknown; lyDo?: string | null; ghiChuKhach?: string | null; tien?: unknown; hoanLuc?: string | null; vanDonTra?: string | null; veLuc?: string | null; han?: string | null }
+const KN = (x: string) => `TESTKN00000000${x}`
+const VDT = (x: string) => `SPXVNTRA0000${x}`
+const dTra = (kn: string, sn: string, trangThai: string, phuongAn: string, x: TuyTra = {}) => [
+    null, 'Kho thử', kn, sn, '2026-11-24 09:00', 'nguoi_mua_thu', 'Hàng thử', '', '150,000', x.luc ?? '2026-12-01 10:00', trangThai,
+    x.toanBo ?? 'Toàn bộ đơn hàng', x.sl ?? 1, phuongAn, x.lyDo ?? 'Hàng lỗi, không hoạt động', x.ghiChuKhach ?? null, x.tien ?? '150,000',
+    x.hoanLuc ?? null, x.vanDonTra ? 'ĐVVC thử' : null, x.vanDonTra ?? null, 'Không', x.veLuc ?? null, x.han ?? null, null,
+    'ĐVVC thử', 'VDTHU0001', '150,000', null,
+]
+/** dòng 1 trống, tiêu đề ở dòng 2 — như tệp thật */
+const bangTra = (dong: unknown[][]): M.BangTho => ({ ten: '5. Trả hàng hoàn tiền', dong: [[null], TIEU_DE_TRA, ...dong] })
+const DANG_TRA = 'Người mua đang trả hàng', VE_ROI = 'Chờ bạn xác nhận hàng trả về', HOAN_XONG = 'Đã hoàn tiền cho Người mua', KHACH_HUY = 'Yêu cầu của Người mua đã hủy'
+const PA_TRA = 'Trả hàng & Hoàn tiền', PA_HOAN = 'Hoàn tiền ngay'
+
+function phanG() {
+    const tt: [unknown, M.TrangThaiTraMii][] = [
+        [DANG_TRA, 'DANG_TRA'], ['  chờ bạn xác nhận hàng trả về ', 'HANG_DA_VE'], [HOAN_XONG, 'DA_HOAN_TIEN'], [KHACH_HUY, 'DA_HUY'],
+        ['Yêu cầu của Người mua đã huỷ', 'DA_HUY'], ['Đang khiếu nại', 'KHAC'], ['', 'KHAC'], [null, 'KHAC'],
+    ]
+    for (const [v, mong] of tt) ca(`G1 trangThaiTraMii(${J(v)}) = ${mong}`, M.trangThaiTraMii(v) === mong, M.trangThaiTraMii(v))
+    const pa: [unknown, M.PhuongAnTraMii | null][] = [[PA_TRA, 'TRA_HANG'], ['Trả hàng và hoàn tiền', 'TRA_HANG'], ['Trả hàng&Hoàn tiền', 'TRA_HANG'], [PA_HOAN, 'HOAN_TIEN'], ['Đổi hàng', null], ['', null]]
+    for (const [v, mong] of pa) ca(`G1 phuongAnTraMii(${J(v)}) = ${mong}`, M.phuongAnTraMii(v) === mong, String(M.phuongAnTraMii(v)))
+    ca('G1 tab đơn: «Đã nhận được hàng» ⇒ COMPLETED (chữ mới đo 07/12/2026)', M.trangThaiMii('Đã nhận được hàng') === 'COMPLETED')
+
+    const tTra = M.timBang([bangSp(), bangDon(donBan1()), bangTra([])], M.BAT_BUOC_TRA)
+    ca('G2 nhận trang trả hàng, tiêu đề ở DÒNG 2', tTra?.ten === '5. Trả hàng hoàn tiền' && tTra.tieuDe === 1, J(tTra && { ten: tTra.ten, tieuDe: tTra.tieuDe }))
+    ca('G2 trang trả hàng không bị nhận là trang đơn và ngược lại', M.timBang([bangTra([])], M.BAT_BUOC_DON) === null && M.timBang([bangDon(donBan1())], M.BAT_BUOC_TRA) === null)
+
+    const r = M.docBangTraHang(M.timBang([bangTra([
+        dTra(KN('A'), SN('J'), DANG_TRA, PA_TRA, { vanDonTra: ' spxvntra0000j ', luc: '2026-12-01 10:00' }),
+        dTra(KN('B'), SN('K'), HOAN_XONG, PA_HOAN, { tien: 0, hoanLuc: '2026-12-02 08:00', vanDonTra: 'chưa có', lyDo: 'Không còn nhu cầu', ghiChuKhach: 'đổi ý' }),
+        dTra('kn-hỏng', SN('X'), DANG_TRA, PA_TRA),
+        dTra(KN('C'), 'abc', DANG_TRA, PA_TRA),
+        [null, null, null],
+        dTra(KN('D'), SN('L'), VE_ROI, PA_TRA, { veLuc: '2026-12-03 15:00', han: '2026-12-05 15:00', toanBo: 'Một phần', sl: '2' }),
+        dTra(KN('A'), SN('J'), VE_ROI, PA_TRA, { vanDonTra: VDT('J'), veLuc: '2026-12-04 09:00' }),   // dán lại dòng A ⇒ lấy dòng sau
+    ])], M.BAT_BUOC_TRA)!)
+    const v = (k: string) => r.vu.find(x => x.maKhieuNai === k)
+    ca('G3 đọc 3 khiếu nại; mã khiếu nại / mã đơn hỏng bỏ qua kèm số dòng; trùng mã lấy dòng SAU', r.vu.length === 3 && r.boQua.length === 3
+        && r.boQua.some(x => /dòng 5:.*mã khiếu nại/.test(x)) && r.boQua.some(x => /dòng 6:.*mã đơn/.test(x)) && r.boQua.some(x => /trùng dòng 3/.test(x)), J(r.boQua))
+    const a = v(KN('A'))!
+    ca('G3 trùng mã: trạng thái + vận đơn trả + giờ kiện về của dòng sau', a?.trangThai === 'HANG_DA_VE' && a.vanDonTra === VDT('J') && a.hangVeLuc?.getTime() === vn(2026, 12, 4, 9).getTime(), J(a && { tt: a.trangThai, vd: a.vanDonTra }))
+    const b = v(KN('B'))
+    ca('G3 «Hoàn tiền ngay»: tiền hoàn 0, ô vận đơn ghi chữ ⇒ null, giờ hoàn tiền giờ VN, lý do + ghi chú khách', b?.phuongAn === 'HOAN_TIEN' && b.tienHoan === 0 && b.vanDonTra === null
+        && b.hoanTienLuc?.getTime() === vn(2026, 12, 2, 8).getTime() && b.lyDo === 'Không còn nhu cầu' && b.ghiChuKhach === 'đổi ý', J(b))
+    const d = v(KN('D'))
+    ca('G3 «Một phần» ⇒ toanBo false (giữ chữ gốc), số lượng 2, hạn phản hồi', d?.toanBo === false && d.toanBoGoc === 'Một phần' && d.soLuong === 2 && d.hanPhanHoi?.getTime() === vn(2026, 12, 5, 15).getTime(), J(d))
+    ca('G3 «Toàn bộ đơn hàng» ⇒ true; ô trống ⇒ null', a.toanBo === true
+        && M.docBangTraHang(M.timBang([bangTra([dTra(KN('E'), SN('M'), DANG_TRA, PA_TRA, { toanBo: '' })])], M.BAT_BUOC_TRA)!).vu[0]?.toanBo === null)
+
+    const mk = (kn: string, t: string, luc: string | null, soDong: number): M.VuTraMii =>
+        ({ ...a, maKhieuNai: kn, trangThai: M.trangThaiTraMii(t), trangThaiGoc: t, khieuNaiLuc: luc ? M.docNgayVN(luc) : null, soDong })
+    ca('G4 khiếu nại khách đã huỷ + khiếu nại mở lại ⇒ lấy cái còn mở (dù mở trước)', M.vuDaiDien([mk('K1', KHACH_HUY, '2026-12-03 10:00', 3), mk('K2', DANG_TRA, '2026-12-02 10:00', 4)])?.maKhieuNai === 'K2')
+    ca('G4 hai cái còn mở ⇒ cái MỞ SAU CÙNG', M.vuDaiDien([mk('K1', DANG_TRA, '2026-12-03 10:00', 3), mk('K2', HOAN_XONG, '2026-12-01 10:00', 4)])?.maKhieuNai === 'K1')
+    ca('G4 không có giờ ⇒ dòng sau', M.vuDaiDien([mk('K1', DANG_TRA, null, 5), mk('K2', DANG_TRA, null, 4)])?.maKhieuNai === 'K1')
+    ca('G4 chỉ còn khiếu nại đã huỷ ⇒ vẫn trả để hiện; rỗng ⇒ null', M.vuDaiDien([mk('K1', KHACH_HUY, '2026-12-01 10:00', 3)])?.maKhieuNai === 'K1' && M.vuDaiDien([]) === null)
+
+    const vu = (t: string, p: string, x: Partial<M.VuTraMii> = {}): M.VuTraMii =>
+        ({ ...a, trangThaiGoc: t, trangThai: M.trangThaiTraMii(t), phuongAnGoc: p, phuongAn: M.phuongAnTraMii(p), toanBo: true, toanBoGoc: 'Toàn bộ đơn hàng', soLuong: 1, ...x })
+    const bc = (phieu: M.PhieuTraMii, hangVe: M.BoiCanhTraMii['hangVe'] = 'chua', soLuongDon = 1): M.BoiCanhTraMii => ({ phieu, hangVe, soLuongDon })
+    const QD: [string, M.VuTraMii, M.BoiCanhTraMii, M.ViecTraMii][] = [
+        // PHẢI làm
+        ['trả hàng, kiện về NGUYÊN VẸN (trạm quay) ⇒ huỷ phiếu + cộng kho', vu(VE_ROI, PA_TRA), bc('song', 'nguyen-ven'), 'dao-cong-kho'],
+        ['trạm quay nhận nguyên vẹn dù tệp còn ghi «đang trả» (tệp cập nhật chậm) ⇒ cộng kho', vu(DANG_TRA, PA_TRA), bc('song', 'nguyen-ven'), 'dao-cong-kho'],
+        ['S-Retail đã hoàn tiền vụ TRẢ HÀNG, kiện chưa về ⇒ huỷ phiếu, chờ kiện', vu(HOAN_XONG, PA_TRA), bc('song', 'chua'), 'dao-cho-hang'],
+        ['đã hoàn tiền, kiện về hư ⇒ huỷ phiếu, KHÔNG cộng kho bán', vu(HOAN_XONG, PA_TRA), bc('song', 'khac'), 'dao-cho-hang'],
+        ['phiếu chờ hàng về + trạm quay ghi nguyên vẹn ⇒ cộng kho (lưới đỡ)', vu(HOAN_XONG, PA_TRA), bc('cho-hang', 'nguyen-ven'), 'cong-kho-cho'],
+        // KHÔNG tự quyết — chủ shop
+        ['«Hoàn tiền ngay» đã hoàn (khách giữ hàng) ⇒ chủ shop', vu(HOAN_XONG, PA_HOAN), bc('song'), 'cho-chu-shop'],
+        ['«Hoàn tiền ngay» chưa hoàn ⇒ chủ shop', vu(DANG_TRA, PA_HOAN), bc('song'), 'cho-chu-shop'],
+        ['trả MỘT PHẦN ⇒ chủ shop', vu(HOAN_XONG, PA_TRA, { toanBo: false, toanBoGoc: 'Một phần' }), bc('song'), 'cho-chu-shop'],
+        ['ô «toàn bộ» trống ⇒ chủ shop', vu(HOAN_XONG, PA_TRA, { toanBo: null, toanBoGoc: '' }), bc('song'), 'cho-chu-shop'],
+        ['ghi «toàn bộ» mà hoàn 1/2 cái ⇒ chủ shop', vu(HOAN_XONG, PA_TRA), bc('song', 'nguyen-ven', 2), 'cho-chu-shop'],
+        ['phương án chữ lạ ⇒ chủ shop (kể cả kiện về nguyên vẹn)', vu(HOAN_XONG, 'Đổi hàng'), bc('song', 'nguyen-ven'), 'cho-chu-shop'],
+        // PHẢI im
+        ['đơn chưa lên phiếu ⇒ không', vu(HOAN_XONG, PA_TRA), bc('khong-co', 'nguyen-ven'), 'khong'],
+        ['phiếu bị huỷ bởi đường khác (tệp «Đã hủy», nút Huỷ phiếu) ⇒ không đụng', vu(HOAN_XONG, PA_TRA), bc('huy-khac', 'nguyen-ven'), 'khong'],
+        ['đã trả + đã cộng kho ⇒ không làm lại', vu(HOAN_XONG, PA_TRA), bc('da-tra', 'nguyen-ven'), 'khong'],
+        ['phiếu chờ hàng, kiện chưa về ⇒ chờ', vu(HOAN_XONG, PA_TRA), bc('cho-hang', 'chua'), 'khong'],
+        ['phiếu chờ hàng, kiện về hư ⇒ không cộng kho bán', vu(HOAN_XONG, PA_TRA), bc('cho-hang', 'khac'), 'khong'],
+        ['phiếu chờ hàng, hàng đã vào Kho Hư Hỏng ⇒ không', vu(HOAN_XONG, PA_TRA), bc('cho-hang', 'kho-hu'), 'khong'],
+        ['khách huỷ yêu cầu ⇒ không (kể cả có lần quét kiện)', vu(KHACH_HUY, PA_TRA), bc('song', 'nguyen-ven'), 'khong'],
+        ['đang gửi trả, kiện chưa về ⇒ chờ', vu(DANG_TRA, PA_TRA), bc('song'), 'khong'],
+        ['ĐVVC báo kiện đã về, trạm quay chưa kiểm ⇒ chờ trạm quay', vu(VE_ROI, PA_TRA), bc('song'), 'khong'],
+        ['kiện về hư, S-Retail chưa hoàn tiền ⇒ chờ', vu(VE_ROI, PA_TRA), bc('song', 'khac'), 'khong'],
+        ['trạng thái chữ lạ, kiện chưa về ⇒ không đụng sổ', vu('Đang khiếu nại', PA_TRA), bc('song'), 'khong'],
+    ]
+    for (const [ten, x, b2, mong] of QD) { const q = M.quyetDinhTraMii(x, b2); ca(`G5 ${ten}`, q.viec === mong, `${q.viec} — ${q.lyDo}`) }
+    ca('G5 lời «Hoàn tiền ngay» nhắc đối chiếu email đối soát tuần', /đối soát/.test(M.quyetDinhTraMii(vu(HOAN_XONG, PA_HOAN), bc('song')).lyDo))
+    {
+        // trạm quay ĐÃ kiểm (hư) thì lời giải thích phải nói kết quả kiểm + hạn khiếu nại, không được bảo «chờ trạm quay kiểm»
+        const hu = M.quyetDinhTraMii(vu(VE_ROI, PA_TRA), bc('song', 'khac')).lyDo, khoHu = M.quyetDinhTraMii(vu(DANG_TRA, PA_TRA), bc('song', 'kho-hu')).lyDo
+        ca('G5 lời giải thích theo kết quả trạm quay: hư ⇒ khiếu nại 2 ngày; vào Kho Hư Hỏng ⇒ nói rõ', /KHÔNG nguyên vẹn/.test(hu) && /2 ngày/.test(hu) && !/chờ trạm quay/.test(hu)
+            && /Kho Hư Hỏng/.test(khoHu) && !/đang gửi trả/.test(khoHu), J({ hu, khoHu }))
+    }
+
+    ca('G6 hạn khiếu nại S-Retail = kiện về + 2 ngày; chưa biết giờ về ⇒ null', M.hanKhieuNaiMii(vn(2026, 12, 3, 15))?.getTime() === vn(2026, 12, 5, 15).getTime() && M.hanKhieuNaiMii(null) === null)
+    ca('G7 tình trạng phiếu đọc từ sổ: không có / sống / huỷ khác / chờ hàng / đã trả', phieuTraMiiTu(null) === 'khong-co' && phieuTraMiiTu({ status: 'partial', notes: null }) === 'song'
+        && phieuTraMiiTu({ status: 'voided', notes: 'x — Huỷ tự động: tệp S-Retail báo đơn «Đã hủy»' }) === 'huy-khac'
+        && phieuTraMiiTu({ status: 'voided', notes: `x | ${DAU_DAO_HOAN_TIEN} 2026-12-07: y ${DAU_CHO_HANG_VE}` }) === 'cho-hang'
+        && phieuTraMiiTu({ status: 'voided', notes: `x | ${DAU_DAO_HOAN_TIEN} 2026-12-07: y ${DAU_CHO_HANG_VE} ${DAU_DA_CONG_KHO} 2026-12-08` }) === 'da-tra'
+        && phieuTraMiiTu({ status: 'completed', notes: DAU_DAO_HOAN_TIEN }) === 'song')
+}
+
+// ─── H. Trả hàng trên prisma giả: lượt đọc + trạm quay (07/12/2026) ──────────────
+function donTra(): unknown[][] {
+    return [TIEU_DE_DON,
+        dDon(SN('J'), 'Đã giao', '9000000001', 1, { giaoLuc: '2026-11-28 10:00', vanDon: 'VDTHUJ0001' }),
+        dDon(SN('K'), 'Đã giao', '9000000002', 1, { giaoLuc: '2026-11-28 10:00', vanDon: 'VDTHUK0001' }),
+        dDon(SN('L'), 'Đã giao', '9000000003', 1, { giaoLuc: '2026-11-28 10:00', vanDon: 'VDTHUL0001' }),
+        dDon(SN('N'), 'Đã giao', '9000000001', 1, { giaoLuc: '2026-11-28 10:00', vanDon: 'VDTHUN0001' }),
+    ]
+}
+/** J trả hàng đang gửi · K hoàn tiền ngay (khách giữ hàng) · L trả hàng đã được hoàn tiền, kiện chưa về · N khách huỷ rồi mở lại */
+const TRA_BAN1 = (): unknown[][] => [
+    dTra(KN('J'), SN('J'), DANG_TRA, PA_TRA, { vanDonTra: VDT('J'), luc: '2026-12-01 10:00' }),
+    dTra(KN('K'), SN('K'), HOAN_XONG, PA_HOAN, { tien: 0, hoanLuc: '2026-12-02 08:00', luc: '2026-12-01 11:00' }),
+    dTra(KN('L'), SN('L'), HOAN_XONG, PA_TRA, { vanDonTra: VDT('L'), hoanLuc: '2026-12-03 08:00', luc: '2026-12-01 12:00' }),
+    dTra(KN('M'), SN('N'), KHACH_HUY, PA_TRA, { luc: '2026-11-30 10:00' }),
+    dTra(KN('N'), SN('N'), DANG_TRA, PA_TRA, { vanDonTra: VDT('N'), luc: '2026-12-02 10:00' }),
+]
+const tepTra = (dongTra: unknown[][] | null): M.BangTho[] => [bangSp(), bangDon(donTra()), ...(dongTra ? [bangTra(dongTra)] : [])]
+const NHAN_HOAN = (tt: string) => `[Nhận hàng hoàn] 10:00 07/12/2026 — ${tt} — nv@thu.test`
+
+async function phanH() {
+    const { sp, st, ghi, ngoaiGD } = taoKho({ anhXa: ANH_XA, miiSp: GIA_TAY })
+    let dongTra: unknown[][] | null = null
+    const f = taoPhu(() => tepTra(dongTra), { st })
+    const BAY = new Date(Date.UTC(2026, 11, 7, 3))
+    const chay = (luu: boolean, ghiSo: boolean) => chayLuotMii(sp, KENH, { luu, ghiSo, nguon: 'thu', baoDonMoi: true, phu: f.phu, bayGio: BAY })
+    const phieu = (x: string) => st.phieu.find(p => p.receiptNumber === PHIEU(x))
+    const don = (x: string) => [...st.don.values()].find(d => d.orderNumber === M.maDonMii(SN(x)))
+    const dongKq = (kq: any, x: string) => kq.traHang.find((d: any) => d.sn === SN(x))
+    const soGhiTra = () => st.exec.filter(s => /INSERT INTO "MiiTraHang"/.test(s)).length
+
+    // H1 — chưa có tab trả hàng: lên phiếu 4 đơn như thường
+    let kq = await chay(true, true)
+    ca('H1 tệp chưa có tab trả hàng ⇒ lên phiếu 4 đơn, nợ S-Retail 420.000đ, không đụng bảng trả hàng', kq.ok && kq.daGhi === 4 && st.khach[0]?.debt === 420000
+        && kq.bang.traHang === null && kq.soVuTra === 0 && soGhiTra() === 0, J({ ok: kq.ok, loi: kq.loi, daGhi: kq.daGhi, loiGhi: kq.loiGhi }))
+    const soNo1 = st.no.length
+
+    // H2 — ĐỌC THỬ có tab trả hàng: quyết định đủ, KHÔNG ghi gì
+    dongTra = TRA_BAN1()
+    const ghiTruoc = ghi.length
+    kq = await chay(false, false)
+    ca('H2 đọc thử: 5 khiếu nại, đếm theo trạng thái, 4 đơn', kq.ok && kq.soVuTra === 5 && kq.bang.traHang === '5. Trả hàng hoàn tiền' && kq.traHang.length === 4
+        && kq.theoTrangThaiTra.DANG_TRA === 2 && kq.theoTrangThaiTra.DA_HOAN_TIEN === 2 && kq.theoTrangThaiTra.DA_HUY === 1, J({ loi: kq.loi, so: kq.soVuTra, tt: kq.theoTrangThaiTra }))
+    ca('H2 L (trả hàng, S-Retail đã hoàn tiền) ⇒ SẼ huỷ phiếu chờ kiện; K «hoàn tiền ngay» ⇒ chủ shop; J, N ⇒ chờ', dongKq(kq, 'L')?.viec === 'dao-cho-hang' && dongKq(kq, 'L')?.ketQua === 'chua-bat'
+        && dongKq(kq, 'K')?.viec === 'cho-chu-shop' && dongKq(kq, 'J')?.viec === 'khong' && dongKq(kq, 'N')?.viec === 'khong'
+        && kq.seDaoTra === 1 && kq.daDaoTra === 0 && kq.choChuShopTra === 1, J(kq.traHang.map((d: any) => [d.sn.slice(-1), d.viec, d.ketQua])))
+    ca('H2 N: khiếu nại khách huỷ bị bỏ, lấy khiếu nại mở lại; đếm 2 khiếu nại', dongKq(kq, 'N')?.maKhieuNai === KN('N') && dongKq(kq, 'N')?.soKhieuNai === 2)
+    ca('H2 mỗi dòng mang tiền phiếu (giá nhập) để đối chiếu đối soát', dongKq(kq, 'K')?.tienPhieu === 85000 && dongKq(kq, 'L')?.tienPhieu === 95000, J(kq.traHang.map((d: any) => [d.sn.slice(-1), d.tienPhieu])))
+    ca('H2 đọc thử KHÔNG ghi gì (phiếu, nợ, bảng trả hàng, thông báo)', ghi.length === ghiTruoc && phieu('L')?.status === 'partial' && !f.baoTra.length && !f.daoTra.length, J(ghi.slice(ghiTruoc)))
+
+    // H3 — LƯU, chưa bật ghi sổ: bảng trả hàng + báo yêu cầu mới, sổ đứng yên
+    kq = await chay(true, false)
+    ca('H3 lưu 5 khiếu nại vào bảng; sổ không đổi', kq.ok && st.tra.size === 5 && phieu('L')?.status === 'partial' && st.khach[0]?.debt === 420000 && dongKq(kq, 'L')?.ketQua === 'chua-bat', J({ loi: kq.loi, n: st.tra.size }))
+    const rL = st.tra.get(KN('L'))
+    ca('H3 dòng bảng giữ đúng giờ (qua chuỗi timestamp), vận đơn trả, lịch sử trạng thái', rL?.hoanTienLuc?.getTime() === vn(2026, 12, 3, 8).getTime() && rL?.vanDonTra === VDT('L')
+        && rL?.phuongAn === 'TRA_HANG' && rL?.lichSu?.length === 1 && rL?.coTrongTep === true, J(rL))
+    ca('H3 báo MỘT lần: 4 yêu cầu mới (bỏ yêu cầu khách đã huỷ) — 3 trả hàng, 1 hoàn tiền ngay', f.baoTra.length === 1 && /^↩️ 4 yêu cầu trả hàng\/hoàn tiền Shopee MII/.test(f.baoTra[0])
+        && /3 trả hàng & hoàn tiền/.test(f.baoTra[0]) && /1 hoàn tiền ngay/.test(f.baoTra[0]), J(f.baoTra))
+
+    // H4 — GHI SỔ: L huỷ phiếu + xoá nợ + đảo doanh thu, GIỮ giá vốn, CHƯA cộng kho
+    const tonTruoc = f.ton.length
+    kq = await chay(true, true)
+    const pL = phieu('L')
+    ca('H4 L: phiếu huỷ, mang dấu đảo + dấu CHỜ hàng về + mã khiếu nại; chưa dấu đã cộng kho', kq.ok && kq.daDaoTra === 1 && pL?.status === 'voided'
+        && String(pL.notes).includes(DAU_DAO_HOAN_TIEN) && String(pL.notes).includes(DAU_CHO_HANG_VE) && String(pL.notes).includes(KN('L')) && !String(pL.notes).includes(DAU_DA_CONG_KHO), J({ loiGhi: kq.loiGhi, notes: pL?.notes }))
+    ca('H4 xoá nợ S-Retail đúng tiền phiếu + dòng sổ nợ «Trả hàng đơn … - xóa nợ»; thống kê khách giảm', st.khach[0]?.debt === 325000 && st.khach[0]?.totalOrders === 3
+        && st.no.length === soNo1 + 1 && st.no.some(n => n.type === 'return' && n.amount === 95000 && n.description === `Trả hàng đơn ${PHIEU('L')} - xóa nợ`), J({ debt: st.khach[0]?.debt, no: st.no.slice(soNo1) }))
+    ca('H4 đảo doanh thu, GIỮ giá vốn; KHÔNG cộng kho (kiện chưa về)', J(f.daoTra) === J([[M.maDonMii(SN('L')), PHIEU('L'), true, false]]) && !f.congCho.length
+        && !f.ton.slice(tonTruoc).some(x => x.delta > 0), J({ daoTra: f.daoTra, ton: f.ton.slice(tonTruoc) }))
+    ca('H4 K «hoàn tiền ngay» + J, N giữ nguyên phiếu', phieu('K')?.status === 'partial' && phieu('J')?.status === 'partial' && phieu('N')?.status === 'partial')
+    ca('H4 báo đã ghi sổ (không báo lại yêu cầu cũ)', f.baoTra.length === 2 && /^🧾 Shopee MII: đã ghi sổ 1 đơn trả hàng/.test(f.baoTra[1]), J(f.baoTra))
+    ca('H4 mọi lệnh ghi lúc huỷ phiếu đi qua client giao dịch', ngoaiGD.length === 0, J(ngoaiGD))
+
+    // H5 — chạy lại cùng tệp: không làm lần hai, không ghi lại dòng bảng, không báo
+    const soNo4 = st.no.length, ghiBang4 = soGhiTra()
+    kq = await chay(true, true)
+    ca('H5 chạy lại: không huỷ / xoá nợ / đảo lần hai; L đang chờ kiện', kq.ok && kq.daDaoTra === 0 && kq.seDaoTra === 0 && st.no.length === soNo4 && st.khach[0]?.debt === 325000
+        && f.daoTra.length === 1 && dongKq(kq, 'L')?.phieu === 'cho-hang' && dongKq(kq, 'L')?.viec === 'khong', J(kq.traHang.map((d: any) => [d.sn.slice(-1), d.phieu, d.viec])))
+    ca('H5 dòng bảng không đổi ⇒ không ghi lại; không báo thêm', soGhiTra() === ghiBang4 && f.baoTra.length === 2, J({ ghi: soGhiTra() - ghiBang4, bao: f.baoTra }))
+
+    // H6 — J: ĐVVC báo kiện về ⇒ báo kiểm ở trạm quay + hạn khiếu nại; lịch sử trạng thái thêm một dòng
+    const TRA_BAN2 = () => TRA_BAN1().map(r => r[2] === KN('J') ? dTra(KN('J'), SN('J'), VE_ROI, PA_TRA, { vanDonTra: VDT('J'), luc: '2026-12-01 10:00', veLuc: '2026-12-06 09:00' }) : r)
+    dongTra = TRA_BAN2()
+    kq = await chay(true, true)
+    ca('H6 kiện J về (ĐVVC) nhưng trạm quay chưa kiểm ⇒ chưa đụng sổ', dongKq(kq, 'J')?.viec === 'khong' && phieu('J')?.status === 'partial' && dongKq(kq, 'J')?.hanKhieuNai === vn(2026, 12, 8, 9).toISOString())
+    ca('H6 báo kiện về + hạn khiếu nại S-Retail 2 ngày', f.baoTra.length === 3 && /^📦 1 kiện trả Shopee MII đã về/.test(f.baoTra[2]) && /trong 2 ngày/.test(f.baoTra[2]) && /sớm nhất trước 09:00 08\/12/.test(f.baoTra[2]), J(f.baoTra[2]))
+    ca('H6 lịch sử trạng thái J có 2 mốc', st.tra.get(KN('J'))?.lichSu?.length === 2 && st.tra.get(KN('J'))?.trangThai === 'HANG_DA_VE', J(st.tra.get(KN('J'))?.lichSu))
+
+    // H7 — TRẠM QUAY: quét mã vận đơn TRẢ (chữ thường, có khoảng trắng) ⇒ ra đơn; ghi NGUYÊN VẸN ⇒ huỷ phiếu + xoá nợ + cộng kho ngay
+    ca('H7 tra mã vận đơn trả ⇒ đúng đơn MII; mã lạ ⇒ null', await timDonMiiTheoVanDonTra(sp, ` ${VDT('J').toLowerCase()} `) === M.maDonMii(SN('J')) && await timDonMiiTheoVanDonTra(sp, 'KHONGCOMA123') === null)
+    const dJ = don('J'); dJ.internalNote = NHAN_HOAN('Nguyên vẹn')
+    const tonJ = f.ton.length
+    let tram = await xuLyTraMiiSauTram(sp, M.maDonMii(SN('J')), f.phu)
+    const pJ = phieu('J')
+    ca('H7 trạm quay ghi nguyên vẹn ⇒ làm ngay: huỷ phiếu J, xoá nợ, đảo doanh thu, cộng kho p1 +1', tram?.daLam === true && tram.viec === 'dao-cong-kho' && pJ?.status === 'voided'
+        && String(pJ.notes).includes(DAU_DA_CONG_KHO) && st.khach[0]?.debt === 205000 && J(f.ton.slice(tonJ).map(x => [x.id, x.delta])) === J([['p1', 1]])
+        && f.daoTra.some(x => x[0] === M.maDonMii(SN('J')) && x[2] === true && x[3] === false) && f.congCho.includes(M.maDonMii(SN('J'))), J({ tram, debt: st.khach[0]?.debt, ton: f.ton.slice(tonJ) }))
+    ca('H7 báo chủ shop đơn trả đã ghi sổ từ trạm quay', /^🧾 Shopee MII: MII-TEST000000000J trả hàng đã ghi sổ/.test(f.baoTra[f.baoTra.length - 1]), J(f.baoTra[f.baoTra.length - 1]))
+    const soNo7 = st.no.length, tonJ2 = f.ton.length
+    tram = await xuLyTraMiiSauTram(sp, M.maDonMii(SN('J')), f.phu)
+    ca('H7 quét lại lần hai ⇒ không làm gì thêm', tram?.daLam === false && st.no.length === soNo7 && f.ton.length === tonJ2 && st.khach[0]?.debt === 205000, J(tram))
+    kq = await chay(true, true)
+    ca('H7 lượt đọc sau đó thấy J đã trả xong, không làm lại', dongKq(kq, 'J')?.phieu === 'da-tra' && kq.daDaoTra === 0 && st.khach[0]?.debt === 205000)
+
+    // H8 — L (đã huỷ phiếu, chờ kiện): kiện về HƯ ⇒ không cộng kho bán; quét lại nguyên vẹn ⇒ lượt đọc cộng kho (lưới đỡ)
+    const dL = don('L'); dL.internalNote = NHAN_HOAN('Vỡ, hư hỏng')
+    const tonL = f.ton.length
+    kq = await chay(true, true)
+    ca('H8 kiện về hư ⇒ không cộng kho bán', dongKq(kq, 'L')?.hangVe === 'khac' && dongKq(kq, 'L')?.viec === 'khong' && f.ton.length === tonL && !String(phieu('L')?.notes).includes(DAU_DA_CONG_KHO))
+    dL.internalNote = `${NHAN_HOAN('Vỡ, hư hỏng')}\n${NHAN_HOAN('Nguyên vẹn')}`
+    kq = await chay(true, true)
+    ca('H8 lần quét sau ghi nguyên vẹn ⇒ cộng kho p3 +1 (một lần)', kq.daDaoTra === 1 && dongKq(kq, 'L')?.viec === 'cong-kho-cho' && J(f.ton.slice(tonL).map(x => [x.id, x.delta])) === J([['p3', 1]])
+        && String(phieu('L')?.notes).includes(DAU_DA_CONG_KHO), J({ kq: dongKq(kq, 'L'), ton: f.ton.slice(tonL) }))
+    kq = await chay(true, true)
+    ca('H8 chạy lại ⇒ không cộng lần hai', kq.daDaoTra === 0 && f.ton.length === tonL + 1)
+
+    // H9 — dòng biến khỏi tệp ⇒ đánh dấu; mất cả tab ⇒ KHÔNG đánh dấu (giữ lần đọc cuối)
+    dongTra = TRA_BAN2().filter(r => r[2] !== KN('K'))
+    await chay(true, true)
+    ca('H9 khiếu nại không còn trong tệp ⇒ coTrongTep false, các dòng khác giữ', st.tra.get(KN('K'))?.coTrongTep === false && st.tra.get(KN('L'))?.coTrongTep === true)
+    dongTra = null
+    kq = await chay(true, true)
+    ca('H9 tệp mất tab trả hàng ⇒ bảng giữ nguyên (không đánh dấu cả bảng)', kq.ok && kq.bang.traHang === null && st.tra.get(KN('L'))?.coTrongTep === true && st.tra.get(KN('J'))?.coTrongTep === true)
+
+    // H10 — trang xem: mỗi đơn một dòng, việc tính lại theo sổ lúc xem
+    const xem = await docTraHangMii(sp)
+    const xK = xem.find(x => x.sn === SN('K')), xJ = xem.find(x => x.sn === SN('J'))
+    ca('H10 trang xem: 4 đơn, K chờ chủ shop + không còn trong tệp, J đã trả', xem.length === 4 && xK?.viec === 'cho-chu-shop' && xK.coTrongTep === false
+        && xJ?.phieu === 'da-tra' && Array.isArray(xJ.lichSu) && xJ.lichSu.length === 2, J(xem.map(x => [x.sn.slice(-1), x.viec, x.phieu, x.coTrongTep])))
+
+    // H11 — phiếu đã huỷ bởi đường KHÁC: gọi thẳng lối trả hàng ⇒ không đụng
+    {
+        const pN = phieu('N'); pN.status = 'voided'; pN.notes = `${pN.notes} — Huỷ tự động: tệp S-Retail báo đơn «Đã hủy»`
+        const r = await traHangMii(sp, SN('N'), { congKho: true, lyDo: 'thử', maKhieuNai: KN('N') }, { phu: f.phu, bayGio: BAY })
+        ca('H11 phiếu đã huỷ bởi đường khác ⇒ không xoá nợ / đảo / cộng kho', !r.daTra && /đã ở trạng thái voided/.test(String(r.lyDo)) && st.khach[0]?.debt === 205000, J(r))
+    }
+
+    // H12 — khoá sổ / đọc khoá sổ hỏng / công tắc tắt / kênh tắt tự ghi sổ ⇒ KHÔNG ghi
+    {
+        const mo = async (o: { khoaSo?: string | null; khoaSoHong?: boolean; tatDao?: boolean }) => {
+            const t = taoKho({ anhXa: ANH_XA, miiSp: GIA_TAY })
+            let dt: unknown[][] | null = null
+            const ff = taoPhu(() => tepTra(dt), { st: t.st, ...o })
+            await chayLuotMii(t.sp, KENH, { luu: true, ghiSo: true, nguon: 'thu', phu: ff.phu, bayGio: BAY })
+            dt = TRA_BAN1()
+            const r = await chayLuotMii(t.sp, KENH, { luu: true, ghiSo: true, nguon: 'thu', phu: ff.phu, bayGio: BAY })
+            return { t, ff, r, pL: t.st.phieu.find(p => p.receiptNumber === PHIEU('L')) }
+        }
+        let x = await mo({ khoaSo: '2026-11-30' })
+        ca('H12 phiếu nằm trong kỳ đã khoá sổ ⇒ không huỷ, báo lỗi nêu ngày khoá', x.pL?.status === 'partial' && x.r.daDaoTra === 0 && x.r.loiGhi.some(l => l.sn === SN('L') && /khoá sổ \(tới 2026-11-30\)/.test(l.loi)) && x.t.st.khach[0]?.debt === 420000, J(x.r.loiGhi))
+        x = await mo({ khoaSo: '2026-11-27' })
+        ca('H12 khoá sổ TRƯỚC ngày phiếu ⇒ vẫn làm', x.pL?.status === 'voided' && x.r.daDaoTra === 1)
+        x = await mo({ khoaSoHong: true })
+        ca('H12 không đọc được khoá sổ ⇒ không ghi (không đoán là không khoá)', x.pL?.status === 'partial' && x.r.loiGhi.some(l => /khoá sổ đọc hỏng/.test(l.loi)), J(x.r.loiGhi))
+        x = await mo({ tatDao: true })
+        ca('H12 công tắc đảo phiếu hoàn tiền tắt ⇒ chỉ báo SẼ làm', x.pL?.status === 'partial' && x.r.seDaoTra === 1 && x.r.daDaoTra === 0 && dongKq(x.r, 'L')?.ketQua === 'chua-bat' && !x.ff.daoTra.length)
+        // trạm quay khi kênh tắt «Tự lên phiếu»
+        const t = taoKho({ anhXa: ANH_XA, miiSp: GIA_TAY })
+        let dt: unknown[][] | null = null
+        const ff = taoPhu(() => tepTra(dt), { st: t.st })
+        await chayLuotMii(t.sp, KENH, { luu: true, ghiSo: true, nguon: 'thu', phu: ff.phu, bayGio: BAY })
+        dt = TRA_BAN1()
+        await chayLuotMii(t.sp, KENH, { luu: true, ghiSo: false, nguon: 'thu', phu: ff.phu, bayGio: BAY })
+        t.st.kenhGhiSo = false
+        const dJ2 = [...t.st.don.values()].find(d => d.orderNumber === M.maDonMii(SN('J'))); dJ2.internalNote = NHAN_HOAN('Nguyên vẹn')
+        const r = await xuLyTraMiiSauTram(t.sp, M.maDonMii(SN('J')), ff.phu)
+        ca('H12 trạm quay khi kênh tắt «Tự lên phiếu» ⇒ không ghi, nói rõ chưa bật', r?.daLam === false && /chưa bật/.test(r.lyDo) && t.st.phieu.find(p => p.receiptNumber === PHIEU('J'))?.status === 'partial', J(r))
+    }
+}
+
 // ─── Z. Dây chặn ở các đường chung ───────────────────────────────────────────────
 function phanZ() {
     const doc = (f: string) => fs.readFileSync(path.join(__dirname, '..', f), 'utf8')
@@ -750,6 +1091,16 @@ function phanZ() {
         const chan = xoa.indexOf('=== M_MII)'), choPhep = xoa.indexOf("['pending', 'cancelled', 'UNPAID', 'CANCELLED'].includes(order.status)")
         ca('Z17 xoá đơn ở đường chung chặn đơn Shopee MII trước khi xét trạng thái', oo.includes("router.delete('/:id'") && chan > 0 && choPhep > chan && /không xoá tay/.test(xoa))
     }
+    {
+        // trạm quay (kengi.vn/video-online) quét mã vận đơn TRẢ của S-Retail ⇒ ra đơn MII; ghi nhận xong ⇒ ghi sổ trả hàng ngay
+        const oo = doc('src/routes/onlineOrders.ts')
+        const dau = oo.indexOf("router.post('/returns/nhan-hang-hoan'")
+        const nhan = dau < 0 ? '' : oo.slice(dau, oo.indexOf('router.', dau + 40))
+        const ghiNote = nhan.indexOf('data: { internalNote: ghiMoi }'), goiMii = nhan.indexOf('xuLyTraMiiSauTram(')
+        ca('Z18 trạm quay tra mã vận đơn trả MII + hiện phiếu trả MII khi không có ReturnOrder', /timDonMiiTheoVanDonTra\(/.test(oo) && /phieuTraMiiChoTram\(/.test(oo))
+        ca('Z19 nhận hàng hoàn: ghi sổ trả MII SAU khi đã ghi dòng «[Nhận hàng hoàn]» vào đơn', dau > 0 && ghiNote > 0 && goiMii > ghiNote, J({ dau, ghiNote, goiMii }))
+        ca('Z20 route xem trả hàng MII', /router\.get\('\/tra-hang'/.test(doc('src/routes/miiShopee.ts')))
+    }
     ca('Z12 không ký tự vô hình dạng chữ trong mã nguồn MII (dễ bị xoá nhầm)', ['src/lib/miiShopee.ts', 'src/services/miiShopee.ts', 'src/routes/miiShopee.ts']
         .every(f => ![...doc(f)].some(ch => [0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF, 0x00AD, 0x00A0, 0x2007, 0x202F].includes(ch.charCodeAt(0)))))
 }
@@ -757,6 +1108,8 @@ function phanZ() {
 async function main() {
     phanA(); phanB(); phanC(); phanD(); phanE()
     await phanF()
+    phanG()
+    await phanH()
     phanZ()
     console.log(`\n${dat}/${dat + hong} ca đạt`)
     if (hong) process.exit(1)

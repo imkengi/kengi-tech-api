@@ -11,7 +11,7 @@ import { requirePermission } from '../middleware/permissionMiddleware'
 import { registryPrisma } from '../lib/prisma'
 import { moTaLoi } from '../lib/gomLoi'
 import * as M from '../lib/miiShopee'
-import { chayLuotMii, coBangMii, damBaoBangMii, docMiiSanPham, docNhatKyMii, emailMayChu, gianhLuotMii } from '../services/miiShopee'
+import { chayLuotMii, coBangMii, damBaoBangMii, docMiiSanPham, docNhatKyMii, docTraHangMii, emailMayChu, gianhLuotMii, PHU_THUOC_THAT } from '../services/miiShopee'
 
 const router = Router()
 const XEM = requirePermission('online_orders.view', 'orders.view')
@@ -210,6 +210,35 @@ router.put('/san-pham/:modelId/gia', authMiddleware, SUA, async (req: AuthReques
         // đơn CHƯA lên phiếu mang mã này lấy giá tay ở lượt đọc kế tiếp (giá tay thắng giá đã lưu) — phiếu đã lập không đổi
         res.json({ success: true, data: { modelId, giaTay: gia } })
     } catch (e) { loi500(res, 'Lưu giá tay Shopee MII', e) }
+})
+
+// GET /api/shopee-mii/tra-hang — khiếu nại trả hàng / hoàn tiền (tab 5 của tệp, lưu ở MỖI lượt đọc) + việc sổ TÍNH LẠI theo sổ
+// lúc xem (trạm quay vừa nhận kiện thì thấy ngay, không chờ lượt đọc). Chỉ đọc.
+router.get('/tra-hang', authMiddleware, XEM, async (req: AuthRequest, res: Response) => {
+    try {
+        const sp: any = req.storePrisma!
+        const kenh = await kenhMii(sp)
+        const ds = await docTraHangMii(sp, 300)
+        const dem = (f: (d: any) => boolean) => ds.filter(f).length
+        res.json({
+            success: true,
+            data: {
+                tuGhiSo: !!kenh?.syncEnabled,
+                // công tắc chung đảo phiếu đơn sàn hoàn tiền (DAO_PHIEU_HOAN_TIEN) — tắt thì lượt đọc chỉ báo SẼ làm
+                congTacDao: PHU_THUOC_THAT.choPhepDaoTra(),
+                tomTat: {
+                    don: ds.length,
+                    dangTra: dem(d => d.trangThai === 'DANG_TRA'),
+                    hangDaVe: dem(d => d.trangThai === 'HANG_DA_VE'),
+                    daHoanTien: dem(d => d.trangThai === 'DA_HOAN_TIEN'),
+                    daHuy: dem(d => d.trangThai === 'DA_HUY'),
+                    choChuShop: dem(d => d.viec === 'cho-chu-shop'),
+                    seGhiSo: dem(d => ['dao-cong-kho', 'dao-cho-hang', 'cong-kho-cho'].includes(d.viec)),
+                },
+                ds,
+            },
+        })
+    } catch (e) { loi500(res, 'Đọc trả hàng Shopee MII', e) }
 })
 
 // GET /api/shopee-mii/luot/:id — kết quả đầy đủ một lượt đọc
