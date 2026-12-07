@@ -705,7 +705,8 @@ async function xetDonTraMii(sp: SP, ds: M.VuTraMii[]): Promise<XetTraMii[]> {
         const t = phieuTheoSo.get(M.maPhieuMii(sn))
         const bc: M.BoiCanhTraMii = {
             phieu: phieuTraMiiTu(t),
-            hangVe: hangVeTuGhiChu([d?.internalNote]),
+            // chỉ dòng trạm quay ghi từ lúc vụ bắt đầu — lần quét nhầm cũ hơn vụ không phải kiện trả của vụ (lib: locDongTramTheoVu)
+            hangVe: hangVeTuGhiChu([M.locDongTramTheoVu(d?.internalNote, M.mocKienTraMii(vu, t?.transactionDate ? new Date(t.transactionDate) : null))]),
             soLuongDon: (d?.items || []).reduce((s: number, i: any) => s + (Number(i.quantity) || 0), 0),
         }
         const qd = M.quyetDinhTraMii(vu, bc)

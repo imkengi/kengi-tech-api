@@ -15,6 +15,9 @@
  * là dòng "ai điền" chứ không phải tiêu đề ⇒ dò dòng tiêu đề theo TÊN CỘT, không theo vị trí.
  */
 
+// nhanHangHoan cũng THUẦN (không CSDL) — dấu dòng trạm quay dùng chung, đừng chép chữ
+import { DAU_NHAN_HOAN, DAU_VAO_KHO_HU } from './nhanHangHoan'
+
 /** Giá trị `OnlineChannel.platform` / `OnlineOrder.platform`. CỐ Ý không chứa chữ "shopee": `sanCuaDon` và nhiều chỗ khác
  *  so khớp `includes('shopee')` ⇒ đơn MII sẽ bị coi là đơn Shopee thường (131-SHOPEE, phí sàn, HĐĐT người mua). */
 export const NEN_TANG_MII = 'mii'
@@ -879,7 +882,8 @@ export type PhieuTraMii = 'song' | 'cho-hang' | 'da-tra' | 'huy-khac' | 'khong-c
 
 export interface BoiCanhTraMii {
     phieu: PhieuTraMii
-    /** lần trạm quay ghi nhận kiện hoàn của đơn (lib/donHoanTienSan hangVeTuGhiChu): 'chua' = chưa ghi */
+    /** lần trạm quay ghi nhận kiện hoàn của đơn (lib/donHoanTienSan hangVeTuGhiChu, CHỈ dòng từ mốc vụ — locDongTramTheoVu):
+     *  'chua' = chưa ghi */
     hangVe: 'nguyen-ven' | 'khac' | 'kho-hu' | 'chua'
     /** tổng số lượng các dòng của đơn (đơn đã lưu) — đối chiếu «Số lượng Hoàn» */
     soLuongDon: number
@@ -936,3 +940,48 @@ export function quyetDinhTraMii(vu: VuTraMii, bc: BoiCanhTraMii): { viec: ViecTr
 
 /** Hạn khiếu nại S-Retail (2 ngày kể từ lúc kiện về) — null khi chưa biết giờ kiện về. */
 export const hanKhieuNaiMii = (hangVeLuc: Date | null | undefined) => (hangVeLuc ? new Date(hangVeLuc.getTime() + HAN_KHIEU_NAI_MII_MS) : null)
+
+// ─── Dòng trạm quay có thuộc vụ trả này không (07/12/2026) ────────────────────────
+// Trạm quay ghi «[Nhận hàng hoàn] 14:20 05/12/2026 — Nguyên vẹn — …» vào ghi chú ĐƠN (đơn MII không có phiếu trả). Đọc dòng
+// CUỐI mà không xét giờ thì một lần quét nhầm cũ (đo trên prod 07/12: một đơn MII còn «Đã gói», chưa giao, đã bị quét
+// «nguyên vẹn» ở trạm nhận hàng hoàn) sẽ thành «kiện trả đã về» của vụ trả SAU NÀY ⇒ huỷ phiếu + cộng kho khi kiện còn ở
+// chỗ người mua. Kiện trả của một vụ chỉ có thể về SAU khi vụ đó bắt đầu.
+
+/** Giờ của một dòng trạm quay (giờ VN, onlineOrders/hangHoanHu ghi bằng toLocaleString 'vi-VN' «14:20 05/12/2026»; nhận cả
+ *  «05/12/2026 14:20») → Date; dòng tạm không có giờ («[Vào kho hư hỏng] (đang chuyển)») / chữ hỏng ⇒ null. */
+export function gioDongTramMii(dong: string | null | undefined): Date | null {
+    const dau = String(dong || '').split(' — ')[0]
+    const n = /(\d{1,2})\/(\d{1,2})\/(\d{4})/.exec(dau)
+    const g = /(\d{1,2}):(\d{2})/.exec(dau)
+    if (!n || !g) return null
+    const d = +n[1], mo = +n[2], y = +n[3], h = +g[1], mi = +g[2]
+    if (y < 2000 || y > 2100 || mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59) return null
+    const t = Date.UTC(y, mo - 1, d, h, mi)
+    if (new Date(t).getUTCDate() !== d) return null
+    return new Date(t - LECH_VN_MS)
+}
+
+/** Mốc xét kiện trả của MỘT vụ: đầu NGÀY (giờ VN) của mốc SỚM NHẤT trong vụ (khiếu nại / hoàn tiền / ĐVVC báo kiện về — lấy
+ *  sớm nhất cho chắc, tệp gõ tay có thể lệch). Tệp không ghi mốc nào ⇒ đầu ngày phiếu bán (bàn giao). Không có gì ⇒ null. */
+export function mocKienTraMii(vu: Pick<VuTraMii, 'khieuNaiLuc' | 'hoanTienLuc' | 'hangVeLuc'>, ngayPhieu?: Date | null): Date | null {
+    const moc = [vu.khieuNaiLuc, vu.hoanTienLuc, vu.hangVeLuc].filter((x): x is Date => !!x && !isNaN(x.getTime())).map(x => x.getTime())
+    const goc = moc.length ? Math.min(...moc) : (ngayPhieu && !isNaN(new Date(ngayPhieu).getTime()) ? new Date(ngayPhieu).getTime() : null)
+    if (goc === null) return null
+    const vn = goc + LECH_VN_MS
+    return new Date(vn - (((vn % 86_400_000) + 86_400_000) % 86_400_000) - LECH_VN_MS)
+}
+
+/** Ghi chú đơn chỉ còn những dòng trạm quay THUỘC vụ này (ghi từ mốc trở đi). Có mốc thì:
+ *   · «[Nhận hàng hoàn]» phải ĐỌC ĐƯỢC giờ và không sớm hơn mốc — không chứng minh được ⇒ bỏ (coi như kiện chưa về: thà chờ
+ *     còn hơn huỷ phiếu + cộng kho oan);
+ *   · «[Vào kho hư hỏng]» chỉ bỏ khi CHẮC là cũ hơn mốc (dòng này chỉ chặn ghi sổ, giữ lại không bao giờ ghi oan).
+ *  Không có mốc ⇒ giữ nguyên ghi chú. */
+export function locDongTramTheoVu(ghiChu: string | null | undefined, moc: Date | null): string | null {
+    if (ghiChu == null || !moc) return ghiChu ?? null
+    return String(ghiChu).split(/\r?\n/).filter(l => {
+        const t = l.trim()
+        if (t.startsWith(DAU_NHAN_HOAN)) { const g = gioDongTramMii(t.slice(DAU_NHAN_HOAN.length)); return !!g && g.getTime() >= moc.getTime() }
+        if (t.startsWith(DAU_VAO_KHO_HU)) { const g = gioDongTramMii(t.slice(DAU_VAO_KHO_HU.length)); return !g || g.getTime() >= moc.getTime() }
+        return true
+    }).join('\n')
+}

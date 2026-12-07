@@ -7,7 +7,8 @@
  *        dòng / lùi trạng thái thì CHỈ BÁO → P2002 / lỗi giữa chừng cuộn lại cả giao dịch; mọi lệnh ghi lúc lên/huỷ phiếu đi qua
  *        client giao dịch.
  *   G    tab «5. Trả hàng hoàn tiền» (07/12/2026), phần THUẦN: trạng thái/phương án, tiêu đề ở dòng 2, khiếu nại trùng/hỏng,
- *        chọn khiếu nại đại diện của đơn, BẢNG QUYẾT ĐỊNH (phải làm / để chủ shop / phải im), hạn khiếu nại S-Retail 2 ngày.
+ *        chọn khiếu nại đại diện của đơn, BẢNG QUYẾT ĐỊNH (phải làm / để chủ shop / phải im), hạn khiếu nại S-Retail 2 ngày,
+ *        G8: dòng trạm quay CŨ hơn vụ (quét nhầm trước khi khách khiếu nại) không thành «kiện trả đã về».
  *   H    trả hàng trên prisma giả: đọc thử không ghi → lưu bảng + báo yêu cầu mới → S-Retail đã hoàn tiền vụ trả hàng thì
  *        huỷ phiếu + xoá nợ + đảo doanh thu, GIỮ giá vốn, chờ kiện → trạm quay ghi nguyên vẹn thì cộng kho đúng MỘT lần →
  *        «Hoàn tiền ngay» / trả một phần KHÔNG tự làm → khoá sổ, đọc khoá sổ hỏng, công tắc tắt, kênh tắt ⇒ không ghi.
@@ -25,7 +26,7 @@ import {
 } from '../src/services/miiShopee'
 import { detectOnlinePlatform } from '../src/lib/autoJournal'
 import { sanCuaDon } from '../src/lib/ghiSoDongBo'
-import { DAU_CHO_HANG_VE, DAU_DA_CONG_KHO, DAU_DAO_HOAN_TIEN } from '../src/lib/donHoanTienSan'
+import { DAU_CHO_HANG_VE, DAU_DA_CONG_KHO, DAU_DAO_HOAN_TIEN, hangVeTuGhiChu } from '../src/lib/donHoanTienSan'
 
 let dat = 0, hong = 0
 function ca(ten: string, dung: boolean, them = '') { if (dung) dat++; else { hong++; console.log(`  ✗ ${ten}${them ? ` — ${them}` : ''}`) } }
@@ -890,6 +891,32 @@ function phanG() {
         && phieuTraMiiTu({ status: 'voided', notes: `x | ${DAU_DAO_HOAN_TIEN} 2026-12-07: y ${DAU_CHO_HANG_VE}` }) === 'cho-hang'
         && phieuTraMiiTu({ status: 'voided', notes: `x | ${DAU_DAO_HOAN_TIEN} 2026-12-07: y ${DAU_CHO_HANG_VE} ${DAU_DA_CONG_KHO} 2026-12-08` }) === 'da-tra'
         && phieuTraMiiTu({ status: 'completed', notes: DAU_DAO_HOAN_TIEN }) === 'song')
+
+    // G8 — dòng trạm quay thuộc vụ nào: lần quét CŨ hơn vụ (prod 07/12/2026: đơn còn «Đã gói» đã bị quét «nguyên vẹn» ở trạm
+    // nhận hàng hoàn) không được thành «kiện trả đã về» của vụ trả sau này
+    ca('G8 giờ dòng trạm quay (giờ VN): «14:20 05/12/2026» và «05/12/2026 14:20»; dòng tạm không giờ / giờ hỏng / ngày không có ⇒ null',
+        M.gioDongTramMii('[Nhận hàng hoàn] 14:20 05/12/2026 — Nguyên vẹn — video HOAN_THU_123450.webm — nv@thu.test')?.getTime() === vn(2026, 12, 5, 14, 20).getTime()
+        && M.gioDongTramMii(' 05/12/2026 14:20 — x')?.getTime() === vn(2026, 12, 5, 14, 20).getTime()
+        && M.gioDongTramMii('[Vào kho hư hỏng] (đang chuyển)') === null && M.gioDongTramMii(' 25:01 05/12/2026 — x') === null && M.gioDongTramMii(' 10:00 31/02/2026 — x') === null)
+    const vuMoc = (kn: string | null, hoan: string | null, ve: string | null) => ({ khieuNaiLuc: kn ? M.docNgayVN(kn) : null, hoanTienLuc: hoan ? M.docNgayVN(hoan) : null, hangVeLuc: ve ? M.docNgayVN(ve) : null })
+    ca('G8 mốc vụ = đầu NGÀY giờ VN của mốc sớm nhất (khiếu nại / hoàn tiền / kiện về); không có ⇒ đầu ngày phiếu; không gì ⇒ null',
+        M.mocKienTraMii(vuMoc('2026-12-09 10:00', '2026-12-08 23:30', '2026-12-11 09:00'))?.getTime() === vn(2026, 12, 8).getTime()
+        && M.mocKienTraMii(vuMoc(null, null, null), vn(2026, 12, 6, 0, 30))?.getTime() === vn(2026, 12, 6).getTime()
+        && M.mocKienTraMii(vuMoc(null, null, null)) === null && M.mocKienTraMii(vuMoc(null, null, null), null) === null,
+        J([M.mocKienTraMii(vuMoc('2026-12-09 10:00', '2026-12-08 23:30', '2026-12-11 09:00')), M.mocKienTraMii(vuMoc(null, null, null), vn(2026, 12, 6, 0, 30))]))
+    {
+        const CU = '[Nhận hàng hoàn] 14:20 05/12/2026 — Nguyên vẹn — video HOAN_THU.webm — nv@thu.test'
+        const HU_CU = '[Vào kho hư hỏng] 18:00 05/12/2026 — 1×SPTHU (trừ tồn bán được)'
+        const MOI = '[Nhận hàng hoàn] 09:15 12/12/2026 — Vỡ, hư hỏng — nv@thu.test'
+        const moc = vn(2026, 12, 9)
+        const loc = M.locDongTramTheoVu(`ghi chú tay\n${CU}\n${HU_CU}\n${MOI}`, moc)
+        ca('G8 bỏ dòng trạm quay cũ hơn mốc (nhận hàng hoàn + vào kho hư), giữ dòng từ mốc + chữ tay', loc === `ghi chú tay\n${MOI}`, J(loc))
+        ca('G8 chỉ có lần quét nhầm cũ ⇒ kiện CHƯA về (trước đây đọc thành nguyên vẹn)', hangVeTuGhiChu([M.locDongTramTheoVu(CU, moc)]) === 'chua' && hangVeTuGhiChu([CU]) === 'nguyen-ven')
+        ca('G8 quét đúng ngày mốc vẫn tính (mốc là đầu ngày)', hangVeTuGhiChu([M.locDongTramTheoVu('[Nhận hàng hoàn] 00:05 09/12/2026 — Nguyên vẹn', moc)]) === 'nguyen-ven')
+        ca('G8 «[Nhận hàng hoàn]» không đọc được giờ ⇒ bỏ; «[Vào kho hư hỏng]» không giờ (dòng tạm) ⇒ GIỮ (chỉ chặn ghi sổ)',
+            M.locDongTramTheoVu('[Nhận hàng hoàn] hôm qua — Nguyên vẹn', moc) === '' && M.locDongTramTheoVu('[Vào kho hư hỏng] (đang chuyển)', moc) === '[Vào kho hư hỏng] (đang chuyển)')
+        ca('G8 không có mốc ⇒ giữ nguyên ghi chú; ghi chú null ⇒ null', M.locDongTramTheoVu(CU, null) === CU && M.locDongTramTheoVu(null, moc) === null && M.locDongTramTheoVu(undefined, moc) === null)
+    }
 }
 
 // ─── H. Trả hàng trên prisma giả: lượt đọc + trạm quay (07/12/2026) ──────────────
@@ -928,11 +955,15 @@ async function phanH() {
     ca('H1 tệp chưa có tab trả hàng ⇒ lên phiếu 4 đơn, nợ S-Retail 420.000đ, không đụng bảng trả hàng', kq.ok && kq.daGhi === 4 && st.khach[0]?.debt === 420000
         && kq.bang.traHang === null && kq.soVuTra === 0 && soGhiTra() === 0, J({ ok: kq.ok, loi: kq.loi, daGhi: kq.daGhi, loiGhi: kq.loiGhi }))
     const soNo1 = st.no.length
+    // N mang một lần quét «nguyên vẹn» CŨ HƠN vụ trả (quét nhầm ở trạm nhận hàng hoàn trước khi khách khiếu nại — đúng như
+    // một đơn đo trên prod 07/12/2026) ⇒ không được thành «kiện trả đã về»: N phải chờ kiện suốt H2 → H12
+    const dN = don('N'); dN.internalNote = '[Nhận hàng hoàn] 14:20 29/11/2026 — Nguyên vẹn — video HOAN_THU.webm — nv@thu.test'
 
     // H2 — ĐỌC THỬ có tab trả hàng: quyết định đủ, KHÔNG ghi gì
     dongTra = TRA_BAN1()
     const ghiTruoc = ghi.length
     kq = await chay(false, false)
+    ca('H2 N có lần quét «nguyên vẹn» CŨ hơn vụ ⇒ kiện coi như CHƯA về, chờ (không huỷ phiếu + cộng kho oan)', dongKq(kq, 'N')?.hangVe === 'chua' && dongKq(kq, 'N')?.viec === 'khong', J(dongKq(kq, 'N')))
     ca('H2 đọc thử: 5 khiếu nại, đếm theo trạng thái, 4 đơn', kq.ok && kq.soVuTra === 5 && kq.bang.traHang === '5. Trả hàng hoàn tiền' && kq.traHang.length === 4
         && kq.theoTrangThaiTra.DANG_TRA === 2 && kq.theoTrangThaiTra.DA_HOAN_TIEN === 2 && kq.theoTrangThaiTra.DA_HUY === 1, J({ loi: kq.loi, so: kq.soVuTra, tt: kq.theoTrangThaiTra }))
     ca('H2 L (trả hàng, S-Retail đã hoàn tiền) ⇒ SẼ huỷ phiếu chờ kiện; K «hoàn tiền ngay» ⇒ chủ shop; J, N ⇒ chờ', dongKq(kq, 'L')?.viec === 'dao-cho-hang' && dongKq(kq, 'L')?.ketQua === 'chua-bat'
