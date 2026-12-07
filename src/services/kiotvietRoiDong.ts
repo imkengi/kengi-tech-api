@@ -458,3 +458,156 @@ export async function capNhatPhieuNhapDaSua(sp: any, opts: SyncOptions, loc: { m
     }
     return { ds, c }
 }
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  KHÔI PHỤC «ĐÃ TRẢ NCC» BỊ ĐỒNG BỘ LẬT (07/12/2026) — POST /admin/khoi-phuc-tra-ncc-bi-lat — mặc định CHẠY THỬ
+//
+//  Trước 36eb4e8, nhánh «phiếu đã có» của syncPurchaseOrders kéo paidAmount/paymentStatus THEO KV cả chiều xuống: phiếu chủ shop
+//  trả NCC ngay trong Kengi (KV không biết, totalPayment 0) bị đưa về «chưa trả» ở lượt đêm kế tiếp ⇒ Hạn thanh toán / Lịch
+//  thanh toán NCC đòi lại, có phiếu bị ghi trả ba lần ba ngày liền. Đồng bộ nay chỉ KÉO LÊN, nhưng không tự chữa phiếu ĐÃ bị lật
+//  (KV vẫn 0, Kengi đang 0 ⇒ không có gì để kéo).
+//  Nguồn sự thật = nhật ký máy chủ tự ghi lúc bấm trả: pay_supplier (PUT /:id/pay — {code, amount, remaining}) và
+//  pay_supplier_batch (POST /tra-nhom — phieu[{code, tra}] trả HẾT phần còn lại, phieuChiId). Khôi phục về đúng con số chủ
+//  shop thấy NGAY SAU lần trả CUỐI trong Kengi: lẻ ⇒ tổng − «còn lại» trong nhật ký; gộp ⇒ tổng.
+//  Chỉ ghi khi ĐỦ bằng chứng, thiếu một ⇒ chỉ báo kèm lý do (đo, đừng đoán):
+//    1. phiếu chi của lần trả cuối còn hiệu lực (phiếu chi đã huỷ = khoản trả đã rút, không khôi phục);
+//    2. nhật ký đồng bộ có mẫu «cập nhật thanh toán» kéo đã trả của CHÍNH mã đó xuống SAU lần trả cuối, và số TRƯỚC khi kéo
+//       khớp con số khôi phục (±1đ) — khớp nghĩa là tổng phiếu không đổi giữa lúc trả và lúc bị lật; mẫu chỉ giữ 10/lượt nên
+//       có thể thiếu ⇒ báo, không đoán;
+//    3. phiếu chưa huỷ và đang hiện đã trả ÍT hơn con số đó.
+//  KHÔNG tạo/huỷ phiếu chi, KHÔNG đụng bút toán: phiếu chi gốc đã ghi Nợ 331 · Có 111/112 lúc trả — sổ vẫn đúng, chỉ trường
+//  đã trả của phiếu nhập sai. Ghi có khoá lạc quan (paidAmount/paymentStatus phải còn y như lúc đọc) cùng nhật ký
+//  'khoi_phuc_da_tra_ncc' giữ số cũ để đảo lại được. Nhiều lần trả còn hiệu lực mà Σ > tổng ⇒ cờ traTrung (phiếu chi nghi
+//  trùng — chủ shop đối chiếu quỹ/sao kê rồi tự huỷ trong Sổ quỹ; công cụ này không đụng).
+// ═══════════════════════════════════════════════════════════════════════════════
+type LanTraKengi = { luc: Date; tien: number; kieu: 'le' | 'gop'; conLaiSau: number | null; phieuChiId: string | null; phieuChi: 'hieu-luc' | 'da-huy' | 'khong-thay' }
+export type KetQuaKhoiPhucTra = {
+    ma: string; ncc: string | null; tong: number; daTraHien: number; ttHien: string
+    daTraKhoiPhuc: number | null; ttKhoiPhuc: string | null
+    lanTra: Array<Omit<LanTraKengi, 'luc'> & { luc: string }>
+    keoXuong: { luc: string; cu: number; moi: number }[]
+    traTrung: { soLan: number; tong: number; thua: number } | null
+    viec: 'da-khoi-phuc' | 'se-khoi-phuc' | 'khong-can' | 'chi-bao' | 'loi'; lyDo?: string
+}
+
+const docJsonAnToan = (s: any): any => { try { return JSON.parse(String(s ?? 'null')) } catch { return null } }
+const gioPhutVN = (d: any) => new Date(new Date(d).getTime() + 7 * 3600_000).toISOString().slice(0, 16).replace('T', ' ')
+
+export async function khoiPhucTraNccBiLat(
+    sp: any, opts: { apply: boolean; ma?: string[]; nguoi?: { userId: string | null; userName: string } },
+): Promise<KetQuaKhoiPhucTra[]> {
+    // 1. Các lần trả trong Kengi theo MÃ phiếu — đọc hỏng thì NÉM (không đọc được ≠ chưa trả)
+    const nk: any[] = await sp.auditLog.findMany({
+        where: { entity: 'ImportReceipt', action: { in: ['pay_supplier', 'pay_supplier_batch'] } },
+        orderBy: { createdAt: 'asc' }, select: { action: true, details: true, createdAt: true },
+    })
+    const chiMa = opts.ma?.length ? new Set(opts.ma) : null
+    const lanTheoMa = new Map<string, LanTraKengi[]>()
+    const them = (ma: string, l: LanTraKengi) => {
+        if (!ma || (chiMa && !chiMa.has(ma))) return
+        const ds = lanTheoMa.get(ma) || []; ds.push(l); lanTheoMa.set(ma, ds)
+    }
+    for (const n of nk) {
+        const d = docJsonAnToan(n.details)
+        if (n.action === 'pay_supplier') {
+            const cl = d?.remaining
+            them(String(d?.code || '').trim(), { luc: new Date(n.createdAt), tien: Number(d?.amount) || 0, kieu: 'le',
+                conLaiSau: cl != null && Number.isFinite(Number(cl)) ? Number(cl) : null, phieuChiId: null, phieuChi: 'khong-thay' })
+        } else {
+            for (const p of Array.isArray(d?.phieu) ? d.phieu : []) {
+                them(String(p?.code || '').trim(), { luc: new Date(n.createdAt), tien: Number(p?.tra) || 0, kieu: 'gop', conLaiSau: 0,
+                    phieuChiId: d?.phieuChiId ? String(d.phieuChiId) : null, phieuChi: 'khong-thay' })
+            }
+        }
+    }
+    if (!lanTheoMa.size) return []
+    const somNhat = Math.min(...[...lanTheoMa.values()].flat().map(l => l.luc.getTime()))
+
+    // 2. Phiếu nhập hiện tại + phiếu chi supplier_payment (lẻ: «… phiếu nhập <mã>», cùng số tiền, tạo trong ±10 phút; gộp: theo id)
+    const pn: any[] = await sp.importReceipt.findMany({ where: { code: { in: [...lanTheoMa.keys()] } },
+        select: { id: true, code: true, supplierName: true, totalCost: true, paidAmount: true, paymentStatus: true, status: true } })
+    const pnTheoMa = new Map(pn.map(r => [String(r.code), r]))
+    const chi: any[] = await sp.expense.findMany({ where: { category: 'supplier_payment', createdAt: { gte: new Date(somNhat - 86400_000) } },
+        select: { id: true, description: true, amount: true, status: true, createdAt: true } })
+    const chiTheoId = new Map(chi.map(e => [String(e.id), e]))
+    for (const [ma, ds] of lanTheoMa) for (const l of ds) {
+        let e: any = null
+        if (l.kieu === 'gop') e = l.phieuChiId ? chiTheoId.get(l.phieuChiId) || null : null
+        else {
+            const cach = (x: any) => Math.abs(new Date(x.createdAt).getTime() - l.luc.getTime())
+            e = chi.filter(x => String(x.description || '').endsWith(`phiếu nhập ${ma}`) && Math.abs((Number(x.amount) || 0) - l.tien) <= 1 && cach(x) <= 10 * 60_000)
+                .sort((a, b) => cach(a) - cach(b))[0] || null
+            if (e) l.phieuChiId = String(e.id)
+        }
+        l.phieuChi = !e ? 'khong-thay' : e.status === 'cancelled' ? 'da-huy' : 'hieu-luc'
+    }
+
+    // 3. Dấu vết đồng bộ kéo đã trả XUỐNG: mẫu «cập nhật thanh toán» trong nhật ký đồng bộ (bản cắt 60k ký tự ⇒ đọc hỏng = thiếu dấu vết)
+    const nhatKy: any[] = await sp.kiotVietSyncLog.findMany({ where: { details: { contains: 'cập nhật thanh toán' }, startedAt: { gte: new Date(somNhat) } },
+        orderBy: { startedAt: 'asc' }, select: { startedAt: true, details: true } })
+    const keoTheoMa = new Map<string, { luc: Date; cu: number; moi: number }[]>()
+    for (const g of nhatKy) {
+        const d = docJsonAnToan(g.details)
+        for (const s of Array.isArray(d?.purchaseOrders?.mau) ? d.purchaseOrders.mau : []) {
+            const ma = String(s?.code || ''), cu = Number(s?.daTraCu) || 0, moi = Number(s?.daTraMoi) || 0
+            if (s?.hanhDong !== 'cập nhật thanh toán' || !lanTheoMa.has(ma) || !(cu > moi + 1)) continue
+            const ds = keoTheoMa.get(ma) || []; ds.push({ luc: new Date(g.startedAt), cu, moi }); keoTheoMa.set(ma, ds)
+        }
+    }
+
+    // 4. Từng phiếu
+    const ra: KetQuaKhoiPhucTra[] = []
+    for (const [ma, lan] of lanTheoMa) {
+        const r = pnTheoMa.get(ma), keo = keoTheoMa.get(ma) || []
+        const kq: KetQuaKhoiPhucTra = {
+            ma, ncc: r?.supplierName ?? null, tong: Math.round(Number(r?.totalCost) || 0),
+            daTraHien: Math.round(Number(r?.paidAmount) || 0), ttHien: String(r?.paymentStatus ?? ''), daTraKhoiPhuc: null, ttKhoiPhuc: null,
+            lanTra: lan.map(l => ({ ...l, luc: gioPhutVN(l.luc) })), keoXuong: keo.map(k => ({ luc: gioPhutVN(k.luc), cu: k.cu, moi: k.moi })),
+            traTrung: null, viec: 'chi-bao',
+        }
+        ra.push(kq)
+        if (!r) { kq.lyDo = 'Không còn phiếu nhập mang mã này'; continue }
+        const tong = Number(r.totalCost) || 0
+        const conHieuLuc = lan.filter(l => l.phieuChi === 'hieu-luc'), tongHieuLuc = conHieuLuc.reduce((s, l) => s + l.tien, 0)
+        if (conHieuLuc.length > 1 && tongHieuLuc > tong + 1) kq.traTrung = { soLan: conHieuLuc.length, tong: Math.round(tongHieuLuc), thua: Math.round(tongHieuLuc - tong) }
+        if (r.status === 'cancelled') { kq.lyDo = 'Phiếu đã huỷ'; continue }
+        const cuoi = lan[lan.length - 1]
+        let sau: number | null = null
+        if (cuoi.kieu === 'gop') sau = cuoi.tien <= tong + 1 ? tong : null
+        else if (cuoi.conLaiSau != null) { const x = tong - cuoi.conLaiSau; sau = x >= cuoi.tien - 1 && x <= tong + 1 ? Math.min(x, tong) : null }
+        if (sau == null) { kq.lyDo = 'Nhật ký lần trả cuối không khớp tổng phiếu hiện tại (phiếu đã đổi tổng sau lần trả?) — không tự suy'; continue }
+        if (daTraTheoKengi(r.paymentStatus, tong, r.paidAmount) >= sau - 1) { kq.viec = 'khong-can'; continue }
+        if (cuoi.phieuChi !== 'hieu-luc') {
+            kq.lyDo = cuoi.phieuChi === 'da-huy' ? 'Phiếu chi của lần trả cuối đã HUỶ — khoản trả đã rút, không khôi phục' : 'Không thấy phiếu chi của lần trả cuối — không đủ bằng chứng'
+            continue
+        }
+        const daTraDung = sau
+        const bangChung = keo.find(k => k.luc.getTime() > cuoi.luc.getTime() && Math.abs(k.cu - daTraDung) <= 1)
+        if (!bangChung) { kq.lyDo = 'Nhật ký đồng bộ không có mẫu kéo đã trả xuống (từ đúng số này) sau lần trả cuối — không đủ bằng chứng đồng bộ đã lật'; continue }
+        const tt = daTraDung >= tong - 0.5 ? 'paid' : daTraDung > 0 ? 'partial' : 'unpaid'
+        kq.daTraKhoiPhuc = Math.round(daTraDung); kq.ttKhoiPhuc = tt
+        if (!opts.apply) { kq.viec = 'se-khoi-phuc'; continue }
+        try {
+            await sp.$transaction(async (tx: any) => {
+                const n = await tx.importReceipt.updateMany({
+                    where: { id: r.id, paidAmount: r.paidAmount, paymentStatus: r.paymentStatus },
+                    data: { paidAmount: daTraDung, paymentStatus: tt },
+                })
+                if (Number(n?.count) !== 1) throw new Error('Phiếu vừa đổi trong lúc chạy — chạy thử lại rồi mới ghi')
+                await tx.auditLog.create({ data: {
+                    userId: opts.nguoi?.userId ?? null, userName: opts.nguoi?.userName || 'Kengi (khôi phục sau lỗi đồng bộ KiotViet)',
+                    action: 'khoi_phuc_da_tra_ncc', entity: 'ImportReceipt', entityId: r.id,
+                    details: JSON.stringify({
+                        code: ma, cu: { paidAmount: Number(r.paidAmount) || 0, paymentStatus: r.paymentStatus }, moi: { paidAmount: daTraDung, paymentStatus: tt },
+                        lanTraCuoi: { luc: cuoi.luc, tien: cuoi.tien, kieu: cuoi.kieu, phieuChiId: cuoi.phieuChiId },
+                        dongBoKeoXuong: { luc: bangChung.luc, cu: bangChung.cu, moi: bangChung.moi },
+                    }),
+                } })
+            })
+            kq.viec = 'da-khoi-phuc'
+        } catch (e: any) {
+            kq.viec = 'loi'; kq.lyDo = moTaLoi(e).slice(0, 300)
+        }
+    }
+    return ra
+}

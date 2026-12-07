@@ -1934,6 +1934,46 @@ router.post('/cap-nhat-pn-da-sua', async (req: Request, res: Response) => {
     }
 })
 
+/* ─── KHÔI PHỤC «ĐÃ TRẢ NCC» BỊ ĐỒNG BỘ LẬT (07/12/2026) — POST /admin/khoi-phuc-tra-ncc-bi-lat ───────────────────────────
+ * Body: { storeCode, apply?: true, ma?: string[] } — mặc định CHẠY THỬ. Phiếu chủ shop trả NCC trong Kengi mà lượt đồng bộ cũ
+ * (trước 36eb4e8) kéo về «chưa trả» theo KiotViet: đưa về đúng con số sau lần trả cuối, chỉ khi đủ bằng chứng (nhật ký trả + phiếu
+ * chi còn hiệu lực + mẫu đồng bộ kéo xuống từ đúng số đó). Không tạo/huỷ phiếu chi, không đụng bút toán, không gọi KiotViet
+ * (trừ bước làm tươi phần dư nợ NCC sau khi ghi thật, như các công cụ phiếu nhập khác). Xem kiotvietRoiDong.khoiPhucTraNccBiLat. */
+router.post('/khoi-phuc-tra-ncc-bi-lat', async (req: Request, res: Response) => {
+    try {
+        const b = req.body || {}
+        const apply = b.apply === true
+        const code = String(b.storeCode || '').trim().toUpperCase()
+        const st = await prisma.store.findFirst({ where: { code }, select: { code: true, schema: true } })
+        if (!st) { res.status(404).json({ success: false, error: `Không thấy cửa hàng ${code}` }); return }
+        const sp: any = getStorePrisma(st.schema)
+        const { khoiPhucTraNccBiLat } = await import('../services/kiotvietRoiDong')
+        const ma = Array.isArray(b.ma) ? b.ma.map((x: any) => String(x).trim()).filter(Boolean).slice(0, 500) : undefined
+        const ds = await khoiPhucTraNccBiLat(sp, { apply, ma })
+        let noNcc: any = null
+        if (apply && ds.some(k => k.viec === 'da-khoi-phuc')) {
+            const cfg = await sp.kiotVietConfig.findUnique({ where: { id: 'default' } }).catch(() => null)
+            if (cfg && cfg.syncSuppliers !== false) {
+                try {
+                    const { doiChieuNoNcc } = await import('../services/kiotvietRunner')
+                    const kq = await doiChieuNoNcc(sp, cfg, true); noNcc = { daSua: kq.daSua, quet: kq.quet }
+                } catch (e: any) { noNcc = { loi: String(e?.message || e).slice(0, 200) } }
+            }
+        }
+        const dem: Record<string, number> = {}
+        for (const k of ds) dem[k.viec] = (dem[k.viec] || 0) + 1
+        const duoc = ds.filter(k => k.viec === 'da-khoi-phuc' || k.viec === 'se-khoi-phuc')
+        res.json({ success: true, cheDo: apply ? 'GHI THẬT' : 'CHẠY THỬ — không đụng dữ liệu', data: {
+            store: st.code, soPhieu: ds.length, theoViec: dem,
+            tienKhoiPhuc: duoc.reduce((s, k) => s + ((k.daTraKhoiPhuc || 0) - k.daTraHien), 0),
+            traTrung: ds.filter(k => k.traTrung).map(k => ({ ma: k.ma, ...k.traTrung })),
+            noNcc, ds,
+        } })
+    } catch (err: any) {
+        res.status(500).json({ success: false, error: String(err?.message || err).slice(0, 400) })
+    }
+})
+
 /* ─── ĐO KHO TRÙNG (chỉ đọc, 18/10/2026) — GET /admin/do-kho-trung?store=HUTI ───────────────────────────────────────────
  * Chủ shop gửi trang Kho hàng: ba cặp "Kho chính" / "Kho hàng bảo hành" / "Kho hàng hư hỏng" — một bản gắn Chi nhánh chính, một
  * bản KHÔNG gắn chi nhánh (gieo lúc khởi động trước khi sửa 09/10). Liệt kê MỌI kho (kể cả đã tắt) kèm mọi thứ đang trỏ vào nó:

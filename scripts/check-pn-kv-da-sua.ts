@@ -16,6 +16,7 @@ import {
     capNhatPhieuNhapTheoKV, docPhieuNhapKengi, newCounters, syncPurchaseOrders, type SyncCounters,
 } from '../src/services/kiotvietSync'
 import { refsOfImport, refsDieuChinhNhap } from '../src/lib/autoJournalPurchase'
+import { khoiPhucTraNccBiLat } from '../src/services/kiotvietRoiDong'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 
@@ -389,6 +390,120 @@ async function main() {
             const k7 = taoKho(); themPhieu(k7, { id: 'q2', code: MA, dong: DONG_CU })
             await capNhatPhieuNhapTheoKV(gia(k7), OPTS(true), await mot(k7, MA), { ...KV_SUA(), totalPayment: 9258000 }, newCounters(), { tuDong: true })
             ok('KV sửa phiếu + KV đã trả đủ tổng mới ⇒ theo KV (paid)', k7.pn[0].paidAmount === 9258000 && k7.pn[0].paymentStatus === 'paid', k7.pn[0])
+        }
+
+        console.log('— 12. Khôi phục «đã trả NCC» bị đồng bộ cũ lật (POST /admin/khoi-phuc-tra-ncc-bi-lat)')
+        {
+            /* Kho giả riêng: CHỈ trả các trường có trong select (prisma thật cũng vậy — đọc trường không select ra undefined). */
+            const chon = (x: any, select: any) => select ? Object.fromEntries(Object.keys(select).filter(k => select[k]).map(k => [k, x[k]])) : { ...x }
+            const khop = (x: any, w: any) => Object.entries(w || {}).every(([k, v]: [string, any]) =>
+                v && typeof v === 'object' && !(v instanceof Date)
+                    ? ('in' in v ? v.in.includes(x[k]) : 'gte' in v ? new Date(x[k]).getTime() >= new Date(v.gte).getTime() : 'contains' in v ? String(x[k] ?? '').includes(v.contains) : false)
+                    : x[k] === v)
+            const taoKP = () => {
+                const k: any = { nk: [] as any[], pn: [] as any[], chi: [] as any[], log: [] as any[], ghiNk: [] as any[], ghiPn: 0, doiGiua: null as null | (() => void) }
+                const sp: any = {
+                    auditLog: {
+                        findMany: async ({ where, select }: any) => k.nk.filter((x: any) => khop(x, where)).map((x: any) => chon(x, select)),
+                        create: async ({ data }: any) => { k.ghiNk.push(data); return data },
+                    },
+                    importReceipt: {
+                        findMany: async ({ where, select }: any) => k.pn.filter((x: any) => khop(x, where)).map((x: any) => chon(x, select)),
+                        updateMany: async ({ where, data }: any) => {
+                            if (k.doiGiua) { k.doiGiua(); k.doiGiua = null }
+                            const r = k.pn.find((x: any) => khop(x, where)); if (!r) return { count: 0 }
+                            Object.assign(r, data); k.ghiPn++; return { count: 1 }
+                        },
+                    },
+                    expense: { findMany: async ({ where, select }: any) => k.chi.filter((x: any) => khop(x, where)).map((x: any) => chon(x, select)) },
+                    kiotVietSyncLog: { findMany: async ({ where, select }: any) => k.log.filter((x: any) => khop(x, where)).map((x: any) => chon(x, select)) },
+                    $transaction: async (fn: any) => fn(sp),
+                }
+                return { k, sp }
+            }
+            const { k, sp } = taoKP()
+            const pn = (id: string, code: string, tong: number, daTra: number, tt: string, them: any = {}) =>
+                k.pn.push({ id, code, supplierName: 'NCC thử', totalCost: tong, paidAmount: daTra, paymentStatus: tt, status: 'completed', ...them })
+            const traLe = (luc: string, ma: string, tien: number, conLai: number, chiId: string, chiTT = 'active') => {
+                k.nk.push({ action: 'pay_supplier', entity: 'ImportReceipt', entityId: 'id-' + ma, createdAt: new Date(luc), details: JSON.stringify({ code: ma, amount: tien, remaining: conLai }) })
+                k.chi.push({ id: chiId, category: 'supplier_payment', description: `Trả tiền NCC NCC thử - phiếu nhập ${ma}`, amount: tien, status: chiTT, createdAt: new Date(luc) })
+            }
+            const traGop = (luc: string, phieu: { code: string; tra: number }[], chiId: string, chiTT = 'active') => {
+                k.nk.push({ action: 'pay_supplier_batch', entity: 'ImportReceipt', entityId: chiId, createdAt: new Date(luc),
+                    details: JSON.stringify({ tongTien: phieu.reduce((s, p) => s + p.tra, 0), soPhieu: phieu.length, phieu: phieu.map(p => ({ ...p, supplierName: 'NCC thử' })), phieuChiId: chiId }) })
+                k.chi.push({ id: chiId, category: 'supplier_payment', description: `Trả gộp ${phieu.length} phiếu nhập cho NCC thử (${phieu.map(p => p.code).join(', ')})`,
+                    amount: phieu.reduce((s, p) => s + p.tra, 0), status: chiTT, createdAt: new Date(luc) })
+            }
+            const keo = (luc: string, mau: { code: string; cu: number; moi: number }[]) => k.log.push({ startedAt: new Date(luc),
+                details: JSON.stringify({ purchaseOrders: { mau: mau.map(m => ({ code: m.code, hanhDong: 'cập nhật thanh toán', daTraCu: m.cu, daTraMoi: m.moi, paymentStatus: 'unpaid' })) } }) })
+
+            // A. trả gộp hai phiếu, đêm sau bị kéo về 0 ⇒ khôi phục đủ (paid)
+            pn('a1', 'PN-TEST-0701', 300000, 0, 'unpaid'); pn('a2', 'PN-TEST-0702', 200000, 0, 'unpaid')
+            traGop('2026-09-26T03:51:00Z', [{ code: 'PN-TEST-0701', tra: 300000 }, { code: 'PN-TEST-0702', tra: 200000 }], 'chi-a')
+            keo('2026-10-18T17:02:00Z', [{ code: 'PN-TEST-0701', cu: 300000, moi: 0 }, { code: 'PN-TEST-0702', cu: 200000, moi: 0 }])
+            // B. trả lẻ một phần, bị lật, bấm trả lại cùng số ba ngày liền (mỗi lần «còn lại» như nhau) ⇒ về đúng số sau lần cuối + cờ trùng
+            pn('b1', 'PN-TEST-0703', 142000, 0, 'unpaid')
+            traLe('2026-12-02T09:30:00Z', 'PN-TEST-0703', 78000, 64000, 'chi-b1'); keo('2026-12-02T19:27:00Z', [{ code: 'PN-TEST-0703', cu: 78000, moi: 0 }])
+            traLe('2026-12-03T00:17:00Z', 'PN-TEST-0703', 78000, 64000, 'chi-b2'); keo('2026-12-03T17:02:00Z', [{ code: 'PN-TEST-0703', cu: 78000, moi: 0 }])
+            traLe('2026-12-04T01:49:00Z', 'PN-TEST-0703', 78000, 64000, 'chi-b3'); keo('2026-12-04T19:53:00Z', [{ code: 'PN-TEST-0703', cu: 78000, moi: 0 }])
+            // C. phiếu chi của lần trả cuối đã HUỶ ⇒ chỉ báo
+            pn('c1', 'PN-TEST-0704', 50000, 0, 'unpaid')
+            traLe('2026-11-01T02:00:00Z', 'PN-TEST-0704', 50000, 0, 'chi-c', 'cancelled'); keo('2026-11-01T17:00:00Z', [{ code: 'PN-TEST-0704', cu: 50000, moi: 0 }])
+            // D. không có mẫu đồng bộ kéo xuống ⇒ chỉ báo (không đoán)
+            pn('d1', 'PN-TEST-0705', 40000, 0, 'unpaid'); traLe('2026-11-02T02:00:00Z', 'PN-TEST-0705', 40000, 0, 'chi-d')
+            // E. mẫu kéo xuống từ số KHÁC (tổng phiếu đã đổi giữa lúc trả và lúc lật) ⇒ chỉ báo
+            pn('e1', 'PN-TEST-0706', 90000, 0, 'unpaid'); traGop('2026-11-03T02:00:00Z', [{ code: 'PN-TEST-0706', tra: 90000 }], 'chi-e')
+            keo('2026-11-03T17:00:00Z', [{ code: 'PN-TEST-0706', cu: 70000, moi: 0 }])
+            // F. phiếu trả trong Kengi chưa bị lật (lượt đêm mới giữ) ⇒ không cần
+            pn('f1', 'PN-TEST-0707', 60000, 60000, 'paid'); traLe('2026-11-04T02:00:00Z', 'PN-TEST-0707', 60000, 0, 'chi-f')
+            // G. phiếu đã huỷ ⇒ chỉ báo
+            pn('g1', 'PN-TEST-0708', 30000, 0, 'unpaid', { status: 'cancelled' }); traLe('2026-11-05T02:00:00Z', 'PN-TEST-0708', 30000, 0, 'chi-g')
+            keo('2026-11-05T17:00:00Z', [{ code: 'PN-TEST-0708', cu: 30000, moi: 0 }])
+            // H. mẫu kéo xuống có nhưng TRƯỚC lần trả cuối (lần trả cuối chưa bị lật, phiếu đang hiện thiếu vì lý do khác) ⇒ chỉ báo
+            pn('h1', 'PN-TEST-0709', 80000, 0, 'unpaid')
+            traLe('2026-11-06T02:00:00Z', 'PN-TEST-0709', 80000, 0, 'chi-h1'); keo('2026-11-06T17:00:00Z', [{ code: 'PN-TEST-0709', cu: 80000, moi: 0 }])
+            traLe('2026-11-08T02:00:00Z', 'PN-TEST-0709', 80000, 0, 'chi-h2')
+
+            const thu = await khoiPhucTraNccBiLat(sp, { apply: false })
+            const v = (ds: any[], ma: string) => ds.find(x => x.ma === ma)
+            ok('chạy thử: KHÔNG ghi gì', k.ghiPn === 0 && k.ghiNk.length === 0, { ghiPn: k.ghiPn })
+            ok('trả gộp bị lật ⇒ sẽ khôi phục đủ (paid)', v(thu, 'PN-TEST-0701')?.viec === 'se-khoi-phuc' && v(thu, 'PN-TEST-0701')?.daTraKhoiPhuc === 300000
+                && v(thu, 'PN-TEST-0701')?.ttKhoiPhuc === 'paid' && v(thu, 'PN-TEST-0702')?.viec === 'se-khoi-phuc', [v(thu, 'PN-TEST-0701'), v(thu, 'PN-TEST-0702')])
+            ok('trả lẻ ba lần bị lật ⇒ về đúng số sau lần cuối (tổng − còn lại, partial) + cờ trả trùng',
+                v(thu, 'PN-TEST-0703')?.viec === 'se-khoi-phuc' && v(thu, 'PN-TEST-0703')?.daTraKhoiPhuc === 78000 && v(thu, 'PN-TEST-0703')?.ttKhoiPhuc === 'partial'
+                && v(thu, 'PN-TEST-0703')?.traTrung?.soLan === 3 && v(thu, 'PN-TEST-0703')?.traTrung?.thua === 3 * 78000 - 142000, v(thu, 'PN-TEST-0703'))
+            ok('phiếu chi lần trả cuối đã huỷ ⇒ chỉ báo', v(thu, 'PN-TEST-0704')?.viec === 'chi-bao' && /HUỶ/.test(v(thu, 'PN-TEST-0704')?.lyDo || ''), v(thu, 'PN-TEST-0704'))
+            ok('không có dấu vết đồng bộ kéo xuống ⇒ chỉ báo (không đoán)', v(thu, 'PN-TEST-0705')?.viec === 'chi-bao' && /không đủ bằng chứng/.test(v(thu, 'PN-TEST-0705')?.lyDo || ''), v(thu, 'PN-TEST-0705'))
+            ok('kéo xuống từ số khác (tổng đã đổi) ⇒ chỉ báo', v(thu, 'PN-TEST-0706')?.viec === 'chi-bao', v(thu, 'PN-TEST-0706'))
+            ok('chưa bị lật ⇒ không cần', v(thu, 'PN-TEST-0707')?.viec === 'khong-can', v(thu, 'PN-TEST-0707'))
+            ok('phiếu đã huỷ ⇒ chỉ báo', v(thu, 'PN-TEST-0708')?.viec === 'chi-bao' && v(thu, 'PN-TEST-0708')?.lyDo === 'Phiếu đã huỷ', v(thu, 'PN-TEST-0708'))
+            ok('kéo xuống TRƯỚC lần trả cuối ⇒ chỉ báo', v(thu, 'PN-TEST-0709')?.viec === 'chi-bao', v(thu, 'PN-TEST-0709'))
+
+            const motMa = await khoiPhucTraNccBiLat(sp, { apply: true, ma: ['PN-TEST-0701'] })
+            const a1 = k.pn.find((x: any) => x.code === 'PN-TEST-0701'), a2 = k.pn.find((x: any) => x.code === 'PN-TEST-0702')
+            ok('ghi thật lọc một mã ⇒ CHỈ phiếu đó đổi (paid đủ tổng), phiếu cùng lần gộp để nguyên', motMa.length === 1 && motMa[0].viec === 'da-khoi-phuc'
+                && a1.paidAmount === 300000 && a1.paymentStatus === 'paid' && a2.paidAmount === 0 && k.ghiPn === 1, { motMa, a1, a2 })
+            const nk1 = k.ghiNk[0] && JSON.parse(k.ghiNk[0].details)
+            ok("nhật ký 'khoi_phuc_da_tra_ncc' giữ số CŨ + bằng chứng (đảo lại được)", k.ghiNk[0]?.action === 'khoi_phuc_da_tra_ncc' && k.ghiNk[0]?.entityId === 'a1'
+                && nk1?.cu?.paidAmount === 0 && nk1?.cu?.paymentStatus === 'unpaid' && nk1?.moi?.paidAmount === 300000 && nk1?.dongBoKeoXuong?.cu === 300000, k.ghiNk[0])
+
+            k.doiGiua = () => { const b1 = k.pn.find((x: any) => x.code === 'PN-TEST-0703'); b1.paidAmount = 1000; b1.paymentStatus = 'partial' }
+            const that = await khoiPhucTraNccBiLat(sp, { apply: true })
+            ok('ghi thật: phiếu bị đổi giữa lúc đọc và lúc ghi ⇒ KHÔNG ghi đè (khoá lạc quan), báo lỗi', v(that, 'PN-TEST-0703')?.viec === 'loi'
+                && k.pn.find((x: any) => x.code === 'PN-TEST-0703').paidAmount === 1000, v(that, 'PN-TEST-0703'))
+            ok('ghi thật: phiếu còn lại cùng lần gộp được khôi phục; phiếu đã khôi phục ⇒ không cần', v(that, 'PN-TEST-0702')?.viec === 'da-khoi-phuc'
+                && a2.paidAmount === 200000 && a2.paymentStatus === 'paid' && v(that, 'PN-TEST-0701')?.viec === 'khong-can', [v(that, 'PN-TEST-0701'), v(that, 'PN-TEST-0702')])
+            const b1 = k.pn.find((x: any) => x.code === 'PN-TEST-0703'); b1.paidAmount = 0; b1.paymentStatus = 'unpaid'
+            const lan3 = await khoiPhucTraNccBiLat(sp, { apply: true })
+            ok('chạy lại sau khi trả phiếu về trạng thái bị lật ⇒ khôi phục 78.000 partial', v(lan3, 'PN-TEST-0703')?.viec === 'da-khoi-phuc' && b1.paidAmount === 78000 && b1.paymentStatus === 'partial', v(lan3, 'PN-TEST-0703'))
+            const ghiTruoc = k.ghiPn
+            const hoiTu = await khoiPhucTraNccBiLat(sp, { apply: true })
+            ok('chạy lại lần nữa ⇒ hội tụ: không còn gì để khôi phục, không ghi thêm', hoiTu.every(x => x.viec !== 'da-khoi-phuc' && x.viec !== 'se-khoi-phuc') && k.ghiPn === ghiTruoc, hoiTu.map(x => [x.ma, x.viec]))
+            ok('chỉ báo / không cần KHÔNG bao giờ ghi: C, D, E, G, H vẫn 0', ['PN-TEST-0704', 'PN-TEST-0705', 'PN-TEST-0706', 'PN-TEST-0708', 'PN-TEST-0709']
+                .every(m => k.pn.find((x: any) => x.code === m).paidAmount === 0))
+
+            const adm = fs.readFileSync(path.join(__dirname, '../src/routes/admin.ts'), 'utf8')
+            ok('route /admin/khoi-phuc-tra-ncc-bi-lat: mặc định CHẠY THỬ (apply phải === true)', /router\.post\('\/khoi-phuc-tra-ncc-bi-lat'[\s\S]{0,400}const apply = b\.apply === true/.test(adm))
         }
 
         const run = fs.readFileSync(path.join(__dirname, '../src/services/kiotvietRunner.ts'), 'utf8')
