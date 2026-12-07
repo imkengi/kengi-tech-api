@@ -21,7 +21,7 @@
 // ═══════════════════════════════════════════════════════════════════════════════
 import { KV, kvDate } from './kiotviet'
 import {
-    capNhatPhieuNhapTheoKV, docPhieuNhapKengi, dongPhieuNhapKV, dungDongHoaDon, dungDongPhieuNhap, keoMaThieu, laMaDaXoaKV,
+    capNhatPhieuNhapTheoKV, daTraTheoKengi, docPhieuNhapKengi, dongPhieuNhapKV, dungDongHoaDon, dungDongPhieuNhap, keoMaThieu, laMaDaXoaKV,
     newCounters, timHangKV, type KetQuaSuaPN, type SyncCounters, type SyncOptions,
 } from './kiotvietSync'
 import { coKhauTruVat } from '../lib/ghiSoDongBo'
@@ -215,8 +215,8 @@ async function soPhieuNhapVoiKV(sp: any, creds: any, loc: { tuNgay?: Date | null
         // tổng KV đã khác tổng Kengi = phiếu bị SỬA bên KV sau khi đồng bộ (KV xoá bản cũ, tạo bản mới cùng mã)
         if (Math.abs((Number(po.total) || 0) - r.tong) > 1) khacTong.push({ r, po })
         else {
-            /* THANH TOÁN lệch KV — CÙNG điều kiện nhánh «phiếu đã có» của syncPurchaseOrders (07/12/2026: đo trước khi lượt đêm
-             * quét toàn bộ — phiếu cũ hơn cửa sổ 45 ngày sẽ được đổi đã trả / trạng thái theo KV). Thiếu totalPayment ≠ 0. */
+            /* THANH TOÁN lệch KV — CÙNG điều kiện nhánh «phiếu đã có» của syncPurchaseOrders (07/12/2026). Thiếu totalPayment ≠ 0.
+             * Đồng bộ chỉ KÉO LÊN: KV trả ít hơn số Kengi đã ghi (trả NCC trong Kengi) thì giữ Kengi — đo để thấy cả hai nhóm. */
             const kvDaTra = po?.totalPayment
             if (kvDaTra !== undefined && kvDaTra !== null && Number.isFinite(Number(kvDaTra))) {
                 const moi = Number(kvDaTra), ttMoi = moi >= r.tong ? 'paid' : moi > 0 ? 'partial' : 'unpaid'
@@ -290,16 +290,16 @@ export async function doPhieuNhapRoiDong(sp: any, creds: any, loc: { tuNgay?: Da
                 sauMoc: { so: sauMoc.length, tong: tong(sauMoc), mau: sauMoc.slice(0, 20).map(po => ({ ma: po.code, ngay: ngayVN(po.purchaseDate), tong: Number(po.total) || 0, ncc: po.supplierName || null, soDong: dongKV(po).length })) },
             }
         })(),
-        // đã trả / trạng thái thanh toán Kengi khác KV (phiếu cùng tổng) — lượt đồng bộ sẽ kéo về số KV
+        // đã trả / trạng thái thanh toán Kengi khác KV (phiếu cùng tổng). Đồng bộ: KV nhiều hơn ⇒ kéo lên; ít hơn ⇒ GIỮ Kengi
         thanhToanLechKV: (() => {
             const xs = k.khacThanhToan, cuaSo45 = Date.now() - 45 * 86400_000
-            const chenh = (x: { r: any; kvDaTra: number }) => Math.round(x.kvDaTra - (Number(x.r.daTra) || 0))
+            const chenh = (x: { r: any; kvDaTra: number }) => Math.round(x.kvDaTra - daTraTheoKengi(x.r.ttTra, x.r.tong, x.r.daTra))
             const kvNhieuHon = xs.filter(x => chenh(x) > 0), kvItHon = xs.filter(x => chenh(x) < 0)
             return {
                 so: xs.length,
                 ngoaiCuaSo45Ngay: xs.filter(x => new Date(x.r.ngay).getTime() < cuaSo45).length,
-                kvTraNhieuHon: { so: kvNhieuHon.length, tien: kvNhieuHon.reduce((s, x) => s + chenh(x), 0) },
-                kvTraItHon: { so: kvItHon.length, tien: kvItHon.reduce((s, x) => s + chenh(x), 0) },
+                kvTraNhieuHon_seKeoLen: { so: kvNhieuHon.length, tien: kvNhieuHon.reduce((s, x) => s + chenh(x), 0) },
+                kvTraItHon_giuKengi: { so: kvItHon.length, tien: kvItHon.reduce((s, x) => s + chenh(x), 0) },
                 chiLechTrangThai: xs.length - kvNhieuHon.length - kvItHon.length,
                 theoThang: theoThang(xs, x => x.r.ngay, chenh),
                 mau: xs.slice(0, 20).map(x => ({ ma: x.r.ma, ngay: ngayVN(x.r.ngay), tong: x.r.tong, kengiDaTra: x.r.daTra, kvDaTra: x.kvDaTra, ttCu: x.r.ttTra, ttMoi: x.ttMoi })),

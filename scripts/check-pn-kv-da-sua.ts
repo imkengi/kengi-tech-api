@@ -352,6 +352,45 @@ async function main() {
         await syncPurchaseOrders(giaTao(k4), [{ id: 4001, code: 'PN-TEST-0400_4001{DEL}', status: 4, total: 100000, purchaseDate: NGAY('2026-03-01') }], OPTS_DEM(true), c5)
         ok('phiếu Kengi ĐÃ có dù trước mốc mà KV đã xoá ⇒ vẫn báo «cần huỷ» (bộ lọc đầu vòng không nuốt)', c5.errors.some(e => /PN-TEST-0400: ĐÃ XOÁ bên KiotViet mà Kengi vẫn giữ/.test(e)), c5.errors)
 
+        console.log('— 11. Đã trả: đồng bộ CHỈ KÉO LÊN theo KV, không xoá khoản trả NCC ghi trong Kengi')
+        {
+            const k5 = taoKho()
+            const mot1 = (id: string, code: string, daTra: number, them: any = {}) => themPhieu(k5, { id, code, ngay: '2026-08-16', daTra, dong: [{ sp: 'sp-1', sku: 'TEST-BL1', sl: 1, gia: 100000 }], ...them })
+            mot1('p1', 'PN-TEST-0501', 100000)                       // trả đủ TRONG Kengi (/pay), KV không biết ⇒ KV 0
+            mot1('p2', 'PN-TEST-0502', 30000)                        // Kengi trả 30k, KV ghi 50k ⇒ kéo lên 50k
+            mot1('p3', 'PN-TEST-0503', 50000)                        // Kengi trả 50k, KV ghi 30k ⇒ giữ 50k
+            mot1('p4', 'PN-TEST-0504', 0)                            // phiếu cũ: 'paid' mà paidAmount 0 (mặc định model)
+            const p4 = k5.pn.find(r => r.code === 'PN-TEST-0504')!; p4.paymentStatus = 'paid'
+            const ds5 = [
+                kv1('PN-TEST-0501', '2026-08-16', { totalPayment: 0 }),
+                kv1('PN-TEST-0502', '2026-08-16', { totalPayment: 50000 }),
+                kv1('PN-TEST-0503', '2026-08-16', { totalPayment: 30000 }),
+                kv1('PN-TEST-0504', '2026-08-16', { totalPayment: 0 }),
+            ]
+            const c6 = newCounters()
+            await syncPurchaseOrders(giaTao(k5), ds5, OPTS_DEM(true), c6)
+            const pn = (ma: string) => k5.pn.find(r => r.code === ma)!
+            ok('trả đủ trong Kengi, KV 0 ⇒ GIỮ «đã trả» (không đưa về chưa trả)', pn('PN-TEST-0501').paidAmount === 100000 && pn('PN-TEST-0501').paymentStatus === 'paid', pn('PN-TEST-0501'))
+            ok('KV trả NHIỀU hơn ⇒ kéo lên theo KV', pn('PN-TEST-0502').paidAmount === 50000 && pn('PN-TEST-0502').paymentStatus === 'partial', pn('PN-TEST-0502'))
+            ok('KV trả ÍT hơn ⇒ giữ số Kengi', pn('PN-TEST-0503').paidAmount === 50000, pn('PN-TEST-0503'))
+            ok("'paid' mà paidAmount 0, KV 0 ⇒ vẫn 'paid' (cùng thước /pay: paid = trả đủ tổng)", pn('PN-TEST-0504').paymentStatus === 'paid', pn('PN-TEST-0504'))
+            ok('đếm: chỉ 1 cập nhật (kéo lên); báo gộp một dòng «3 phiếu Kengi ghi đã trả nhiều hơn KiotViet … giữ số Kengi»',
+                c6.updated === 1 && c6.errors.some(e => /Phiếu nhập: 3 phiếu Kengi ghi đã trả nhiều hơn KiotViet .*giữ số Kengi/.test(e)), c6)
+            const c7 = newCounters()
+            await syncPurchaseOrders(giaTao(k5), ds5, OPTS_DEM(true), c7)
+            ok('chạy lại ⇒ hội tụ (không lật qua lật lại)', c7.updated === 0 && pn('PN-TEST-0501').paymentStatus === 'paid', c7)
+
+            // đường «KV sửa phiếu» cũng không được kéo đã trả xuống
+            const k6 = taoKho(); themPhieu(k6, { id: 'q1', code: MA, dong: DONG_CU, daTra: 8 * 411 + 6 * 303 + 12 * 346 })   // 'paid' theo tổng cũ
+            const kq6 = await capNhatPhieuNhapTheoKV(gia(k6), OPTS(true), await mot(k6, MA), KV_SUA(), newCounters(), { tuDong: true })
+            const q1 = k6.pn.find(r => r.code === MA)!
+            ok('KV sửa phiếu (tổng tăng), KV đã trả 0, Kengi đã trả đủ tổng CŨ ⇒ giữ số đã trả cũ (partial), không về 0',
+                kq6.viec === 'da-cap-nhat' && q1.paidAmount === 8 * 411 + 6 * 303 + 12 * 346 && q1.paymentStatus === 'partial', { kq6, q1 })
+            const k7 = taoKho(); themPhieu(k7, { id: 'q2', code: MA, dong: DONG_CU })
+            await capNhatPhieuNhapTheoKV(gia(k7), OPTS(true), await mot(k7, MA), { ...KV_SUA(), totalPayment: 9258000 }, newCounters(), { tuDong: true })
+            ok('KV sửa phiếu + KV đã trả đủ tổng mới ⇒ theo KV (paid)', k7.pn[0].paidAmount === 9258000 && k7.pn[0].paymentStatus === 'paid', k7.pn[0])
+        }
+
         const run = fs.readFileSync(path.join(__dirname, '../src/services/kiotvietRunner.ts'), 'utf8')
         const dem2 = fs.readFileSync(path.join(__dirname, '../src/cron/kiotvietNightly.ts'), 'utf8')
         ok('runner: quét toàn bộ CHỈ khi có chốt tạo mới đi kèm', /const quetHetPhieuNhap = !!\(phieuNhap\?\.quetHet && phieuNhap\.taoMoi\)/.test(run)

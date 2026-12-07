@@ -1806,6 +1806,10 @@ export const dongPhieuNhapKV = (po: any): any[] => (Array.isArray(po?.purchaseOr
     .filter((d: any) => String(d?.productCode || '').trim() || d?.productId != null)
 
 const ngayVNPhieu = (d: any) => new Date(new Date(d).getTime() + 7 * 3600_000).toISOString().slice(0, 10)
+/** Đã trả THEO KENGI — cùng thước với PUT /import-receipts/:id/pay và POST /tra-nhom: 'paid' = trả đủ tổng (phiếu cũ có thể để
+ *  paidAmount 0), còn lại = paidAmount. Đồng bộ KiotViet không bao giờ kéo số đã trả XUỐNG dưới số này (07/12/2026). */
+export const daTraTheoKengi = (trangThai: any, tong: any, daTra: any): number =>
+    trangThai === 'paid' ? (Number(tong) || 0) : (Number(daTra) || 0)
 
 /** Phiếu nhập KiotViet đang có bên Kengi (trừ đã huỷ), kèm số dòng / số đã trả NCC / chi phí cấp phiếu — dùng chung cho đồng bộ
  *  (một phiếu, theo id) và bộ đo / bộ chữa ở kiotvietRoiDong (theo ngày / mã). */
@@ -1859,7 +1863,11 @@ export async function capNhatPhieuNhapTheoKV(
             return kq
         }
         kq.soDongMoi = dung.lines.length
-        const daTraMoi = po?.totalPayment != null && Number.isFinite(Number(po.totalPayment)) ? Number(po.totalPayment) : Number(r.daTra) || 0
+        /* Đã trả: KV trả NHIỀU hơn thì theo, KHÔNG BAO GIỜ kéo xuống dưới số Kengi đã ghi (chủ shop trả NCC trong Kengi mà KV
+         * không biết — xem nhánh «phiếu đã có» của syncPurchaseOrders, 07/12/2026). Phần của Kengi tính tối đa bằng tổng MỚI. */
+        const kvTra = po?.totalPayment != null && Number.isFinite(Number(po.totalPayment)) ? Number(po.totalPayment) : null
+        const traKengi = Math.min(daTraTheoKengi(r.ttTra, r.tong, r.daTra), tongMoi)
+        const daTraMoi = kvTra == null ? traKengi : Math.max(kvTra, traKengi)
         kq.daTraCu = Math.round(Number(r.daTra) || 0); kq.daTraMoi = Math.round(daTraMoi)
 
         /* SỔ: bao nhiêu đã vào 156 theo phiếu này (IMP- gốc ± điều chỉnh trước) so với giá trị kho mới — cùng công thức
@@ -1948,6 +1956,7 @@ export async function syncPurchaseOrders(sp: any, items: any[], opts: SyncOption
     }).length : 0
     const giuCu = !!tm && cuSeTao > tm.tranCu
     let truocMoc = 0
+    const giuTraKengi = { so: 0, tien: 0, ma: [] as string[] }   // phiếu Kengi ghi đã trả nhiều hơn KV — giữ số Kengi
     for (const kv of items) {
         c.fetched++
         beat(opts, c)
@@ -2007,13 +2016,22 @@ export async function syncPurchaseOrders(sp: any, items: any[], opts: SyncOption
                  * trả bên KV vẫn "chưa trả" mãi trên Hạn Thanh Toán / MCP / Lịch tiền (rà soát độc lập 19/08/2026).
                  * Nay: KV `totalPayment` khác paidAmount → cập nhật đúng hai trường thanh toán (không đụng dòng
                  * hàng/tổng), rồi làm tươi phần dư payable của NCC để sổ = KV. Thiếu ≠ 0: KV bỏ trống totalPayment thì
-                 * không đụng. */
+                 * không đụng.
+                 * 07/12/2026: CHỈ KÉO LÊN, KHÔNG KÉO XUỐNG. Chủ shop trả NCC ngay trong Kengi (PUT /import-receipts/:id/pay,
+                 * POST /tra-nhom — có phiếu chi + bút toán + nhật ký pay_supplier) mà KiotViet không biết khoản đó ⇒ KV vẫn
+                 * totalPayment 0, kéo theo KV là XOÁ khoản trả của Kengi. Đo HUTI 07/12: 17/17 phiếu «Kengi đã trả, KV 0» đều
+                 * trả trong Kengi; phiếu trong cửa sổ đêm thì bị đưa về «chưa trả» mỗi đêm ⇒ một phiếu có 3 phiếu chi 3 ngày
+                 * liền. KV trả NHIỀU hơn thì theo; ÍT hơn thì giữ số Kengi, gộp một dòng báo cuối lượt. */
                 const kvDaTra = kv?.totalPayment
                 if (kvDaTra !== undefined && kvDaTra !== null && Number.isFinite(Number(kvDaTra))) {
                     const daTraMoi = Number(kvDaTra)
                     const tong = Number(existing.totalCost) || 0
+                    const daTraKengi = daTraTheoKengi(existing.paymentStatus, tong, existing.paidAmount)
                     const ttMoi = daTraMoi >= tong ? 'paid' : daTraMoi > 0 ? 'partial' : 'unpaid'
-                    if (Math.round(daTraMoi) !== Math.round(Number(existing.paidAmount) || 0) || ttMoi !== existing.paymentStatus) {
+                    if (Math.round(daTraMoi) < Math.round(daTraKengi)) {
+                        giuTraKengi.so++; giuTraKengi.tien += daTraKengi - daTraMoi
+                        if (giuTraKengi.ma.length < 3) giuTraKengi.ma.push(code)
+                    } else if (Math.round(daTraMoi) !== Math.round(Number(existing.paidAmount) || 0) || ttMoi !== existing.paymentStatus) {
                         if (opts.apply) await sp.importReceipt.update({ where: { id: existing.id }, data: { paidAmount: daTraMoi, paymentStatus: ttMoi } })
                         c.updated++
                         noteSample(c, { code, hanhDong: 'cập nhật thanh toán', daTraCu: existing.paidAmount, daTraMoi, paymentStatus: ttMoi })
@@ -2126,6 +2144,9 @@ export async function syncPurchaseOrders(sp: any, items: any[], opts: SyncOption
     // Dòng THÔNG TIN (không tăng failed): giải thích vì sao "bỏ qua" vọt lên hàng nghìn từ khi quét toàn bộ
     if (tm && truocMoc) {
         c.errors.push(`Phiếu nhập: ${truocMoc} phiếu KiotViet có ngày nhập trước mốc đồng bộ ${ngayVNPhieu(tm.tuNgay)} — lịch sử trước khi dùng Kengi, không nhập`)
+    }
+    if (giuTraKengi.so) {
+        c.errors.push(`Phiếu nhập: ${giuTraKengi.so} phiếu Kengi ghi đã trả nhiều hơn KiotViet (Σ ${Math.round(giuTraKengi.tien).toLocaleString('vi-VN')}đ, vd ${giuTraKengi.ma.join(', ')}) — giữ số Kengi (trả NCC trong Kengi, KiotViet không biết khoản đó)`)
     }
     if (tm && giuCu) {
         c.errors.push(`⚠ Phiếu nhập: ${cuSeTao} phiếu KiotViet ngày nhập trước ${ngayVNPhieu(tm.cuaSoCu)} chưa có trong Kengi — quá trần ${tm.tranCu} phiếu cũ/lượt nên KHÔNG tự nhập (bất thường: xem lại mốc đồng bộ ${ngayVNPhieu(tm.tuNgay)}, rồi nhập tay theo khoảng ngày)`)
