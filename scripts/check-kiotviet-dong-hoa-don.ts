@@ -72,7 +72,11 @@ async function main() {
         PN3: { id: 'r3', status: 'cancelled', totalCost: 3000, paidAmount: 0, paymentStatus: 'unpaid' },
     }
     const spPN: any = { ...gia(), storeSettings: { findFirst: async () => ({ businessType: 'company' }) },
-        importReceipt: { findUnique: async ({ where }: any) => PN[where.code] ?? null } }
+        importReceipt: { findUnique: async ({ where }: any) => PN[where.code] ?? null },
+        /* docPhieuNhapKengi (07/12/2026 — đồng bộ tự cập nhật phiếu KV đã sửa): phiếu PN6 là phiếu do đồng bộ KiotViet tạo */
+        $queryRawUnsafe: async (_sql: string, id: string) => Object.entries(PN).filter(([, r]) => r.id === id && r.status !== 'cancelled')
+            .map(([ma, r]) => ({ id: r.id, ma, ngay: new Date('2026-10-18T03:00:00Z'), tong: r.totalCost, daTra: r.paidAmount, ncc: null, note: 'Nhập từ KiotViet',
+                branchId: null, phiKhac: 0, vat: 0, tongDong: r.totalCost, soDong: 1, daTraNcc: 0, hang: [] })) }
     const cPN = newCounters()
     await syncPurchaseOrders(spPN, [
         { id: 1, code: 'PN1', status: 4, total: 1000 },
@@ -99,7 +103,9 @@ async function main() {
     ], { apply: false } as any, cSua)
     const baoSua = cSua.errors.join(' | ')
     dung('bản {DEL} bị THAY (có bản sống cùng mã) ⇒ im lặng', !/PN6: ĐÃ XOÁ/.test(baoSua), cSua.errors)
-    dung('phiếu đã có mà tổng KV khác ⇒ báo "ĐÃ SỬA … 2570400 → 16087838"', /PN6: ĐÃ SỬA bên KiotViet sau khi đồng bộ — tổng 2570400 → 16087838/.test(baoSua))
+    /* 07/12/2026: đồng bộ TỰ cập nhật phiếu KV đã sửa (scripts/check-pn-kv-da-sua.ts kiểm đủ); bản KV ở đây không có dòng hàng
+     * nên không qua cổng «khớp dòng» ⇒ để nguyên và báo rõ lý do, không nuốt im */
+    dung('phiếu đã có mà tổng KV khác, KV không trả dòng ⇒ để nguyên + báo "KiotViet đã sửa (tổng 2570400 → 16087838) — CHƯA cập nhật"', /PN6: KiotViet đã sửa \(tổng 2570400 → 16087838\) — CHƯA cập nhật: Dòng KV 0\/0/.test(baoSua), cSua.errors)
     dung('xoá thật dạng "_<id>{DEL}" (không có bản sống) ⇒ báo "ĐÃ XOÁ" theo mã gốc', /PN7: ĐÃ XOÁ/.test(baoSua))
 
     console.log(loi ? `\n✗ ${loi} ca SAI` : '\n✓ Tất cả ca đều đúng')

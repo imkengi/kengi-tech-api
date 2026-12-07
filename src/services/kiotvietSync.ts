@@ -26,7 +26,9 @@
 
 import crypto from 'crypto'
 import { createJournalEntriesForTransaction, reverseJournalEntriesForTransaction } from '../lib/autoJournal'
-import { postImportReceiptJournal, postReturnJournal, postExpenseJournal } from '../lib/autoJournalPurchase'
+import { postImportReceiptJournal, postReturnJournal, postExpenseJournal, refsDieuChinhNhap } from '../lib/autoJournalPurchase'
+import { khoaSoChan } from '../lib/periodLock'
+import { moTaLoi } from '../lib/gomLoi'
 import { thuGhiSo, coKhauTruVat } from '../lib/ghiSoDongBo'
 import { KV, kvDate } from './kiotviet'
 import { tongPhieuChuaTraTheoNcc, soDuDauKyTuKV } from '../lib/congNoNcc'
@@ -1766,6 +1768,149 @@ export async function dungDongPhieuNhap(sp: any, kv: any): Promise<{ lines: any[
     return { lines, missing, thieu }
 }
 
+/* ─── PHIẾU NHẬP BỊ SỬA BÊN KIOTVIET SAU KHI ĐỒNG BỘ ─────────────────────────────────────────────────────────────────────────
+ * Sửa phiếu hoàn thành bên KV = KV xoá bản cũ ("PN003958_1015005760{DEL}") rồi tạo bản mới CÙNG mã, giữ ngày nhập. Nhánh «phiếu
+ * đã có» của đồng bộ trước đây chỉ BÁO lệch (18/10/2026) — phải có người chạy POST /admin/cap-nhat-pn-da-sua thì Kengi mới theo.
+ * Không ai chạy ⇒ Kengi giữ mãi bản cũ: chủ shop gửi HUTI «3133882 - 1794994033477» (07/12/2026) — bản đầu bên KV gõ giá 411 thay
+ * vì 411.000, Kengi chép đúng bản đó (12.630đ); KV sửa thành 12.630.000 mà Kengi vẫn 12.630đ, nợ NCC hụt 12,6tr. Cùng lượt đo còn
+ * PN004083 (KV sửa SL 6.000 → 5.000, Kengi thừa 6.068.480đ). Nay đồng bộ gọi thẳng `capNhatPhieuNhapTheoKV` (công cụ tay cũng vậy).
+ *
+ * Cổng — không qua thì ĐỂ NGUYÊN và trả lý do: đã ghi trả NCC trên dòng (dựng lại là mất số trả) · thiếu mã sau khi kéo · số dòng /
+ * Σ dòng − giảm phiếu + chi phí trả NCC ≠ tổng KV · (tuDong) kỳ của bút toán gốc đã khoá — đồng bộ không tự đổi phiếu kỳ đã khoá.
+ * SỔ: Σ đã ghi vào 156 theo phiếu (IMP- ± các ADJ-IMP-) khác giá trị kho mới (cùng công thức postImportReceiptJournal) ⇒ ghi THÊM
+ * bút toán điều chỉnh khoá trống đầu tiên của refsDieuChinhNhap, CÙNG ngày bút toán gốc, trong CÙNG transaction với việc thay dòng
+ * — hỏng thì không đổi gì, lượt sau làm lại. Không sửa bút toán gốc. Phiếu chưa vào sổ ⇒ chỉ đổi phiếu (ghi bù sau lấy tổng mới).
+ * Tồn kho KHÔNG đụng: tồn KiotViet là ảnh chụp onHand, lượt đồng bộ tồn đã theo bản sửa.
+ */
+export type KetQuaSuaPN = {
+    ma: string; ngay: string; tongCu: number; tongMoi: number; chenh: number; soDongCu: number; soDongKV: number
+    viec: 'da-cap-nhat' | 'se-cap-nhat' | 'thieu-ma' | 'co-tra-ncc' | 'khong-khop' | 'ky-da-khoa' | 'loi'; lyDo?: string
+    soDongMoi?: number; daTraCu?: number; daTraMoi?: number
+    soSach?: 'da-ghi' | 'se-ghi' | 'chua-vao-so' | 'da-co-dieu-chinh' | 'ky-da-khoa' | 'loi-ghi'
+    butToan?: { ref: string; no: string; co: string; tien: number }
+}
+
+/** Dòng phiếu KiotViet có mã hàng hoặc mã KV — số dòng để so với Kengi */
+export const dongPhieuNhapKV = (po: any): any[] => (Array.isArray(po?.purchaseOrderDetails) ? po.purchaseOrderDetails : [])
+    .filter((d: any) => String(d?.productCode || '').trim() || d?.productId != null)
+
+const ngayVNPhieu = (d: any) => new Date(new Date(d).getTime() + 7 * 3600_000).toISOString().slice(0, 10)
+
+/** Phiếu nhập KiotViet đang có bên Kengi (trừ đã huỷ), kèm số dòng / số đã trả NCC / chi phí cấp phiếu — dùng chung cho đồng bộ
+ *  (một phiếu, theo id) và bộ đo / bộ chữa ở kiotvietRoiDong (theo ngày / mã). */
+export async function docPhieuNhapKengi(sp: any, loc: { tuNgay?: Date | null; ma?: string[]; id?: string } = {}): Promise<any[]> {
+    const ts: any[] = []
+    const dk = [`(r."userName" = 'KiotViet Sync' OR r.note ILIKE '%KiotViet%')`, `r.status <> 'cancelled'`]
+    if (loc.tuNgay) { ts.push(loc.tuNgay); dk.push(`r."createdAt" >= $${ts.length}`) }
+    if (loc.ma?.length) { ts.push(loc.ma); dk.push(`r.code = ANY($${ts.length}::text[])`) }
+    if (loc.id) { ts.push(loc.id); dk.push(`r.id = $${ts.length}`) }
+    return sp.$queryRawUnsafe(`
+        SELECT r.id, r.code AS ma, r."createdAt" AS ngay, r."totalCost"::float8 AS tong, r."hasVatInvoice" AS "coHdVat",
+               coalesce(r."paidAmount",0)::float8 AS "daTra", r."supplierName" AS ncc, r.note, r."branchId",
+               (coalesce(r."shippingFee",0) + coalesce(r."importTax",0) + coalesce(r."otherFees",0) - coalesce(r."totalDiscount",0))::float8 AS "phiKhac",
+               coalesce(r."vatAmount",0)::float8 AS vat,
+               coalesce(sum(i.total),0)::float8 AS "tongDong", count(i.id)::int AS "soDong",
+               coalesce(sum(i."returnedQuantity"),0)::int AS "daTraNcc",
+               coalesce(array_agg(i."productId") FILTER (WHERE i.id IS NOT NULL), '{}') AS "hang"
+          FROM "ImportReceipt" r LEFT JOIN "ImportReceiptItem" i ON i."receiptId" = r.id
+         WHERE ${dk.join(' AND ')}
+         GROUP BY r.id`, ...ts)
+}
+
+/**
+ * Cập nhật MỘT phiếu nhập Kengi (`r` — dòng của docPhieuNhapKengi) theo bản KiotViet hiện tại (`po`). Xem khối chú thích trên.
+ * `tuDong`: gọi từ lượt đồng bộ — kỳ đã khoá thì không đụng gì. Công cụ tay (/admin/cap-nhat-pn-da-sua) giữ cách cũ: vẫn đổi
+ * phiếu, không ghi sổ, báo 'ky-da-khoa'. Chạy thử (opts.apply false): chỉ báo 'se-cap-nhat', không ghi gì.
+ */
+export async function capNhatPhieuNhapTheoKV(
+    sp: any, opts: SyncOptions, r: any, po: any, c: SyncCounters,
+    o: { tuDong?: boolean; vatKhauTru?: boolean } = {},
+): Promise<KetQuaSuaPN> {
+    const tongMoi = Number(po?.total) || 0
+    const kq: KetQuaSuaPN = {
+        ma: r.ma, ngay: ngayVNPhieu(r.ngay), tongCu: Math.round(Number(r.tong) || 0), tongMoi: Math.round(tongMoi),
+        chenh: Math.round(tongMoi - (Number(r.tong) || 0)), soDongCu: Number(r.soDong) || 0, soDongKV: dongPhieuNhapKV(po).length, viec: 'loi',
+    }
+    try {
+        if (Number(r.daTraNcc) > 0) { kq.viec = 'co-tra-ncc'; kq.lyDo = `Phiếu đã có ${r.daTraNcc} cái trả NCC ghi trên dòng — dựng lại là mất số trả, để nguyên`; return kq }
+        let dung = await dungDongPhieuNhap(sp, po)
+        if (dung.missing.length && opts.apply && (await keoMaThieu(sp, opts, dung.thieu, c)) > 0) dung = await dungDongPhieuNhap(sp, po)
+        if (dung.missing.length) {
+            kq.viec = 'thieu-ma'
+            kq.lyDo = `Thiếu mã ${dung.missing.slice(0, 3).join(', ')}${dung.thieu.some(t => laMaDaXoaKV(t.sku)) ? ' (có mã đã xoá bên KV)' : opts.apply ? ' — kéo từ KV vẫn không ra' : ' — chạy thật sẽ kéo từ KV'}`
+            return kq
+        }
+        const tongDong = dung.lines.reduce((s: number, l: any) => s + l.total, 0)
+        const kiem = tongDong - (Number(po?.discount) || 0) + (Number(po?.exReturnSuppliers) || 0)
+        if (!dung.lines.length || dung.lines.length !== kq.soDongKV || Math.abs(kiem - tongMoi) > 2) {
+            kq.viec = 'khong-khop'
+            kq.lyDo = `Dòng KV ${dung.lines.length}/${kq.soDongKV} · Σ dòng ${Math.round(tongDong)} − giảm phiếu ${Math.round(Number(po?.discount) || 0)} + chi phí trả NCC ${Math.round(Number(po?.exReturnSuppliers) || 0)} ≠ tổng ${Math.round(tongMoi)}`
+            return kq
+        }
+        kq.soDongMoi = dung.lines.length
+        const daTraMoi = po?.totalPayment != null && Number.isFinite(Number(po.totalPayment)) ? Number(po.totalPayment) : Number(r.daTra) || 0
+        kq.daTraCu = Math.round(Number(r.daTra) || 0); kq.daTraMoi = Math.round(daTraMoi)
+
+        /* SỔ: bao nhiêu đã vào 156 theo phiếu này (IMP- gốc ± điều chỉnh trước) so với giá trị kho mới — cùng công thức
+         * postImportReceiptJournal (tổng + chi phí − chiết khấu cuối phiếu, cộng VAT khi KHÔNG được khấu trừ). */
+        const refDc = refsDieuChinhNhap(r.ma)
+        const bt: any[] = await sp.journalEntry.findMany({
+            where: { reference: { in: [`IMP-${r.ma}`, ...refDc] } },
+            select: { reference: true, date: true, branchId: true, debitAccount: true, creditAccount: true, amount: true },
+        })
+        const goc = bt.find(b => b.reference === `IMP-${r.ma}`) ?? null
+        const vatKhauTru = o.vatKhauTru ?? await coKhauTruVat(sp)
+        const giaTriKhoMoi = Math.round(tongMoi + (Number(r.phiKhac) || 0) + (vatKhauTru ? 0 : Math.round(Number(r.vat) || 0)))
+        const daVao156 = Math.round(bt.reduce((s, b) => s + (b.debitAccount === '156' ? 1 : b.creditAccount === '156' ? -1 : 0) * (Number(b.amount) || 0), 0))
+        const chenhSo = giaTriKhoMoi - daVao156
+        const ngayGoc = goc ? String(goc.date).slice(0, 10) : null
+        const khoa = ngayGoc ? await khoaSoChan(sp, goc.branchId ?? r.branchId ?? null, ngayGoc) : null
+        const refTrong = refDc.find(ref => !bt.some(b => b.reference === ref)) ?? null
+        let butToan: any = null
+        if (!goc) kq.soSach = 'chua-vao-so'
+        else if (khoa) kq.soSach = 'ky-da-khoa'
+        else if (chenhSo === 0) kq.soSach = 'da-co-dieu-chinh'
+        else if (!refTrong) { kq.soSach = 'loi-ghi'; kq.lyDo = `Phiếu đã điều chỉnh ${refDc.length} lần — hết khoá bút toán điều chỉnh, cần kế toán ghi tay ${chenhSo}đ` }
+        else {
+            const tang = chenhSo > 0
+            kq.butToan = { ref: refTrong, no: tang ? '156' : '331', co: tang ? '331' : '156', tien: Math.abs(chenhSo) }
+            kq.soSach = opts.apply ? 'da-ghi' : 'se-ghi'
+            butToan = {
+                date: ngayGoc, branchId: goc.branchId ?? r.branchId ?? null, referenceType: 'import', createdBy: opts.systemUserId ?? null,
+                description: `Điều chỉnh nhập hàng ${r.ma} — phiếu đã sửa bên KiotViet sau khi đồng bộ${r.ncc ? ` - NCC: ${r.ncc}` : ''}`,
+                debitAccount: kq.butToan.no, debitAccountName: tang ? 'Hàng hóa' : 'Phải trả người bán',
+                creditAccount: kq.butToan.co, creditAccountName: tang ? 'Phải trả người bán' : 'Hàng hóa',
+                amount: kq.butToan.tien, reference: refTrong,
+                notes: `Tổng phiếu ${kq.tongCu.toLocaleString('vi-VN')}đ → ${kq.tongMoi.toLocaleString('vi-VN')}đ theo KiotViet`,
+            }
+        }
+        if (khoa && o.tuDong) {
+            kq.viec = 'ky-da-khoa'
+            kq.lyDo = `Kỳ của bút toán gốc (${ngayGoc}) đã khoá — đồng bộ không tự đổi phiếu; mở khoá hoặc chạy công cụ cập nhật phiếu nhập đã sửa`
+            return kq
+        }
+        if (kq.soSach === 'loi-ghi' && o.tuDong) { kq.viec = 'loi'; return kq }   // đổi phiếu mà không vào sổ được ⇒ để nguyên, báo
+
+        if (!opts.apply) { kq.viec = 'se-cap-nhat'; c.updated++; return kq }
+        await sp.$transaction(async (tx: any) => {
+            await tx.importReceiptItem.deleteMany({ where: { receiptId: r.id } })
+            await tx.importReceiptItem.createMany({ data: dung.lines.map((l: any) => ({ ...l, receiptId: r.id })) })
+            await tx.importReceipt.update({ where: { id: r.id }, data: {
+                totalCost: tongMoi, totalItems: dung.lines.reduce((s: number, l: any) => s + l.quantity, 0),
+                paidAmount: daTraMoi, paymentStatus: daTraMoi >= tongMoi ? 'paid' : daTraMoi > 0 ? 'partial' : 'unpaid',
+            } })
+            if (butToan) await tx.journalEntry.create({ data: butToan })
+        })
+        kq.viec = 'da-cap-nhat'
+        c.updated++
+    } catch (e: any) {
+        kq.viec = 'loi'
+        kq.lyDo = moTaLoi(e).slice(0, 300)
+        if (kq.soSach === 'da-ghi') kq.soSach = 'loi-ghi'
+    }
+    return kq
+}
+
 export async function syncPurchaseOrders(sp: any, items: any[], opts: SyncOptions, c: SyncCounters): Promise<void> {
     /* Hộ kinh doanh không được khấu trừ VAT đầu vào → VAT nằm trong giá vốn.
      * Đọc MỘT lần cho cả lượt: pool prod mỗi cửa hàng chỉ 1 kết nối. */
@@ -1799,11 +1944,26 @@ export async function syncPurchaseOrders(sp: any, items: any[], opts: SyncOption
                 }
                 if (conGiu) { c.skipped++; continue }   // đã huỷ cả hai bên
             }
-            /* Phiếu đã có mà TỔNG bên KV đã khác (sửa sau khi đồng bộ — đo HUTI 18/10: 6 phiếu, Kengi hụt 66,2tr) — nhánh dưới không
-             * đụng dòng/tổng (đổi tổng là đụng bút toán IMP- và nợ NCC) ⇒ báo, không tự sửa. Không tăng skipped: nhánh dưới vẫn đếm. */
+            /* Phiếu đã có mà TỔNG bên KV đã khác = KV SỬA phiếu sau khi đồng bộ (đo HUTI 18/10: 6 phiếu, Kengi hụt 66,2tr). Trước
+             * 07/12/2026 chỉ báo rồi chờ người chạy công cụ ⇒ không ai chạy, Kengi giữ bản cũ (HUTI «3133882 - 1794994033477»: 12.630đ
+             * thay vì 12.630.000đ). Nay cập nhật dòng + tổng + đã trả + bút toán điều chỉnh theo KV ngay trong lượt — cổng ở
+             * capNhatPhieuNhapTheoKV; không qua cổng thì để nguyên và ghi lý do. Chỉ phiếu do đồng bộ KiotViet tạo. */
             if (existing && existing.status !== 'cancelled' && Number.isFinite(Number(kv?.total))
-                && Math.abs(Number(kv.total) - (Number(existing.totalCost) || 0)) > 1 && c.errors.length < 20) {
-                c.errors.push(`Phiếu nhập ${code}: ĐÃ SỬA bên KiotViet sau khi đồng bộ — tổng ${Math.round(Number(existing.totalCost) || 0)} → ${Math.round(Number(kv.total))}, Kengi chưa cập nhật`.slice(0, 200))
+                && Math.abs(Number(kv.total) - (Number(existing.totalCost) || 0)) > 1) {
+                const [r] = await docPhieuNhapKengi(sp, { id: existing.id })
+                if (!r) {
+                    boQua(c, `Phiếu nhập ${code}: KiotViet đã sửa (tổng ${Math.round(Number(existing.totalCost) || 0)} → ${Math.round(Number(kv.total))}) nhưng phiếu bên Kengi không do đồng bộ KiotViet tạo — không tự sửa`)
+                    continue
+                }
+                const kq = await capNhatPhieuNhapTheoKV(sp, opts, r, kv, c, { tuDong: true, vatKhauTru: khauTruVat })
+                if (kq.viec === 'da-cap-nhat' || kq.viec === 'se-cap-nhat') {
+                    noteSample(c, { code, hanhDong: opts.apply ? 'cập nhật theo bản KiotViet đã sửa' : 'sẽ cập nhật theo bản KiotViet đã sửa',
+                        tongCu: kq.tongCu, tongMoi: kq.tongMoi, soSach: kq.soSach, butToan: kq.butToan ?? null })
+                    if (opts.apply) await saveMap(sp, 'purchaseOrder', kvId, code, existing.id)
+                } else {
+                    boQua(c, `Phiếu nhập ${code}: KiotViet đã sửa (tổng ${kq.tongCu} → ${kq.tongMoi}) — CHƯA cập nhật: ${kq.lyDo || kq.viec}`)
+                }
+                continue
             }
             if (existing) {
                 /* PHIẾU ĐÃ CÓ: bản đầu bỏ qua hoàn toàn ⇒ paidAmount/paymentStatus chỉ ghi lúc tạo, phiếu HUTI đã

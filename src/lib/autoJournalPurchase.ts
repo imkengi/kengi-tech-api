@@ -418,9 +418,15 @@ export async function postStockAdjustJournal(
 
 /* ─── ĐẢO BÚT TOÁN KHI HỦY / XÓA ─────────────────────────────────────────── */
 
+/** Khoá bút toán ĐIỀU CHỈNH phiếu nhập KiotViet bị SỬA sau đồng bộ (services/kiotvietSync.ts capNhatPhieuNhapTheoKV):
+ *  lần sửa đầu `ADJ-IMP-<mã>`, các lần sau `ADJ-IMP-<mã>-2` … `-9` (07/12/2026 — đồng bộ tự cập nhật nên một phiếu có thể bị
+ *  KV sửa nhiều lần; khoá duy nhất cũ làm lần sửa thứ hai đổi phiếu mà KHÔNG vào sổ). */
+export const SO_LAN_DIEU_CHINH_NHAP = 9
+export const refsDieuChinhNhap = (code: string) => [`ADJ-IMP-${code}`,
+    ...Array.from({ length: SO_LAN_DIEU_CHINH_NHAP - 1 }, (_, i) => `ADJ-IMP-${code}-${i + 2}`)]
 /** Danh sách reference của một phiếu nhập */
 export const refsOfImport = (code: string) => [`IMP-${code}`, `IMPVAT-${code}`, `IMPPAY-${code}`,
-    `ADJ-IMP-${code}`]   // điều chỉnh khi phiếu KiotViet bị SỬA sau đồng bộ (services/kiotvietRoiDong.ts, 18/10/2026) — huỷ phiếu phải đảo cả nó
+    ...refsDieuChinhNhap(code)]   // huỷ phiếu / ghi lại sổ phải đảo / xoá cả các bút toán điều chỉnh
 /** Danh sách reference của một khoản chi phí */
 export const refsOfExpense = (id: string) => [`EXP-${id}`, `EXPVAT-${id}`]
 /** Danh sách reference của một phiếu trả hàng */
