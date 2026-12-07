@@ -199,6 +199,7 @@ async function soPhieuNhapVoiKV(sp: any, creds: any, loc: { tuNgay?: Date | null
     }
     const thieu: { r: any; po: any; vang: DongVangPN[] }[] = [], giamDong: { r: any; po: any; lech: number }[] = []
     const du: any[] = [], khongThayTrenKV: any[] = [], khacTong: { r: any; po: any }[] = []
+    const khacThanhToan: { r: any; kvDaTra: number; ttMoi: string }[] = []
     let khop = 0
     const daCo = new Set<string>()
     for (const r of ke) {
@@ -213,6 +214,15 @@ async function soPhieuNhapVoiKV(sp: any, creds: any, loc: { tuNgay?: Date | null
         }
         // tổng KV đã khác tổng Kengi = phiếu bị SỬA bên KV sau khi đồng bộ (KV xoá bản cũ, tạo bản mới cùng mã)
         if (Math.abs((Number(po.total) || 0) - r.tong) > 1) khacTong.push({ r, po })
+        else {
+            /* THANH TOÁN lệch KV — CÙNG điều kiện nhánh «phiếu đã có» của syncPurchaseOrders (07/12/2026: đo trước khi lượt đêm
+             * quét toàn bộ — phiếu cũ hơn cửa sổ 45 ngày sẽ được đổi đã trả / trạng thái theo KV). Thiếu totalPayment ≠ 0. */
+            const kvDaTra = po?.totalPayment
+            if (kvDaTra !== undefined && kvDaTra !== null && Number.isFinite(Number(kvDaTra))) {
+                const moi = Number(kvDaTra), ttMoi = moi >= r.tong ? 'paid' : moi > 0 ? 'partial' : 'unpaid'
+                if (Math.round(moi) !== Math.round(Number(r.daTra) || 0) || ttMoi !== r.ttTra) khacThanhToan.push({ r, kvDaTra: moi, ttMoi })
+            }
+        }
         const dong = dongKV(po)
         if (r.soDong > dong.length) { du.push({ ma: r.ma, ngay: ngayVN(r.ngay), soDongKengi: r.soDong, soDongKV: dong.length }); continue }
         if (r.soDong === dong.length) {
@@ -238,7 +248,7 @@ async function soPhieuNhapVoiKV(sp: any, creds: any, loc: { tuNgay?: Date | null
     const kvChuaNhap = loc.ma?.length ? [] : [...kvTheoMa.values()].filter(po => !daCo.has(String(po.code).trim()))
     // mốc bắt đầu đồng bộ phiếu nhập = phiếu KV sớm nhất đang có trong Kengi; phiếu KV chưa nhập TỪ mốc đó trở đi là RƠI CẢ PHIẾU
     const mocDau = ke.reduce((m: number, r: any) => Math.min(m, new Date(r.ngay).getTime()), Infinity)
-    return { ke, soPhieuKV: kvTheoMa.size, truncated, khop, thieu, giamDong, du, khongThayTrenKV, kvChuaNhap, mocDau, khacTong }
+    return { ke, soPhieuKV: kvTheoMa.size, truncated, khop, thieu, giamDong, du, khongThayTrenKV, kvChuaNhap, mocDau, khacTong, khacThanhToan }
 }
 
 export async function doPhieuNhapRoiDong(sp: any, creds: any, loc: { tuNgay?: Date | null } = {}) {
@@ -278,6 +288,21 @@ export async function doPhieuNhapRoiDong(sp: any, creds: any, loc: { tuNgay?: Da
                 truocMoc: { so: k.kvChuaNhap.length - sauMoc.length, tong: tong(k.kvChuaNhap) - tong(sauMoc) },
                 // TỪ mốc trở đi mà vẫn chưa có = rơi cả phiếu (lỗi lúc tạo, ra ngoài cửa sổ 3 ngày của lượt đêm)
                 sauMoc: { so: sauMoc.length, tong: tong(sauMoc), mau: sauMoc.slice(0, 20).map(po => ({ ma: po.code, ngay: ngayVN(po.purchaseDate), tong: Number(po.total) || 0, ncc: po.supplierName || null, soDong: dongKV(po).length })) },
+            }
+        })(),
+        // đã trả / trạng thái thanh toán Kengi khác KV (phiếu cùng tổng) — lượt đồng bộ sẽ kéo về số KV
+        thanhToanLechKV: (() => {
+            const xs = k.khacThanhToan, cuaSo45 = Date.now() - 45 * 86400_000
+            const chenh = (x: { r: any; kvDaTra: number }) => Math.round(x.kvDaTra - (Number(x.r.daTra) || 0))
+            const kvNhieuHon = xs.filter(x => chenh(x) > 0), kvItHon = xs.filter(x => chenh(x) < 0)
+            return {
+                so: xs.length,
+                ngoaiCuaSo45Ngay: xs.filter(x => new Date(x.r.ngay).getTime() < cuaSo45).length,
+                kvTraNhieuHon: { so: kvNhieuHon.length, tien: kvNhieuHon.reduce((s, x) => s + chenh(x), 0) },
+                kvTraItHon: { so: kvItHon.length, tien: kvItHon.reduce((s, x) => s + chenh(x), 0) },
+                chiLechTrangThai: xs.length - kvNhieuHon.length - kvItHon.length,
+                theoThang: theoThang(xs, x => x.r.ngay, chenh),
+                mau: xs.slice(0, 20).map(x => ({ ma: x.r.ma, ngay: ngayVN(x.r.ngay), tong: x.r.tong, kengiDaTra: x.r.daTra, kvDaTra: x.kvDaTra, ttCu: x.r.ttTra, ttMoi: x.ttMoi })),
             }
         })(),
         kengiKhongThayTrenKV: {

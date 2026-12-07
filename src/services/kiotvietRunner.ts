@@ -270,14 +270,19 @@ export async function runSync(
      * Đo HUTI 18/10: phiếu nhập LÙI NGÀY (ngày nhập 11/09, tạo trên KV 22/09) và phiếu SỬA muộn (KV xoá bản cũ, tạo bản
      * mới cùng mã, giữ ngày nhập) nằm ngoài cửa sổ 3 ngày theo ngày nhập ⇒ 3 phiếu tháng 9 (114tr) không bao giờ sang.
      * lastModifiedFrom của KV cũng KHÔNG bắt được (lmf=20/09 trả 0 phiếu cho bản tạo 22/09) ⇒ chỉ lọc theo ngày nhập, nới rộng.
+     * 07/12/2026 (chủ shop: "nới lên quét hết phiếu nhập"): `quetHet` = tải TOÀN BỘ phiếu nhập, không lọc ngày — phiếu KV sửa /
+     * huỷ / trả tiền muộn ở BẤT KỲ ngày nào cũng theo, phiếu lùi ngày quá 45 ngày cũng vào. Tạo mới chặn theo `taoMoi`
+     * (SyncOptions.taoMoiPhieuNhap) — BẮT BUỘC đi cùng `quetHet`: thiếu nó thì không quét toàn bộ (đẻ cả kho lịch sử).
      */
-    phieuNhapTuNgay: Date | null = null,
+    phieuNhap: { tuNgay?: Date | null; quetHet?: boolean; taoMoi?: { tuNgay: Date; cuaSoCu: Date; tranCu: number } | null } | null = null,
 ): Promise<void> {
     const baseOpts = await buildOptions(sp, cfg, apply)
     baseOpts.creds = credsOf(cfg)
     baseOpts.daTuoiNo = new Set<string>()
     baseOpts.rebuildLines = rebuildLines
     baseOpts.updateOnly = updateOnly
+    const quetHetPhieuNhap = !!(phieuNhap?.quetHet && phieuNhap.taoMoi)
+    baseOpts.taoMoiPhieuNhap = quetHetPhieuNhap ? phieuNhap!.taoMoi! : null
     /* Hai mốc cho việc gắn thẻ kho phiếu nhập — xem ghi chú ở SyncOptions.
      * Mốc lượt-tồn-kho-trước tính cả webhook stock.update: chúng cũng đi qua
      * applyStock nên cũng hấp thụ tồn y như pha products. */
@@ -421,8 +426,9 @@ export async function runSync(
                 if (truncated) c.errors.push('Chạm trần 500 trang — thu hẹp khoảng ngày rồi chạy tiếp')
                 await syncReturns(sp, filtered, opts, c)
             } else if (entity === 'purchaseOrders') {
-                const { items, truncated } = await KV.purchaseOrders(creds, phieuNhapTuNgay
-                    ? { fromPurchaseDate: kvDate(phieuNhapTuNgay), toPurchaseDate: kvDate(toDate) }   // lượt đêm — xem phieuNhapTuNgay
+                const { items, truncated } = await KV.purchaseOrders(creds,
+                    quetHetPhieuNhap ? {}   // lượt đêm từ 07/12/2026: TOÀN BỘ — tạo mới chặn theo mốc ở syncPurchaseOrders
+                    : phieuNhap?.tuNgay ? { fromPurchaseDate: kvDate(phieuNhap.tuNgay), toPurchaseDate: kvDate(toDate) }   // xem phieuNhap
                     : { fromPurchaseDate: kvDate(fromDate), toPurchaseDate: kvDate(toDate), lastModifiedFrom }, pageOpts)
                 const filtered = cutByDate(items, toDate, 'purchaseDate', 'modifiedDate')
                 if (truncated) c.errors.push('Chạm trần 500 trang — thu hẹp khoảng ngày rồi chạy tiếp')

@@ -2,10 +2,13 @@
  * Kiểm PHIẾU NHẬP KIOTVIET BỊ SỬA SAU KHI ĐỒNG BỘ — đồng bộ tự cập nhật theo KV (services/kiotvietSync.ts → capNhatPhieuNhapTheoKV)
  *   npx tsx scripts/check-pn-kv-da-sua.ts
  *
- * Bệnh (07/12/2026): bản đầu của một phiếu nhập bên KiotViet gõ giá 411 thay vì 411.000 ⇒ Kengi chép đúng bản đó (tổng 12.630đ);
- * KV sửa lại (KV xoá bản cũ, tạo bản mới CÙNG mã, tổng 12.630.000) mà nhánh «phiếu đã có» của đồng bộ chỉ BÁO lệch rồi chờ người
- * chạy POST /admin/cap-nhat-pn-da-sua ⇒ Kengi giữ mãi 12.630đ, nợ NCC hụt 12,6tr. Nay đồng bộ cập nhật dòng + tổng + đã trả theo KV
- * và ghi bút toán điều chỉnh phần chênh với SỔ (IMP- ± ADJ-IMP- trước) trong CÙNG transaction.
+ * Bệnh (07/12/2026): bản đầu của một phiếu nhập bên KiotViet gõ giá thiếu ba số 0 ⇒ Kengi chép đúng bản đó; KV sửa lại (KV xoá
+ * bản cũ, tạo bản mới CÙNG mã) mà nhánh «phiếu đã có» của đồng bộ chỉ BÁO lệch rồi chờ người chạy POST /admin/cap-nhat-pn-da-sua
+ * ⇒ Kengi giữ mãi bản sai, nợ NCC hụt theo. Nay đồng bộ cập nhật dòng + tổng + đã trả theo KV và ghi bút toán điều chỉnh phần
+ * chênh với SỔ (IMP- ± ADJ-IMP- trước) trong CÙNG transaction.
+ *
+ * Lượt đêm quét TOÀN BỘ phiếu nhập (07/12/2026) — phiếu CHƯA có chỉ được tạo khi ngày nhập từ mốc `taoMoiPhieuNhapTuNgay`
+ * (mục 10): lịch sử trước khi dùng Kengi không được đẻ ra, phiếu lùi ngày sau mốc thì phải vào.
  *
  * Mỗi cổng «phải để nguyên» có ca đối chứng «phải cập nhật» — bộ kiểm không được xanh nhờ chặn tất. Mã giả (PN-TEST…), không DB.
  */
@@ -273,6 +276,88 @@ async function main() {
         const ham = src.slice(src.indexOf('export async function capNhatPhieuNhapTheoKV'), src.indexOf('export async function syncPurchaseOrders'))
         ok('bút toán điều chỉnh ghi TRONG transaction thay dòng', /\$transaction\(async \(tx: any\) => \{[\s\S]*tx\.journalEntry\.create/.test(ham))
         ok('không đụng tồn kho / thẻ kho (tồn KV là ảnh chụp onHand)', !/adjustSellableStock|inventoryTransaction|warehouseStock/.test(ham))
+    }
+
+    console.log('— 10. Lượt đêm quét TOÀN BỘ phiếu nhập: chốt tạo mới theo mốc')
+    {
+        /* kho giả CHO PHÉP tạo phiếu + đếm truy vấn tìm mã (bộ lọc đầu vòng phải đỡ được truy vấn cho cả kho lịch sử) */
+        const giaTao = (kho: Kho) => {
+            const sp = gia(kho)
+            const tim = sp.importReceipt.findUnique
+            sp.importReceipt.findUnique = async (a: any) => { kho.ghi.push(`findUnique:${a.where.code ?? a.where.id}`); return tim(a) }
+            sp.importReceipt.findMany = async () => kho.pn.map(r => ({ code: r.code }))
+            sp.importReceipt.create = async ({ data }: any) => {
+                kho.ghi.push(`create:${data.code}`)
+                const { items, ...p } = data
+                const r = { id: `moi-${data.code}`, shippingFee: 0, importTax: 0, otherFees: 0, totalDiscount: 0, vatAmount: 0, hasVatInvoice: false, branchId: null, ...p }
+                kho.pn.push(r)
+                for (const d of items?.create ?? []) kho.dong.push({ id: `d${++dem}`, receiptId: r.id, returnedQuantity: 0, ...d })
+                return { ...r }
+            }
+            return sp
+        }
+        const NGAY = (d: string) => `${d}T10:00:00`
+        const TM = { tuNgay: new Date('2026-04-01T03:27:04Z'), cuaSoCu: new Date('2026-10-23T00:00:00Z'), tranCu: 30 }
+        const OPTS_DEM = (apply: boolean, tm: any = TM): any => ({ ...OPTS(apply), taoMoiPhieuNhap: tm })
+        const kv1 = (code: string, ngay: string | null, them: any = {}) =>
+            banKV(code, [{ sku: 'TEST-BL1', sl: 1, gia: 100000 }], { id: 1000 + (++dem), purchaseDate: ngay ? NGAY(ngay) : undefined, ...them })
+        const coPhieu = (kho: Kho, ma: string) => kho.pn.some(r => r.code === ma)
+
+        const kho = taoKho()
+        themPhieu(kho, { id: 'c1', code: 'PN-TEST-0100', ngay: '2026-05-10', dong: [{ sp: 'sp-1', sku: 'TEST-BL1', sl: 1, gia: 100000 }] })
+        const ds = [
+            kv1('PN-TEST-0011', '2025-12-01'),                                  // lịch sử trước khi dùng Kengi
+            kv1('PN-TEST-0012', '2026-03-31'),                                  // sát trước mốc
+            kv1('PN-TEST-0013', '2026-10-15'),                                  // LÙI NGÀY: sau mốc, quá cửa sổ 45 ngày cũ
+            kv1('PN-TEST-0014', '2026-12-07'),                                  // phiếu mới
+            kv1('PN-TEST-0015', null),                                          // KV không trả ngày nhập
+            kv1('PN-TEST-0100', '2026-05-10', { totalPayment: 100000 }),        // phiếu cũ ĐÃ có, KV trả tiền muộn
+            { id: 2001, code: 'PN-TEST-0016_2001{DEL}', status: 4, total: 1, purchaseDate: NGAY('2025-11-01') },   // bản xoá của lịch sử
+        ]
+        const cThu = newCounters()
+        await syncPurchaseOrders(giaTao(kho), ds, OPTS_DEM(false), cThu)
+        ok('chạy thử: không tạo / không ghi gì', !kho.ghi.some(g => /^create:|importReceipt\.update/.test(g)) && kho.pn.length === 1, kho.ghi)
+        const c = newCounters()
+        await syncPurchaseOrders(giaTao(kho), ds, OPTS_DEM(true), c)
+        ok('trước mốc (lịch sử trước khi dùng Kengi) ⇒ KHÔNG tạo', !coPhieu(kho, 'PN-TEST-0011') && !coPhieu(kho, 'PN-TEST-0012'), kho.pn.map(r => r.code))
+        ok('…và bỏ ngay ở đầu vòng, không tốn truy vấn tìm mã', !kho.ghi.some(g => /findUnique:PN-TEST-001[126]/.test(g)), kho.ghi)
+        ok('phiếu LÙI NGÀY sau mốc (quá cửa sổ 45 ngày cũ) ⇒ TẠO', coPhieu(kho, 'PN-TEST-0013'))
+        ok('phiếu mới trong cửa sổ ⇒ TẠO như cũ', coPhieu(kho, 'PN-TEST-0014'))
+        ok('thiếu ngày nhập ⇒ không đoán, không tạo, báo lý do', !coPhieu(kho, 'PN-TEST-0015') && c.errors.some(e => /PN-TEST-0015: KiotViet không trả ngày nhập/.test(e)), c.errors)
+        ok('phiếu cũ ĐÃ có (ngoài cửa sổ 45 ngày) ⇒ vẫn theo KV: đổi đã trả', kho.pn.find(r => r.code === 'PN-TEST-0100')?.paidAmount === 100000)
+        ok('dòng thông tin «2 phiếu … trước mốc đồng bộ 2026-04-01 … không nhập» — không tính lỗi', c.errors.some(e => /Phiếu nhập: 2 phiếu KiotViet có ngày nhập trước mốc đồng bộ 2026-04-01 /.test(e)) && c.failed === 0, c)
+        ok('đếm: tạo 2 (lùi ngày + mới), cập nhật 1 (thanh toán)', c.created === 2 && c.updated === 1, c)
+        const c2 = newCounters()
+        await syncPurchaseOrders(giaTao(kho), ds, OPTS_DEM(true), c2)
+        ok('chạy lại ⇒ hội tụ: không tạo, không cập nhật', c2.created === 0 && c2.updated === 0 && kho.pn.length === 3, { c2, pn: kho.pn.map(r => r.code) })
+
+        const k2 = taoKho()
+        const c3 = newCounters()
+        await syncPurchaseOrders(giaTao(k2), [kv1('PN-TEST-0201', '2026-06-01'), kv1('PN-TEST-0202', '2026-07-01'), kv1('PN-TEST-0203', '2026-12-06')],
+            OPTS_DEM(true, { ...TM, tranCu: 1 }), c3)
+        ok('phiếu cũ định tạo QUÁ trần/lượt ⇒ giữ CẢ nhóm cũ, phiếu trong cửa sổ cũ vẫn tạo', !coPhieu(k2, 'PN-TEST-0201') && !coPhieu(k2, 'PN-TEST-0202') && coPhieu(k2, 'PN-TEST-0203'), k2.pn.map(r => r.code))
+        ok('…và báo ⚠ một dòng (2 phiếu, trần 1)', c3.errors.some(e => /⚠ Phiếu nhập: 2 phiếu KiotViet ngày nhập trước .*quá trần 1 phiếu cũ\/lượt nên KHÔNG tự nhập/.test(e)), c3.errors)
+        const c3b = newCounters()
+        await syncPurchaseOrders(giaTao(k2), [kv1('PN-TEST-0201', '2026-06-01')], OPTS_DEM(true, { ...TM, tranCu: 1 }), c3b)
+        ok('đối chứng: đúng trần (1 phiếu cũ) ⇒ tạo', coPhieu(k2, 'PN-TEST-0201'), k2.pn.map(r => r.code))
+
+        const k3 = taoKho()
+        const c4 = newCounters()
+        await syncPurchaseOrders(giaTao(k3), [kv1('PN-TEST-0301', '2025-12-01')], OPTS(true), c4)
+        ok('đồng bộ TAY (không đặt chốt) ⇒ vẫn tạo phiếu ngày nào cũng được, như cũ', coPhieu(k3, 'PN-TEST-0301') && c4.created === 1, c4)
+
+        const k4 = taoKho()
+        themPhieu(k4, { id: 'x1', code: 'PN-TEST-0400', ngay: '2026-03-01', dong: [{ sp: 'sp-1', sku: 'TEST-BL1', sl: 1, gia: 100000 }] })
+        const c5 = newCounters()
+        await syncPurchaseOrders(giaTao(k4), [{ id: 4001, code: 'PN-TEST-0400_4001{DEL}', status: 4, total: 100000, purchaseDate: NGAY('2026-03-01') }], OPTS_DEM(true), c5)
+        ok('phiếu Kengi ĐÃ có dù trước mốc mà KV đã xoá ⇒ vẫn báo «cần huỷ» (bộ lọc đầu vòng không nuốt)', c5.errors.some(e => /PN-TEST-0400: ĐÃ XOÁ bên KiotViet mà Kengi vẫn giữ/.test(e)), c5.errors)
+
+        const run = fs.readFileSync(path.join(__dirname, '../src/services/kiotvietRunner.ts'), 'utf8')
+        const dem2 = fs.readFileSync(path.join(__dirname, '../src/cron/kiotvietNightly.ts'), 'utf8')
+        ok('runner: quét toàn bộ CHỈ khi có chốt tạo mới đi kèm', /const quetHetPhieuNhap = !!\(phieuNhap\?\.quetHet && phieuNhap\.taoMoi\)/.test(run)
+            && /quetHetPhieuNhap \? \{\}/.test(run) && /baseOpts\.taoMoiPhieuNhap = quetHetPhieuNhap \?/.test(run))
+        ok('cron đêm: bật quét toàn bộ, mốc = phiếu đồng bộ KV sớm nhất (hoặc cửa sổ 45 ngày nếu sớm hơn)', /const QUET_HET_PHIEU_NHAP = true/.test(dem2)
+            && /userName: 'KiotViet Sync'/.test(dem2) && /tuNgay: mocDau && mocDau < cuaSoCu \? mocDau : cuaSoCu/.test(dem2))
     }
 
     console.log(`\n${hong ? '✗' : '✓'} ${dat} đạt · ${hong} hỏng`)

@@ -32,9 +32,17 @@ const RUN_HOUR_UTC = 17    // 00:00 VN
 const RUN_MINUTE = 0
 const LOOKBACK_DAYS = 3
 /** Phiếu nhập quét RỘNG hơn theo ngày nhập (18/10/2026): phiếu nhập lùi ngày / sửa muộn bên KV giữ ngày nhập cũ — cửa sổ
- *  3 ngày bỏ sót 3 phiếu tháng 9 (114tr). ~20 phiếu/ngày ⇒ 45 ngày ≈ 900 phiếu, vài trang, rẻ. Xem runSync.phieuNhapTuNgay. */
+ *  3 ngày bỏ sót 3 phiếu tháng 9. Xem runSync.phieuNhap. Từ 07/12/2026 lượt đêm QUÉT TOÀN BỘ — xem QUET_HET_PHIEU_NHAP. */
 const LOOKBACK_PHIEU_NHAP_DAYS = 45
 const BAT_CUA_SO_PHIEU_NHAP = true   // chủ shop duyệt 18/10/2026 ("Nới 45 ngày, đêm nay tự nhập 3 phiếu")
+/** QUÉT TOÀN BỘ phiếu nhập (chủ shop 07/12/2026: "nới lên quét hết phiếu nhập luôn đi"). Cửa sổ 45 ngày bỏ sót phiếu KV SỬA /
+ *  HUỶ / trả tiền muộn hơn 45 ngày sau ngày nhập, và phiếu LÙI NGÀY quá 45 ngày (đo 07/12: một phiếu tạo đầu tháng 12, ngày nhập
+ *  giữa tháng 10). Đo HUTI 07/12: KV ~4k phiếu (~40 trang) — vẫn rẻ. TẠO MỚI chỉ từ mốc = phiếu đồng bộ KV sớm nhất trong Kengi
+ *  (hoặc cửa sổ 45 ngày nếu sớm hơn) ⇒ không đẻ lịch sử trước khi dùng Kengi (đo: hàng nghìn phiếu), không tạo ít hơn cửa sổ cũ.
+ *  Phiếu cũ hơn cửa sổ 45 ngày mà một lượt định tạo quá TRAN_TAO_PHIEU_NHAP_CU = bất thường ⇒ giữ cả nhóm, báo (xem
+ *  SyncOptions.taoMoiPhieuNhap). Tắt (false) = quay về cửa sổ 45 ngày. */
+const QUET_HET_PHIEU_NHAP = true
+const TRAN_TAO_PHIEU_NHAP_CU = 30
 const ENTITIES = ['categories', 'products', 'suppliers', 'invoices', 'returns', 'purchaseOrders']
 const STALE_MS = 2 * 60_000
 
@@ -80,9 +88,27 @@ async function runForStore(schema: string, storeName: string): Promise<'ban' | v
     })
     console.log(`[KVNightly] ${storeName}: bắt đầu ${entities.join(',')} (chứng từ từ ${fromDate.toISOString().slice(0, 10)})`)
     try {
-        // Lượt đầu (đêm 18→19/10) tự nhập 3 phiếu tháng 9 còn thiếu (PN003943, 13319698…448, PN003967 — 114,1tr)
-        const phieuNhapTuNgay: Date | null = BAT_CUA_SO_PHIEU_NHAP ? new Date(Date.now() - LOOKBACK_PHIEU_NHAP_DAYS * 86400_000) : null
-        await runSync(sp, cfg, entities, fromDate, null, true, log.id, false, false, phieuNhapTuNgay)
+        // Lượt đầu (đêm 18→19/10) tự nhập 3 phiếu tháng 9 còn thiếu
+        const cuaSoCu = new Date(Date.now() - LOOKBACK_PHIEU_NHAP_DAYS * 86400_000)
+        let phieuNhap: Parameters<typeof runSync>[9] = BAT_CUA_SO_PHIEU_NHAP ? { tuNgay: cuaSoCu } : null
+        if (QUET_HET_PHIEU_NHAP) {
+            // Mốc tạo mới = phiếu đồng bộ KV sớm nhất. Đọc hỏng ⇒ chỉ tạo trong cửa sổ 45 ngày (hẹp lại = an toàn), có ghi log.
+            let mocDau: Date | null = null
+            try {
+                const dau = await sp.importReceipt.findFirst({
+                    where: { userName: 'KiotViet Sync' }, orderBy: { transactionDate: 'asc' }, select: { transactionDate: true },
+                })
+                const t = dau?.transactionDate ? new Date(dau.transactionDate) : null
+                mocDau = t && Number.isFinite(t.getTime()) ? t : null
+            } catch (e: any) {
+                console.warn(`[KVNightly] ${storeName}: không đọc được mốc phiếu nhập đồng bộ đầu tiên — tạo mới chỉ trong ${LOOKBACK_PHIEU_NHAP_DAYS} ngày:`, e?.message || e)
+            }
+            phieuNhap = {
+                quetHet: true,
+                taoMoi: { tuNgay: mocDau && mocDau < cuaSoCu ? mocDau : cuaSoCu, cuaSoCu, tranCu: TRAN_TAO_PHIEU_NHAP_CU },
+            }
+        }
+        await runSync(sp, cfg, entities, fromDate, null, true, log.id, false, false, phieuNhap)
         console.log(`[KVNightly] ${storeName}: xong — chi tiết ở lịch sử đồng bộ (log ${log.id})`)
     } catch (e: any) {
         await sp.kiotVietSyncLog.update({

@@ -286,6 +286,17 @@ export interface SyncOptions {
      * đối chiếu 24h. Đường REST (danh sách mang debt thật) không bật cờ.
      */
     tuWebhook?: boolean
+    /**
+     * PHIẾU NHẬP — chốt TẠO MỚI cho lượt đêm quét TOÀN BỘ phiếu nhập (07/12/2026). Phiếu ĐÃ CÓ vẫn theo KV ở mọi
+     * ngày (sửa / thanh toán / báo huỷ); chốt này chỉ quyết phiếu CHƯA có:
+     *  · `tuNgay`: chỉ tạo phiếu có ngày nhập từ mốc này. Trước mốc = lịch sử trước khi dùng Kengi (đo HUTI 07/12:
+     *    hàng nghìn phiếu trước phiếu đồng bộ đầu tiên) ⇒ không đẻ ra. Thiếu ngày nhập thì không đoán — để nguyên, báo.
+     *  · `cuaSoCu` + `tranCu`: phiếu ngày nhập trước `cuaSoCu` (cửa sổ 45 ngày cũ) mà một lượt định tạo QUÁ `tranCu`
+     *    phiếu = bất thường (vd ai đó đồng bộ tay một lát cũ làm mốc lùi xa) ⇒ không tạo phiếu nào của nhóm đó, báo một
+     *    dòng; phiếu trong cửa sổ cũ vẫn tạo như trước.
+     * Không đặt = tạo mọi phiếu trong danh sách (đồng bộ tay — người dùng tự chọn khoảng ngày).
+     */
+    taoMoiPhieuNhap?: { tuNgay: Date; cuaSoCu: Date; tranCu: number } | null
 }
 
 /**
@@ -1771,9 +1782,9 @@ export async function dungDongPhieuNhap(sp: any, kv: any): Promise<{ lines: any[
 /* ─── PHIẾU NHẬP BỊ SỬA BÊN KIOTVIET SAU KHI ĐỒNG BỘ ─────────────────────────────────────────────────────────────────────────
  * Sửa phiếu hoàn thành bên KV = KV xoá bản cũ ("PN003958_1015005760{DEL}") rồi tạo bản mới CÙNG mã, giữ ngày nhập. Nhánh «phiếu
  * đã có» của đồng bộ trước đây chỉ BÁO lệch (18/10/2026) — phải có người chạy POST /admin/cap-nhat-pn-da-sua thì Kengi mới theo.
- * Không ai chạy ⇒ Kengi giữ mãi bản cũ: chủ shop gửi HUTI «3133882 - 1794994033477» (07/12/2026) — bản đầu bên KV gõ giá 411 thay
- * vì 411.000, Kengi chép đúng bản đó (12.630đ); KV sửa thành 12.630.000 mà Kengi vẫn 12.630đ, nợ NCC hụt 12,6tr. Cùng lượt đo còn
- * PN004083 (KV sửa SL 6.000 → 5.000, Kengi thừa 6.068.480đ). Nay đồng bộ gọi thẳng `capNhatPhieuNhapTheoKV` (công cụ tay cũng vậy).
+ * Không ai chạy ⇒ Kengi giữ mãi bản cũ (07/12/2026: bản đầu một phiếu bên KV gõ giá thiếu ba số 0, Kengi chép đúng bản đó; KV sửa
+ * lại mà Kengi vẫn giữ bản sai, nợ NCC hụt theo — cùng lượt đo còn một phiếu KV sửa số lượng). Nay đồng bộ gọi thẳng
+ * `capNhatPhieuNhapTheoKV` (công cụ tay cũng vậy).
  *
  * Cổng — không qua thì ĐỂ NGUYÊN và trả lý do: đã ghi trả NCC trên dòng (dựng lại là mất số trả) · thiếu mã sau khi kéo · số dòng /
  * Σ dòng − giảm phiếu + chi phí trả NCC ≠ tổng KV · (tuDong) kỳ của bút toán gốc đã khoá — đồng bộ không tự đổi phiếu kỳ đã khoá.
@@ -1806,7 +1817,7 @@ export async function docPhieuNhapKengi(sp: any, loc: { tuNgay?: Date | null; ma
     if (loc.id) { ts.push(loc.id); dk.push(`r.id = $${ts.length}`) }
     return sp.$queryRawUnsafe(`
         SELECT r.id, r.code AS ma, r."createdAt" AS ngay, r."totalCost"::float8 AS tong, r."hasVatInvoice" AS "coHdVat",
-               coalesce(r."paidAmount",0)::float8 AS "daTra", r."supplierName" AS ncc, r.note, r."branchId",
+               coalesce(r."paidAmount",0)::float8 AS "daTra", r."paymentStatus" AS "ttTra", r."supplierName" AS ncc, r.note, r."branchId",
                (coalesce(r."shippingFee",0) + coalesce(r."importTax",0) + coalesce(r."otherFees",0) - coalesce(r."totalDiscount",0))::float8 AS "phiKhac",
                coalesce(r."vatAmount",0)::float8 AS vat,
                coalesce(sum(i.total),0)::float8 AS "tongDong", count(i.id)::int AS "soDong",
@@ -1918,6 +1929,25 @@ export async function syncPurchaseOrders(sp: any, items: any[], opts: SyncOption
     let ganOk = 0, ganGiu = 0
     // mã phiếu đang HOÀN THÀNH trong lượt — để nhận ra bản {DEL} chỉ là bản cũ bị thay khi sửa phiếu (xem dưới)
     const songTrenKV = new Set<string>(items.filter(x => Number(x?.status) === 3 && !/\{DEL/i.test(String(x?.code || ''))).map(x => String(x.code).trim()))
+    /* CHỐT TẠO MỚI (lượt đêm quét TOÀN BỘ phiếu nhập, 07/12/2026) — xem SyncOptions.taoMoiPhieuNhap. Danh sách KV lúc này gồm
+     * cả lịch sử trước khi dùng Kengi (đo HUTI: gấp ~6 lần số phiếu Kengi có) ⇒ đọc mã phiếu Kengi MỘT lần; phiếu trước mốc mà
+     * Kengi không có mã (kể cả mã gốc của bản {DEL}) thì bỏ ngay, không tốn truy vấn. Lỗi đọc NÉM ra — đoán "chưa có" là đẻ trùng. */
+    const tm = opts.taoMoiPhieuNhap
+        && Number.isFinite(new Date(opts.taoMoiPhieuNhap.tuNgay).getTime())
+        && Number.isFinite(new Date(opts.taoMoiPhieuNhap.cuaSoCu).getTime()) ? opts.taoMoiPhieuNhap : null
+    const mocMs = tm ? new Date(tm.tuNgay).getTime() : NaN
+    const cuaSoCuMs = tm ? new Date(tm.cuaSoCu).getTime() : NaN
+    const maKengi: Set<string> | null = tm
+        ? new Set<string>((await sp.importReceipt.findMany({ select: { code: true } }) as any[]).map(r => String(r.code)))
+        : null
+    const ngayNhap = (x: any) => (x?.purchaseDate ? new Date(x.purchaseDate).getTime() : NaN)
+    // phiếu CŨ (trước cửa sổ 45 ngày cũ, từ mốc) sẽ được tạo — đếm TRƯỚC khi tạo cái nào: quá trần thì giữ CẢ nhóm
+    const cuSeTao = tm && maKengi ? items.filter(x => {
+        const ma = String(x?.code || '').trim(), t = ngayNhap(x)
+        return ma && Number(x?.status) === 3 && !/\{DEL\d*\}/i.test(ma) && !maKengi.has(ma) && Number.isFinite(t) && t >= mocMs && t < cuaSoCuMs
+    }).length : 0
+    const giuCu = !!tm && cuSeTao > tm.tranCu
+    let truocMoc = 0
     for (const kv of items) {
         c.fetched++
         beat(opts, c)
@@ -1925,6 +1955,13 @@ export async function syncPurchaseOrders(sp: any, items: any[], opts: SyncOption
             const kvId = kv?.id
             const code = String(kv?.code || '').trim()
             if (!kvId || !code) { c.skipped++; continue }
+            const ngayNhapMs = ngayNhap(kv)
+            if (tm && maKengi && Number.isFinite(ngayNhapMs) && ngayNhapMs < mocMs
+                && !maKengi.has(code) && !maKengi.has(code.replace(/(_\d+)?\{DEL\d*\}$/i, ''))) {
+                if (Number(kv?.status) === 3 && !/\{DEL\d*\}/i.test(code)) truocMoc++
+                c.skipped++
+                continue
+            }
 
             const existing = await sp.importReceipt.findUnique({ where: { code }, select: { id: true, supplierId: true, totalCost: true, paidAmount: true, paymentStatus: true, status: true } })   // chốt chống trùng: nuốt lỗi đọc ⇒ tạo bản ghi thứ hai (20/08/2026)
             /* PHIẾU ĐÃ SANG KENGI RỒI MỚI BỊ HUỶ / XOÁ BÊN KIOTVIET (đo HUTI 18/10: 8 phiếu 98,9tr đều status 4). Trước đây nhánh dưới
@@ -1944,10 +1981,10 @@ export async function syncPurchaseOrders(sp: any, items: any[], opts: SyncOption
                 }
                 if (conGiu) { c.skipped++; continue }   // đã huỷ cả hai bên
             }
-            /* Phiếu đã có mà TỔNG bên KV đã khác = KV SỬA phiếu sau khi đồng bộ (đo HUTI 18/10: 6 phiếu, Kengi hụt 66,2tr). Trước
-             * 07/12/2026 chỉ báo rồi chờ người chạy công cụ ⇒ không ai chạy, Kengi giữ bản cũ (HUTI «3133882 - 1794994033477»: 12.630đ
-             * thay vì 12.630.000đ). Nay cập nhật dòng + tổng + đã trả + bút toán điều chỉnh theo KV ngay trong lượt — cổng ở
-             * capNhatPhieuNhapTheoKV; không qua cổng thì để nguyên và ghi lý do. Chỉ phiếu do đồng bộ KiotViet tạo. */
+            /* Phiếu đã có mà TỔNG bên KV đã khác = KV SỬA phiếu sau khi đồng bộ (đo 18/10: 6 phiếu). Trước 07/12/2026 chỉ báo rồi
+             * chờ người chạy công cụ ⇒ không ai chạy, Kengi giữ bản cũ (một phiếu giá gõ thiếu ba số 0 mà KV đã sửa lại). Nay cập
+             * nhật dòng + tổng + đã trả + bút toán điều chỉnh theo KV ngay trong lượt — cổng ở capNhatPhieuNhapTheoKV; không qua
+             * cổng thì để nguyên và ghi lý do. Chỉ phiếu do đồng bộ KiotViet tạo. */
             if (existing && existing.status !== 'cancelled' && Number.isFinite(Number(kv?.total))
                 && Math.abs(Number(kv.total) - (Number(existing.totalCost) || 0)) > 1) {
                 const [r] = await docPhieuNhapKengi(sp, { id: existing.id })
@@ -1995,6 +2032,12 @@ export async function syncPurchaseOrders(sp: any, items: any[], opts: SyncOption
             // nhóm phiếu bình thường (60/60). Chỉ nhận 3, bỏ hết phần còn lại —
             // nuốt phiếu huỷ vào là thổi phồng lịch sử mua hàng.
             if (/\{DEL\}/i.test(code) || Number(kv?.status) !== 3) { c.skipped++; continue }
+            // Chốt tạo mới theo mốc (chốt THẬT — bộ lọc đầu vòng chỉ để đỡ truy vấn). Thiếu ngày nhập: không đoán là mới hay cũ.
+            if (tm) {
+                if (!Number.isFinite(ngayNhapMs)) { boQua(c, `Phiếu nhập ${code}: KiotViet không trả ngày nhập — lượt quét toàn bộ không đoán ngày, chưa nhập`); continue }
+                if (ngayNhapMs < mocMs) { truocMoc++; c.skipped++; continue }
+                if (giuCu && ngayNhapMs < cuaSoCuMs) { c.skipped++; continue }   // báo gộp một dòng ở cuối
+            }
 
             // NHÀ CUNG CẤP: KiotViet LƯỢC BỎ trường khi phiếu không gắn NCC, nên
             // có phiếu thấy supplierName/supplierCode, có phiếu không. Đừng kết
@@ -2079,6 +2122,13 @@ export async function syncPurchaseOrders(sp: any, items: any[], opts: SyncOption
      * phải lỗi: phiếu cũ đã bị lượt trước hấp thụ thì đúng ra là phải giữ. */
     if (ganOk || ganGiu) {
         c.errors.push(`Thẻ kho: gắn ${ganOk} dòng theo mã phiếu nhập · giữ ${ganGiu} dòng dạng điều chỉnh (đã hấp thụ từ trước / tồn không đổi)`)
+    }
+    // Dòng THÔNG TIN (không tăng failed): giải thích vì sao "bỏ qua" vọt lên hàng nghìn từ khi quét toàn bộ
+    if (tm && truocMoc) {
+        c.errors.push(`Phiếu nhập: ${truocMoc} phiếu KiotViet có ngày nhập trước mốc đồng bộ ${ngayVNPhieu(tm.tuNgay)} — lịch sử trước khi dùng Kengi, không nhập`)
+    }
+    if (tm && giuCu) {
+        c.errors.push(`⚠ Phiếu nhập: ${cuSeTao} phiếu KiotViet ngày nhập trước ${ngayVNPhieu(tm.cuaSoCu)} chưa có trong Kengi — quá trần ${tm.tranCu} phiếu cũ/lượt nên KHÔNG tự nhập (bất thường: xem lại mốc đồng bộ ${ngayVNPhieu(tm.tuNgay)}, rồi nhập tay theo khoảng ngày)`)
     }
 }
 
