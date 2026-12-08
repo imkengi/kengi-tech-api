@@ -608,7 +608,12 @@ export function nhanTrangThaiGui(r: DongDaGui, hangDoi: { trangThai: string; loi
     if (loi.length && !con.some(h => h.trangThai === 'cho' || h.trangThai === 'dang')) {
         return { ma: 'loi_gui', nhan: 'Gửi Zalo lỗi', chiTiet: loi[0].loi, luc }
     }
-    return { ma: 'dang', nhan: 'Đang chờ gửi Zalo', chiTiet: con.length ? `${con.filter(h => h.trangThai === 'da_gui').length}/${con.length} nhóm` : null, luc }
+    // Dòng chờ còn mang lỗi lượt trước = hàng đợi đang TỰ thử lại (lib/zaloGui.ts — lỗi chưa tới n8n thử thưa dần ≈ 3 giờ):
+    // nói rõ lý do, đừng để người xem tưởng tin nằm im
+    const thuLai = con.find(h => h.trangThai === 'cho' && h.loi)
+    const dem = con.length ? `${con.filter(h => h.trangThai === 'da_gui').length}/${con.length} nhóm` : null
+    if (thuLai) return { ma: 'dang', nhan: 'Đang chờ gửi lại Zalo', chiTiet: `${dem ? `${dem} · ` : ''}lần trước lỗi: ${thuLai.loi} — Kengi tự thử lại, không cần bấm`, luc }
+    return { ma: 'dang', nhan: 'Đang chờ gửi Zalo', chiTiet: dem, luc }
 }
 
 /** Nhãn gửi cho nhiều hoá đơn (mã tra cứu ⇒ nhãn) */

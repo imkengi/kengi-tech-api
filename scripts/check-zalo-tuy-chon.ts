@@ -109,10 +109,12 @@ async function main() {
         const PHIEN = { id: 'default', duLieu: 'x.y.z', phienSo: 'p1', trangThai: 'song', uid: '1', ten: 'T', anh: null, loiCuoi: null, nguoiDangNhap: null, dangNhapLuc: new Date(), dungLuc: null, giuLuc: null }
         const dong = (id: string, dotId: string, lanThu = 0) => ({ id, dotId, groupId: `1234567${id}`, customerId: null, tenNhom: id, trangThai: 'cho', loi: null, lanThu, guiLuc: null, bien: null })
         const st = { dong: [dong('a1', 'dotHen'), dong('a2', 'dotHen'), dong('b1', 'dot1'), dong('b2', 'dot1', 0)], dot: { dot1: { id: 'dot1', noiDung: 'x', anh: '[]', trangThai: 'dang_gui' }, dotHen: { id: 'dotHen', noiDung: 'y', anh: '[]', trangThai: 'dang_gui' } } as any }
-        const khop = (r: any, w: any) => Object.entries(w || {}).every(([k, v]: [string, any]) => {
-            if (v && typeof v === 'object' && 'notIn' in v) return !v.notIn.includes(r[k])
-            if (v && typeof v === 'object' && 'in' in v) return v.in.includes(r[k])
-            if (v && typeof v === 'object' && 'lt' in v) return r[k] != null && r[k] < v.lt
+        // OR: hàng đợi lọc "tới lượt" (lượt đầu nhặt ngay, dòng thử thưa phải đủ hạn — lib/zaloGui.ts dieuKienToiLuot)
+        const khop = (r: any, w: any): boolean => Object.entries(w || {}).every(([k, v]: [string, any]) => {
+            if (k === 'OR') return (v as any[]).some(x => khop(r, x))
+            if (v && typeof v === 'object' && !(v instanceof Date) && 'notIn' in v) return !v.notIn.includes(r[k])
+            if (v && typeof v === 'object' && !(v instanceof Date) && 'in' in v) return v.in.includes(r[k])
+            if (v && typeof v === 'object' && !(v instanceof Date) && 'lt' in v) return r[k] != null && r[k] < v.lt
             return r[k] === v
         })
         const sp: any = {

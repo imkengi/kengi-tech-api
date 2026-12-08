@@ -20,7 +20,7 @@ import { ZaloApiError } from 'zca-js'
 import {
     kichThuocAnh, bamCookie, laLoiZalo, laLoiTamThoi, layApi, docTrangThai, kiemTraPhien, guiTinNhom, giuPhien, LoiPhienZalo,
 } from '../src/lib/zaloKengi'
-import { chonKenhGui, guiTiepCuaHang, guiQuaKenh, taiAnhGui } from '../src/lib/zaloGui'
+import { chonKenhGui, guiTiepCuaHang, guiQuaKenh, taiAnhGui, guiMotNhom, phanLoaiLoiMang } from '../src/lib/zaloGui'
 
 let dat = 0, hong = 0
 function ok(ten: string, dk: boolean, thucTe?: any) {
@@ -39,9 +39,11 @@ function giaSp(o: { phien?: any; ch?: any; dong?: any[]; dot?: any } = {}) {
         dot: o.dot ? { ...o.dot } : null as any,
         giam: 0,   // số lần giành dòng cho → dang
     }
-    const khop = (r: any, w: any) => Object.entries(w || {}).every(([k, v]: [string, any]) => {
-        if (v && typeof v === 'object' && 'in' in v) return v.in.includes(r[k])
-        if (v && typeof v === 'object' && 'lt' in v) return r[k] != null && r[k] < v.lt
+    const khop = (r: any, w: any): boolean => Object.entries(w || {}).every(([k, v]: [string, any]) => {
+        if (k === 'OR') return (v as any[]).some(x => khop(r, x))
+        if (v && typeof v === 'object' && !(v instanceof Date) && 'in' in v) return v.in.includes(r[k])
+        if (v && typeof v === 'object' && !(v instanceof Date) && 'notIn' in v) return !v.notIn.includes(r[k])
+        if (v && typeof v === 'object' && !(v instanceof Date) && 'lt' in v) return r[k] != null && r[k] < v.lt
         return r[k] === v
     })
     const sp: any = {
@@ -224,6 +226,55 @@ async function main() {
         ok('5i. Ảnh hỏng ⇒ tin hỏng (không gửi thiếu ảnh mà báo đã gửi), không tính là mất phiên', !r.ok && r.loi === 'Ảnh 1 hỏng' && !r.matPhien, r)
         const n = await guiQuaKenh(giaSp().sp, { loai: 'n8n', url: 'https://127.0.0.1/hook' }, { dotId: null, groupId: '1234567', noiDung: 'x', anh: [] })
         ok('5j. Kênh n8n vẫn qua bộ chặn mạng nội bộ, matPhien luôn false', !n.ok && /nội bộ/.test(n.loi || '') && n.matPhien === false, n)
+
+        /* 08/12/2026: Tino chặn chập chờn 07:41→16:05, hoá đơn thử 3 lượt trong 3 phút đều "n8n: fetch failed" rồi bỏ cuộc.
+         * Lỗi CHẮC CHẮN CHƯA TỚI n8n (chuaToi) ⇒ thử thưa dần ≈ 3 giờ; lỗi mơ hồ (có thể đã tới) giữ luật 3 lượt. */
+        const guiChuaToi = async () => ({ ok: false, loi: 'n8n: không kết nối được (n8n.vd · UND_ERR_CONNECT_TIMEOUT) — mạng hoặc tường lửa đang chặn, lệnh CHƯA tới n8n', matPhien: false, chuaToi: true })
+        g = giaSp({ phien: PHIEN_SONG, dong: [dongCho('a', 2)], dot: DOT })
+        kq = await guiTiepCuaHang(g.sp, { ...nhanh, gui: guiChuaToi as any })
+        ok('5k. Chưa tới n8n ở lượt 3 ⇒ CÒN chờ (lanThu 3, giữ lý do) — lỗi thường lượt 3 là "loi"',
+            g.st.dong[0].trangThai === 'cho' && g.st.dong[0].lanThu === 3 && /CHƯA tới n8n/.test(g.st.dong[0].loi || '') && kq.loi === 1, g.st.dong[0])
+        let goiLai = 0
+        const demGoi = async () => { goiLai++; return { ok: true, loi: null, matPhien: false } }
+        await guiTiepCuaHang(g.sp, { ...nhanh, gui: demGoi as any })
+        ok('5l. …vừa thử xong (chưa đủ 2 phút) ⇒ KHÔNG nhặt lại', goiLai === 0 && g.st.dong[0].trangThai === 'cho' && g.st.giam === 1, { goiLai, dong: g.st.dong[0] })
+        g.st.dong[0].guiLuc = new Date(Date.now() - 3 * 60_000)
+        await guiTiepCuaHang(g.sp, { ...nhanh, gui: demGoi as any })
+        ok('5m. …quá hạn chờ ⇒ nhặt lại; mạng thông ⇒ "da_gui", xoá lỗi, đợt "xong"',
+            goiLai === 1 && g.st.dong[0].trangThai === 'da_gui' && g.st.dong[0].loi === null && g.st.dot.trangThai === 'xong', { goiLai, dong: g.st.dong[0], dot: g.st.dot.trangThai })
+
+        g = giaSp({ phien: PHIEN_SONG, dong: [{ ...dongCho('a', 6), guiLuc: new Date(Date.now() - 10 * 60_000) }, { ...dongCho('b', 6), guiLuc: new Date(Date.now() - 16 * 60_000) }], dot: DOT })
+        goiLai = 0
+        await guiTiepCuaHang(g.sp, { ...nhanh, gui: demGoi as any })
+        ok('5m2. Sau lượt 6 phải chờ 15 phút: dòng 10 phút trước nằm im, dòng 16 phút trước được gửi',
+            goiLai === 1 && g.st.dong[0].trangThai === 'cho' && g.st.dong[1].trangThai === 'da_gui', g.st.dong.map(d => [d.id, d.trangThai]))
+
+        g = giaSp({ phien: PHIEN_SONG, dong: [{ ...dongCho('a', 11), guiLuc: new Date(Date.now() - 31 * 60_000) }], dot: DOT })
+        await guiTiepCuaHang(g.sp, { ...nhanh, gui: guiChuaToi as any })
+        ok('5n. Chưa tới n8n ở lượt 12 ⇒ dừng "loi", câu lỗi ghi rõ đã thử 12 lần',
+            g.st.dong[0].trangThai === 'loi' && g.st.dong[0].lanThu === 12 && /đã thử 12 lần/.test(g.st.dong[0].loi || ''), g.st.dong[0])
+
+        const guiMoHo = async () => ({ ok: false, loi: 'n8n: mất kết nối giữa chừng (n8n.vd · ECONNRESET)', matPhien: false })
+        g = giaSp({ phien: PHIEN_SONG, dong: [{ ...dongCho('a', 4), guiLuc: new Date(Date.now() - 6 * 60_000) }], dot: DOT })
+        await guiTiepCuaHang(g.sp, { ...nhanh, gui: guiMoHo as any })
+        ok('5o. Đang thử thưa mà gặp lỗi MƠ HỒ (có thể đã tới nhóm) ⇒ dừng "loi" ngay, không gửi lại nữa',
+            g.st.dong[0].trangThai === 'loi' && g.st.dong[0].lanThu === 5 && !/đã thử/.test(g.st.dong[0].loi || ''), g.st.dong[0])
+
+        const loiFetch = (cause: any) => new TypeError('fetch failed', { cause })
+        const ma = (code: string, them: any = {}) => Object.assign(new Error(code), { code, ...them })
+        ok('5p. Phân loại: hết hạn kết nối / từ chối / không phân giải / không đường ⇒ CHƯA tới',
+            ['UND_ERR_CONNECT_TIMEOUT', 'ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH'].every(c => phanLoaiLoiMang(loiFetch(ma(c))).chuaToi))
+        ok('5q. …ECONNRESET / UND_ERR_SOCKET / không có cause ⇒ KHÔNG chắc (giữ luật 3 lượt)',
+            !phanLoaiLoiMang(loiFetch(ma('ECONNRESET'))).chuaToi && !phanLoaiLoiMang(loiFetch(ma('UND_ERR_SOCKET'))).chuaToi
+            && !phanLoaiLoiMang(new TypeError('fetch failed')).chuaToi && phanLoaiLoiMang(loiFetch(ma('UND_ERR_SOCKET'))).ma === 'UND_ERR_SOCKET')
+        ok('5r. …ETIMEDOUT chỉ tính lúc ĐANG KẾT NỐI; AggregateError phải MỌI lần thử đều chưa tới',
+            phanLoaiLoiMang(loiFetch(ma('ETIMEDOUT', { syscall: 'connect' }))).chuaToi && !phanLoaiLoiMang(loiFetch(ma('ETIMEDOUT', { syscall: 'read' }))).chuaToi
+            && phanLoaiLoiMang(loiFetch(new AggregateError([ma('ETIMEDOUT'), ma('ECONNREFUSED')]))).chuaToi
+            && !phanLoaiLoiMang(loiFetch(new AggregateError([ma('ETIMEDOUT'), ma('ECONNRESET')]))).chuaToi)
+
+        const that = await guiMotNhom('https://khong-co-that.invalid/hook-bi-mat', { dotId: null, groupId: '1234567', noiDung: 'x', anh: [] })
+        ok('5s. Gọi THẬT tới tên miền không tồn tại ⇒ chuaToi + câu tiếng Việt có tên máy + mã, KHÔNG lộ đường dẫn webhook',
+            !that.ok && that.chuaToi === true && /^n8n: không kết nối được \(khong-co-that\.invalid · (ENOTFOUND|EAI_AGAIN)\)/.test(that.loi || '') && !/hook-bi-mat/.test(that.loi || ''), that)
     }
 
     /* 6 — Tải ảnh: chặn link nội bộ */

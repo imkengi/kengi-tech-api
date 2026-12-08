@@ -123,7 +123,33 @@ export function kiemUrlN8n(url: string): string | null {
     return null
 }
 
-export async function goiN8n(url: string, body: any, timeoutMs = 60_000): Promise<{ ok: boolean; status: number; data: any; text: string }> {
+/**
+ * Mã lỗi mạng mà lời gọi CHẮC CHẮN CHƯA TỚI máy n8n — chưa bắt tay xong TCP (tường lửa bỏ rơi gói = hết 10 giây
+ * chờ kết nối, cổng từ chối, không phân giải được tên miền, không có đường mạng). Gửi lại những lỗi này KHÔNG thể
+ * làm khách nhận tin hai lần. ECONNRESET / UND_ERR_SOCKET ("other side closed") KHÔNG thuộc nhóm này: kết nối đã
+ * mở, lệnh có thể đã tới n8n rồi mới đứt.
+ */
+const MA_CHUA_TOI = new Set(['UND_ERR_CONNECT_TIMEOUT', 'ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH', 'EADDRNOTAVAIL'])
+
+/** "fetch failed" của Node ⇒ mã thật trong cause (AggregateError khi thử nhiều địa chỉ: mọi lần đều phải chưa tới) */
+export function phanLoaiLoiMang(e: any): { ma: string | null; chuaToi: boolean } {
+    const c = e?.cause
+    if (!c || typeof c !== 'object') return { ma: null, chuaToi: false }
+    if (Array.isArray(c.errors) && c.errors.length) {
+        const ma = c.errors.map((x: any) => String(x?.code || '?'))
+        // ETIMEDOUT trong AggregateError = từng địa chỉ hết hạn KẾT NỐI (net.connect thử lần lượt), chưa gửi gì
+        return { ma: [...new Set(ma)].join('+'), chuaToi: ma.every((m: string) => MA_CHUA_TOI.has(m) || m === 'ETIMEDOUT') }
+    }
+    const ma = c.code ? String(c.code) : null
+    return { ma, chuaToi: !!ma && (MA_CHUA_TOI.has(ma) || (ma === 'ETIMEDOUT' && c.syscall === 'connect')) }
+}
+
+/**
+ * `chuaToi` = chắc chắn lệnh CHƯA tới n8n (xem MA_CHUA_TOI) ⇒ hàng đợi được thử lại thưa dần cả mấy giờ.
+ * 08/12/2026 15:46–15:57: một hoá đơn thử 6 lần (hai đợt) đều "fetch failed" khi Tino chặn chập chờn từ 07:41 tới
+ * 16:05 — câu lỗi chỉ ghi "n8n: fetch failed", hàng đợi bỏ cuộc sau 3 phút, chủ shop phải tự bấm Gửi lại.
+ */
+export async function goiN8n(url: string, body: any, timeoutMs = 60_000): Promise<{ ok: boolean; status: number; data: any; text: string; chuaToi?: boolean }> {
     const loi = kiemUrlN8n(url)
     if (loi) return { ok: false, status: 0, data: null, text: loi }
     const ctrl = new AbortController()
@@ -135,7 +161,19 @@ export async function goiN8n(url: string, body: any, timeoutMs = 60_000): Promis
         try { data = text ? JSON.parse(text) : null } catch { data = null }
         return { ok: r.ok, status: r.status, data, text: text.slice(0, 500) }
     } catch (e: any) {
-        return { ok: false, status: 0, data: null, text: e?.name === 'AbortError' ? `n8n không trả lời sau ${timeoutMs / 1000} giây` : String(e?.message || e) }
+        if (e?.name === 'AbortError') return { ok: false, status: 0, data: null, text: `n8n không trả lời sau ${timeoutMs / 1000} giây` }
+        const { ma, chuaToi } = phanLoaiLoiMang(e)
+        let may = ''
+        try { may = new URL(url).host } catch { may = '' }
+        // Chỉ in TÊN MÁY: đường dẫn webhook n8n là bí mật của cửa hàng
+        console.warn(`[Zalo n8n] không gọi được ${may}: ${String(e?.message || e).slice(0, 80)}${ma ? ` (${ma})` : ''}${chuaToi ? ' — chưa tới n8n' : ''}`)
+        const noi = [may, ma].filter(Boolean).join(' · ')
+        const text = chuaToi
+            ? `không kết nối được (${noi}) — mạng hoặc tường lửa đang chặn, lệnh CHƯA tới n8n`
+            : ma && /^(ECONNRESET|UND_ERR_SOCKET)$/.test(ma)
+                ? `mất kết nối giữa chừng (${noi}) — không rõ n8n đã nhận lệnh chưa`
+                : `${String(e?.message || e)}${ma ? ` (${ma})` : ''}`
+        return { ok: false, status: 0, data: null, text, chuaToi }
     } finally { clearTimeout(hen) }
 }
 
@@ -230,6 +268,8 @@ export function loiGuiN8n(thongBao: string): string {
         return `n8n: ${s} — phiên đăng nhập Zalo trong n8n đã hết hạn: đăng nhập lại Zalo ở credential của node Zalo trong n8n rồi bấm "Gửi lại tin lỗi"`
     if (/workflow execution failed|error in workflow|workflow could not be started|problem in node/i.test(s))
         return `n8n: ${s} — mở n8n › Executions xem node nào lỗi (hay gặp nhất: phiên đăng nhập Zalo hết hạn, cần đăng nhập lại Zalo trong n8n)`
+    // goiN8n: đứt sau khi đã mở kết nối — tin có thể đã tới nhóm (08/12/2026)
+    if (/không rõ n8n đã nhận lệnh/.test(s)) return `n8n: ${s} — xem trong nhóm Zalo đã có tin chưa rồi hẵng bấm Gửi lại`
     return `n8n: ${s}`
 }
 
@@ -239,7 +279,7 @@ export async function guiMotNhom(url: string, tin: {
     dotId: string | null; groupId: string; noiDung: string; anh: string[]; tieuDe?: string | null
     maKhach?: string | null; tenKhach?: string | null; tenNhom?: string | null; bien?: Record<string, string> | null
     tuyChon?: TuyChonTin | null
-}): Promise<{ ok: boolean; loi: string | null }> {
+}): Promise<{ ok: boolean; loi: string | null; chuaToi?: boolean }> {
     // Vị trí định dạng tính trên đúng chữ gửi đi — nên soạn KHÔNG chèn @All (n8n tự quyết nhắc cả nhóm)
     const soan = soanTin(dienMau(tin.noiDung, tin), tin.tuyChon ? { ...tin.tuyChon, nhacCaNhom: false } : null)
     const r = await goiN8n(url, {
@@ -249,7 +289,7 @@ export async function guiMotNhom(url: string, tin: {
     }, 30_000)
     if (r.ok && !(r.data && (r.data.success === false || r.data.ok === false))) return { ok: true, loi: null }
     const thongBao = r.data?.error || r.data?.message || r.text || `HTTP ${r.status}`
-    return { ok: false, loi: loiGuiN8n(thongBao) }
+    return { ok: false, loi: loiGuiN8n(thongBao), ...(r.chuaToi ? { chuaToi: true } : {}) }
 }
 
 // ─── Kênh gửi: Zalo đăng nhập trong Kengi (ưu tiên) hoặc n8n ────────────────
@@ -319,6 +359,23 @@ export async function guiQuaKenh(sp: any, kenh: KenhGui, tin: TinGui, anhSan?: {
 
 const LAN_THU_TOI_DA = 3
 
+/**
+ * Lỗi CHƯA TỚI n8n (kq.chuaToi — tường lửa/mạng chặn, xem MA_CHUA_TOI): 3 lượt đầu giữ nhịp cũ (mỗi phút một lần),
+ * sau đó thử THƯA DẦN theo bảng dưới — tổng ≈ 3 giờ — rồi mới dừng ở "lỗi". Vụ chặn 16/11 kéo ~6 giờ, 08/12 chập
+ * chờn ~8 giờ: bỏ cuộc sau 3 phút là bắt chủ shop canh mạng thông rồi tự bấm Gửi lại.
+ * Khoá = số lượt ĐÃ thử (lanThu), giá trị = số phút chờ kể từ lượt đó (guiLuc) trước khi được nhặt lại.
+ */
+export const LAN_THU_MANG_TOI_DA = 12
+export const CHO_SAU_LUOT_MANG_PHUT: Readonly<Record<number, number>> = { 3: 2, 4: 5, 5: 10, 6: 15, 7: 30, 8: 30, 9: 30, 10: 30, 11: 30 }
+
+/** Điều kiện "tới lượt" của dòng chờ: lượt đầu (lanThu < 3) nhặt ngay; dòng đang thử thưa thì phải chờ đủ hạn */
+export function dieuKienToiLuot(bayGio: number): any[] {
+    return [
+        { lanThu: { lt: LAN_THU_TOI_DA } },
+        ...Object.entries(CHO_SAU_LUOT_MANG_PHUT).map(([k, phut]) => ({ lanThu: Number(k), guiLuc: { lt: new Date(bayGio - phut * 60_000) } })),
+    ]
+}
+
 /** Gửi tiếp hàng đợi của MỘT cửa hàng — tối đa `guiMoiPhut` nhóm. `gui`/`nghiMs` chỉ để bộ kiểm thay chỗ. */
 export async function guiTiepCuaHang(sp: any, tuy: {
     nganSachMs?: number; gui?: typeof guiQuaKenh; nghiMs?: () => number
@@ -338,8 +395,9 @@ export async function guiTiepCuaHang(sp: any, tuy: {
     const toiDa = Math.min(30, Math.max(1, Number(ch?.guiMoiPhut) || 4))
     // Đợt hẹn giờ chưa tới: loại ngay trong câu hỏi — để chúng lọt vào `take` là chặn mất lượt của đợt khác
     const chuaToiGio = await dotChuaToiGio(sp)
+    // Dòng đang thử thưa (lỗi chưa tới n8n) chưa tới hạn: loại ngay trong câu hỏi như đợt hẹn giờ ở trên
     const hang = await sp.zaloDotGuiNhom.findMany({
-        where: { trangThai: 'cho', ...(chuaToiGio.length ? { dotId: { notIn: chuaToiGio } } : {}) },
+        where: { trangThai: 'cho', ...(chuaToiGio.length ? { dotId: { notIn: chuaToiGio } } : {}), OR: dieuKienToiLuot(Date.now()) },
         orderBy: { id: 'asc' }, take: toiDa,
     })
     let daGui = 0, loi = 0
@@ -373,9 +431,12 @@ export async function guiTiepCuaHang(sp: any, tuy: {
             return { daGui, loi, tamDung: kq.loi || 'Phiên Zalo hết hạn' }
         } else {
             loi++
-            // Một phần tin đã tới nhóm (khongThuLai) ⇒ dừng ở "lỗi" luôn, tự gửi lại là khách nhận chữ hai lần
-            const conThu = !kq.khongThuLai && (h.lanThu + 1) < LAN_THU_TOI_DA
-            await sp.zaloDotGuiNhom.update({ where: { id: h.id }, data: { trangThai: conThu ? 'cho' : 'loi', loi: kq.loi } })
+            // Một phần tin đã tới nhóm (khongThuLai) ⇒ dừng ở "lỗi" luôn, tự gửi lại là khách nhận chữ hai lần.
+            // Lỗi chưa tới n8n (chuaToi) ⇒ được thử thưa dần tới LAN_THU_MANG_TOI_DA lượt (≈ 3 giờ).
+            const daThu = h.lanThu + 1
+            const conThu = !kq.khongThuLai && daThu < (kq.chuaToi ? LAN_THU_MANG_TOI_DA : LAN_THU_TOI_DA)
+            const loiLuu = !conThu && kq.chuaToi ? `${kq.loi} (đã thử ${daThu} lần trong khoảng 3 giờ)` : kq.loi
+            await sp.zaloDotGuiNhom.update({ where: { id: h.id }, data: { trangThai: conThu ? 'cho' : 'loi', loi: loiLuu } })
         }
         await new Promise(r => setTimeout(r, nghiMs()))   // giãn trong cùng một phút
     }

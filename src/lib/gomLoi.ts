@@ -58,7 +58,23 @@ function coChu(x: any): string | null {
     return s ? s : null
 }
 
+/**
+ * NGUYÊN NHÂN GỐC của lỗi bọc ngoài (`err.cause`) — fetch của Node chỉ ném "fetch failed", lý do thật
+ * (UND_ERR_CONNECT_TIMEOUT = tường lửa bỏ rơi, ECONNREFUSED, ECONNRESET, ENOTFOUND…) nằm trong cause.
+ * 08/12/2026 cả ngày 07:41→16:05 log chỉ ghi "fetch failed" hàng trăm lần, không phân biệt được Tino
+ * chặn hay mạng chập. AggregateError (thử nhiều địa chỉ) thì gom mã của từng lần.
+ */
+function nguyenNhan(err: any): string | null {
+    const c = err?.cause
+    if (!c || typeof c !== 'object') return null
+    const ma = c.code || (Array.isArray(c.errors) ? [...new Set(c.errors.map((x: any) => x?.code).filter(Boolean))].join('+') : '')
+    const chu = coChu(c.message)
+    const s = [ma, chu && chu !== coChu(err?.message) ? chu : null].filter(Boolean).join(' ')
+    return s ? s.slice(0, 160) : null
+}
+
 export function moTaLoi(err: any): string {
+    const goc = nguyenNhan(err)
     const chinh = [
         err?.code && `code=${err.code}`,
         /* Ném thẳng chuỗi/số cũng là chuyện có thật — giữ nguyên nội dung.
@@ -66,6 +82,7 @@ export function moTaLoi(err: any): string {
          * "[object Object]", nhìn như có thông tin mà thật ra không có gì. */
         coChu(err?.message) || coChu(err?.name)
         || (typeof err === 'number' ? String(err) : coChu(err)),
+        goc && `nguyên nhân=${goc}`,
         err?.meta && `meta=${JSON.stringify(err.meta).slice(0, 200)}`,
     ].filter(Boolean).join(' | ')
     if (chinh) return chinh

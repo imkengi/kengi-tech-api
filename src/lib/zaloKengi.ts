@@ -372,8 +372,9 @@ export async function dangNhapQR(sp: any, nguoi: string | null, phat: (s: SuKien
 // ─── Gửi tin + quét nhóm ────────────────────────────────────────────────────
 
 export interface AnhGui { data: Buffer; ten: string; rong?: number; cao?: number }
-/** khongThuLai: một phần tin ĐÃ tới nhóm (chữ đi rồi, ảnh hỏng) — gửi lại tự động là khách nhận chữ hai lần */
-export interface KetQuaGuiZalo { ok: boolean; loi: string | null; matPhien: boolean; khongThuLai?: boolean }
+/** khongThuLai: một phần tin ĐÃ tới nhóm (chữ đi rồi, ảnh hỏng) — gửi lại tự động là khách nhận chữ hai lần.
+ *  chuaToi: lệnh CHẮC CHẮN chưa tới máy gửi (chưa kết nối được — lib/zaloGui.ts phanLoaiLoiMang) ⇒ được thử thưa dần lâu hơn. */
+export interface KetQuaGuiZalo { ok: boolean; loi: string | null; matPhien: boolean; khongThuLai?: boolean; chuaToi?: boolean }
 /** Tuỳ chọn đã soạn (lib/zaloTuyChon.ts soanTin) */
 export interface TuyChonZca { styles?: Array<{ start: number; len: number; st: string }>; mentions?: Array<{ pos: number; uid: string; len: number }>; urgency?: 0 | 1 | 2; ttl?: number }
 

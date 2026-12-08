@@ -155,6 +155,16 @@ function main() {
     ok('M4c. ném chuỗi rỗng → vẫn ra chữ', moTaLoi('').length > 0, moTaLoi(''))
     ok('M4d. ném chuỗi thường → giữ nguyên', moTaLoi('sập' as any) === 'sập', moTaLoi('sập' as any))
 
+    // M5 — fetch của Node: "fetch failed" bọc nguyên nhân thật trong cause (08/12/2026: cả ngày log chỉ có "fetch failed")
+    const ff = new TypeError('fetch failed', { cause: Object.assign(new Error('Connect Timeout Error (attempted address: vd.test:443, timeout: 10000ms)'), { code: 'UND_ERR_CONNECT_TIMEOUT' }) })
+    const taFF = moTaLoi(ff)
+    ok('M5. fetch failed ⇒ kèm MÃ nguyên nhân', /^fetch failed \| nguyên nhân=UND_ERR_CONNECT_TIMEOUT Connect Timeout/.test(taFF), taFF)
+    const agg = new TypeError('fetch failed', { cause: Object.assign(new AggregateError([Object.assign(new Error('a'), { code: 'ECONNREFUSED' }), Object.assign(new Error('b'), { code: 'ETIMEDOUT' })], ''), {}) })
+    ok('M5b. AggregateError ⇒ gom mã từng lần thử', /nguyên nhân=ECONNREFUSED\+ETIMEDOUT/.test(moTaLoi(agg)), moTaLoi(agg))
+    const trung = new Error('hỏng', { cause: new Error('hỏng') })
+    ok('M5c. cause trùng chữ, không mã ⇒ không lặp lại', moTaLoi(trung) === 'hỏng', moTaLoi(trung))
+    ok('M5d. cause không phải object ⇒ bỏ qua', moTaLoi(new Error('x', { cause: 'chuỗi' })) === 'x', moTaLoi(new Error('x', { cause: 'chuỗi' })))
+
     console.log(`\n${dat}/${dat + hong} ca đạt`)
     if (hong) process.exit(1)
 }

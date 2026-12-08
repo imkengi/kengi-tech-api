@@ -431,6 +431,14 @@ async function main() {
             nhanTrangThaiGui(r('da_xep'), [{ trangThai: 'da_gui', loi: null }, { trangThai: 'cho', loi: null }]).ma === 'dang'
             && nhanTrangThaiGui(r('da_xep'), [{ trangThai: 'loi', loi: 'Nhóm đã giải tán' }]).chiTiet === 'Nhóm đã giải tán'
             && nhanTrangThaiGui(r('da_xep'), [{ trangThai: 'huy', loi: null }]).nhan === 'Đã huỷ gửi')
+        {
+            // 08/12/2026: hàng đợi đang TỰ thử lại (dòng 'cho' còn mang lỗi lượt trước) ⇒ nói rõ, không để "Đang chờ" im lìm
+            const tl = nhanTrangThaiGui(r('da_xep'), [{ trangThai: 'cho', loi: 'n8n: không kết nối được (n8n.vd · UND_ERR_CONNECT_TIMEOUT)' }])
+            ok('11o2. Nhóm chờ còn lỗi lượt trước ⇒ "Đang chờ gửi lại Zalo" + lý do + "tự thử lại"',
+                tl.ma === 'dang' && tl.nhan === 'Đang chờ gửi lại Zalo' && /^0\/1 nhóm · lần trước lỗi: n8n: không kết nối/.test(tl.chiTiet || '') && /tự thử lại/.test(tl.chiTiet || ''), tl)
+            const im = nhanTrangThaiGui(r('da_xep'), [{ trangThai: 'cho', loi: null }])
+            ok('11o3. …chờ lần đầu (chưa lỗi) ⇒ nhãn CŨ, chi tiết chỉ đếm nhóm', im.nhan === 'Đang chờ gửi Zalo' && im.chiTiet === '0/1 nhóm', im)
+        }
         ok('11p. Giờ gửi tự động 7:00–20:59 giờ VN', !trongGioGui(new Date('2026-10-28T23:59:00Z')) && trongGioGui(new Date('2026-10-29T00:00:00Z'))
             && trongGioGui(new Date('2026-10-29T13:59:00Z')) && !trongGioGui(new Date('2026-10-29T14:00:00Z')))
 
