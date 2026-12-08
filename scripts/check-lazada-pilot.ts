@@ -34,6 +34,13 @@
  *     lên sàn, loại từng SKU, chồng kế hoạch), sửa (giữ hạn; hạ theo mức giảm + biên độ, nâng luôn được), kết thúc sớm (hạn hôm
  *     nay); thực thi: Xem trước không ghi, Tự động mỗi SKU một lời gọi + một dòng sổ, đủ lượt cho cả kế hoạch, soát lại giá / KM /
  *     vốn lúc ghi, mất mạng ⇒ KHÔNG RÕ + dừng, lỗi thường ⇒ từng dòng, token ⇒ dừng, duyệt muộn ⇒ chạy từ hôm nay.
+ * 13. Đăng sản phẩm mới (08/12/2026): lớp gọi API (cây ngành, thuộc tính, gợi ý ngành, lỗi đọc), danh bạ thương hiệu, form, kế
+ *     hoạch, thực thi (KHÔNG RÕ / hỏng / ảnh / rào lúc ghi), chu kỳ tự đăng theo hồ sơ (mặc định TẮT), nối dây.
+ * 14. Combo & quà tặng — Flexi Combo (08/12/2026): tham số gửi + đọc phản hồi + phân loại lỗi CHẮC chưa ghi ≠ KHÔNG RÕ; rào lãi
+ *     đơn xấu nhất (theo món: món này + món rẻ nhất; theo tiền: max(ngưỡng, giá)); lập kế hoạch (bậc, ngày, quà, loại từng SKU,
+ *     idempotency); khoá chéo combo ↔ khuyến mãi / hạ giá gốc (người, AI, chu kỳ) — nâng giá vẫn được; thực thi Xem trước không
+ *     ghi, Tự động tạo ĐÚNG MỘT lần + thêm SKU + đọc lại; giá / vốn đổi lúc duyệt ⇒ bỏ SKU; thiếu quyền ⇒ câu xin nhóm quyền;
+ *     mất mạng ⇒ dò lại theo tên, không thấy ⇒ KHÔNG RÕ; kết thúc combo (đọc lại khi Lazada báo lỗi); kẹt 'running' ⇒ KHÔNG RÕ.
  */
 import * as fs from 'fs'
 import * as path from 'path'
@@ -46,12 +53,14 @@ import {
     doiGiaLazadaQuaPilot, thongTinLazadaChoAi, soatSkuLazadaChoAi, tinhGiaSkuLazadaChoAi, LoiKhongRoLazada, LoiTokenLazada,
     quetDanhBaThuongHieuLazada, timThuongHieuLazada, tuyChonDangLazada, thuocTinhNganhLazada, timNganhLazada, goiYAnhChoSkuLazada,
     taoKeHoachDangLazada, luuHoSoLazada, xoaHoSoLazada, loiDangChacChuaTao, HUONG_DAN_LAZADA_PILOT,
+    taoKeHoachComboLazada, taoKeHoachKetThucComboLazada, kinhTeComboSku, locSkuComboLazada, chuanBacComboLazada, loiComboChacChuaGui,
     type NgCanhLazada, type DichVuLazada,
 } from '../src/lib/lazadaPilot'
 import { LAZADA_TOOLS, LAZADA_TOOL_NHAY_CAM } from '../src/routes/mcpLazadaTools'
 import { TOOL_LAZADA_PILOT, toolAiBiChan } from '../src/lib/quyenToolAi'
 import { polCua, khoaListing } from '../src/lib/laiRiengPilot'
-import { LazadaService } from '../src/services/platforms/lazada'
+import { LazadaService, LoiChuaGuiLazada, LoiQuyenApiLazada } from '../src/services/platforms/lazada'
+import { danhGiaGia } from '../src/lib/giaShopee'
 import { xoaDemPhiTheoNganh } from '../src/lib/shopeeTuQuan'
 import { viecCanNguoi, ketQuaDeBao } from '../src/lib/pilotBaoChuShop'
 import { dauNgayVN } from '../src/lib/shopeePilot'
@@ -368,6 +377,73 @@ const ngCanhDang = (kho: Kho = khoMoi()): NgCanhLazada & { kho: Kho } => ({ ...n
 const dongSku = (st: any, sku: string) => st.products.find((p: any) => p.sellerSku === sku)
 const listingCua = (id: string) => listing.find(l => l.id === id)
 const json = (x: any) => JSON.stringify(x).slice(0, 1500)
+
+
+/* ── Lazada giả: FLEXI COMBO (mục 14) — combo trên "Lazada" nằm trong `combos`; `daLamDu` = Lazada ĐÃ làm dù trả lỗi (mất kết nối) ── */
+let combos: { id: string; ten: string; trangThai: string; tuMs: number; denMs: number; sku: string[] }[] = []
+let loiCTao: any = null, loiCThem: any = null, loiCDsSp: any = null, loiCCt: any = null, loiCTat: any = null, loiCDs: any = null
+let hongThem: Record<string, string> = {}
+let ttSauTao = 'NOT_START'
+let daLamDu = false
+let soCombo = 0
+function datCombo() {
+    combos = []; loiCTao = null; loiCThem = null; loiCDsSp = null; loiCCt = null; loiCTat = null; loiCDs = null
+    hongThem = {}; ttSauTao = 'NOT_START'; daLamDu = false; soCombo = 0
+}
+const comboRa = (c: typeof combos[number]) => ({ id: c.id, ten: c.ten, trangThai: c.trangThai, tuMs: c.tuMs, denMs: c.denMs, apDung: 'SPECIFIC_PRODUCTS', tieuChi: '', nguong: [], loaiGiam: '', giam: [], soDon: null, daDung: null, quaTang: [] })
+const lzCombo = async (): Promise<DichVuLazada> => {
+    const fb = await lzGia()
+    const tim = (id: string) => combos.find(c => c.id === id)
+    return {
+        ...fb,
+        taoFlexiCombo: async (o: any) => {
+            goi.push(['ctao', JSON.parse(JSON.stringify(o))])
+            LazadaService.thamSoTaoCombo(o)   // tham số thật qua bộ dựng của LazadaService — rào trước khi gửi chạy y hệt
+            const c = { id: String(9616200353530 + (++soCombo)), ten: o.ten, trangThai: ttSauTao, tuMs: o.tuMs, denMs: o.denMs, sku: [] as string[] }
+            if (loiCTao) { if (daLamDu) combos.push(c); throw loiCTao }
+            combos.push(c)
+            return { id: c.id }
+        },
+        themSpFlexiCombo: async (id: string, skuIds: string[]) => {
+            goi.push(['cthem', id, [...skuIds]])
+            const c = tim(id)
+            if (loiCThem) { if (daLamDu && c) c.sku.push(...skuIds); throw loiCThem }
+            if (c) c.sku.push(...skuIds.filter(s => !hongThem[s]))
+            return { hong: { ...hongThem } }
+        },
+        dsSpFlexiCombo: async (id: string) => { goi.push(['cdssp', id]); if (loiCDsSp) throw loiCDsSp; return [...(tim(id)?.sku || [])] },
+        chiTietFlexiCombo: async (id: string) => {
+            goi.push(['cct', id])
+            if (loiCCt) throw loiCCt
+            const c = tim(id)
+            if (!c) throw new Error(`Lazada flexicombo/details không trả combo ${id}`)
+            return comboRa(c)
+        },
+        dsFlexiCombo: async (o: any = {}) => {
+            goi.push(['cds', { ...o }])
+            if (loiCDs) throw loiCDs
+            const ds = combos.filter(c => !o.ten || c.ten === o.ten).map(comboRa)
+            return { ds, tong: ds.length }
+        },
+        tatFlexiCombo: async (id: string) => {
+            goi.push(['ctat', id])
+            const c = tim(id)
+            if (loiCTat) { if (daLamDu && c) c.trangThai = 'SUSPEND'; throw loiCTat }
+            if (c) c.trangThai = 'SUSPEND'
+        },
+    }
+}
+/** lời gọi Flexi Combo đã gửi Lazada giả theo loại: ctao / cthem / cdssp / cct / cds / ctat */
+const cGoi = (t: string) => goi.filter(g => g[0] === t)
+/** ngữ cảnh có Lazada giả đủ đường COMBO */
+const ngCanhCombo = (kho: Kho = khoMoi()): NgCanhLazada & { kho: Kho } => ({ ...ngCanh(kho), taoLazada: lzCombo }) as any
+/** món quà rẻ: mã 606 «Móc khoá» (một SKU 6061 MK, 15.000đ, vốn 5.000đ, tồn 5 — đã đồng bộ, đã nối mã kho) */
+function themQua() {
+    items.push(maLz(606, 'Móc khoá', [skuLz(6061, 'MK', 15000)]))
+    hang.push(hangMoi('pMK', 'MK', 5000, 10))
+    listing.push({ id: 'op6', channelId: 'lz1', categoryId: '601', platformProductId: '606', name: 'Móc khoá', sku: 'MK', price: 15000, stock: 5, status: 'NORMAL', localProductId: 'pMK', imageUrl: null, updatedAt: new Date(1), syncedAt: new Date(NOW - 10 * 60_000) })
+    xoaBoNhoDocLazada(prisma)
+}
 
 async function main() {
     // ─── 1. Chính sách ───────────────────────────────────────────────────────────
@@ -2148,6 +2224,335 @@ async function main() {
             /else await conLuotGhi\(ctx, cfg\.policy\)\s+if \(!\(await ctx\.kho\.gianhKeHoach\(plan\.id\)\)\)[\s\S]{0,400}if \(plan\.kind === 'listing'\) return thucThiDangLazada\(/.test(lib))
         dung('13e3. hướng dẫn có mục «Đăng sản phẩm mới» (hồ sơ, danh bạ thương hiệu, Pending QC, tự đăng mặc định TẮT)',
             /Đăng sản phẩm mới/.test(HUONG_DAN_LAZADA_PILOT) && /danh bạ thương hiệu/i.test(HUONG_DAN_LAZADA_PILOT) && /Pending QC/.test(HUONG_DAN_LAZADA_PILOT) && /Hồ sơ đăng hàng/.test(HUONG_DAN_LAZADA_PILOT))
+    }
+
+    // ─── 14. Combo & quà tặng — Flexi Combo (08/12/2026) ─────────────────────────────────────────────────────────────────
+    {
+        const ngay = (ms: number) => new Date(ms + 7 * GIO).toISOString().slice(0, 10)
+        const H = ngay(NOW), HQ = ngay(NOW - NGAY), MAI = ngay(NOW + NGAY), M2 = ngay(NOW + 2 * NGAY)
+        const ms = (v: any, cuoi?: boolean) => LazadaService.msNgayLazada(v, cuoi) as number
+
+        // ── lớp gọi API: tham số gửi, phản hồi, lỗi
+        const ts0 = { ten: 'Mua 2 giảm', tieuChi: 'QUANTITY' as const, nguong: [2, 3], loaiGiam: 'money' as const, giam: [10000, 20000], soDon: 1000, tuMs: NOW + 600_000, denMs: NOW + 2 * NGAY }
+        const p0 = LazadaService.thamSoTaoCombo(ts0)
+        dung('14a. tham số tạo combo giảm tiền: áp cho SKU chọn, không cộng dồn, kênh 1, ngưỡng / mức giảm là MẢNG CHUỖI, giờ epoch ms, không có quà',
+            p0.apply === 'SPECIFIC_PRODUCTS' && p0.stackable === 'false' && p0.platform_channel === '1' && p0.criteria_type === 'QUANTITY'
+            && p0.criteria_value === '["2","3"]' && p0.discount_type === 'money' && p0.discount_value === '["10000","20000"]' && p0.order_numbers === '1000'
+            && p0.start_time === String(NOW + 600_000) && p0.end_time === String(NOW + 2 * NGAY) && !('gift_skus' in p0), json(p0))
+        const pq = LazadaService.thamSoTaoCombo({ ...ts0, loaiGiam: 'freeGift', nguong: [2], giam: [], qua: [{ itemId: '123456789012345678', skuId: '6061' }] })
+        dung('14b. tham số combo tặng quà: freeGift, mức giảm "0" mỗi bậc, gift_skus ghép THẲNG chuỗi số (mã dài không mất chữ số), 1 quà / đơn',
+            pq.discount_type === 'freeGift' && pq.discount_value === '["0"]' && pq.gift_skus === '[{"productId":123456789012345678,"skuId":6061}]' && pq.gift_buy_limit_value === '["1"]', json(pq))
+        const saiTs = (o: any) => { try { LazadaService.thamSoTaoCombo({ ...ts0, ...o }); return null } catch (e: any) { return e } }
+        const sai = [saiTs({ ten: ' ' }), saiTs({ ten: 'x'.repeat(101) }), saiTs({ tieuChi: 'X' }), saiTs({ loaiGiam: 'discount' }), saiTs({ nguong: [], giam: [] }),
+            saiTs({ nguong: [1, 2, 3, 4], giam: [1000, 2000, 3000, 4000] }), saiTs({ nguong: [3, 2] }), saiTs({ giam: [10000] }), saiTs({ giam: [20000, 10000] }),
+            saiTs({ tieuChi: 'AMOUNT', nguong: [100000, 200000], giam: [100000, 150000] }), saiTs({ soDon: 0 }), saiTs({ denMs: NOW }), saiTs({ tuMs: 1.5 }),
+            saiTs({ loaiGiam: 'freeGift', qua: [] }), saiTs({ loaiGiam: 'freeGift', qua: [{ itemId: 'a1', skuId: '2' }] }), saiTs({ loaiGiam: 'freeGift', qua: [{ itemId: '1', skuId: '2' }], soQua: 11 })]
+        dung('14c. rào trước khi gửi: tên rỗng / > 100 ký tự, tiêu chí lạ, kiểu % (discount), 0 / 4 bậc, ngưỡng không tăng, số mức giảm lệch, giảm không tăng, giảm ≥ ngưỡng đơn, số đơn 0, giờ ngược / lẻ, quà thiếu / mã không số / > 10 quà ⇒ LoiChuaGuiLazada "KHÔNG gửi"',
+            sai.every(e => e instanceof LoiChuaGuiLazada && /KHÔNG gửi/.test(e.message)), json(sai.map(e => e?.message || null)))
+        const lk = (d: any) => LazadaService.loiKhuyenMai(d, 'flexicombo/create')
+        const k1 = lk({ data: 9616200353530, success: true }), k2 = lk({ code: '0', data: { data: 5, success: true } })
+        const k3 = lk({ success: false, error_code: 'E022', error_msg: 'Param invalid' }), k4 = lk({ code: 'IllegalAccessToken', message: 'The specified access token is invalid' })
+        const k5 = lk({ code: 'InsufficientPermission', message: 'App does not have permission to call this API' })
+        const k6 = lk({ code: '0', data: { success: 'false', errorCode: 'E023', errorMsg: 'deactivate failed' } }), k7 = lk({ foo: 1 })
+        const k8 = lk({ code: '0', success: true, data: { success: false, error_code: 'E021', error_msg: 'x' } })
+        dung('14d. phản hồi nhóm khuyến mãi: thành công (một tầng / lồng, code "0") ⇒ null; success false (snake / camel, tầng lồng) ⇒ lỗi NGUYÊN VĂN nhãn "Lazada flexicombo/…"; token ⇒ "Lazada từ chối kênh"; thiếu quyền ⇒ LoiQuyenApiLazada; không code lẫn success ⇒ lỗi KHÔNG nhãn',
+            k1 === null && k2 === null && LazadaService.thanKm({ code: '0', data: { data: 5, success: true } }) === 5
+            && /^Lazada flexicombo\/create: \[E022\] Param invalid$/.test(k3?.message || '') && /^Lazada từ chối kênh: \[IllegalAccessToken\]/.test(k4?.message || '')
+            && k5 instanceof LoiQuyenApiLazada && /^Lazada flexicombo\/create: /.test(k5.message)
+            && /\[E023\] deactivate failed/.test(k6?.message || '') && !!k7 && !/^Lazada /.test(k7.message) && /không phải của Lazada/.test(k7.message)
+            && /\[E021\] x/.test(k8?.message || ''), json([k1, k2, k3?.message, k4?.message, k5?.message, k6?.message, k7?.message, k8?.message]))
+        const cg = (e: any) => loiComboChacChuaGui(e)
+        dung('14e. lỗi CHẮC chưa ghi (chưa gửi / Lazada từ chối có nhãn / thiếu quyền / token / HTTP 4xx) ≠ KHÔNG RÕ (mất mạng / 5xx / phản hồi lạ / thành công thiếu mã)',
+            cg(new LoiChuaGuiLazada('x')) && cg(new ToolError('x')) && cg(k5) && cg(k3) && cg(k4) && cg(new Error('HTTP 404 Not Found: x'))
+            && !cg(new Error('fetch failed')) && !cg(new Error('HTTP 502 Bad Gateway: x')) && !cg(k7) && !cg(new Error('Phản hồi tạo combo báo thành công nhưng không có mã combo hợp lệ: null')))
+        const cc = LazadaService.chuanCombo({ id: 77, name: 'A', status: 'ongoing', start_time: 1, end_time: 2, criteria_type: 'quantity', criteria_value: ['2'], discount_type: 'money', discount_value: ['10000'], order_numbers: '1000', gift_skus: [{ product_id: 9, sku_id: 8, tier: 1 }] })
+        const cc2 = LazadaService.chuanCombo({ id: '78', name: 'B', status: 'FINISH', startTime: 3, endTime: 4, criteriaType: 'AMOUNT', criteriaValue: ['500000'], discountType: 'freeGift', giftSkus: [{ productId: 1, skuId: 2 }] })
+        dung('14f. đọc combo: snake_case lẫn camelCase, trạng thái viết hoa, quà tặng; không id ⇒ null',
+            cc?.id === '77' && cc.trangThai === 'ONGOING' && cc.tuMs === 1 && cc.tieuChi === 'QUANTITY' && cc.nguong[0] === '2' && cc.soDon === 1000 && cc.quaTang[0]?.skuId === '8' && cc.quaTang[0]?.bac === 1
+            && cc2?.id === '78' && cc2.tuMs === 3 && cc2.tieuChi === 'AMOUNT' && cc2.loaiGiam === 'freeGift' && cc2.quaTang[0]?.itemId === '1' && LazadaService.chuanCombo({ name: 'x' }) === null, json([cc, cc2]))
+
+        // ── rào lãi đơn xấu nhất (hàm thuần) — phí 14% + 3.000đ / đơn, vốn 40.000đ ⇒ sàn (5%) 53.100đ
+        const tsA: any = { giaVon: 40000, phi: { tyLe: 0.14, coDinh: 3000 }, bienLoiNhuanPct: 15, bienToiThieuPct: 5 }
+        const kt = (o: any) => kinhTeComboSku({ p: 90000, pMin: 90000, tieuChi: 'QUANTITY', loai: 'money', bac: [{ nguong: 2, giam: 20000 }], vonQua: 0, ts: tsA, giaSan: 53100, giamToiDa: 0.3, ...o })
+        const e1 = kt({}), e2 = kt({ bac: [{ nguong: 2, giam: 100000 }] }), e3 = kt({ bac: [{ nguong: 2, giam: 100000 }], giamToiDa: 0.9 }), e4 = kt({ tieuChi: 'AMOUNT', bac: [{ nguong: 500000, giam: 30000 }] })
+        dung('14g. đơn XẤU NHẤT theo số món = SKU + (N−1) món rẻ nhất (180.000): giảm 20.000 ⇒ giá sau 80.000 ≥ sàn; giảm 100.000 ⇒ quá mức giảm tối đa 30%; chính sách cho 90% ⇒ DƯỚI giá sàn; theo tiền đơn ⇒ đơn = ngưỡng 500.000 (giá sau 84.600)',
+            e1.loi === null && e1.bac[0].don === 180000 && Math.round(e1.bac[0].giaSau) === 80000 && e1.bac[0].loiNhuan === danhGiaGia(80000, tsA).loiNhuan
+            && /quá mức giảm tối đa 30%/.test(e2.loi || '') && /DƯỚI giá sàn 53\.100đ/.test(e3.loi || '') && e4.loi === null && e4.bac[0].don === 500000 && Math.round(e4.bac[0].giaSau) === 84600, json([e1, e2.loi, e3.loi, e4]))
+        const g1 = kt({ loai: 'gift', bac: [{ nguong: 2, giam: 0 }], vonQua: 20000 }), g2 = kt({ loai: 'gift', bac: [{ nguong: 1, giam: 0 }], vonQua: 80000 })
+        const g3 = kt({ loai: 'gift', bac: [{ nguong: 1, giam: 0 }], vonQua: 80000, giamToiDa: 0.95 })
+        dung('14h. quà: vốn quà chia theo tỷ lệ giá trong đơn xấu nhất (20.000 × 90.000 / 180.000 = 10.000) trừ vào lãi; quà ≥ 30% đơn ⇒ quá mức giảm; cho 95% ⇒ lãi sau quà THẤP hơn lãi ở giá sàn',
+            g1.loi === null && g1.bac[0].loiNhuan === danhGiaGia(90000, tsA).loiNhuan - 10000 && /quá mức giảm tối đa 30%/.test(g2.loi || '') && /THẤP hơn lãi ở giá sàn/.test(g3.loi || ''), json([g1, g2.loi, g3.loi]))
+        const ungVien = [{ ten: 'A', p: 30000, ts: { ...tsA, giaVon: 20000 }, giaSan: 28000 }, { ten: 'B', p: 90000, ts: tsA, giaSan: 53100 }, { ten: 'C', p: 100000, ts: { ...tsA, giaVon: 75000 }, giaSan: 95000 }]
+        const lc = locSkuComboLazada(ungVien, { tieuChi: 'QUANTITY', loai: 'money', bac: [{ nguong: 2, giam: 20000 }], vonQua: 0, giamToiDa: 0.3 })
+        dung('14i. lọc SKU theo số món: món RẺ NHẤT trượt cùng món khác ⇒ chỉ bỏ món rẻ nhất rồi tính lại (B qua, đơn 180.000); C trượt cả khi món rẻ nhất là B ⇒ bỏ; còn B',
+            lc.giu.map(x => x.d.ten).join() === 'B' && lc.truot.map(x => x.d.ten).join() === 'A,C' && lc.pMin === 90000 && lc.giu[0].k.bac[0].don === 180000
+            && /quá mức giảm/.test(lc.truot[0].loi) && /DƯỚI giá sàn/.test(lc.truot[1].loi), json(lc))
+        const cb = (t: any, loai: any = 'money', tc: any = 'QUANTITY') => { try { return chuanBacComboLazada(t, loai, tc) } catch (e: any) { return e } }
+        const bacs = [cb([{ threshold: 2, discount: 10000 }, { threshold: 3, discount: 20000 }]), cb([]), cb([{ threshold: 2, discount: 999 }]), cb([{ threshold: 0, discount: 10000 }]),
+            cb([{ threshold: 101, discount: 10000 }]), cb([{ threshold: 3, discount: 10000 }, { threshold: 2, discount: 20000 }]), cb([{ threshold: 2, discount: 20000 }, { threshold: 3, discount: 20000 }]),
+            cb([{ threshold: 2 }, { threshold: 3 }], 'gift'), cb([{ threshold: 500000, discount: 500000 }], 'money', 'AMOUNT'), cb([{ threshold: 500, discount: 100 }], 'money', 'AMOUNT'),
+            cb([1, 2, 3, 4].map(i => ({ threshold: i, discount: i * 1000 })))]
+        dung('14j. bậc combo: hợp lệ ⇒ {nguong, giam}; rỗng / giảm < 1.000đ / ngưỡng 0 / > 100 món / ngưỡng không tăng / giảm không tăng / quà nhiều bậc / giảm ≥ ngưỡng đơn / ngưỡng đơn < 1.000đ / > 3 bậc ⇒ ToolError',
+            Array.isArray(bacs[0]) && bacs[0][1].nguong === 3 && bacs[0][1].giam === 20000 && bacs.slice(1).every(e => e instanceof ToolError), json(bacs.map(e => e?.message || e)))
+
+        // ── trang + lập kế hoạch trên gian giả (AO-S 90.000 vốn 40.000; AO-M 95.000 vốn 50.000; quà MK vốn 5.000)
+        datLai(); datLazada(); datCombo(); themQua(); goi.length = 0; bayGio = NOW
+        const c1 = ngCanhCombo()
+        const st1 = await xayTrangThaiLazada(c1)
+        const sanAS = dongSku(st1, 'AO-S')?.pricing?.floor
+        dung('14k. trang: mục combo (ghi chú quyền «Flexicombo API», trần SKU / bậc / số đơn), danh sách combo rỗng; AO-S / AO-M làm combo được; OC4 / KM dưới sàn, AO-L chưa vốn, TAT tắt, MOI chưa đồng bộ ⇒ comboBlock nói lý do; quà MK được, AO-L thiếu vốn ⇒ giftBlock',
+            st1.status.combo?.maxSkus === 100 && st1.status.combo?.maxTiers === 3 && st1.status.combo?.defaultOrderLimit === 1000 && /Flexicombo API/.test(st1.status.combo?.note || '')
+            && Array.isArray(st1.status.combos) && st1.status.combos.length === 0
+            && !dongSku(st1, 'AO-S')?.comboBlock && !dongSku(st1, 'AO-M')?.comboBlock && dongSku(st1, 'AO-S')?.comboBasePrice === 90000
+            && /DƯỚI giá sàn/.test(dongSku(st1, 'OC4')?.comboBlock || '') && /DƯỚI giá sàn/.test(dongSku(st1, 'KM')?.comboBlock || '')
+            && /giá vốn/.test(dongSku(st1, 'AO-L')?.comboBlock || '') && /đang bán/.test(dongSku(st1, 'TAT')?.comboBlock || '') && /Đồng bộ/.test(dongSku(st1, 'MOI')?.comboBlock || '')
+            && !dongSku(st1, 'MK')?.giftBlock && /giá vốn/.test(dongSku(st1, 'AO-L')?.giftBlock || ''),
+            json([st1.status.combo, ...['AO-S', 'OC4', 'KM', 'AO-L', 'TAT', 'MOI', 'MK'].map(s => [s, dongSku(st1, s)?.comboBlock, dongSku(st1, s)?.giftBlock])]))
+        const tc = (b: any) => nem(() => taoKeHoachComboLazada(c1, { type: 'money', criteria: 'QUANTITY', tiers: [{ threshold: 2, discount: 10000 }], keys: ['202:2021'], startDate: H, endDate: M2, ...b }))
+        const v: any[] = []
+        for (const b of [{ type: 'discount' }, { type: 'x' }, { criteria: 'X' }, { tiers: [] }, { orderLimit: 0 }, { orderLimit: 100001 }, { startDate: HQ },
+            { startDate: ngay(NOW + 61 * NGAY), endDate: ngay(NOW + 62 * NGAY) }, { startDate: M2, endDate: MAI }, { endDate: ngay(NOW + 7 * NGAY) }, { keys: [] },
+            { keys: Array.from({ length: 101 }, (_, i) => `9:${i}`) }, { type: 'gift', tiers: [{ threshold: 2 }] }, { type: 'gift', tiers: [{ threshold: 2 }], giftKey: '202:2023' }]) v.push(await tc(b))
+        dung('14l. lập combo: kiểu % ⇒ nói chưa làm; kiểu / tiêu chí lạ, không bậc, số đơn 0 / > 100.000, bắt đầu trước hôm nay / quá 60 ngày, kết thúc trước bắt đầu, dài > 7 ngày (chính sách), không SKU / > 100 SKU, quà thiếu / quà chưa vốn ⇒ ToolError, không lập, không gọi Lazada ghi',
+            v.every(e => e instanceof ToolError) && /giảm theo %/.test(v[0].message) && /60 ngày/.test(v[7].message) && /tối đa 7 ngày.*8 ngày/.test(v[9].message)
+            && /tối đa 100 SKU/.test(v[11].message) && /Chọn SKU làm quà/.test(v[12].message) && /giá vốn/.test(v[13].message)
+            && c1.kho._keHoach.length === 0 && cGoi('ctao').length === 0, json(v.map(e => e?.message)))
+        datLai(5); datLazada(); datCombo(); goi.length = 0
+        const v5 = await nem(() => taoKeHoachComboLazada(ngCanhCombo(), { type: 'money', criteria: 'QUANTITY', tiers: [{ threshold: 2, discount: 10000 }], keys: ['202:2021'], startDate: H, endDate: M2 }))
+        dung('14m. chưa biết phí (< 8 đơn, chưa khai) ⇒ không lập combo', v5 instanceof ToolError && /Chưa biết phí sàn/.test(v5.message), v5?.message)
+
+        datLai(); datLazada(); datCombo(); themQua(); goi.length = 0; bayGio = NOW
+        const c2 = ngCanhCombo()
+        const kp = await taoKeHoachComboLazada(c2, {
+            type: 'money', criteria: 'QUANTITY', tiers: [{ threshold: 2, discount: 10000 }, { threshold: 3, discount: 20000 }],
+            keys: ['202:2021', '202:2022', '101:1011', '202:2023', '303:3031', '404:4041', '999:1', '505:5051', '202:2021'], startDate: H, endDate: M2, idempotencyKey: 'cb-1',
+        })
+        const ld = (s: string) => (kp.data.lines || []).find((l: any) => l.sellerSku === s)
+        const ly = (s: string) => (kp.data.rejected || []).find((r: any) => r.sku === s)?.reason || ''
+        const lAS = ld('AO-S'), lAM = ld('AO-M')
+        dung('14n. lập combo giảm tiền theo số món: kế hoạch combo NHÁP op tao; AO-S + AO-M vào; đơn xấu nhất theo món rẻ nhất 90.000 (AO-S bậc 1 = 180.000, bậc 2 = 270.000; AO-M bậc 1 = 185.000); ảnh chụp giá khách trả + sàn + lãi tệ nhất; tên tự đặt; tham số gửi dựng sẵn; chưa gọi Lazada ghi',
+            kp.kind === 'combo' && kp.status === 'draft' && kp.data.op === 'tao' && kp.data.lines.length === 2 && kp.data.type === 'money' && kp.data.criteria === 'QUANTITY'
+            && lAS?.khoa === '202:2021' && lAS?.skuId === '2021' && lAS?.customerPrice === 90000 && lAS?.floor === sanAS && lAS?.tiers?.[0]?.basket === 180000 && lAS?.tiers?.[1]?.basket === 270000
+            && lAM?.tiers?.[0]?.basket === 185000 && typeof lAS?.worstProfit === 'number' && kp.data.minPrice === 90000 && kp.data.orderLimit === 1000
+            && kp.data.name === 'Mua 2 món giảm 10.000đ, mua 3 món giảm 20.000đ' && kp.data.payload?.criteria_value === '["2","3"]' && kp.data.payload?.sku_ids === '[2021,2022]'
+            && kp.data.skuIds.join() === '2021,2022' && /Flexicombo API/.test(kp.data.note) && kp.data.warnings.some((w: string) => /ĐƠN XẤU NHẤT/.test(w)) && cGoi('ctao').length === 0, json(kp.data))
+        dung('14o. SKU bị loại nói lý do: OC4 / KM dưới giá sàn (KM tính trên giá khuyến mãi), AO-L chưa vốn, TAT không bán, 999:1 không có trên Lazada, MOI chưa đồng bộ',
+            /DƯỚI giá sàn/.test(ly('OC4')) && /120\.000đ — DƯỚI giá sàn 127\.200đ/.test(ly('KM')) && /giá vốn/.test(ly('AO-L')) && /đang bán/.test(ly('TAT')) && /không trả SKU/.test(ly('999:1')) && /hệ thống/.test(ly('MOI'))
+            && kp.data.rejected.length === 6, json(kp.data.rejected))
+        const kp2 = await taoKeHoachComboLazada(c2, { type: 'money', criteria: 'QUANTITY', tiers: [{ threshold: 2, discount: 10000 }], keys: ['202:2021'], startDate: H, endDate: M2, idempotencyKey: 'cb-1' })
+        dung('14p. khoá idempotency ⇒ trả lại kế hoạch cũ, không lập thêm', kp2.id === kp.id && c2.kho._keHoach.length === 1)
+        const kmMo = await nem(() => taoKeHoachKmLazada(c2, { keys: ['202:2021', '202:2022'], discountRate: 0.1, startDate: H, endDate: M2 }))
+        const giaHa = await nem(() => taoKeHoachGiaLazada(c2, { itemId: '202', skuId: '2021', price: 85000 }))
+        const giaNang = await taoKeHoachGiaLazada(c2, { itemId: '202', skuId: '2021', price: 95000 })
+        // bỏ thẳng khỏi sổ (KHÔNG huỷ tay: người huỷ ⇒ chu kỳ né SKU 14 ngày, ca 14w thành đếm sai)
+        c2.kho._keHoach.splice(c2.kho._keHoach.findIndex((k: any) => k.id === giaNang.id), 1)
+        const cbChong = await nem(() => taoKeHoachComboLazada(c2, { type: 'money', criteria: 'QUANTITY', tiers: [{ threshold: 2, discount: 10000 }], keys: ['202:2021'], startDate: H, endDate: M2 }))
+        dung('14q. khoá chéo khi kế hoạch combo CHỜ DUYỆT: đặt khuyến mãi SKU trong combo ⇒ loại (nói kế hoạch combo); HẠ giá gốc ⇒ từ chối; NÂNG giá gốc ⇒ được; combo khác lấy SKU đó ⇒ loại',
+            kmMo instanceof ToolError && /AO-S \(Đang nằm trong kế hoạch combo «Mua 2 món/.test(kmMo.message) && giaHa instanceof ToolError && /^AO-S: Đang nằm trong kế hoạch combo .*hạ giá gốc/.test(giaHa.message)
+            && giaNang.status === 'draft' && cbChong instanceof ToolError && /đưa vào combo mới/.test(cbChong.message), json([kmMo?.message, giaHa?.message, cbChong?.message]))
+
+        // ── thực thi
+        const x0 = await thucThiLazada(c2, kp.id)
+        dung('14r. Xem trước: duyệt combo KHÔNG gọi Lazada (executed:false), kế hoạch vẫn nháp', x0?.executed === false && cGoi('ctao').length === 0 && (await c2.kho.layKeHoach(kp.id))?.status === 'draft', json(x0))
+        await luuCauHinhLazada(c2, { executionMode: 'auto' })
+        await Promise.all([thucThiLazada(ngCanhCombo(c2.kho), kp.id), thucThiLazada(ngCanhCombo(c2.kho), kp.id)])
+        const tao = cGoi('ctao'), them = cGoi('cthem')
+        const kx = await c2.kho.layKeHoach(kp.id)
+        const nk = c2.kho._nhatKy.filter(n => n.action === 'combo' && n.planId === kp.id)
+        dung('14s. Tự động (hai tab cùng bấm): tạo combo ĐÚNG MỘT lần — bắt đầu = lúc duyệt + 10 phút (0 giờ hôm nay đã qua), kết thúc 23:59:59 ngày cuối; thêm 2 SKU theo SkuId; đọc lại SKU + trạng thái ⇒ succeeded, mã combo, inCombo; 2 dòng sổ combo (2 lượt ghi)',
+            tao.length === 1 && tao[0][1].tuMs === NOW + 600_000 && tao[0][1].denMs === ms(M2, true) - 999 && tao[0][1].nguong.join() === '2,3' && tao[0][1].giam.join() === '10000,20000' && tao[0][1].soDon === 1000
+            && them.length === 1 && them[0][2].join() === '2021,2022' && kx?.status === 'succeeded' && /^\d+$/.test(kx?.result?.comboId || '') && kx?.result?.inCombo?.join() === '202:2021,202:2022'
+            && kx?.result?.comboStatus === 'NOT_START' && /chưa bắt đầu/.test(kx?.result?.message || '') && nk.length === 2 && nk.every(n => n.status === 'succeeded')
+            && (await c2.kho.demGhiTuLuc(dauNgayVN(NOW))) === 2, json([kx?.result, tao[0]?.[1], nk]))
+        const st2 = await xayTrangThaiLazada(ngCanhCombo(c2.kho))
+        const cbr = st2.status.combos?.[0]
+        const cbrSau = (await xayTrangThaiLazada({ ...ngCanhCombo(c2.kho), bayGio: () => NOW + 660_000 })).status.combos?.[0]
+        dung('14t. trang sau khi tạo: danh sách combo Pilot (mã, kiểu, số SKU; chưa tới giờ bắt đầu = lúc duyệt + 10 phút ⇒ «sắp chạy», qua giờ đó ⇒ «đang chạy»); SKU trong combo mang nhãn combo + comboBlock (không vào combo mới)',
+            cbr?.planId === kp.id && cbr?.comboId === kx?.result?.comboId && cbr?.skuCount === 2 && cbr?.state === 'upcoming' && cbrSau?.state === 'running' && cbr?.type === 'money'
+            && dongSku(st2, 'AO-S')?.combo?.name === kp.data.name && dongSku(st2, 'AO-S')?.combo?.pending === false && dongSku(st2, 'AO-S')?.combo?.unknown === undefined && /Đang trong combo/.test(dongSku(st2, 'AO-S')?.comboBlock || ''), json([cbr, dongSku(st2, 'AO-S')?.combo]))
+        const km2 = await nem(() => taoKeHoachKmLazada(ngCanhCombo(c2.kho), { keys: ['202:2021'], discountRate: 0.1, startDate: H, endDate: M2 }))
+        const gia2 = await nem(() => taoKeHoachGiaLazada(ngCanhCombo(c2.kho), { itemId: '202', skuId: '2022', price: 90000 }))
+        dung('14u. khoá chéo khi combo ĐANG CHẠY: đặt khuyến mãi / hạ giá gốc SKU trong combo ⇒ từ chối, nói combo tới hết ngày nào + kết thúc combo trước',
+            km2 instanceof ToolError && /Đang trong combo «.+» \(Pilot tạo\) tới hết \d\d\/\d\d/.test(km2.message) && /Kết thúc combo/.test(km2.message)
+            && gia2 instanceof ToolError && /^AO-M: Đang trong combo/.test(gia2.message), json([km2?.message, gia2?.message]))
+        // kế hoạch khuyến mãi lọt vào sổ từ trước (vd. lập lúc đọc combo hỏng) ⇒ lúc GHI vẫn chặn, không gửi Lazada
+        const khoKm = khoMoi()
+        datLai(); datLazada(); themQua()
+        const kmCu = await taoKeHoachKmLazada(ngCanhCombo(khoKm), { keys: ['202:2021'], discountRate: 0.1, startDate: H, endDate: M2 })
+        await c2.kho.taoKeHoach({ ...kmCu, id: 'km-lot', idempotencyKey: null })
+        const xKm = await thucThiLazada(ngCanhCombo(c2.kho), 'km-lot')
+        dung('14v. kế hoạch đặt khuyến mãi cho SKU đang trong combo (lọt từ trước) ⇒ lúc ghi vẫn chặn: dòng hỏng nói combo, KHÔNG gọi Lazada',
+            xKm?.status === 'failed' && /Đang trong combo/.test(xKm?.result?.lines?.[0]?.message || '') && ghiKm().length === 0, json(xKm?.result))
+
+        // chu kỳ: 14 ngày không bán + lãi cao ⇒ máy muốn HẠ giá AO-S / AO-M — đang trong combo ⇒ không hạ, MỘT dòng nói lý do
+        const ganDay = await (async () => {
+            datLai(); datLazada(); goi.length = 0; bayGio = NOW; daBan = []
+            const cx = ngCanh()
+            await chayChuKyLazada(cx)
+            return cx.kho._keHoach.filter(k => k.kind === 'price' && k.status === 'draft').map(k => `${k.data.khoa}=${k.data.price}`)
+        })()
+        datLai(); datLazada(); themQua(); goi.length = 0; bayGio = NOW; daBan = []
+        const ck = await chayChuKyLazada(ngCanhCombo(c2.kho))
+        const hHa = ghiLz().filter(g => g[3] === '2021' || g[3] === '2022')
+        dung('14w. chu kỳ (đối chứng: không combo thì hạ AO-S / AO-M) — SKU trong combo còn hiệu lực ⇒ KHÔNG hạ giá gốc, một dòng "2 SKU đang trong combo"; tăng giá SKU khác vẫn chạy',
+            ganDay.includes('202:2021=81000') && ganDay.includes('202:2022=86000') && hHa.length === 0 && ghiLz().some(g => g[3] === '1011')
+            && ck.results.some((r: any) => r.action === 'price' && /2 SKU đang trong combo Pilot còn hiệu lực — máy không hạ giá gốc/.test(r.message)), json([ganDay, ck.results]))
+
+        // ── kết thúc combo
+        const kt1 = await taoKeHoachKetThucComboLazada(ngCanhCombo(c2.kho), { planId: kp.id })
+        const kt1b = await taoKeHoachKetThucComboLazada(ngCanhCombo(c2.kho), { planId: kp.id })
+        dung('14x. lập kết thúc combo: kế hoạch combo op ket-thuc (mã combo, kế hoạch gốc); bấm lại ⇒ cùng kế hoạch đang mở; trang hiện endPlanId',
+            kt1.kind === 'combo' && kt1.status === 'draft' && kt1.data.op === 'ket-thuc' && kt1.data.comboId === kx?.result?.comboId && kt1.data.sourcePlanId === kp.id && kt1b.id === kt1.id
+            && (await xayTrangThaiLazada(ngCanhCombo(c2.kho))).status.combos?.[0]?.endPlanId === kt1.id, json(kt1.data))
+        const xk = await thucThiLazada(ngCanhCombo(c2.kho), kt1.id)
+        const goc = await c2.kho.layKeHoach(kp.id)
+        dung('14y. duyệt kết thúc: deactivate ĐÚNG MỘT lần ⇒ succeeded; kế hoạch tạo combo giữ trạng thái + đánh dấu endedAt; dòng sổ combo',
+            cGoi('ctat').length === 1 && cGoi('ctat')[0][1] === kx?.result?.comboId && xk?.status === 'succeeded' && /Đã dừng combo/.test(xk?.result?.message || '')
+            && goc?.status === 'succeeded' && typeof goc?.result?.endedAt === 'number' && goc?.result?.endedBy === kt1.id
+            && c2.kho._nhatKy.some(n => n.action === 'combo' && n.planId === kt1.id && n.status === 'succeeded'), json([xk?.result, goc?.result]))
+        const km3 = await taoKeHoachKmLazada(ngCanhCombo(c2.kho), { keys: ['202:2021'], discountRate: 0.1, startDate: H, endDate: M2 })
+        const kt2 = await nem(() => taoKeHoachKetThucComboLazada(ngCanhCombo(c2.kho), { planId: kp.id }))
+        const st3 = await xayTrangThaiLazada(ngCanhCombo(c2.kho))
+        dung('14z. combo đã kết thúc ⇒ SKU hết bị giữ (đặt khuyến mãi lại được), không kết thúc lần hai, trang hiện state ended',
+            km3.status === 'draft' && km3.data.lines.length === 1 && kt2 instanceof ToolError && /đã kết thúc/.test(kt2.message) && st3.status.combos?.[0]?.state === 'ended' && !dongSku(st3, 'AO-S')?.combo,
+            json([kt2?.message, st3.status.combos?.[0]]))
+    }
+    {
+        // ── tạo combo: các đường hỏng — mỗi ca một gian giả mới, chế độ Tự động
+        const ngay = (ms: number) => new Date(ms + 7 * GIO).toISOString().slice(0, 10)
+        const H = ngay(NOW), M2 = ngay(NOW + 2 * NGAY)
+        const lapVaDuyet = async (o: { truoc?: () => void; b?: any; pol?: any; luc?: number; dv?: 'gia' } = {}) => {
+            datLai(); datLazada(); datCombo(); themQua(); goi.length = 0; bayGio = NOW
+            const c = ngCanhCombo()
+            await luuCauHinhLazada(c, { executionMode: 'auto', ...(o.pol ? { policy: o.pol } : {}) })
+            const k = await taoKeHoachComboLazada(c, { type: 'money', criteria: 'QUANTITY', tiers: [{ threshold: 2, discount: 10000 }], keys: ['202:2021', '202:2022'], startDate: H, endDate: M2, ...(o.b || {}) })
+            o.truoc?.()
+            if (o.luc) bayGio = o.luc
+            const cx = o.dv === 'gia' ? ngCanh(c.kho) : ngCanhCombo(c.kho)
+            const r = await nem(() => thucThiLazada(cx, k.id))
+            return { c, k, r, kx: (await c.kho.layKeHoach(k.id))!, nk: c.kho._nhatKy.filter(n => n.action === 'combo' && n.planId === k.id) }
+        }
+        let t = await lapVaDuyet({ truoc: () => doiSan(() => { skuCua('AO-M').price = 99000 }) })
+        dung('14A. giá AO-M đổi từ lúc lập ⇒ bỏ AO-M (nói lý do), tạo combo với AO-S; kết quả kể SKU bỏ lúc duyệt',
+            t.kx.status === 'succeeded' && cGoi('cthem')[0]?.[2]?.join() === '2021' && /Giá khách trả đã đổi từ lúc lập \(95\.000đ → 99\.000đ\)/.test(t.kx.result?.dropped?.[0]?.reason || '')
+            && /1 SKU bỏ khỏi combo lúc duyệt/.test(t.kx.result?.message || ''), json(t.kx.result))
+        t = await lapVaDuyet({ truoc: () => { hang.find(h => h.sku === 'AO-M')!.costPrice = 70000 } })
+        dung('14B. vốn AO-M tăng (sàn mới 90.200) ⇒ đơn xấu nhất bậc 1 dưới sàn mới ⇒ bỏ AO-M lúc duyệt: "đã đổi từ lúc lập: Bậc 1 …"',
+            t.kx.status === 'succeeded' && cGoi('cthem')[0]?.[2]?.join() === '2021' && /đã đổi từ lúc lập: Bậc 1 \(mua 2 món giảm 10\.000đ\).*DƯỚI giá sàn/.test(t.kx.result?.dropped?.[0]?.reason || ''), json(t.kx.result))
+        t = await lapVaDuyet({ truoc: () => doiSan(() => { skuCua('AO-S').price = 91000; skuCua('AO-M').price = 99000 }) })
+        dung('14C. không SKU nào còn qua rào ⇒ failed, KHÔNG tạo combo, một dòng sổ', t.kx.status === 'failed' && cGoi('ctao').length === 0 && /Không SKU nào còn qua rào/.test(t.kx.result?.message || '') && t.nk.length === 1, json(t.kx.result))
+        t = await lapVaDuyet({ truoc: () => { loiCTao = new LoiQuyenApiLazada('Lazada flexicombo/create: [InsufficientPermission] App does not have permission to call this API') } })
+        const kmSau = await taoKeHoachKmLazada(ngCanhCombo(t.c.kho), { keys: ['202:2021'], discountRate: 0.1, startDate: H, endDate: M2 })
+        dung('14D. app chưa có nhóm quyền «Flexicombo API» ⇒ failed + cờ quyenApi, câu chỉ đường (open.lazada.com → xin nhóm → uỷ quyền lại) đứng đầu; không thêm SKU; SKU không bị giữ',
+            t.kx.status === 'failed' && t.kx.result?.quyenApi === true && /^Lazada chưa cho app của gian Lazada "Kengi Lazada" dùng combo/.test(t.kx.result?.message || '')
+            && /Flexicombo API/.test(t.kx.result?.message || '') && /Cấp lại quyền/.test(t.kx.result?.message || '') && cGoi('cthem').length === 0 && t.nk.length === 1 && t.nk[0].status === 'failed'
+            && kmSau.status === 'draft', json(t.kx.result))
+        t = await lapVaDuyet({ truoc: () => { loiCTao = new Error('fetch failed') } })
+        const kmKhongRo = await nem(() => taoKeHoachKmLazada(ngCanhCombo(t.c.kho), { keys: ['202:2021'], discountRate: 0.1, startDate: H, endDate: M2 }))
+        const stKhongRo = await xayTrangThaiLazada(ngCanhCombo(t.c.kho))
+        dung('14E. mất kết nối lúc tạo, dò lại (đọc danh sách combo theo tên) không thấy ⇒ KHÔNG RÕ: uncertain, không thêm SKU, câu "ĐỪNG lập lại ngay"; SKU vẫn bị giữ (có thể đã có combo) — trạng thái gắn cờ combo.unknown',
+            t.kx.status === 'uncertain' && /KHÔNG RÕ Lazada đã tạo combo/.test(t.kx.result?.message || '') && /ĐỪNG lập lại ngay/.test(t.kx.result?.message || '') && cGoi('cds').length === 1
+            && cGoi('cthem').length === 0 && t.nk.length === 1 && t.nk[0].status === 'uncertain' && kmKhongRo instanceof ToolError && /Nằm trong combo «.+» KHÔNG RÕ đã tạo trên Lazada chưa/.test(kmKhongRo.message)
+            && dongSku(stKhongRo, 'AO-S')?.combo?.unknown === true && dongSku(stKhongRo, 'AO-S')?.combo?.pending === false, json([t.kx.result, kmKhongRo?.message, dongSku(stKhongRo, 'AO-S')?.combo]))
+        t = await lapVaDuyet({ truoc: () => { loiCTao = new Error('socket hang up'); daLamDu = true } })
+        dung('14F. mất kết nối lúc tạo nhưng Lazada ĐÃ tạo ⇒ dò lại thấy đúng một combo (tên + giờ) ⇒ dùng mã đó, thêm SKU, succeeded, ghi "dò lại thấy"',
+            t.kx.status === 'succeeded' && t.kx.result?.recovered === true && t.kx.result?.comboId === combos[0]?.id && cGoi('cthem').length === 1 && /dò lại thấy/.test(t.nk[0]?.response?.note || ''), json([t.kx.result, t.nk]))
+        t = await lapVaDuyet({ truoc: () => { hongThem = { '2022': 'SKU không đủ điều kiện tham gia' } } })
+        dung('14G. Lazada không thêm AO-M (trả lý do) ⇒ partial: AO-M failed kèm lý do nguyên văn, inCombo chỉ AO-S',
+            t.kx.status === 'partial' && t.kx.result?.lines?.find((l: any) => l.sku === 'AO-M')?.status === 'failed' && /không đủ điều kiện/.test(t.kx.result?.lines?.find((l: any) => l.sku === 'AO-M')?.message || '')
+            && t.kx.result?.inCombo?.join() === '202:2021' && /1\/2 SKU vào combo/.test(t.kx.result?.message || ''), json(t.kx.result))
+        t = await lapVaDuyet({ truoc: () => { loiCThem = new Error('socket hang up'); loiCDsSp = new Error('fetch failed') } })
+        dung('14H. thêm SKU mất kết nối + đọc lại hỏng ⇒ uncertain: từng SKU KHÔNG RÕ, vẫn giữ mã combo',
+            t.kx.status === 'uncertain' && t.kx.result?.lines?.every((l: any) => l.status === 'uncertain') && /^\d+$/.test(t.kx.result?.comboId || '') && /KHÔNG RÕ đã vào combo/.test(t.kx.result?.message || ''), json(t.kx.result))
+        t = await lapVaDuyet({ truoc: () => { loiCThem = new Error('Lazada flexicombo/products/add: [E031] sku invalid') } })
+        dung('14I. Lazada từ chối thêm SKU (có nhãn) ⇒ partial: combo rỗng, nói rõ "chưa có SKU nào nên không áp cho đơn nào"',
+            t.kx.status === 'partial' && t.kx.result?.lines?.every((l: any) => l.status === 'failed') && /Combo chưa có SKU nào/.test(t.kx.result?.message || '') && (t.kx.result?.inCombo || []).length === 0, json(t.kx.result))
+        t = await lapVaDuyet({ truoc: () => { ttSauTao = 'SUSPEND' } })
+        dung('14J. Lazada để combo ở trạng thái TẠM DỪNG ⇒ partial, nói bật trên Seller Center (Kengi không tự bật)',
+            t.kx.status === 'partial' && t.kx.result?.comboStatus === 'SUSPEND' && /trạng thái tạm dừng — bật trên Lazada Seller Center/.test(t.kx.result?.message || ''), json(t.kx.result))
+        t = await lapVaDuyet({ truoc: () => { loiCTao = new Error('Lazada từ chối kênh: [IllegalAccessToken] The specified access token is invalid') } })
+        dung('14K. token hỏng lúc tạo ⇒ failed + cờ loiToken (chu kỳ / trang chỉ đường uỷ quyền lại)', t.kx.status === 'failed' && t.kx.result?.loiToken === true && cGoi('cthem').length === 0, json(t.kx.result))
+        t = await lapVaDuyet({ pol: { maxWritesPerDay: 1 } })
+        dung('14L. tạo combo cần 2 lượt ghi, hôm nay còn 1 ⇒ không chạy (LoiHetLuotGhi), kế hoạch vẫn nháp, không gọi Lazada',
+            t.r instanceof LoiHetLuotGhi && /cần 2 lượt ghi/.test(t.r.message) && t.kx.status === 'draft' && cGoi('ctao').length === 0, t.r?.message)
+        t = await lapVaDuyet({ dv: 'gia' })
+        dung('14M. máy chủ không có đường combo (dịch vụ thiếu hàm) ⇒ failed "chưa hỗ trợ", không đoán đường khác', t.kx.status === 'failed' && /chưa hỗ trợ combo/.test(t.kx.result?.message || ''), json(t.kx.result))
+        t = await lapVaDuyet({ luc: NOW + NGAY })
+        dung('14N. duyệt muộn (qua ngày bắt đầu) ⇒ bắt đầu từ lúc duyệt + 10 phút, câu báo "combo chạy từ hôm nay"',
+            t.kx.status === 'succeeded' && cGoi('ctao')[0]?.[1]?.tuMs === NOW + NGAY + 600_000 && /combo chạy từ hôm nay/.test(t.kx.result?.message || ''), json(t.kx.result))
+        t = await lapVaDuyet({ b: { endDate: H }, luc: NOW + NGAY })
+        dung('14O. duyệt sau ngày kết thúc ⇒ failed "đã qua", không gọi Lazada', t.kx.status === 'failed' && /đã qua/.test(t.kx.result?.message || '') && cGoi('ctao').length === 0, json(t.kx.result))
+        t = await lapVaDuyet({ b: { type: 'gift', tiers: [{ threshold: 2 }], giftKey: '606:6061' } })
+        const tq = cGoi('ctao')[0]?.[1]
+        dung('14P. combo tặng quà: kế hoạch ghi quà (MK, vốn 5.000, 1 quà / đơn) + cảnh báo mức giảm 0 chưa xác nhận; tạo combo freeGift kèm SKU quà',
+            t.k.data.type === 'gift' && t.k.data.gift?.sku === 'MK' && t.k.data.gift?.cost === 5000 && t.k.data.gift?.quantity === 1 && t.k.data.payload?.gift_skus === '[{"productId":606,"skuId":6061}]'
+            && t.k.data.warnings.some((w: string) => /Kengi gửi 0/.test(w)) && t.kx.status === 'succeeded' && tq?.loaiGiam === 'freeGift' && tq?.qua?.[0]?.skuId === '6061' && tq?.soQua === 1, json([t.k.data, tq]))
+        t = await lapVaDuyet({ b: { type: 'gift', tiers: [{ threshold: 2 }], giftKey: '606:6061' }, truoc: () => doiSan(() => { skuCua('MK').quantity = 0 }) })
+        dung('14Q. quà hết hàng lúc duyệt ⇒ failed, không tạo combo', t.kx.status === 'failed' && /hết hàng/.test(t.kx.result?.message || '') && cGoi('ctao').length === 0, json(t.kx.result))
+
+        // kết thúc: Lazada báo lỗi nhưng đọc lại thấy đã dừng ⇒ coi như xong; mất kết nối + đọc lại vẫn chạy ⇒ KHÔNG RÕ
+        t = await lapVaDuyet()
+        const ketThuc = async (truoc: () => void) => {
+            const k = await taoKeHoachKetThucComboLazada(ngCanhCombo(t.c.kho), { planId: t.k.id })
+            truoc()
+            await thucThiLazada(ngCanhCombo(t.c.kho), k.id)
+            return (await t.c.kho.layKeHoach(k.id))!
+        }
+        let e = await ketThuc(() => { loiCTat = new Error('fetch failed') })
+        dung('14R. dừng combo mất kết nối, đọc lại thấy combo vẫn chạy ⇒ uncertain "KHÔNG RÕ đã dừng"; kế hoạch tạo chưa đánh dấu kết thúc',
+            e.status === 'uncertain' && /KHÔNG RÕ Lazada đã dừng combo/.test(e.result?.message || '') && !(await t.c.kho.layKeHoach(t.k.id))?.result?.endedAt, json(e.result))
+        e = await ketThuc(() => { loiCTat = new Error('Lazada flexicombo/deactivate: [E023] deactivate failed'); combos[0].trangThai = 'FINISH' })
+        dung('14S. Lazada báo "deactivate failed" nhưng đọc lại combo đã kết thúc ⇒ succeeded kèm ghi chú; kế hoạch tạo đánh dấu endedAt',
+            e.status === 'succeeded' && /đọc lại thấy combo đã kết thúc/.test(e.result?.message || '') && typeof (await t.c.kho.layKeHoach(t.k.id))?.result?.endedAt === 'number', json(e.result))
+        t = await lapVaDuyet({ truoc: () => { loiCTao = new Error('fetch failed') } })
+        const ktKhongRo = await nem(() => taoKeHoachKetThucComboLazada(ngCanhCombo(t.c.kho), { planId: t.k.id }))
+        dung('14T. combo KHÔNG RÕ đã tạo (không có mã) ⇒ không lập kết thúc được, chỉ đường kiểm trên Seller Center', ktKhongRo instanceof ToolError && /KHÔNG RÕ/.test(ktKhongRo.message), ktKhongRo?.message)
+
+        // sửa giá khuyến mãi của SKU trong combo: hạ ⇒ chặn, nâng ⇒ được
+        datLai(); datLazada(); datCombo(); goi.length = 0; bayGio = NOW
+        doiSan(() => { skuCua('AO-M').special_price = 92000 })
+        const c3 = ngCanhCombo()
+        await luuCauHinhLazada(c3, { executionMode: 'auto' })
+        const k3 = await taoKeHoachComboLazada(c3, { type: 'money', criteria: 'QUANTITY', tiers: [{ threshold: 2, discount: 10000 }], keys: ['202:2021', '202:2022'], startDate: H, endDate: M2 })
+        await thucThiLazada(ngCanhCombo(c3.kho), k3.id)
+        const suaHa = await nem(() => taoKeHoachSuaKmLazada(ngCanhCombo(c3.kho), { key: '202:2022', salePrice: 88000 }))
+        const suaNang = await taoKeHoachSuaKmLazada(ngCanhCombo(c3.kho), { key: '202:2022', salePrice: 94000 })
+        dung('14U. SKU có khuyến mãi vào combo tính trên GIÁ KHUYẾN MÃI (92.000, cảnh báo giảm chồng); trong combo: HẠ giá khuyến mãi ⇒ chặn, NÂNG ⇒ được',
+            k3.data.lines.find((l: any) => l.sellerSku === 'AO-M')?.customerPrice === 92000 && k3.data.warnings.some((w: string) => /1 SKU đang có giá khuyến mãi/.test(w))
+            && (await c3.kho.layKeHoach(k3.id))?.status === 'succeeded' && suaHa instanceof ToolError && /^AO-M: Đang trong combo.*hạ giá khuyến mãi/.test(suaHa.message) && suaNang.status === 'draft',
+            json([suaHa?.message, k3.data.warnings]))
+
+        // lượt tạo combo kẹt 'running' quá 1 giờ (máy chủ khởi động lại) ⇒ chu kỳ đánh dấu KHÔNG RÕ, báo người
+        datLai(); datLazada(); datCombo(); goi.length = 0; bayGio = NOW
+        const c4 = ngCanhCombo()
+        const k4 = await taoKeHoachComboLazada(c4, { type: 'money', criteria: 'QUANTITY', tiers: [{ threshold: 2, discount: 10000 }], keys: ['202:2021'], startDate: H, endDate: M2 })
+        await c4.kho.gianhKeHoach(k4.id)
+        bayGio = NOW + 2 * GIO
+        const ck4 = await chayChuKyLazada(ngCanhCombo(c4.kho))
+        const dk4 = ck4.results.find((r: any) => r.action === 'combo')
+        dung('14V. lượt tạo combo kẹt quá 1 giờ ⇒ uncertain "KHÔNG RÕ Lazada đã tạo combo", một dòng cần người; chu kỳ không tự lập / ghi combo',
+            (await c4.kho.layKeHoach(k4.id))?.status === 'uncertain' && dk4?.status === 'uncertain' && dk4?.canNguoi === true && /KHÔNG RÕ Lazada đã tạo combo/.test(dk4?.message || '')
+            && cGoi('ctao').length === 0, json(ck4.results))
+
+        // kiểm kết nối: bước «Quyền combo»
+        datLai(); datLazada(); datCombo(); goi.length = 0; bayGio = NOW
+        const kn1 = await kiemKetNoiLazada(ngCanhCombo())
+        loiCDs = new LoiQuyenApiLazada('Lazada flexicombo/list: [InsufficientPermission] App does not have permission to call this API')
+        const kn2 = await kiemKetNoiLazada(ngCanhCombo())
+        const kn3 = await kiemKetNoiLazada(ngCanh())
+        const bq = (k: any) => k.buoc.find((b: any) => /Quyền combo/.test(b.ten))
+        dung('14W. kiểm kết nối có bước «Quyền combo & quà tặng»: đọc được ⇒ đạt; thiếu nhóm quyền ⇒ không đạt + đường xin quyền; dịch vụ không có đường combo ⇒ không có bước',
+            bq(kn1)?.ok === true && /Đọc được combo/.test(bq(kn1)?.chiTiet || '') && bq(kn2)?.ok === false && /Flexicombo API/.test(bq(kn2)?.chiTiet || '') && !bq(kn3), json([bq(kn1), bq(kn2)]))
+
+        // nối dây (soát mã nguồn)
+        const route = fs.readFileSync(path.join(__dirname, '../src/routes/lazadaPilot.ts'), 'utf8')
+        const lib = fs.readFileSync(path.join(__dirname, '../src/lib/lazadaPilot.ts'), 'utf8')
+        dung('14X. đường API combo-plan / combo-end ghi:true; thực thi combo đủ lượt ghi (tạo 2, kết thúc 1) rồi mới giành kế hoạch; chu kỳ / tool AI không lập combo; hướng dẫn có mục Combo & quà tặng',
+            /'combo-plan': \{ ghi: true, chay: /.test(route) && /'combo-end': \{ ghi: true, chay: /.test(route)
+            && /else if \(plan\.kind === 'combo'\) await conLuotGhiKm\(ctx, cfg\.policy, plan\.data\?\.op === 'ket-thuc' \? 1 : 2\)/.test(lib)
+            && /if \(plan\.kind === 'combo'\) return thucThiComboLazada\(/.test(lib)
+            && (lib.match(/taoKeHoachComboLazada\(/g) || []).length === 1 && !/taoKeHoachComboLazada/.test(fs.readFileSync(path.join(__dirname, '../src/routes/mcpLazadaTools.ts'), 'utf8'))
+            && /Combo & quà tặng/.test(HUONG_DAN_LAZADA_PILOT) && /Flexicombo API/.test(HUONG_DAN_LAZADA_PILOT) && /Combo giảm theo %/.test(HUONG_DAN_LAZADA_PILOT))
     }
 
     console.log(`\n${dat} ca đạt, ${loi} ca hỏng`)

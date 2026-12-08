@@ -13,6 +13,9 @@
 //  { categoryId } · /category-search { keyword } · /brand-search { keyword } · /image-guide { sku }; ghi /brand-scan { restart? } (ĐỌC
 //  Lazada, chỉ ghi bảng danh bạ thương hiệu của cửa hàng) · /listing { sku, categoryId, …gói hàng, attributes, brandId?, saveProfile? }
 //  (chỉ LẬP kế hoạch — ghi lên Lazada qua /execute) · /profile-save · /profile-delete { id }.
+//  Combo & quà tặng (08/12/2026 — Flexi Combo, lib/lazadaPilot mục «Combo & quà tặng»): /combo-plan { type money|gift, criteria
+//  QUANTITY|AMOUNT, tiers[{threshold, discount}], keys[], giftKey?, orderLimit?, startDate, endDate, name? } · /combo-end { planId } —
+//  chỉ LẬP kế hoạch; ghi lên Lazada qua /execute (cần nhóm quyền «Flexicombo API» của app + uỷ quyền lại gian).
 // ═══════════════════════════════════════════════════════════════════════════════
 
 import { Router, Response, NextFunction } from 'express'
@@ -26,7 +29,7 @@ import {
     kiemKetNoiLazada, luuCauHinhLazada, luuLaiRiengLazada, xoaLaiRiengLazada, timHangKhoLazada, HUONG_DAN_LAZADA_PILOT, type NgCanhLazada,
     taoKeHoachKmLazada, taoKeHoachSuaKmLazada, taoKeHoachKetThucKmLazada,
     tuyChonDangLazada, thuocTinhNganhLazada, timNganhLazada, timThuongHieuLazada, goiYAnhChoSkuLazada, quetDanhBaThuongHieuLazada,
-    taoKeHoachDangLazada, luuHoSoLazada, xoaHoSoLazada,
+    taoKeHoachDangLazada, luuHoSoLazada, xoaHoSoLazada, taoKeHoachComboLazada, taoKeHoachKetThucComboLazada,
 } from '../lib/lazadaPilot'
 
 const router = Router()
@@ -108,6 +111,9 @@ const VIEC: Record<string, { ghi: boolean; chay: Viec }> = {
     listing: { ghi: true, chay: (ctx, b) => taoKeHoachDangLazada(ctx, b) },
     'profile-save': { ghi: true, chay: (ctx, b) => luuHoSoLazada(ctx, b) },
     'profile-delete': { ghi: true, chay: (ctx, b) => xoaHoSoLazada(ctx, { id: b?.id }) },
+    // Combo & quà tặng (Flexi Combo) — chỉ LẬP kế hoạch kind 'combo' (người duyệt rồi /execute mới ghi lên Lazada)
+    'combo-plan': { ghi: true, chay: (ctx, b) => taoKeHoachComboLazada(ctx, b) },
+    'combo-end': { ghi: true, chay: (ctx, b) => taoKeHoachKetThucComboLazada(ctx, { planId: b?.planId, idempotencyKey: b?.idempotencyKey }) },
 }
 
 router.post('/:action', authMiddleware, chanChuaBat, chanXem, async (req: AuthRequest, res: Response) => {

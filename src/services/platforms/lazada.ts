@@ -37,6 +37,53 @@ export interface ThuongHieuLazada { id: string; ten: string; tenEn: string }
 /** Lỗi phát hiện TRƯỚC khi gửi lời gọi ghi (chưa có gì tới Lazada) ⇒ chỗ gọi ghi 'failed', không 'uncertain'. */
 export class LoiChuaGuiLazada extends Error { readonly chuaGui = true }
 
+/** Lazada từ chối vì APP chưa được cấp nhóm quyền API (vd. «Flexicombo API»), token của gian cấp TRƯỚC khi app có quyền đó (quyền
+ *  chụp lúc uỷ quyền), hoặc gian không được dùng công cụ đó — chưa có gì được tạo; chỗ gọi báo đường xin quyền + uỷ quyền lại. */
+export class LoiQuyenApiLazada extends Error { readonly quyenApi = true }
+
+// ─── Kiểu dữ liệu combo & quà tặng (Flexi Combo — 08/12/2026, Lazada Pilot «Combo & quà tặng») ──────────────────────────
+
+/** Một Flexi Combo đọc từ Lazada (GetFlexiComboDetails / ListFlexiCombo), tên trường đã chuẩn (Lazada trả snake_case hoặc camelCase). */
+export interface ComboLazada {
+    id: string
+    ten: string
+    /** NOT_START | ONGOING | SUSPEND | FINISH ('' khi không trả) */
+    trangThai: string
+    tuMs: number | null
+    denMs: number | null
+    /** ENTIRE_STORE / ENTIRE_SHOP / SPECIFIC_PRODUCTS */
+    apDung: string
+    /** QUANTITY | AMOUNT */
+    tieuChi: string
+    nguong: string[]
+    /** money | discount | freeGift | … */
+    loaiGiam: string
+    giam: string[]
+    soDon: number | null
+    daDung: number | null
+    quaTang: { itemId: string; skuId: string; bac: number | null }[]
+}
+
+/** Tham số tạo combo Kengi dùng (LazadaService.thamSoTaoCombo đổi sang tham số CreateFlexiCombo). Chỉ hai kiểu: 'money' (giảm tiền
+ *  theo bậc) và 'freeGift' (tặng quà, một bậc). Mốc giờ epoch ms. */
+export interface ThamSoComboLazada {
+    ten: string
+    tieuChi: 'QUANTITY' | 'AMOUNT'
+    /** ngưỡng từng bậc (số món / số tiền), tăng dần */
+    nguong: number[]
+    loaiGiam: 'money' | 'freeGift'
+    /** tiền giảm từng bậc (money); bỏ qua với freeGift */
+    giam: number[]
+    /** số đơn tối đa được dùng combo */
+    soDon: number
+    tuMs: number
+    denMs: number
+    /** SKU quà (freeGift): item_id + SkuId của gian */
+    qua?: { itemId: string; skuId: string }[]
+    /** khách chọn được tối đa bao nhiêu quà mỗi bậc (freeGift) — mặc định 1 */
+    soQua?: number
+}
+
 export class LazadaService extends PlatformService {
     get platformName() { return 'lazada' }
 
@@ -997,6 +1044,230 @@ export class LazadaService extends PlatformService {
             sellerSku: String(s?.seller_sku ?? '').trim(), skuId: String(s?.sku_id ?? '').trim(), shopSku: String(s?.shop_sku ?? '').trim(),
         }))
         return { itemId: String(d?.item_id ?? '').trim(), skus, trangThai: String(d?.item_status ?? '').trim() }
+    }
+
+    // ─── Flexi Combo — combo & quà tặng (08/12/2026, chủ shop "làm hết đi" — Lazada Pilot thiếu combo) ─────────────────────
+    /*
+     * Nhóm API «Flexicombo API» (tài liệu 1360–1367, đọc 08/12/2026 — CHƯA đo trên gian thật lúc viết). App phải được Lazada cấp nhóm
+     * quyền này (open.lazada.com → App → API Permission) VÀ chủ shop uỷ quyền lại gian SAU đó (quyền chụp lúc uỷ quyền) — thiếu ⇒ "App
+     * does not have permission to call this API" ⇒ LoiQuyenApiLazada. Phản hồi nhóm này kiểu {data, success, error_code, error_msg} (cổng
+     * chung có thể kèm `code`); ví dụ trong tài liệu lại lồng {data:{data, success…}} và dùng camelCase ⇒ đọc cả hai kiểu, cả hai tầng.
+     * Mốc giờ epoch ms. Không có lệnh xoá combo — kết thúc = deactivate. Lời gọi GHI gửi ĐÚNG MỘT lần (thuLai: false): lỗi mạng ⇒ ném,
+     * chỗ gọi (lib/lazadaPilot) dò lại bằng lời gọi ĐỌC rồi mới kết luận.
+     */
+
+    /** Kengi gửi tối đa chừng này bậc / SKU quà mỗi combo (Lazada chưa công bố trần bậc; quà ≤ 5 SKU theo hướng dẫn người bán). */
+    static readonly COMBO_TOI_DA_BAC = 3
+    static readonly COMBO_TOI_DA_QUA = 5
+
+    /** Tầng mang `success` / `error_code` của phản hồi nhóm khuyến mãi: chính phản hồi, hoặc `data` khi Lazada lồng thêm một tầng. */
+    private static tangKm(data: any): any {
+        const d = data?.data
+        return d && typeof d === 'object' && !Array.isArray(d) && ('success' in d || 'error_code' in d || 'errorCode' in d) ? d : data
+    }
+    /** Phần thân (dữ liệu) của phản hồi nhóm khuyến mãi — qua tầng lồng nếu có. */
+    static thanKm(data: any): any {
+        return LazadaService.tangKm(data)?.data
+    }
+
+    /** App chưa có nhóm quyền API / gian chưa uỷ quyền lại sau khi app có quyền / gian không được dùng công cụ (Ease Mode, E026). */
+    static laLoiQuyenApi(ma: any, msg?: any): boolean {
+        return /does not have permission|InsufficientPermission|AppNotAuthori[sz]ed|AppPermission|Mp3SellerApiLimit|E026|Seller Unauthori[sz]ed/i.test(`${ma ?? ''} ${msg ?? ''}`)
+    }
+
+    /**
+     * Lỗi của một lời gọi nhóm khuyến mãi (Flexi Combo): `code` cổng chung ≠ 0, hoặc `success: false` (ở tầng ngoài hoặc tầng lồng) ⇒
+     * lỗi NGUYÊN VĂN; thiếu quyền API ⇒ LoiQuyenApiLazada; token / IP ⇒ "Lazada từ chối kênh". Phản hồi không có cả `code` lẫn `success`
+     * ⇒ KHÔNG phải lời Lazada (máy trung chuyển hỏng giữa đường…) ⇒ lỗi không mang nhãn "Lazada <api>:" — lời gọi tạo thì chỗ gọi coi
+     * là KHÔNG RÕ. Không lỗi ⇒ null.
+     */
+    static loiKhuyenMai(data: any, api: string): Error | null {
+        const code = data?.code
+        const coCode = code !== undefined && code !== null && code !== ''
+        const tang = LazadaService.tangKm(data)
+        const tc = tang?.success
+        if (!coCode && (tc === undefined || tc === null)) {
+            return new Error(`Phản hồi ${api} không phải của Lazada (không có code / success): ${JSON.stringify(data ?? null).slice(0, 300)}`)
+        }
+        const codeHong = coCode && code !== '0' && code !== 0
+        const hong = codeHong || tc === false || tc === 'false'
+        if (!hong) return null
+        const ma = (codeHong ? code : null) ?? tang?.error_code ?? tang?.errorCode ?? ''
+        const msg = data?.message || tang?.error_msg || tang?.errorMsg || data?.error_message || 'không rõ'
+        const loi = `[${ma}] ${msg}`
+        if (LazadaService.laLoiQuyenApi(ma, msg)) return new LoiQuyenApiLazada(`Lazada ${api}: ${loi}`)
+        if (LazadaService.isChannelAuthError(ma, msg)) return new Error(`Lazada từ chối kênh: ${loi}`)
+        return new Error(`Lazada ${api}: ${loi}`)
+    }
+
+    /** Một combo đọc từ Lazada ⇒ ComboLazada (snake_case hoặc camelCase). Không có id ⇒ null. */
+    static chuanCombo(x: any): ComboLazada | null {
+        if (!x || typeof x !== 'object') return null
+        const lay = (s: string, c: string) => (x[s] !== undefined && x[s] !== null ? x[s] : x[c])
+        const id = String(x.id ?? '').trim()
+        if (!id) return null
+        const so = (v: any) => (v === null || v === undefined || v === '' || !Number.isFinite(Number(v)) ? null : Number(v))
+        const ds = (v: any) => (Array.isArray(v) ? v.map((t: any) => String(t ?? '').trim()) : [])
+        const qua = lay('gift_skus', 'giftSkus')
+        return {
+            id, ten: String(x.name ?? '').trim(), trangThai: String(x.status ?? '').trim().toUpperCase(),
+            tuMs: so(lay('start_time', 'startTime')), denMs: so(lay('end_time', 'endTime')),
+            apDung: String(x.apply ?? '').trim(), tieuChi: String(lay('criteria_type', 'criteriaType') ?? '').trim().toUpperCase(),
+            nguong: ds(lay('criteria_value', 'criteriaValue')), loaiGiam: String(lay('discount_type', 'discountType') ?? '').trim(),
+            giam: ds(lay('discount_value', 'discountValue')),
+            soDon: so(lay('order_numbers', 'orderNumbers')), daDung: so(lay('order_used_numbers', 'orderUsedNumbers')),
+            quaTang: (Array.isArray(qua) ? qua : []).map((g: any) => ({
+                itemId: String(g?.product_id ?? g?.productId ?? '').trim(), skuId: String(g?.sku_id ?? g?.skuId ?? '').trim(), bac: so(g?.tier),
+            })).filter((g: { skuId: string }) => !!g.skuId),
+        }
+    }
+
+    /**
+     * Tham số CreateFlexiCombo đã kiểm — hàm thuần (bộ kiểm gọi thẳng). Sai ⇒ LoiChuaGuiLazada (chưa gửi gì). Luôn áp cho SKU chọn
+     * (SPECIFIC_PRODUCTS — SKU thêm sau bằng themSpFlexiCombo), không cộng dồn (stackable false). `discount_value` của kiểu quà Lazada
+     * KHÔNG nói rõ (ví dụ ListFlexiCombo của combo freeGift không có discountValue) ⇒ gửi "0" mỗi bậc — sai thì Lazada từ chối (E022),
+     * chưa có combo nào được tạo. Mã SKU quà ghép thẳng chuỗi số vào JSON (không qua Number — mã dài mất chữ số).
+     */
+    static thamSoTaoCombo(o: ThamSoComboLazada): Record<string, string> {
+        const sai = (m: string) => { throw new LoiChuaGuiLazada(`Combo Lazada: ${m} — KHÔNG gửi`) }
+        const ten = String(o?.ten ?? '').trim()
+        if (!ten) sai('thiếu tên combo')
+        if (ten.length > 100) sai(`tên combo dài ${ten.length} ký tự (tối đa 100)`)
+        if (o.tieuChi !== 'QUANTITY' && o.tieuChi !== 'AMOUNT') sai(`tiêu chí "${o?.tieuChi}" không hợp lệ (QUANTITY | AMOUNT)`)
+        if (o.loaiGiam !== 'money' && o.loaiGiam !== 'freeGift') sai(`kiểu "${o?.loaiGiam}" Kengi không gửi (chỉ money | freeGift)`)
+        const nguong = Array.isArray(o.nguong) ? o.nguong : []
+        if (!nguong.length || nguong.length > LazadaService.COMBO_TOI_DA_BAC) sai(`cần 1–${LazadaService.COMBO_TOI_DA_BAC} bậc (đang ${nguong.length})`)
+        nguong.forEach((n, i) => {
+            if (!Number.isInteger(n) || n <= 0) sai(`ngưỡng bậc ${i + 1} phải là số nguyên dương (${n})`)
+            if (i > 0 && !(n > nguong[i - 1])) sai(`ngưỡng bậc ${i + 1} (${n}) phải lớn hơn bậc trước (${nguong[i - 1]})`)
+        })
+        if (o.loaiGiam === 'money') {
+            const giam = Array.isArray(o.giam) ? o.giam : []
+            if (giam.length !== nguong.length) sai(`số mức giảm (${giam.length}) khác số bậc (${nguong.length})`)
+            giam.forEach((g, i) => {
+                if (!Number.isInteger(g) || g <= 0) sai(`tiền giảm bậc ${i + 1} phải là số nguyên dương (${g})`)
+                if (i > 0 && !(g > giam[i - 1])) sai(`tiền giảm bậc ${i + 1} (${g}) phải lớn hơn bậc trước (${giam[i - 1]})`)
+                if (o.tieuChi === 'AMOUNT' && !(g < nguong[i])) sai(`tiền giảm bậc ${i + 1} (${g}) phải nhỏ hơn ngưỡng đơn (${nguong[i]})`)
+            })
+        }
+        if (!Number.isInteger(o.soDon) || o.soDon < 1 || o.soDon > 1_000_000) sai(`số đơn tối đa phải từ 1 tới 1.000.000 (${o?.soDon})`)
+        if (!Number.isInteger(o.tuMs) || !Number.isInteger(o.denMs) || o.tuMs <= 0 || !(o.denMs > o.tuMs)) sai(`giờ bắt đầu / kết thúc không hợp lệ (${o?.tuMs} → ${o?.denMs})`)
+        const p: Record<string, string> = {
+            name: ten, apply: 'SPECIFIC_PRODUCTS', criteria_type: o.tieuChi,
+            criteria_value: JSON.stringify(nguong.map(n => String(n))),
+            discount_type: o.loaiGiam,
+            discount_value: JSON.stringify(o.loaiGiam === 'money' ? o.giam.map(g => String(g)) : nguong.map(() => '0')),
+            order_numbers: String(o.soDon), start_time: String(o.tuMs), end_time: String(o.denMs),
+            platform_channel: '1', stackable: 'false',
+        }
+        if (o.loaiGiam === 'freeGift') {
+            const qua = Array.isArray(o.qua) ? o.qua : []
+            if (!qua.length || qua.length > LazadaService.COMBO_TOI_DA_QUA) sai(`cần 1–${LazadaService.COMBO_TOI_DA_QUA} SKU quà (đang ${qua.length})`)
+            for (const g of qua) {
+                if (!/^\d{1,19}$/.test(String(g?.itemId ?? '')) || !/^\d{1,19}$/.test(String(g?.skuId ?? ''))) sai(`mã quà phải là số (item ${g?.itemId}, SKU ${g?.skuId})`)
+            }
+            const soQua = o.soQua === undefined ? 1 : o.soQua
+            if (!Number.isInteger(soQua) || soQua < 1 || soQua > 10) sai(`số quà mỗi đơn phải từ 1 tới 10 (${o?.soQua})`)
+            p.gift_skus = `[${qua.map(g => `{"productId":${String(g.itemId)},"skuId":${String(g.skuId)}}`).join(',')}]`
+            p.gift_buy_limit_value = JSON.stringify(nguong.map(() => String(soQua)))
+        }
+        return p
+    }
+
+    /**
+     * TẠO MỘT Flexi Combo — CreateFlexiCombo. ⚠ GHI SÀN THẬT, TẠO MỚI (không idempotent): chỉ Lazada Pilot gọi qua kế hoạch người duyệt
+     * (lib/lazadaPilot rào lãi từng SKU ngay trước khi gửi). Gửi ĐÚNG MỘT lần. Lỗi Lazada ném NGUYÊN VĂN ("Lazada flexicombo/create: …");
+     * Lazada báo thành công mà không trả mã combo ⇒ ném câu KHÔNG mang nhãn đó (chỗ gọi coi là KHÔNG RÕ).
+     */
+    async taoFlexiCombo(o: ThamSoComboLazada): Promise<{ id: string }> {
+        const params = LazadaService.thamSoTaoCombo(o)
+        const data = await this.goiLazada(this.buildUrl('/promotion/flexicombo/create', params), 'POST', {}, { thuLai: false })
+        const loi = LazadaService.loiKhuyenMai(data, 'flexicombo/create')
+        if (loi) throw loi
+        const than = LazadaService.thanKm(data)
+        const id = String((than && typeof than === 'object' ? than.id ?? than.data : than) ?? '').trim()
+        if (!/^\d+$/.test(id)) throw new Error(`Phản hồi tạo combo báo thành công nhưng không có mã combo hợp lệ: ${JSON.stringify(than ?? null).slice(0, 160)}`)
+        return { id }
+    }
+
+    /**
+     * THÊM SKU vào combo — AddFlexiComboProducts (`sku_ids` mảng SỐ — ghép thẳng chuỗi số). ⚠ GHI SÀN THẬT. Gửi ĐÚNG MỘT lần. Trả các
+     * SKU Lazada KHÔNG thêm được kèm lý do nguyên văn (`data` = {"<SkuId>":"lý do"}; khoá không phải số — vd. "class" — bỏ qua).
+     */
+    async themSpFlexiCombo(id: string, skuIds: string[]): Promise<{ hong: Record<string, string> }> {
+        const ma = String(id ?? '').trim()
+        const ds = [...new Set((skuIds || []).map(s => String(s ?? '').trim()))]
+        if (!/^\d+$/.test(ma)) throw new LoiChuaGuiLazada(`Mã combo Lazada không hợp lệ: "${ma}" — KHÔNG gửi`)
+        const sai = ds.filter(s => !/^\d{1,19}$/.test(s))
+        if (!ds.length || sai.length) throw new LoiChuaGuiLazada(`SkuId Lazada phải là số: ${sai.slice(0, 5).join(', ') || '(trống)'} — KHÔNG gửi`)
+        const data = await this.goiLazada(this.buildUrl('/promotion/flexicombo/products/add', { id: ma, sku_ids: `[${ds.join(',')}]` }), 'POST', {}, { thuLai: false })
+        const loi = LazadaService.loiKhuyenMai(data, 'flexicombo/products/add')
+        if (loi) throw loi
+        const hong: Record<string, string> = {}
+        const than = LazadaService.thanKm(data)
+        if (than && typeof than === 'object' && !Array.isArray(than)) {
+            for (const [k, v] of Object.entries(than)) if (/^\d+$/.test(k)) hong[k] = String(v ?? 'không rõ').slice(0, 200)
+        }
+        return { hong }
+    }
+
+    /** Trang dữ liệu của lời gọi ĐỌC danh sách nhóm khuyến mãi: {data_list | dataList, total} — qua tầng lồng nếu có. */
+    private static trangKm(data: any): { ds: any[]; tong: number | null } {
+        let d = LazadaService.thanKm(data)
+        if (d && !Array.isArray(d?.data_list) && !Array.isArray(d?.dataList) && d?.data && typeof d.data === 'object') d = d.data
+        const ds = Array.isArray(d?.data_list) ? d.data_list : Array.isArray(d?.dataList) ? d.dataList : []
+        const tong = Number(d?.total)
+        return { ds, tong: d?.total !== undefined && d?.total !== null && Number.isFinite(tong) ? tong : null }
+    }
+
+    /** SkuId đang nằm trong combo — ListFlexiComboProducts, mọi trang (100 / trang, tối đa `toiDaTrang`). Hỏng ⇒ NÉM. */
+    async dsSpFlexiCombo(id: string, toiDaTrang = 10): Promise<string[]> {
+        const ra: string[] = []
+        for (let trang = 1; trang <= toiDaTrang; trang++) {
+            const data = await this.httpGet(this.buildUrl('/promotion/flexicombo/products/list', { id: String(id), cur_page: String(trang), page_size: '100' }))
+            const loi = LazadaService.loiKhuyenMai(data, 'flexicombo/products/list')
+            if (loi) throw loi
+            const { ds, tong } = LazadaService.trangKm(data)
+            for (const x of ds) { const s = String(x ?? '').trim(); if (/^\d+$/.test(s)) ra.push(s) }
+            if (ds.length < 100 || (tong !== null && ra.length >= tong)) break
+        }
+        return [...new Set(ra)]
+    }
+
+    /** Chi tiết MỘT combo — GetFlexiComboDetails. Hỏng / không có combo ⇒ NÉM. */
+    async chiTietFlexiCombo(id: string): Promise<ComboLazada> {
+        const data = await this.httpGet(this.buildUrl('/promotion/flexicombo/details', { id: String(id) }))
+        const loi = LazadaService.loiKhuyenMai(data, 'flexicombo/details')
+        if (loi) throw loi
+        const than = LazadaService.thanKm(data)
+        const c = LazadaService.chuanCombo(than?.id !== undefined ? than : than?.data)
+        if (!c) throw new Error(`Lazada flexicombo/details không trả combo ${id}`)
+        return c
+    }
+
+    /** MỘT trang danh sách combo của gian — ListFlexiCombo (lọc tên / trạng thái nếu có). Hỏng ⇒ NÉM. */
+    async dsFlexiCombo(o: { trang?: number; kichThuoc?: number; ten?: string; trangThai?: string } = {}): Promise<{ ds: ComboLazada[]; tong: number | null }> {
+        const p: Record<string, string> = {
+            cur_page: String(Math.max(1, Math.floor(Number(o.trang) || 1))),
+            page_size: String(Math.min(Math.max(Math.floor(Number(o.kichThuoc) || 20), 1), 100)),
+        }
+        if (String(o.ten ?? '').trim()) p.name = String(o.ten).trim()
+        if (String(o.trangThai ?? '').trim()) p.status = String(o.trangThai).trim()
+        const data = await this.httpGet(this.buildUrl('/promotion/flexicombo/list', p))
+        const loi = LazadaService.loiKhuyenMai(data, 'flexicombo/list')
+        if (loi) throw loi
+        const { ds, tong } = LazadaService.trangKm(data)
+        return { ds: ds.map(LazadaService.chuanCombo).filter((c: ComboLazada | null): c is ComboLazada => !!c), tong }
+    }
+
+    /** DỪNG MỘT combo — DeactivateFlexiCombo (Lazada không có lệnh xoá). ⚠ GHI SÀN THẬT. Gửi ĐÚNG MỘT lần (dừng hai lần có thể báo
+     *  E023 "deactivate failed" dù combo đã dừng — chỗ gọi đọc lại trạng thái để kết luận). Lỗi Lazada ném NGUYÊN VĂN. */
+    async tatFlexiCombo(id: string): Promise<void> {
+        const ma = String(id ?? '').trim()
+        if (!/^\d+$/.test(ma)) throw new LoiChuaGuiLazada(`Mã combo Lazada không hợp lệ: "${ma}" — KHÔNG gửi`)
+        const data = await this.goiLazada(this.buildUrl('/promotion/flexicombo/deactivate', { id: ma }), 'POST', {}, { thuLai: false })
+        const loi = LazadaService.loiKhuyenMai(data, 'flexicombo/deactivate')
+        if (loi) throw loi
     }
 
     /**
