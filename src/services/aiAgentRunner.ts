@@ -80,6 +80,8 @@ export const TOOL_NHAY_CAM = new Set([
     'shopee_create_listing',
     'shopee_update_price',
     'shopee_toggle_listing',
+    // 08/12/2026: trợ lý AI quản giá gian Lazada (qua Lazada Pilot) — đổi giá là thao tác công khai trên sàn
+    'lazada_update_price',
 ])
 
 export type KetQuaChay = {

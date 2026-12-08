@@ -19,6 +19,8 @@ export type ToolCtx = {
     nguon?: string
     /** Kho kế hoạch / sổ ghi Shopee Pilot — CHỈ bộ kiểm truyền (kho bộ nhớ); bỏ trống ⇒ khoSql(prisma) của cửa hàng. */
     khoPilot?: any
+    /** Lazada Pilot giả cho tool lazada_* — CHỈ bộ kiểm truyền ({ kho, taoLazada, doi, bayGio } của NgCanhLazada); bỏ trống ⇒ thật. */
+    lazadaGia?: any
 }
 
 export type Tool = {

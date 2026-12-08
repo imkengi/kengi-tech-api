@@ -553,7 +553,9 @@ async function phanD() {
         const tenCu = Object.keys(QUYEN_TOOL_AI).filter((n) => !tenTool.includes(n))
         dung('lib/quyenToolAi không còn tên công cụ đã xoá / đổi tên', tenCu.length === 0, tenCu)
         const KHOA = Object.keys(QUYEN_TOOL_AI).sort()
-        const biChan = async (nguoi: string) => [...(await toolAiBiChan({ user: reqUser(nguoi), storePrisma: pD } as any))].sort()
+        // chỉ xét công cụ thuế / sổ sách / lương — toolAiBiChan còn chặn bộ khác theo luật riêng (lazada_* theo quyền xem Lazada
+        // Pilot, số cả cửa hàng theo chi nhánh), bộ kiểm riêng của chúng canh
+        const biChan = async (nguoi: string) => [...(await toolAiBiChan({ user: reqUser(nguoi), storePrisma: pD } as any))].filter((n) => QUYEN_TOOL_AI[n]).sort()
         for (const nguoi of ['chu', 'chu2', 'ql', 'xem', 'sua']) {
             const b = await biChan(nguoi)
             dung(`${nguoi} (${nguoiDung(nguoi).role}${nguoiDung(nguoi).permissions ? ' + ' + nguoiDung(nguoi).permissions : ''}): không bị ẩn công cụ nào`, b.length === 0, b)

@@ -14,6 +14,7 @@ import { ACCOUNTING_TOOLS } from './mcpAccountingTools'
 import { OPS_TOOLS } from './mcpOpsTools'
 import { TAX_TOOLS } from './mcpTaxTools'
 import { SHOPEE_TOOLS } from './mcpShopeeTools'
+import { LAZADA_TOOLS } from './mcpLazadaTools'
 import { tienIchCuaHang } from '../lib/tienIchCuaHang'
 import { toolAiBiChan } from '../lib/quyenToolAi'
 
@@ -80,6 +81,8 @@ const INSTRUCTIONS =
     'QUẢN GIAN SHOPEE (shopee_*): shopee_shop_info TRƯỚC (phí sàn đo từ đơn đã đối soát, kênh vận chuyển, giới hạn đăng) → shopee_sync_listings (tránh đăng trùng) → shopee_listing_candidates (hàng chưa đăng, còn tồn) → ' +
     'shopee_suggest_price (giá đề xuất / GIÁ SÀN / hoà vốn) → shopee_category_suggest → shopee_category_attributes → shopee_create_listing (chay_thu=true để xem trước). ' +
     'Chăm giá: shopee_review_listings → shopee_update_price / shopee_toggle_listing. Máy chủ TỪ CHỐI mọi giá dưới giá sàn và mọi hàng thiếu giá vốn — đừng tìm đường vòng. ' +
+    'QUẢN GIÁ GIAN LAZADA (lazada_*, qua Lazada Pilot): lazada_shop_info TRƯỚC (chế độ Xem trước = chỉ lập nháp, phí Lazada đo từ đơn) → lazada_review_skus (mỗi phân loại một dòng) → ' +
+    'lazada_suggest_price với gia_thu (xem có ghi được không) → lazada_update_price. Kết quả có nhap=true là MỚI LẬP NHÁP chờ chủ shop duyệt, chưa đổi gì trên Lazada. ' +
     'Cân nặng, thuộc tính, mô tả phải là thông tin THẬT của sản phẩm (từ kho, mô tả, chỉ thị chủ shop) — không biết thì bỏ qua mặt hàng đó và báo lại, KHÔNG đoán.'
 
 // ─── Auth ────────────────────────────────────────────────────────────────────
@@ -977,6 +980,8 @@ export const TOOLS: Tool[] = [
     ...OPS_TOOLS,
     // AI tự quản gian Shopee (31/10/2026) — đăng sản phẩm, tính giá theo phí sàn thật, soát/đổi giá
     ...SHOPEE_TOOLS,
+    // Trợ lý AI quản giá gian Lazada qua Lazada Pilot (08/12/2026) — soát / tính / đổi giá từng SKU
+    ...LAZADA_TOOLS,
 ]
 
 function errContentThrow(message: string): never { throw new ToolError(message) }

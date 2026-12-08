@@ -206,6 +206,19 @@ Kiểm: `npm run check:shopee-pilot` (chính sách, biên độ, chu kỳ, Xem t
 
 **Lấy API key + cấu hình nối Claude/Cursor:** kengi.vn/fanpage-manager → Trợ lý AI → tab **"Nối AI ngoài (MCP)"** (tạo key, chép config, nút kiểm tra kết nối gọi thẳng `tools/list`).
 
+### Lazada — trợ lý AI quản giá qua Lazada Pilot (thêm 2026-12-08 — `src/routes/mcpLazadaTools.ts`)
+
+Thuộc tiện ích `lazada_pilot` (chưa bật ⇒ mọi tool báo lỗi trước khi chạm dữ liệu, ẩn khỏi `tools/list`). Nghiệp vụ ở `src/lib/lazadaPilot.ts` mục «Trợ lý AI». Đơn vị là **từng SKU** (mỗi phân loại một dòng) — giá đọc THẲNG từ Lazada.
+
+| Tool | Loại | Việc | Tham số |
+|---|---|---|---|
+| `lazada_shop_info` | đọc | Gọi đầu tiên: gian, **chế độ** (Xem trước / Tự động), chính sách giá + lãi riêng, **phí Lazada** đo từ đơn (chưa biết phí ⇒ không đổi được giá), lịch, số SKU / nháp chờ duyệt / lượt ghi còn lại, hàng kho chưa có trên gian. | — |
+| `lazada_review_skus` | đọc | Soát từng SKU: lãi / biên ở giá khách trả, cờ dưới sàn / dưới mục tiêu / bán chậm / khuyến mãi / thiếu vốn / chưa nối mã kho / chủ shop vừa sửa tay, giá sàn + đề xuất. | chi_van_de, tu_khoa, limit |
+| `lazada_suggest_price` | đọc | Giá sàn / hoà vốn / đề xuất một SKU; `gia_thu` ⇒ lãi ở giá đó + `ghiDuoc` và lý do từng rào. | item_id, seller_sku, sku_id, gia_thu |
+| `lazada_update_price` | ghi* | Đổi giá gốc một SKU qua cửa Lazada Pilot. | **gia_moi**, item_id, seller_sku, sku_id, ly_do |
+
+\* nằm trong `TOOL_NHAY_CAM`. **Xem trước** (hoặc Trung tâm Pilot đang dừng máy) ⇒ chỉ lập NHÁP (`nhap: true`) cho chủ shop duyệt ở kengi.vn/pilot-lazada; **Tự động** ⇒ rào như chu kỳ (SKU có nháp chờ duyệt / người huỷ 14 ngày / giá người sửa tay 7 ngày / vừa đổi trong 24 giờ trừ khi đang dưới sàn), trần ghi / ngày CHUNG, rồi thực thi kế hoạch (giá sống, giá sàn theo lãi riêng, biên độ, khuyến mãi). Phí chưa đủ tin ⇒ chỉ TĂNG, hạ thành nháp. Người lập kế hoạch `ai:<nguồn>`, khoá `ai:price:…` (gọi lại cùng việc trong ngày ⇒ cùng kế hoạch; hỏng thì tối đa 5 lượt thử). Kiểm: `npm run check:lazada-pilot` mục 11.
+
 ## Quy ước quan trọng
 
 - **Lỗi nghiệp vụ** (hết tồn, không tìm thấy khách, token FB hết hạn…) trả **trong** `result` dạng `{content, isError: true}`, **không** phải JSON-RPC error — đúng spec MCP. Agent đọc được và tự xử lý.

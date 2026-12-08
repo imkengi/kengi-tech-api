@@ -24,6 +24,11 @@
  * 10. Lãi riêng theo nhóm / mã hàng (08/12/2026): trạng thái / kế hoạch / thực thi (đọc lại quy tắc) / chu kỳ theo quy tắc của
  *     chính SKU; mã thắng nhóm, nhóm cha phủ nhóm con; SKU đại diện không lan sang phân loại khác; form chung không đè; trần 500;
  *     cảnh báo sàn riêng thấp hơn sàn chung; cùng khoá với nút «Đẩy giá lên sàn»; soát nguồn mọi chỗ tính giá đi qua polSku.
+ * 11. Trợ lý AI quản giá Lazada — tool lazada_* (08/12/2026): đăng ký (bộ MCP, tool nhạy cảm, tiện ích, cửa quyền XEM của trang);
+ *     tiện ích chưa bật ⇒ chặn trước khi chạm CSDL; shop_info / review / suggest CHỈ ĐỌC; update: Xem trước / Trung tâm Pilot dừng
+ *     ⇒ chỉ NHÁP; Tự động ⇒ ghi ĐÚNG MỘT lần, gọi lại không ghi lần hai; rào như chu kỳ (nháp chờ, người huỷ 14 ngày, giá người
+ *     sửa tay, nghỉ 24 giờ trừ nâng lên sàn); phí chưa đủ tin ⇒ hạ thành nháp chờ người; trần ghi / ngày; khuyến mãi; mất mạng ⇒
+ *     KHÔNG RÕ (gọi lại không ghi); hỏng ⇒ lượt thử mới; token ⇒ câu uỷ quyền lại.
  */
 import * as fs from 'fs'
 import * as path from 'path'
@@ -32,8 +37,11 @@ import {
     chayChuKyLazada, luuCauHinhLazada, huyKeHoachLazada, chayTheoLichLazada, kiemKetNoiLazada, moDichVuLazada,
     laLoiTokenLazada, skuTuMaLazada, khoaSkuLazada, xoaBoNhoDocLazada, LoiKhuyenMaiLazada, LoiHetLuotGhi,
     luuLaiRiengLazada, xoaLaiRiengLazada, timHangKhoLazada, polSku,
+    doiGiaLazadaQuaPilot, thongTinLazadaChoAi, soatSkuLazadaChoAi, tinhGiaSkuLazadaChoAi, LoiKhongRoLazada, LoiTokenLazada,
     type NgCanhLazada, type DichVuLazada,
 } from '../src/lib/lazadaPilot'
+import { LAZADA_TOOLS, LAZADA_TOOL_NHAY_CAM } from '../src/routes/mcpLazadaTools'
+import { TOOL_LAZADA_PILOT, toolAiBiChan } from '../src/lib/quyenToolAi'
 import { polCua, khoaListing } from '../src/lib/laiRiengPilot'
 import { LazadaService } from '../src/services/platforms/lazada'
 import { xoaDemPhiTheoNganh } from '../src/lib/shopeeTuQuan'
@@ -1035,6 +1043,247 @@ async function main() {
             && tS?.category === 'Nhóm' && goi.length === 0 && ctx5.kho._nhatKy.length === 0, json(tim))
         dung('10v. từ khoá rỗng ⇒ không tìm; route product-search là thao tác ĐỌC',
             (await timHangKhoLazada(ctx5, { keyword: '  ' })).products.length === 0 && /'product-search': \{ ghi: false/.test(rt))
+    }
+
+    // ─── 11. Trợ lý AI quản giá Lazada — tool lazada_* (08/12/2026) ─────────────
+    {
+        // Nạp muộn: bộ MCP kéo theo nhiều module, mục 1–10 không cần
+        const { TOOLS } = await import('../src/routes/mcp')
+        const { TOOL_NHAY_CAM } = await import('../src/services/aiAgentRunner')
+        const tenLz = LAZADA_TOOLS.map(t => t.name)
+        dung('11a. 4 tool lazada_* nằm trong bộ MCP; chỉ lazada_update_price GHI và nằm trong TOOL_NHAY_CAM; cả bộ thuộc tiện ích lazada_pilot',
+            tenLz.length === 4 && tenLz.every(n => TOOLS.some(t => t.name === n))
+            && LAZADA_TOOLS.filter(t => t.write).map(t => t.name).join() === 'lazada_update_price' && LAZADA_TOOL_NHAY_CAM.every(n => TOOL_NHAY_CAM.has(n))
+            && LAZADA_TOOLS.every(t => t.tienIch === TIEN_ICH_LAZADA_PILOT), json(tenLz))
+        dung('11b. cửa quyền xem (lib/quyenToolAi.TOOL_LAZADA_PILOT) đúng bằng bộ lazada_*',
+            JSON.stringify([...TOOL_LAZADA_PILOT].sort()) === JSON.stringify([...tenLz].sort()), json(TOOL_LAZADA_PILOT))
+        const anVoi = async (role: string, quyen: string[] | null, hong = false) => toolAiBiChan({
+            user: { userId: 'u', role, isMainBranch: true },
+            storePrisma: { user: { findUnique: async () => { if (hong) throw new Error('mất kết nối'); return { permissions: quyen ? JSON.stringify(quyen) : null } } } },
+        } as any)
+        const coLz = (s: Set<string>) => tenLz.filter(n => s.has(n))
+        const thieuTien = coLz(await anVoi('staff', ['online_products.view']))
+        const duQuyen = coLz(await anVoi('staff', ['online_products.view', 'products.view_cost']))
+        const quanLy = coLz(await anVoi('manager', null))
+        const chu = coLz(await anVoi('admin', null))
+        const hong = coLz(await anVoi('staff', ['online_products.view', 'products.view_cost'], true))
+        dung('11c. Trợ lý AI theo đúng cửa XEM của trang Lazada Pilot: thiếu «Giá vốn» / «Lợi nhuận» ⇒ ẩn cả 4 tool; đủ quyền / quản lý / chủ ⇒ không ẩn; đọc quyền hỏng ⇒ ẩn',
+            thieuTien.length === 4 && duQuyen.length === 0 && quanLy.length === 0 && chu.length === 0 && hong.length === 4, json({ thieuTien, duQuyen, quanLy, chu, hong }))
+
+        datDemTienIch('LZ_CHUA', ['online', 'shopee_pilot'])
+        let cham = 0
+        const csdlCam: any = new Proxy({}, { get: (_t, k) => { if (k === 'then') return undefined; cham++; throw new Error('không được chạm CSDL') } })
+        const chuaBat: any[] = []
+        for (const t of LAZADA_TOOLS) {
+            chuaBat.push(await nem(() => t.run(t.write ? { item_id: '101', gia_moi: 132000 } : {}, { prisma: csdlCam, scopes: 'read,write', storeCode: 'LZ_CHUA' } as any)))
+        }
+        dung('11d. cửa hàng chưa bật Lazada Pilot ⇒ cả 4 tool từ chối bằng câu rõ ràng, KHÔNG chạm CSDL',
+            chuaBat.every(e => e instanceof ToolError && /Lazada Pilot/.test(e.message)) && cham === 0, json(chuaBat.map(e => e?.message)))
+
+        const nguoiAi = 'ai:MCP (thử)'
+        const ctxAi = (kho: Kho = khoMoi(), them: any = {}) => ({ ...ngCanh(kho), nguoi: nguoiAi, ...them }) as NgCanhLazada & { kho: Kho }
+
+        // ── ba tool CHỈ ĐỌC
+        datLai(); datLazada(); goi.length = 0; bayGio = NOW
+        const c1 = ctxAi()
+        const tt = await thongTinLazadaChoAi(c1)
+        dung('11e. lazada_shop_info: gian, Xem trước (nói rõ chỉ lập NHÁP), phí 14% đo từ 40 đơn đủ tin, 7 SKU / 3 đổi được / 1 khuyến mãi, hàng kho chưa đăng (TUI), lượt ghi còn đủ; không ghi gì',
+            tt.gian?.ten === 'Kengi Lazada' && /Xem trước/.test(tt.cheDo) && /NHÁP/.test(tt.cheDo) && tt.phiSan?.tyLePct === 14 && tt.phiSan?.soDonDaDo === 40 && tt.phiSan?.duTinChoMayTuHaGia === true
+            && tt.soSku === 7 && tt.soSkuDoiDuocGia === 3 && tt.soSkuKhuyenMai === 1 && tt.soNhapChoDuyet === 0 && tt.hangKhoConTonChuaCoTrenGian.some((u: any) => u.sku === 'TUI')
+            && tt.chinhSach.bienDoMoiLanDoiGiaPct === 10 && tt.chinhSach.conLuotGhiHomNay === tt.chinhSach.thaoTacGhiMoiNgay && ghiLz().length === 0 && c1.kho._keHoach.length === 0, json(tt))
+        const so = await soatSkuLazadaChoAi(c1, {})
+        const dongAi = (sku: string) => so.sku.find((x: any) => x.sellerSku === sku)
+        const st11 = await xayTrangThaiLazada(c1)
+        dung('11f. lazada_review_skus: OC4 + KM DƯỚI GIÁ SÀN (KM tính ở giá khuyến mãi 120.000), AO-L + MOI chưa nối mã kho, TAT (tắt) không liệt kê; OC4 sàn 127.200 / đề xuất 146.000, lãi mỗi đơn = cột trang',
+            so.duoiGiaSan === 2 && dongAi('OC4')?.vanDe.includes('DƯỚI GIÁ SÀN') && dongAi('KM')?.vanDe.includes('DƯỚI GIÁ SÀN') && dongAi('KM')?.giaKhachTra === 120000
+            && so.chuaNoiMaKho === 2 && !!dongAi('AO-L') && !!dongAi('MOI') && !dongAi('TAT') && so.khuyenMai === 1
+            && dongAi('OC4')?.giaSan === 127200 && dongAi('OC4')?.giaDeXuat === 146000 && typeof dongAi('OC4')?.laiMoiDonHienTai === 'number'
+            && dongAi('OC4')?.laiMoiDonHienTai === dongSku(st11, 'OC4')?.currentProfit && dongAi('OC4')?.doiGiaDuoc === true && dongAi('KM')?.doiGiaDuoc === false, json(so))
+        dung('11g. trang: lãi / biên ở giá khách trả có cho SKU đủ vốn + phí (OC4), không có cho SKU thiếu vốn (AO-L)',
+            dongSku(st11, 'OC4')?.currentProfit != null && dongSku(st11, 'OC4')?.currentMarginRate != null && dongSku(st11, 'AO-L')?.currentProfit === undefined,
+            json([dongSku(st11, 'OC4'), dongSku(st11, 'AO-L')]))
+        const loc = await soatSkuLazadaChoAi(c1, { tu_khoa: 'ao-', chi_van_de: false })
+        const cat = await soatSkuLazadaChoAi(c1, { chi_van_de: false, limit: 2 })
+        dung('11h. lọc từ khoá (cả SKU không vấn đề) + cắt limit nhưng số đếm vẫn trên toàn gian',
+            JSON.stringify(loc.sku.map((x: any) => x.sellerSku).sort()) === JSON.stringify(['AO-L', 'AO-M', 'AO-S']) && cat.sku.length === 2 && cat.duoiGiaSan === 2 && !!cat.ghiChuDanhSach,
+            json({ loc: loc.sku.map((x: any) => x.sellerSku), cat }))
+        const g = await tinhGiaSkuLazadaChoAi(c1, { item_id: '101' })
+        dung('11i. lazada_suggest_price OC4: vốn 100.000, sàn 127.200, đề xuất 146.000, lãi ở giá khách trả = cột trang, biên độ 108.000–132.000',
+            g.tinhDuoc === true && g.giaVon === 100000 && g.giaSan === 127200 && g.giaDeXuat === 146000 && g.oGiaKhachTra?.loiNhuan === dongSku(st11, 'OC4')?.currentProfit
+            && g.bienDoMoiLan?.tu === 108000 && g.bienDoMoiLan?.den === 132000 && !g.thuGia, json(g))
+        const t132 = (await tinhGiaSkuLazadaChoAi(c1, { item_id: '101', gia_thu: 132000 })).thuGia
+        const t125 = (await tinhGiaSkuLazadaChoAi(c1, { item_id: '101', gia_thu: 125000 })).thuGia
+        const t200 = (await tinhGiaSkuLazadaChoAi(c1, { item_id: '101', gia_thu: 200000 })).thuGia
+        dung('11j. thử giá: 132.000 ghi được (Xem trước ⇒ nói rõ chỉ lập NHÁP); 125.000 dưới GIÁ SÀN; 200.000 vượt biên độ — kèm lý do',
+            t132?.ghiDuoc === true && /NHÁP/.test(t132.sauKhiGoiUpdate) && t125?.ghiDuoc === false && t125.viSaoKhong.some((x: string) => /GIÁ SÀN/.test(x))
+            && t200?.ghiDuoc === false && t200.viSaoKhong.some((x: string) => /vượt biên độ/.test(x)) && /TỪ CHỐI/.test(t200.sauKhiGoiUpdate), json({ t132, t125, t200 }))
+        const nhieu = await nem(() => tinhGiaSkuLazadaChoAi(c1, { item_id: '202' }))
+        const am = await tinhGiaSkuLazadaChoAi(c1, { seller_sku: 'ao-m' })
+        const al = await tinhGiaSkuLazadaChoAi(c1, { item_id: '202', sku_id: '2023' })
+        const km = await tinhGiaSkuLazadaChoAi(c1, { item_id: '303', gia_thu: 160000 })
+        dung('11k. mã nhiều phân loại không chọn SKU ⇒ liệt kê SKU; chỉ seller_sku (không phân biệt hoa thường) ⇒ tìm cả gian; SKU thiếu vốn ⇒ tinhDuoc=false; SKU khuyến mãi ⇒ thử giá báo lý do khuyến mãi',
+            nhieu instanceof ToolError && /3 SKU/.test(nhieu.message) && /AO-S/.test(nhieu.message) && /AO-L/.test(nhieu.message)
+            && am.sellerSku === 'AO-M' && am.giaVon === 50000 && am.tinhDuoc === true && al.tinhDuoc === false && !!al.lyDo
+            && km.thuGia?.ghiDuoc === false && km.thuGia.viSaoKhong.some((x: string) => /khuyến mãi/.test(x)), json({ nhieu: nhieu?.message, am, al, km: km.thuGia }))
+        const sai = await nem(() => tinhGiaSkuLazadaChoAi(c1, { item_id: '999' }))
+        const rong = await nem(() => tinhGiaSkuLazadaChoAi(c1, {}))
+        dung('11l. mã không có trên Lazada / thiếu cả item_id lẫn seller_sku ⇒ ToolError nói rõ; ba tool đọc không gọi ghi, không lập kế hoạch',
+            sai instanceof ToolError && /999/.test(sai.message) && rong instanceof ToolError && /item_id/.test(rong.message) && ghiLz().length === 0 && c1.kho._keHoach.length === 0,
+            json([sai?.message, rong?.message]))
+
+        // ── lazada_update_price: Xem trước ⇒ chỉ nháp
+        datLai(); datLazada(); goi.length = 0; bayGio = NOW
+        const c2 = ctxAi()
+        const u1 = await doiGiaLazadaQuaPilot(c2, { item_id: '101', gia_moi: 132000, ly_do: 'Đang dưới giá sàn' })
+        const kh = c2.kho._keHoach
+        dung('11m. Xem trước: lazada_update_price CHỈ lập nháp (nhap, nói rõ CHƯA ghi), người lập ai:…, khoá ai:price:…, lý do AI lưu vào kế hoạch; KHÔNG gọi ghi Lazada',
+            u1.nhap === true && u1.daDoi === false && /CHƯA ghi lên Lazada/.test(u1.thongBao) && u1.giaCu === 120000 && u1.giaMoi === 132000
+            && kh.length === 1 && kh[0].status === 'draft' && kh[0].createdBy === nguoiAi && String(kh[0].idempotencyKey).startsWith('ai:price:lz1:101:1011:132000:')
+            && kh[0].data.reason === 'Đang dưới giá sàn' && ghiLz().length === 0, json({ u1, kh }))
+        const u2 = await doiGiaLazadaQuaPilot(c2, { item_id: '101', gia_moi: 132000 })
+        const u3 = await nem(() => doiGiaLazadaQuaPilot(c2, { item_id: '101', gia_moi: 130000 }))
+        dung('11n. gọi lại y hệt ⇒ CÙNG nháp ("đã có từ trước"); giá khác cùng SKU ⇒ từ chối vì đang có nháp chờ duyệt — không nháp chồng',
+            u2.nhap === true && u2.planId === u1.planId && /đã có từ trước/.test(u2.thongBao) && u3 instanceof ToolError && /nháp chờ duyệt/.test(u3.message)
+            && c2.kho._keHoach.length === 1 && ghiLz().length === 0, json({ u2, u3: u3?.message }))
+
+        // ── Tự động ⇒ ghi thật, một lần
+        datLai(); datLazada(); goi.length = 0; bayGio = NOW
+        const c3 = ctxAi()
+        await luuCauHinhLazada(c3, { executionMode: 'auto' })
+        const a1 = await doiGiaLazadaQuaPilot(c3, { item_id: '101', gia_moi: 132000 })
+        const g1 = ghiLz()
+        dung('11o. Tự động: ghi Lazada ĐÚNG MỘT lần (101 / SkuId 1011 / OC4 / 132.000), daDoi + giá cũ / mới / sàn + lãi sau đổi, sổ ghi một dòng price, người lập ai:…',
+            a1.daDoi === true && g1.length === 1 && g1[0][1] === '101' && g1[0][2] === 132000 && g1[0][3] === '1011' && g1[0][4] === 'OC4'
+            && a1.giaCu === 120000 && a1.giaMoi === 132000 && a1.giaSan === 127200 && typeof a1.sau?.loiNhuan === 'number'
+            && c3.kho._nhatKy.filter(w => w.action === 'price').length === 1 && c3.kho._keHoach[0]?.createdBy === nguoiAi, json(a1))
+        const a2 = await doiGiaLazadaQuaPilot(c3, { item_id: '101', gia_moi: 132000 })
+        dung('11p. gọi lại y hệt trong ngày ⇒ báo đã đổi xong, KHÔNG ghi lần hai', a2.daDoi === true && /đã đổi xong/.test(a2.ghiChu || '') && ghiLz().length === 1, json(a2))
+        const a3 = await nem(() => doiGiaLazadaQuaPilot(c3, { item_id: '101', gia_moi: 140000 }))
+        dung('11q. giá khác trong 24 giờ (SKU đã trên sàn) ⇒ từ chối "vừa đổi giá", KHÔNG lập kế hoạch, không ghi',
+            a3 instanceof ToolError && /vừa đổi giá/.test(a3.message) && c3.kho._keHoach.length === 1 && ghiLz().length === 1, a3?.message)
+        bayGio = NOW + 25 * GIO
+        const a4 = await doiGiaLazadaQuaPilot(ctxAi(c3.kho), { item_id: '101', gia_moi: 140000 })
+        dung('11r. qua 24 giờ ⇒ đổi được', a4.daDoi === true && ghiLz().length === 2 && ghiLz()[1][2] === 140000, json(a4))
+        bayGio = NOW
+
+        // ── rào như chu kỳ
+        const keHoachCu = (id: string, status: string, price: number, giaTruoc: number, tuoi: number, result: any) => ({
+            id, kind: 'price', status, idempotencyKey: `tay:${id}`,
+            data: { khoa: '101:1011', itemId: '101', sku: 'OC4', sellerSku: 'OC4', price, snapshot: { price: giaTruoc } }, result,
+            createdBy: 'lich', createdAt: NOW - tuoi, updatedAt: NOW - tuoi,
+        })
+        datLai(); datLazada(); goi.length = 0; bayGio = NOW
+        const c4 = ctxAi()
+        await luuCauHinhLazada(c4, { executionMode: 'auto' })
+        c4.kho._keHoach.push(keHoachCu('ok1', 'succeeded', 120000, 125000, GIO, { old_price: 125000, new_price: 120000 }))
+        const b1 = await doiGiaLazadaQuaPilot(c4, { item_id: '101', gia_moi: 130000 })
+        dung('11s. vừa đổi 1 giờ trước nhưng đang DƯỚI GIÁ SÀN và AI nâng lên ⇒ được (như chu kỳ)', b1.daDoi === true && ghiLz().length === 1 && ghiLz()[0][2] === 130000, json(b1))
+
+        datLai(); datLazada(); goi.length = 0; bayGio = NOW
+        const c5 = ctxAi()
+        c5.kho._keHoach.push(keHoachCu('ok2', 'succeeded', 125000, 120000, 2 * NGAY, { old_price: 120000, new_price: 125000 }))
+        const b2 = await nem(() => doiGiaLazadaQuaPilot(c5, { item_id: '101', gia_moi: 130000 }))
+        const b2t = (await tinhGiaSkuLazadaChoAi(c5, { item_id: '101', gia_thu: 130000 })).thuGia
+        dung('11t. giá đang bán ≠ giá Pilot ghi lần cuối (chủ shop sửa tay) ⇒ AI để yên — Xem trước cũng không lập nháp; suggest báo trước cùng lý do',
+            b2 instanceof ToolError && /sửa tay/.test(b2.message) && c5.kho._keHoach.length === 1 && b2t?.ghiDuoc === false && b2t.viSaoKhong.some((x: string) => /sửa tay/.test(x)),
+            json([b2?.message, b2t]))
+
+        datLai(); datLazada(); goi.length = 0; bayGio = NOW
+        const c6 = ctxAi()
+        c6.kho._keHoach.push(keHoachCu('huy1', 'cancelled', 130000, 120000, 3 * NGAY, null))
+        const b3 = await nem(() => doiGiaLazadaQuaPilot(c6, { item_id: '101', gia_moi: 132000 }))
+        c6.kho._keHoach[0].result = { tuHuy: true, message: 'máy tự huỷ' }
+        const b4 = await doiGiaLazadaQuaPilot(c6, { item_id: '101', gia_moi: 132000 })
+        dung('11u. chủ shop HUỶ kế hoạch SKU này 3 ngày trước ⇒ AI không đề xuất lại (14 ngày); máy tự huỷ thì không tính',
+            b3 instanceof ToolError && /đã huỷ kế hoạch/.test(b3.message) && b4.nhap === true, json([b3?.message, b4]))
+
+        // phí KHAI 25% (5 đơn — chưa đo): OC4 sàn 142.900; AO-S sàn 57.200
+        datLai(5, { commissionRate: 25 }); datLazada(); goi.length = 0; bayGio = NOW
+        const c7 = ctxAi()
+        await luuCauHinhLazada(c7, { executionMode: 'auto' })
+        const h1 = await nem(() => doiGiaLazadaQuaPilot(c7, { item_id: '202', seller_sku: 'AO-S', gia_moi: 81000 }))
+        const h2 = await nem(() => doiGiaLazadaQuaPilot(c7, { item_id: '202', seller_sku: 'AO-S', gia_moi: 81000 }))
+        const nhapAs = c7.kho._keHoach.filter(k => k.status === 'draft')
+        const h3 = await doiGiaLazadaQuaPilot(c7, { item_id: '101', gia_moi: 142900 })
+        dung('11v. phí KHAI (chưa đo): AI HẠ giá ⇒ không ghi, để NHÁP chờ chủ shop (gọi lại không nháp chồng); AI TĂNG lên sàn ⇒ ghi',
+            h1 instanceof ToolError && /nháp chờ/.test(h1.message) && h2 instanceof ToolError && /nháp chờ/.test(h2.message) && nhapAs.length === 1 && nhapAs[0].data.sellerSku === 'AO-S'
+            && h3.daDoi === true && ghiLz().length === 1 && ghiLz()[0][2] === 142900, json({ h1: h1?.message, h2: h2?.message, h3 }))
+
+        datLai(); datLazada(); goi.length = 0; bayGio = NOW
+        const c8 = ctxAi()
+        await luuCauHinhLazada(c8, { executionMode: 'auto', policy: { maxWritesPerDay: 1 } })
+        await c8.kho.ghiNhatKy({ action: 'price', status: 'succeeded', planId: null, payload: {}, response: null })
+        const tr = await nem(() => doiGiaLazadaQuaPilot(c8, { item_id: '101', gia_moi: 132000 }))
+        dung('11w. hết lượt ghi hôm nay (trần CHUNG với chu kỳ / người) ⇒ từ chối TRƯỚC khi lập kế hoạch, không gọi Lazada',
+            tr instanceof LoiHetLuotGhi && /giới hạn 1/.test(tr.message) && c8.kho._keHoach.length === 0 && ghiLz().length === 0, tr?.message)
+
+        datLai(); datLazada(); goi.length = 0; bayGio = NOW
+        const doi = khoDoiBoNho()
+        const c9 = ctxAi(khoMoi(), { doi })
+        await luuCauHinhLazada(c9, { executionMode: 'auto' })
+        await datKhanCap(doi, { bat: true, lyDo: 'Thử dừng', nguoi: 'chu@shop' })
+        const d1t = (await tinhGiaSkuLazadaChoAi(c9, { item_id: '101', gia_thu: 132000 })).thuGia
+        const d1 = await doiGiaLazadaQuaPilot(c9, { item_id: '101', gia_moi: 132000 })
+        dung('11x. Trung tâm Pilot DỪNG KHẨN CẤP ⇒ Tự động mà AI cũng chỉ lập NHÁP (nói rõ đang dừng), không gọi Lazada; suggest báo trước',
+            d1.nhap === true && /DỪNG KHẨN CẤP/.test(d1.thongBao) && /chỉ lập nháp/.test(d1.thongBao) && ghiLz().length === 0 && /dừng máy/.test(d1t?.sauKhiGoiUpdate || ''),
+            json({ d1, d1t }))
+
+        datLai(); datLazada(); goi.length = 0; bayGio = NOW
+        const c10 = ctxAi()
+        await luuCauHinhLazada(c10, { executionMode: 'auto' })
+        const p1 = await nem(() => doiGiaLazadaQuaPilot(c10, { item_id: '303', gia_moi: 140000 }))
+        const p2 = await nem(() => doiGiaLazadaQuaPilot(c10, { item_id: '404', gia_moi: 100000 }))
+        const p3 = await nem(() => doiGiaLazadaQuaPilot(c10, { item_id: '101', gia_moi: 0 }))
+        dung('11y. SKU đang khuyến mãi / đang tắt trên Lazada / giá 0 ⇒ từ chối, không lập kế hoạch, không ghi',
+            p1 instanceof ToolError && /khuyến mãi/.test(p1.message) && p2 instanceof ToolError && /trạng thái/.test(p2.message) && p3 instanceof ToolError
+            && c10.kho._keHoach.length === 0 && ghiLz().length === 0, json([p1?.message, p2?.message, p3?.message]))
+
+        // ── lỗi lúc ghi
+        datLai(); datLazada(); goi.length = 0; bayGio = NOW
+        const c11 = ctxAi()
+        await luuCauHinhLazada(c11, { executionMode: 'auto' })
+        loiGia = new Error('fetch failed')
+        const m1 = await nem(() => doiGiaLazadaQuaPilot(c11, { item_id: '101', gia_moi: 132000 }))
+        loiGia = null
+        const m2 = await nem(() => doiGiaLazadaQuaPilot(c11, { item_id: '101', gia_moi: 132000 }))
+        dung('11z. mất mạng lúc ghi ⇒ KHÔNG RÕ (kiểm Seller Center), kế hoạch uncertain; gọi lại ⇒ vẫn KHÔNG RÕ, KHÔNG ghi lần hai',
+            m1 instanceof LoiKhongRoLazada && /Seller Center/.test(m1.message) && c11.kho._keHoach[0]?.status === 'uncertain'
+            && m2 instanceof LoiKhongRoLazada && /KHÔNG RÕ/.test(m2.message) && ghiLz().length === 1 && c11.kho._keHoach.length === 1, json([m1?.message, m2?.message]))
+
+        datLai(); datLazada(); goi.length = 0; bayGio = NOW
+        const c12 = ctxAi()
+        await luuCauHinhLazada(c12, { executionMode: 'auto' })
+        loiGia = new Error('Lazada từ chối: [E501] Update product price failed')
+        const f1 = await nem(() => doiGiaLazadaQuaPilot(c12, { item_id: '101', gia_moi: 132000 }))
+        loiGia = null
+        const f2 = await doiGiaLazadaQuaPilot(c12, { item_id: '101', gia_moi: 132000 })
+        const khoa12 = c12.kho._keHoach.map(k => `${k.status}:${k.idempotencyKey}`)
+        dung('11z2. Lazada từ chối (lỗi thường) ⇒ "Không đổi giá", kế hoạch failed; gọi lại ⇒ lượt thử MỚI (khoá đuôi :2) và ghi được',
+            f1 instanceof ToolError && !(f1 instanceof LoiKhongRoLazada) && /Không đổi giá OC4/.test(f1.message) && f2.daDoi === true
+            && c12.kho._keHoach.length === 2 && c12.kho._keHoach[0].status === 'failed' && String(c12.kho._keHoach[1].idempotencyKey).endsWith(':2'), json({ f1: f1?.message, khoa12 }))
+
+        datLai(); datLazada(); goi.length = 0; bayGio = NOW
+        const c13 = ctxAi()
+        await luuCauHinhLazada(c13, { executionMode: 'auto' })
+        loiGia = new Error('Lazada từ chối kênh: [IllegalAccessToken] The specified access token is invalid or expired')
+        const tk = await nem(() => doiGiaLazadaQuaPilot(c13, { item_id: '101', gia_moi: 132000 }))
+        loiGia = null
+        doiSan(() => { loiDoc = new Error('Lazada từ chối kênh: [IllegalAccessToken] expired') })
+        const tk2 = await nem(() => tinhGiaSkuLazadaChoAi(ctxAi(), { item_id: '101' }))
+        doiSan(() => { loiDoc = null })
+        dung('11z3. token hỏng (lúc ghi / lúc đọc) ⇒ câu uỷ quyền lại chỉ đường «Cấp lại quyền»',
+            tk instanceof LoiTokenLazada && /Cấp lại quyền/.test(tk.message) && tk2 instanceof LoiTokenLazada && /Cấp lại quyền/.test(tk2.message), json([tk?.message, tk2?.message]))
+
+        // ── qua lớp tool (tiện ích bật), kho chung với trang
+        datLai(); datLazada(); goi.length = 0; bayGio = NOW
+        datDemTienIch('LZ_AI', [TIEN_ICH_LAZADA_PILOT])
+        const khoT = khoMoi()
+        const ctxTool: any = { prisma, scopes: 'read,write', storeCode: 'LZ_AI', nguon: 'MCP (chu@shop)', lazadaGia: { kho: khoT, taoLazada: lzGia, bayGio: () => bayGio } }
+        const tool = (n: string) => LAZADA_TOOLS.find(t => t.name === n)!
+        const e1 = await tool('lazada_update_price').run({ item_id: '101', gia_moi: 132000, ly_do: 'nâng lên sàn' }, ctxTool)
+        const e2 = await tool('lazada_shop_info').run({}, ctxTool)
+        dung('11z4. qua tool (tiện ích bật): update lập nháp, người lập "ai:MCP (chu@shop)"; shop_info thấy 1 nháp chờ duyệt; không ghi Lazada',
+            e1.nhap === true && khoT._keHoach[0]?.createdBy === 'ai:MCP (chu@shop)' && e2.soNhapChoDuyet === 1 && ghiLz().length === 0, json({ e1, nhap: e2.soNhapChoDuyet }))
     }
 
     console.log(`\n${dat} ca đạt, ${loi} ca hỏng`)

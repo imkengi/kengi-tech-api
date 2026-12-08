@@ -15,6 +15,7 @@
 import type { AuthRequest } from '../middleware/auth'
 import { coQuyen } from '../middleware/permissionMiddleware'
 import { biGioiHanChiNhanh } from './phamViBaoCao'
+import { lyDoKhongXemPilot } from './quyenXemPilot'
 
 const XEM_THUE = ['tax.view'] as const
 
@@ -68,6 +69,14 @@ export const TOOL_SO_CA_CUA_HANG: readonly string[] = [
     'list_bank_transactions', 'list_expenses',
 ]
 
+/**
+ * TRỢ LÝ AI QUẢN GIÁ LAZADA (08/12/2026) = trang Lazada Pilot nói bằng lời: giá vốn, lãi, phí sàn từng SKU. Trang khoá XEM bằng
+ * lib/quyenXemPilot («SP trên sàn» + «Giá vốn» hoặc «Lợi nhuận») ⇒ các công cụ này theo ĐÚNG cửa đó — kẻo thu ngân mở «Trợ Lý AI»
+ * hỏi là đọc được giá vốn trang web đã giấu. (Ghi giá còn theo vai trò ở /mcp-agent/chat như mọi công cụ ghi.) Thêm công cụ
+ * lazada_* mới ⇒ khai vào đây — scripts/check-lazada-pilot.ts (mục 11) đỏ nếu danh sách lệch bộ LAZADA_TOOLS.
+ */
+export const TOOL_LAZADA_PILOT: readonly string[] = ['lazada_shop_info', 'lazada_review_skus', 'lazada_suggest_price', 'lazada_update_price']
+
 /** Công cụ AI mà người đang hỏi KHÔNG được dùng. Đọc quyền hỏng ⇒ coi như không có (chặn, không lộ). */
 export async function toolAiBiChan(req: AuthRequest): Promise<Set<string>> {
     // Mỗi bộ khoá chỉ hỏi CSDL một lần, TUẦN TỰ (pool prod 1 kết nối — đừng Promise.all)
@@ -80,5 +89,7 @@ export async function toolAiBiChan(req: AuthRequest): Promise<Set<string>> {
     }
     // Nhân viên chi nhánh phụ không đọc hộ được số cả cửa hàng (xem TOOL_SO_CA_CUA_HANG)
     if (biGioiHanChiNhanh(req)) for (const ten of TOOL_SO_CA_CUA_HANG) biChan.add(ten)
+    // Quản giá Lazada theo đúng cửa XEM của trang Lazada Pilot (xem TOOL_LAZADA_PILOT) — đọc quyền hỏng cũng chặn
+    if (await lyDoKhongXemPilot(req, 'Lazada Pilot', true)) for (const ten of TOOL_LAZADA_PILOT) biChan.add(ten)
     return biChan
 }
