@@ -12631,6 +12631,96 @@ router.get('/lazada-phi-tho', async (req: Request, res: Response) => {
 })
 
 /**
+ * GET /admin/lazada-dang-thu?storeCode=&channelId=&sku=&ten=&trang=3&nganh= — CHỈ ĐỌC, không ghi gì (cả token, cả ảnh).
+ *
+ * Vì sao có (08/12/2026, chủ shop "làm hết đi" — Lazada Pilot thêm ĐĂNG SẢN PHẨM MỚI): các API đăng hàng của Lazada (cây ngành,
+ * gợi ý ngành, thuộc tính ngành, danh sách thương hiệu, giới hạn mã) viết theo tài liệu, CHƯA ai thấy gian thật trả gì; mã thương
+ * hiệu "No Brand" của Lazada VN tài liệu KHÔNG nói. Đo trước khi để ai bấm đăng. Mỗi bước bắt lỗi riêng (lỗi Lazada nguyên văn).
+ *
+ * Trả: (1) thương hiệu đang dùng ở các mã của gian (attributes.brand / brand_id, đếm) + khoá attributes + ngành đang dùng;
+ * (2) cây ngành: số nút / số lá + đường của các ngành gian đang dùng; (3) gợi ý ngành cho một hàng kho (`sku`, hoặc tên `ten`) bằng
+ * tên + ảnh đầu; (4) thuộc tính ngành (`nganh`, mặc định ngành gợi ý đầu / ngành dùng nhiều nhất): bắt buộc / loại / kiểu nhập /
+ * vài lựa chọn; (5) lật `trang` trang thương hiệu (≤ 20 × 200) tìm "No Brand"; (6) giới hạn mã của gian.
+ */
+router.get('/lazada-dang-thu', async (req: Request, res: Response) => {
+    try {
+        const mo = await moKenhLazada(String(req.query.storeCode || '').trim(), String(req.query.channelId || '').trim())
+        if (mo.loi) return res.status(mo.loi.http).json(mo.loi.body)
+        const { sp, ch, kenhAnToan, svc } = mo
+        const buoc: Record<string, any> = {}
+        const thu = async (ten: string, f: () => Promise<any>) => {
+            const t0 = Date.now()
+            try { const kq = await f(); buoc[ten] = { ok: true, ms: Date.now() - t0, ...kq } } catch (e: any) { buoc[ten] = { ok: false, ms: Date.now() - t0, loi: String(e?.message || e).slice(0, 500) } }
+        }
+        const dem = (m: Map<string, number>, k: string) => m.set(k, (m.get(k) || 0) + 1)
+        const raObj = (m: Map<string, number>, toiDa = 40) => Object.fromEntries([...m.entries()].sort((a, b) => b[1] - a[1]).slice(0, toiDa))
+
+        // (1) thương hiệu + ngành đang dùng ở gian — trang đầu GetProducts (50 mã) là đủ để thấy hình dạng
+        const nganhDung = new Map<string, number>()
+        await thu('thuongHieuDangDung', async () => {
+            const doc = await svc.docSanPhamTho({ toiDaTrang: 1 })
+            const th = new Map<string, number>(), khoaAttr = new Map<string, number>()
+            for (const it of doc.items || []) {
+                const a = it?.attributes || {}
+                Object.keys(a).forEach(k => dem(khoaAttr, k))
+                dem(th, `${a.brand ?? '(không có brand)'} | brand_id=${a.brand_id ?? '(không có)'}`)
+                if (it?.primary_category != null) dem(nganhDung, String(it.primary_category))
+            }
+            return { soMa: (doc.items || []).length, thuongHieu: raObj(th), khoaAttributes: raObj(khoaAttr, 80), nganh: raObj(nganhDung) }
+        })
+
+        // (2) cây ngành
+        let cay: any[] = []
+        await thu('cayNganh', async () => {
+            cay = await svc.docCayNganh()
+            const theoId = new Map(cay.map((n: any) => [n.id, n]))
+            return {
+                soNut: cay.length, soLa: cay.filter((n: any) => n.la).length,
+                nganhGianDung: [...nganhDung.keys()].slice(0, 15).map(id => ({ id, duong: (theoId.get(id) as any)?.duong ?? '(không có trong cây)', la: (theoId.get(id) as any)?.la ?? null })),
+                mau: cay.filter((n: any) => n.la).slice(0, 3),
+            }
+        })
+
+        // (3) gợi ý ngành cho một hàng kho
+        let goiY: any[] = []
+        const skuThu = String(req.query.sku || '').trim()
+        const hang: any = skuThu
+            ? await sp.product.findFirst({ where: { sku: { equals: skuThu, mode: 'insensitive' } }, select: { sku: true, name: true, images: { select: { url: true }, orderBy: { isPrimary: 'desc' }, take: 1 } } })
+            : await sp.product.findFirst({ where: { productType: 'goods', images: { some: {} } }, select: { sku: true, name: true, images: { select: { url: true }, orderBy: { isPrimary: 'desc' }, take: 1 } }, orderBy: { updatedAt: 'desc' } })
+        const tenThu = String(req.query.ten || '').trim() || hang?.name || ''
+        await thu('goiYNganh', async () => {
+            goiY = await svc.goiYNganh(tenThu, hang?.images?.[0]?.url || null)
+            return { sku: hang?.sku ?? null, ten: tenThu, coAnh: !!hang?.images?.[0]?.url, goiY: goiY.slice(0, 8) }
+        })
+
+        // (4) thuộc tính của một ngành
+        const nganhThu = String(req.query.nganh || '').trim() || goiY[0]?.id || [...nganhDung.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || ''
+        if (nganhThu) {
+            await thu('thuocTinhNganh', async () => {
+                const tt: any[] = await svc.docThuocTinhNganh(nganhThu)
+                const gon = (t: any) => ({ ten: t.ten, nhan: t.nhan, batBuoc: t.batBuoc, loai: t.loai, kieuNhap: t.kieuNhap, laPhanLoai: t.laPhanLoai, soLuaChon: t.luaChon.length, luaChon: t.luaChon.slice(0, 6), ...(t.donVi ? { donVi: t.donVi } : {}) })
+                return { nganh: nganhThu, soThuocTinh: tt.length, batBuoc: tt.filter(t => t.batBuoc).map(gon), khongBatBuoc: tt.filter(t => !t.batBuoc).map(t => `${t.ten}(${t.loai}/${t.kieuNhap})`) }
+            })
+        }
+
+        // (5) thương hiệu "No Brand"
+        const soTrang = Math.min(Math.max(Number(req.query.trang) || 3, 1), 20)
+        await thu('thuongHieu', async () => {
+            const dau = await svc.trangThuongHieu(0, 200)
+            const r = await svc.timThuongHieu('No Brand', { toiDaTrang: soTrang })
+            return { tong: dau.tong, soTrang: dau.soTrang, mauDau: dau.ds.slice(0, 5), noBrand: r.th, daQuet: r.daQuet }
+        })
+
+        // (6) giới hạn mã
+        await thu('gioiHanMa', async () => svc.docGioiHanMa())
+
+        res.json({ success: true, kenh: kenhAnToan, kenhDoc: ch.id, buoc })
+    } catch (err: any) {
+        res.status(500).json({ success: false, error: err?.message || String(err) })
+    }
+})
+
+/**
  * POST /admin/lazada-doi-soat-phi  { storeCode, channelId?, apply?: true } — PHÍ SÀN THẬT cho MỌI đơn Lazada của kênh (14/11/2026).
  *
  * Kéo bù đơn cũ (cron runFeeSync chỉ soát 90 ngày): một lượt đọc giao dịch tài chính từ ngày đơn cũ nhất tới hôm nay

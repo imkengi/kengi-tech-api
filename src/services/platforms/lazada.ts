@@ -10,6 +10,33 @@ import { moTaLoi } from '../../lib/gomLoi'
 const LAZADA_AUTH = 'https://auth.lazada.com'
 const LAZADA_API = 'https://api.lazada.vn/rest'  // Vietnam region
 
+// ─── Kiểu dữ liệu đăng sản phẩm mới (08/12/2026, Lazada Pilot «Đăng hàng») ──────────────────────
+
+/** Một nút của cây ngành Lazada VN (GetCategoryTree đã trải phẳng). Chỉ ngành LÁ đăng sản phẩm được (lỗi 4134). */
+export interface NganhLazada { id: string; ten: string; duong: string; la: boolean }
+
+/** Một thuộc tính ngành (GetCategoryAttributes). Tên khoá GỬI lên là `ten` (trường `name`, tiếng Anh) — `nhan` (label) chỉ để hiện. */
+export interface ThuocTinhNganhLazada {
+    id: string
+    ten: string
+    nhan: string
+    batBuoc: boolean
+    /** 'normal' ⇒ nằm trong Attributes của sản phẩm; 'sku' ⇒ nằm trong từng Sku */
+    loai: 'normal' | 'sku'
+    /** text / numeric / date / img / richText / singleSelect / multiSelect / enumInput / multiEnumInput */
+    kieuNhap: string
+    /** thuộc tính phân loại chuẩn (color_family, size …) */
+    laPhanLoai: boolean
+    /** lựa chọn: GỬI `tenEn` (en_name — tài liệu 120946), hiện `ten` */
+    luaChon: { id: string; ten: string; tenEn: string }[]
+    donVi?: string[]
+}
+
+export interface ThuongHieuLazada { id: string; ten: string; tenEn: string }
+
+/** Lỗi phát hiện TRƯỚC khi gửi lời gọi ghi (chưa có gì tới Lazada) ⇒ chỗ gọi ghi 'failed', không 'uncertain'. */
+export class LoiChuaGuiLazada extends Error { readonly chuaGui = true }
+
 export class LazadaService extends PlatformService {
     get platformName() { return 'lazada' }
 
@@ -25,8 +52,11 @@ export class LazadaService extends PlatformService {
     private static readonly FETCH_TIMEOUT_MS = 30_000
     private static readonly FETCH_RETRIES = 3
 
-    private async lazadaFetch(url: string, method: 'GET' | 'POST', body?: any): Promise<Response> {
+    /** `thuLai: false` = gửi ĐÚNG MỘT lần (08/12/2026, đăng sản phẩm mới): lời gọi TẠO không được tự gửi lại sau lỗi mạng — lần đầu
+     *  có thể đã tới Lazada (hết 30 giây chờ ≠ Lazada chưa nhận), gửi lại là đẻ thêm một sản phẩm. Lỗi ⇒ ném để chỗ gọi ghi 'uncertain'. */
+    private async lazadaFetch(url: string, method: 'GET' | 'POST', body?: any, o: { thuLai?: boolean } = {}): Promise<Response> {
         const proxy = process.env.PLATFORM_FORWARD_PROXY || process.env.SHOPEE_FORWARD_PROXY
+        const soLan = o.thuLai === false ? 1 : LazadaService.FETCH_RETRIES
         const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
         // Dùng CHUNG ngắt mạch với Shopee: cùng một proxy, chết là chết cả hai
         if (proxy && proxyCircuitOpen()) throw proxyCircuitError()
@@ -70,7 +100,7 @@ export class LazadaService extends PlatformService {
         }
 
         let lastErr: any
-        for (let i = 0; i < LazadaService.FETCH_RETRIES; i++) {
+        for (let i = 0; i < soLan; i++) {
             try {
                 const res = await attempt()
                 if (proxy) noteProxySuccess()
@@ -79,7 +109,7 @@ export class LazadaService extends PlatformService {
                 // Ngắt mạch mở trong lúc xếp hàng: lệnh CHƯA gửi — ném nguyên, không thử lại, không đếm thêm.
                 if (e?.ngatMachProxy === true) throw e
                 lastErr = e
-                if (i < LazadaService.FETCH_RETRIES - 1) {
+                if (i < soLan - 1) {
                     console.warn(`[Lazada fetch] lần ${i + 1} lỗi (${moTaLoi(e)}) — thử lại`)
                     await sleep(1000 * 2 ** i)
                 }
@@ -88,7 +118,7 @@ export class LazadaService extends PlatformService {
         if (proxy) noteProxyFailure()
         const where = proxy ? `proxy ${proxy}` : 'Lazada trực tiếp'
         throw new Error(
-            `Gọi ${where} thất bại sau ${LazadaService.FETCH_RETRIES} lần` +
+            `Gọi ${where} thất bại sau ${soLan} lần` +
             `${lastErr?.name === 'AbortError' ? ` (quá ${LazadaService.FETCH_TIMEOUT_MS / 1000}s)` : ''}: ${lastErr?.message || lastErr}`
         )
     }
@@ -119,11 +149,12 @@ export class LazadaService extends PlatformService {
         return Math.min(Math.max(m ? Number(m[1]) : 1, 1), 30)
     }
 
-    private async goiLazada(url: string, method: 'GET' | 'POST', body?: any): Promise<any> {
+    private async goiLazada(url: string, method: 'GET' | 'POST', body?: any, o: { thuLai?: boolean } = {}): Promise<any> {
         const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
         for (let lan = 0; ; lan++) {
             if (this.nhipChoMs) await sleep(this.nhipChoMs)
-            const data = await this.parseResponse(await this.lazadaFetch(url, method, body))
+            // bị chặn tần suất (dưới đây) thì gọi lại vẫn an toàn kể cả lời gọi TẠO: Lazada đã từ chối, chưa làm gì
+            const data = await this.parseResponse(await this.lazadaFetch(url, method, body, o))
             const giay = LazadaService.banBaoNhieuGiay(data)
             if (giay === null) return data
             // Hết lượt thì TRẢ NGUYÊN phản hồi để chỗ gọi ném ra thông báo thật
@@ -735,6 +766,230 @@ export class LazadaService extends PlatformService {
         const payload = LazadaService.jsonKmMotSku(o)
         const data = await this.httpPost(this.buildUrl('/product/price_quantity/update', { payload }), {})
         if (data.code !== '0' && data.code !== 0) throw LazadaService.loiGhi(data, 'price_quantity/update (khuyến mãi)')
+    }
+
+    // ─── Đăng sản phẩm mới (08/12/2026, chủ shop "làm hết đi" — Lazada Pilot thiếu đăng sản phẩm) ────────────────────
+    /*
+     * Viết theo tài liệu (scratch ghi chú phiên: CreateProduct 950 / hướng dẫn 120949, GetCategoryTree, GetCategorySuggestion,
+     * GetCategoryAttributes, GetBrandByPages, MigrateImage, GetSellerItemLimit) — CHƯA đo trên gian thật lúc viết. Mọi lời gọi ĐỌC
+     * ở đây có route admin chỉ đọc /admin/lazada-dang-thu để đo hình dạng phản hồi thật trước khi ai bấm đăng.
+     * Tham số đã ký nằm trên URL như mọi lời gọi Lazada khác: đường proxy Tino (shopee-forward.php) chỉ chở thân JSON, Lazada
+     * không đọc tham số trong thân JSON — nên thân yêu cầu đăng có TRẦN độ dài URL (TRAN_URL).
+     */
+
+    private static cayNganhNho: { luc: number; ds: NganhLazada[] } | null = null
+    private static thuocTinhNho = new Map<string, { luc: number; ds: ThuocTinhNganhLazada[] }>()
+    private static thuongHieuNho = new Map<string, { luc: number; th: ThuongHieuLazada | null; daQuet: number; tong: number | null }>()
+    /** cây ngành / thuộc tính / thương hiệu là danh mục CHUNG của Lazada VN (không theo gian) ⇒ nhớ theo tiến trình 12 giờ */
+    static readonly NHO_DANH_MUC_MS = 12 * 3600_000
+    /** Bộ kiểm: xoá bộ nhớ danh mục */
+    static xoaNhoDanhMuc() {
+        LazadaService.cayNganhNho = null
+        LazadaService.thuocTinhNho.clear()
+        LazadaService.thuongHieuNho.clear()
+    }
+
+    /** Lỗi của một lời gọi ĐỌC — `code` ≠ 0 (cổng chung) hoặc `success: false` (nhóm API danh mục trả kiểu này) — nguyên văn;
+     *  lỗi kênh (token / IP) gắn nhãn riêng. Không lỗi ⇒ null. */
+    static loiDoc(data: any, api: string): Error | null {
+        const code = data?.code
+        const hong = (code !== undefined && code !== null && code !== '' && code !== '0' && code !== 0) || data?.success === false
+        if (!hong) return null
+        const ma = (code !== undefined && code !== null && code !== '' ? code : null) ?? data?.error_code
+            ?? (Array.isArray(data?.errorCodes) ? data.errorCodes.join(',') : '')
+        const msg = data?.message || data?.error_msg || data?.error_message
+            || (Array.isArray(data?.errorMsgs) ? data.errorMsgs.join('; ') : '') || 'không rõ'
+        const loi = `[${ma}] ${msg}`
+        if (LazadaService.isChannelAuthError(ma, msg)) return new Error(`Lazada từ chối kênh: ${loi}`)
+        return new Error(`Lazada ${api}: ${loi}`)
+    }
+
+    /** Trải phẳng cây GetCategoryTree (`data[]{category_id, name, leaf, children[]}`): mỗi nút một dòng, đường "Cha > Con > Lá".
+     *  `leaf` vắng ⇒ coi là lá khi không có nút con. Nút thiếu category_id bỏ qua; sâu quá 12 tầng (dữ liệu lạ) dừng nhánh đó. */
+    static traiCayNganh(nodes: any[]): NganhLazada[] {
+        const ra: NganhLazada[] = []
+        const di = (ds: any[], duongCha: string, sau: number) => {
+            if (sau > 12) return
+            for (const n of Array.isArray(ds) ? ds : []) {
+                const id = String(n?.category_id ?? n?.categoryId ?? '').trim()
+                if (!id) continue
+                const ten = String(n?.name ?? '').trim() || `Ngành ${id}`
+                const duong = duongCha ? `${duongCha} > ${ten}` : ten
+                const con: any[] = Array.isArray(n?.children) ? n.children : []
+                const la = n?.leaf === true || n?.leaf === 'true' || ((n?.leaf === undefined || n?.leaf === null) && !con.length)
+                ra.push({ id, ten, duong, la })
+                if (con.length) di(con, duong, sau + 1)
+            }
+        }
+        di(nodes, '', 0)
+        return ra
+    }
+
+    /** Cây ngành Lazada VN tiếng Việt (GetCategoryTree, language_code vi_VN) đã trải phẳng — nhớ 12 giờ. Hỏng / rỗng ⇒ NÉM. */
+    async docCayNganh(now: number = Date.now()): Promise<NganhLazada[]> {
+        const nho = LazadaService.cayNganhNho
+        if (nho && nho.ds.length && now >= nho.luc && now - nho.luc < LazadaService.NHO_DANH_MUC_MS) return nho.ds
+        const data = await this.httpGet(this.buildUrl('/category/tree/get', { language_code: 'vi_VN' }))
+        const loi = LazadaService.loiDoc(data, 'category/tree/get')
+        if (loi) throw loi
+        const ds = LazadaService.traiCayNganh(Array.isArray(data?.data) ? data.data : [])
+        if (!ds.length) throw new Error('Lazada category/tree/get trả cây ngành rỗng')
+        LazadaService.cayNganhNho = { luc: now, ds }
+        return ds
+    }
+
+    /** Ngành Lazada gợi ý cho một tên sản phẩm (GetCategorySuggestion — từ 30/04/2026 bắt buộc kèm `image_url`). Mã 701 = "không
+     *  gợi ý được với tên này" ⇒ danh sách rỗng (không phải hỏng). Hỏng khác ⇒ NÉM nguyên văn. */
+    async goiYNganh(tenSp: string, anhUrl?: string | null): Promise<{ id: string; ten: string; duong: string }[]> {
+        const ten = String(tenSp ?? '').trim().slice(0, 255)
+        if (!ten) return []
+        const anh = String(anhUrl ?? '').trim()
+        const data = await this.httpGet(this.buildUrl('/product/category/suggestion/get', { product_name: ten, ...(anh ? { image_url: anh } : {}) }))
+        if (String(data?.code ?? '') === '701') return []
+        const loi = LazadaService.loiDoc(data, 'category/suggestion/get')
+        if (loi) throw loi
+        const d = data?.data
+        const ds: any[] = Array.isArray(d?.categorySuggestions) ? d.categorySuggestions
+            : Array.isArray(d?.category_suggestions) ? d.category_suggestions : Array.isArray(d) ? d : []
+        return ds.map(x => ({
+            id: String(x?.categoryId ?? x?.category_id ?? '').trim(),
+            ten: String(x?.categoryName ?? x?.category_name ?? '').trim(),
+            duong: String(x?.categoryPath ?? x?.category_path ?? '').trim(),
+        })).filter(x => /^\d+$/.test(x.id))
+    }
+
+    /** Một dòng GetCategoryAttributes ⇒ ThuocTinhNganhLazada; thiếu `name` ⇒ null (không biết khoá gửi). */
+    static chuanThuocTinh(a: any): ThuocTinhNganhLazada | null {
+        const ten = String(a?.name ?? '').trim()
+        if (!ten) return null
+        const luaChon = (Array.isArray(a?.options) ? a.options : [])
+            .map((o: any) => ({ id: String(o?.id ?? '').trim(), ten: String(o?.name ?? o?.en_name ?? '').trim(), tenEn: String(o?.en_name ?? o?.name ?? '').trim() }))
+            .filter((o: any) => o.ten || o.tenEn)
+        const donVi = Array.isArray(a?.unit?.type) ? a.unit.type.map((x: any) => String(x)).filter(Boolean) : []
+        return {
+            id: String(a?.id ?? '').trim(), ten, nhan: String(a?.label ?? '').trim() || ten,
+            batBuoc: Number(a?.is_mandatory) === 1 || a?.is_mandatory === true,
+            loai: String(a?.attribute_type ?? '').trim().toLowerCase() === 'sku' ? 'sku' : 'normal',
+            kieuNhap: String(a?.input_type ?? '').trim() || 'text',
+            laPhanLoai: Number(a?.is_sale_prop) === 1 || a?.is_sale_prop === true,
+            luaChon,
+            ...(donVi.length ? { donVi } : {}),
+        }
+    }
+
+    /** Thuộc tính của MỘT ngành (GetCategoryAttributes, vi_VN) — nhớ 12 giờ theo ngành. Hỏng ⇒ NÉM nguyên văn. */
+    async docThuocTinhNganh(categoryId: string | number, now: number = Date.now()): Promise<ThuocTinhNganhLazada[]> {
+        const id = String(categoryId ?? '').trim()
+        if (!/^\d+$/.test(id)) throw new LoiChuaGuiLazada(`Mã ngành Lazada không hợp lệ (${categoryId})`)
+        const nho = LazadaService.thuocTinhNho.get(id)
+        if (nho && now >= nho.luc && now - nho.luc < LazadaService.NHO_DANH_MUC_MS) return nho.ds
+        const data = await this.httpGet(this.buildUrl('/category/attributes/get', { primary_category_id: id, language_code: 'vi_VN' }))
+        const loi = LazadaService.loiDoc(data, 'category/attributes/get')
+        if (loi) throw loi
+        const ds = (Array.isArray(data?.data) ? data.data : []).map(LazadaService.chuanThuocTinh).filter(Boolean) as ThuocTinhNganhLazada[]
+        if (LazadaService.thuocTinhNho.size >= 300) LazadaService.thuocTinhNho.clear()
+        LazadaService.thuocTinhNho.set(id, { luc: now, ds })
+        return ds
+    }
+
+    /** MỘT trang danh sách thương hiệu (GetBrandByPages: startRow / pageSize ≤ 200, KHÔNG lọc theo tên). Hỏng ⇒ NÉM. */
+    async trangThuongHieu(startRow: number, pageSize = 200): Promise<{ ds: ThuongHieuLazada[]; tong: number | null; soTrang: number | null }> {
+        const data = await this.httpGet(this.buildUrl('/category/brands/query', {
+            startRow: String(Math.max(0, Math.floor(Number(startRow) || 0))),
+            pageSize: String(Math.min(200, Math.max(1, Math.floor(Number(pageSize) || 200)))),
+        }))
+        const loi = LazadaService.loiDoc(data, 'category/brands/query')
+        if (loi) throw loi
+        const d = data?.data || {}
+        const so = (v: any) => (v === null || v === undefined || v === '' || !Number.isFinite(Number(v)) ? null : Number(v))
+        const ds = (Array.isArray(d?.module) ? d.module : [])
+            .map((b: any) => ({ id: String(b?.brand_id ?? '').trim(), ten: String(b?.name ?? '').trim(), tenEn: String(b?.name_en ?? '').trim() }))
+            .filter((b: ThuongHieuLazada) => b.id)
+        return { ds, tong: so(d?.total_record), soTrang: so(d?.total_page) }
+    }
+
+    /** Khoá so tên thương hiệu: bỏ hoa thường, khoảng trắng, gạch, chấm — "No Brand" = "NoBrand" = "no-brand". */
+    static khoaThuongHieu(s: any): string {
+        return String(s ?? '').normalize('NFC').toLowerCase().replace(/[\s_\-.]+/g, '')
+    }
+
+    /** Tìm MỘT thương hiệu theo tên bằng cách lật trang GetBrandByPages (Lazada không có lọc theo tên) — tối đa `toiDaTrang` trang
+     *  × 200. Thấy ⇒ nhớ 12 giờ; không thấy ⇒ nhớ 1 giờ (đỡ lật lại hàng chục trang mỗi lần mở form). Hỏng giữa chừng ⇒ NÉM. */
+    async timThuongHieu(ten: string, o: { toiDaTrang?: number; now?: number } = {}): Promise<{ th: ThuongHieuLazada | null; daQuet: number; tong: number | null }> {
+        const khoa = LazadaService.khoaThuongHieu(ten)
+        if (!khoa) return { th: null, daQuet: 0, tong: null }
+        const now = o.now ?? Date.now()
+        const nho = LazadaService.thuongHieuNho.get(khoa)
+        if (nho && now >= nho.luc && now - nho.luc < (nho.th ? LazadaService.NHO_DANH_MUC_MS : 3600_000)) return { th: nho.th, daQuet: nho.daQuet, tong: nho.tong }
+        const toiDa = Math.min(Math.max(Math.floor(o.toiDaTrang ?? 25), 1), 100)
+        let daQuet = 0, tong: number | null = null, th: ThuongHieuLazada | null = null
+        for (let trang = 0; trang < toiDa && !th; trang++) {
+            const r = await this.trangThuongHieu(trang * 200, 200)
+            tong = r.tong ?? tong
+            daQuet += r.ds.length
+            th = r.ds.find(b => LazadaService.khoaThuongHieu(b.ten) === khoa || LazadaService.khoaThuongHieu(b.tenEn) === khoa) || null
+            if (r.ds.length < 200 || (tong !== null && daQuet >= tong)) break
+        }
+        if (LazadaService.thuongHieuNho.size >= 200) LazadaService.thuongHieuNho.clear()
+        LazadaService.thuongHieuNho.set(khoa, { luc: now, th, daQuet, tong })
+        return { th, daQuet, tong }
+    }
+
+    /** Số mã đang bán / tối đa gian được đăng (GetSellerItemLimit) — vượt thì CreateProduct báo 4148. Hỏng ⇒ NÉM. */
+    async docGioiHanMa(): Promise<{ dangBan: number | null; toiDa: number | null }> {
+        const data = await this.httpGet(this.buildUrl('/product/seller/item/limit'))
+        const loi = LazadaService.loiDoc(data, 'product/seller/item/limit')
+        if (loi) throw loi
+        const d = data?.data || {}
+        const so = (v: any) => (v === null || v === undefined || v === '' || !Number.isFinite(Number(v)) ? null : Number(v))
+        return { dangBan: so(d?.onlineItemCount), toiDa: so(d?.itemLimit) }
+    }
+
+    /**
+     * Chuyển MỘT ảnh (địa chỉ http(s) công khai — ảnh sản phẩm Kengi nằm trên GCS) vào kho ảnh Lazada — MigrateImage. CreateProduct
+     * chỉ nhận ảnh của Lazada (4138). Lazada tự tải (≤ 5 giây; jpg / png ≤ 3 MB; mỗi cạnh 330–5000 px). Trả url ảnh trên Lazada.
+     * Không tạo sản phẩm ⇒ gửi lại an toàn (lazadaFetch được thử lại). Lỗi Lazada ném NGUYÊN VĂN.
+     */
+    async chuyenAnh(url: string): Promise<string> {
+        const u = String(url ?? '').trim()
+        if (!/^https?:\/\/[^\s]+$/i.test(u) || u.includes(']]>')) throw new LoiChuaGuiLazada(`Ảnh không phải địa chỉ http(s) công khai hợp lệ: ${u.slice(0, 120)}`)
+        // CDATA: địa chỉ có "&" (tham số) làm hỏng XML — tài liệu MigrateImage (lỗi 5) dặn bọc CDATA
+        const payload = `<Request><Image><Url><![CDATA[${u}]]></Url></Image></Request>`
+        const data = await this.httpPost(this.buildUrl('/image/migrate', { payload }), {})
+        if (data.code !== '0' && data.code !== 0) throw LazadaService.loiGhi(data, 'image/migrate')
+        const ra = String(data?.data?.image?.url ?? '').trim()
+        if (!ra) throw new Error('Lazada image/migrate trả thành công nhưng không có url ảnh')
+        return ra
+    }
+
+    /** Trần độ dài URL của lời gọi ĐĂNG sản phẩm: máy chủ web thường cắt dòng yêu cầu ở 8 KB (HTTP 414) ⇒ giữ dưới 7.600 ký tự. */
+    static readonly TRAN_URL = 7600
+    /** Độ dài URL ước tính của CreateProduct với `payload` này — tham số hệ thống + chữ ký tính rộng 400 ký tự. Lập kế hoạch dùng để
+     *  cắt mô tả TRƯỚC (người duyệt thấy mô tả đã cắt), thực thi đo lại bằng URL thật. */
+    static doDaiUrlTaoSanPham(payload: any): number {
+        return LAZADA_API.length + '/product/create?payload='.length + encodeURIComponent(JSON.stringify(payload)).length + 400
+    }
+
+    /**
+     * ĐĂNG MỘT sản phẩm mới — CreateProduct (`payload` JSON {Request:{Product:{PrimaryCategory, Images, Attributes, Skus}}}).
+     *
+     * ⚠ GHI SÀN THẬT, TẠO MỚI (không idempotent). Chỉ Lazada Pilot gọi, qua kế hoạch người duyệt (lib/lazadaPilot soát giá sàn,
+     * trùng mã, tồn, thuộc tính ngay trước khi gửi). Gửi ĐÚNG MỘT lần (thuLai: false — xem lazadaFetch): lỗi mạng ⇒ ném, chỗ gọi ghi
+     * 'uncertain' và bảo đồng bộ sản phẩm trước khi đăng lại. URL vượt TRAN_URL ⇒ LoiChuaGuiLazada (chưa gửi). Lỗi Lazada (kể cả
+     * `detail[]` từng trường) ném NGUYÊN VĂN. Trả item_id ('' khi Lazada báo thành công mà không trả mã — chỗ gọi coi là 'uncertain').
+     */
+    async taoSanPham(payload: any): Promise<{ itemId: string; skus: { sellerSku: string; skuId: string; shopSku: string }[]; trangThai: string }> {
+        const url = this.buildUrl('/product/create', { payload: JSON.stringify(payload) })
+        if (url.length > LazadaService.TRAN_URL) {
+            throw new LoiChuaGuiLazada(`Yêu cầu đăng sản phẩm dài ${url.length} ký tự (trần ${LazadaService.TRAN_URL}) — rút gọn mô tả / tên rồi lập lại. Chưa gửi gì lên Lazada.`)
+        }
+        const data = await this.goiLazada(url, 'POST', {}, { thuLai: false })
+        if (data.code !== '0' && data.code !== 0) throw LazadaService.loiGhi(data, 'product/create')
+        const d = data?.data || {}
+        const skus = (Array.isArray(d?.sku_list) ? d.sku_list : []).map((s: any) => ({
+            sellerSku: String(s?.seller_sku ?? '').trim(), skuId: String(s?.sku_id ?? '').trim(), shopSku: String(s?.shop_sku ?? '').trim(),
+        }))
+        return { itemId: String(d?.item_id ?? '').trim(), skus, trangThai: String(d?.item_status ?? '').trim() }
     }
 
     /**

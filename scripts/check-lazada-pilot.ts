@@ -1625,6 +1625,126 @@ async function main() {
             && /'promo-end':\s*\{\s*ghi:\s*true,[^\n]*taoKeHoachKetThucKmLazada\(/.test(rt12))
     }
 
+    // ─── 13a. Đăng sản phẩm mới — lớp gọi API Lazada (08/12/2026) ─────────────────────────────────
+    {
+        const { LoiChuaGuiLazada } = await import('../src/services/platforms/lazada')
+        const json = (x: any) => JSON.stringify(x)
+        LazadaService.xoaNhoDanhMuc()
+        const cay = LazadaService.traiCayNganh([
+            { category_id: 1, name: 'Nhà cửa', leaf: false, children: [
+                { category_id: 11, name: 'Nhà bếp', leaf: false, children: [{ category_id: 111, name: 'Nồi cơm', leaf: true }] },
+                { category_id: 12, name: 'Đèn' },          // leaf vắng, không con ⇒ lá
+                { name: 'thiếu mã', leaf: true },          // không category_id ⇒ bỏ
+            ] },
+        ])
+        dung('13a1. cây ngành trải phẳng: đường "Cha > Con > Lá", lá theo `leaf` (vắng + không con ⇒ lá), nút thiếu mã bỏ',
+            json(cay) === json([
+                { id: '1', ten: 'Nhà cửa', duong: 'Nhà cửa', la: false }, { id: '11', ten: 'Nhà bếp', duong: 'Nhà cửa > Nhà bếp', la: false },
+                { id: '111', ten: 'Nồi cơm', duong: 'Nhà cửa > Nhà bếp > Nồi cơm', la: true }, { id: '12', ten: 'Đèn', duong: 'Nhà cửa > Đèn', la: true },
+            ]), json(cay))
+        const tt = LazadaService.chuanThuocTinh({ id: 9, name: 'color_family', label: 'Màu', is_mandatory: 1, attribute_type: 'sku', input_type: 'singleSelect', is_sale_prop: 1, options: [{ id: 5, name: 'Đen', en_name: 'Black' }, { name: '' }] })
+        dung('13a2. thuộc tính: khoá GỬI = name, label chỉ hiện, bắt buộc / sku / phân loại, lựa chọn gửi en_name; thiếu name ⇒ null',
+            json(tt) === json({ id: '9', ten: 'color_family', nhan: 'Màu', batBuoc: true, loai: 'sku', kieuNhap: 'singleSelect', laPhanLoai: true, luaChon: [{ id: '5', ten: 'Đen', tenEn: 'Black' }] })
+            && LazadaService.chuanThuocTinh({ label: 'x' }) === null && LazadaService.chuanThuocTinh({ name: 'model' })?.loai === 'normal', json(tt))
+        const l1 = LazadaService.loiDoc({ code: '0', data: [] }, 'x'), l2 = LazadaService.loiDoc({ success: false, error_code: 'E022', error_msg: 'validate param error' }, 'brands')
+        const l3 = LazadaService.loiDoc({ code: 'IllegalAccessToken', message: 'token expired' }, 'tree')
+        dung('13a3. lỗi đọc: code 0 ⇒ không lỗi; success:false ⇒ lỗi nguyên văn; lỗi token ⇒ nhãn "từ chối kênh"',
+            l1 === null && l2?.message === 'Lazada brands: [E022] validate param error' && /^Lazada từ chối kênh: \[IllegalAccessToken\] token expired$/.test(l3?.message || ''), json([l2?.message, l3?.message]))
+
+        const svc: any = new LazadaService({ apiKey: 'k', apiSecret: 's', accessToken: 't' } as any)
+        const goiDoc: URL[] = []
+        let traVe: (u: URL) => any = () => ({ code: '0', data: [] })
+        svc.httpGet = async (url: string) => { const u = new URL(url); goiDoc.push(u); return traVe(u) }
+        traVe = () => ({ code: '0', data: [{ category_id: 5, name: 'A', leaf: true }] })
+        const c1 = await svc.docCayNganh(NOW), c2 = await svc.docCayNganh(NOW + 11 * GIO)
+        const c3 = await svc.docCayNganh(NOW + 13 * GIO)
+        dung('13a4. cây ngành: vi_VN, nhớ 12 giờ (lần 2 không gọi), quá 12 giờ đọc lại',
+            goiDoc.length === 2 && goiDoc[0].pathname.endsWith('/category/tree/get') && goiDoc[0].searchParams.get('language_code') === 'vi_VN' && c1.length === 1 && c2 === c1 && c3.length === 1, String(goiDoc.length))
+        LazadaService.xoaNhoDanhMuc(); goiDoc.length = 0
+        traVe = () => ({ code: '0', data: [] })
+        const e4 = await nem(() => svc.docCayNganh(NOW))
+        dung('13a5. cây ngành rỗng ⇒ NÉM (không nhớ cây rỗng)', /cây ngành rỗng/.test(e4?.message || ''), e4?.message)
+
+        goiDoc.length = 0
+        traVe = () => ({ code: '701', message: 'empty suggestion' })
+        const g1 = await svc.goiYNganh('Nồi cơm điện', 'https://storage.googleapis.com/x/a.jpg')
+        traVe = () => ({ code: '0', data: { categorySuggestions: [{ categoryPath: 'A>B', categoryId: 111, categoryName: 'B' }, { categoryId: 'x' }] } })
+        const g2 = await svc.goiYNganh('Nồi', null)
+        const g3 = await svc.goiYNganh('   ', 'https://a/b.jpg')
+        dung('13a6. gợi ý ngành: gửi product_name + image_url; 701 ⇒ rỗng (không phải hỏng); camelCase đọc được, mã không số bỏ; tên rỗng ⇒ không gọi',
+            json(g1) === '[]' && goiDoc[0].searchParams.get('image_url') === 'https://storage.googleapis.com/x/a.jpg' && goiDoc[0].searchParams.get('product_name') === 'Nồi cơm điện'
+            && json(g2) === json([{ id: '111', ten: 'B', duong: 'A>B' }]) && !goiDoc[1].searchParams.has('image_url') && json(g3) === '[]' && goiDoc.length === 2, json([g1, g2, goiDoc.length]))
+
+        goiDoc.length = 0
+        const e7 = await nem(() => svc.docThuocTinhNganh('abc'))
+        traVe = () => ({ code: '0', data: [{ name: 'warranty_type', is_mandatory: 1, input_type: 'singleSelect', options: [{ name: 'Không bảo hành', en_name: 'No Warranty' }] }] })
+        const t1 = await svc.docThuocTinhNganh(111, NOW), t2 = await svc.docThuocTinhNganh('111', NOW + GIO)
+        dung('13a7. thuộc tính ngành: mã không phải số ⇒ chưa gửi (LoiChuaGuiLazada); primary_category_id + vi_VN; nhớ theo ngành',
+            e7 instanceof LoiChuaGuiLazada && goiDoc.length === 1 && goiDoc[0].searchParams.get('primary_category_id') === '111' && t1.length === 1 && t2 === t1, json([e7?.message, goiDoc.length]))
+
+        goiDoc.length = 0
+        const trang = (start: number) => Array.from({ length: 200 }, (_, i) => ({ brand_id: 1000 + start + i, name: `Hiệu ${start + i}`, name_en: '' }))
+        traVe = (u) => {
+            const s = Number(u.searchParams.get('startRow'))
+            const ds = trang(s)
+            if (s === 200) ds[57] = { brand_id: 30768, name: 'No brand', name_en: 'No Brand' } as any
+            return { success: true, data: { total_record: 9000, total_page: 45, module: ds } }
+        }
+        const b1 = await svc.timThuongHieu('No Brand', { now: NOW })
+        const b2 = await svc.timThuongHieu('NO-BRAND', { now: NOW + GIO })
+        dung('13a8. tìm thương hiệu: lật trang startRow 0, 200 (pageSize 200) tới khi thấy, so tên bỏ hoa thường / khoảng trắng / gạch; nhớ — lần 2 không gọi',
+            b1.th?.id === '30768' && goiDoc.length === 2 && goiDoc[1].searchParams.get('startRow') === '200' && goiDoc[1].searchParams.get('pageSize') === '200'
+            && b2.th?.id === '30768' && goiDoc.length === 2, json([b1, goiDoc.length]))
+        goiDoc.length = 0
+        traVe = (u) => ({ success: true, data: { total_record: 250, module: Number(u.searchParams.get('startRow')) ? trang(200).slice(0, 50) : trang(0) } })
+        const b3 = await svc.timThuongHieu('Hiệu Không Có', { now: NOW, toiDaTrang: 10 })
+        dung('13a9. không thấy ⇒ dừng ở trang cuối (ít hơn 200 dòng), trả null + số đã quét — không lật đủ 10 trang',
+            b3.th === null && goiDoc.length === 2 && b3.daQuet === 250 && b3.tong === 250, json([b3, goiDoc.length]))
+
+        const goiGhi: { u: URL; body: any }[] = []
+        svc.httpPost = async (url: string, body: any) => { goiGhi.push({ u: new URL(url), body }); return { code: '0', data: { image: { url: 'https://vn-live.slatic.net/p/abc.jpg', hash_code: 'h' } } } }
+        const a1 = await svc.chuyenAnh('https://storage.googleapis.com/kengi/a.jpg?x=1&y=2')
+        const e10 = await nem(() => svc.chuyenAnh('file:///etc/passwd'))
+        dung('13a10. chuyển ảnh: POST /image/migrate, URL bọc CDATA (giữ "&"), trả url Lazada; không phải http(s) ⇒ chưa gửi',
+            a1 === 'https://vn-live.slatic.net/p/abc.jpg' && goiGhi.length === 1 && goiGhi[0].u.pathname.endsWith('/image/migrate')
+            && goiGhi[0].u.searchParams.get('payload') === '<Request><Image><Url><![CDATA[https://storage.googleapis.com/kengi/a.jpg?x=1&y=2]]></Url></Image></Request>'
+            && e10 instanceof LoiChuaGuiLazada, json(goiGhi.map(g => g.u.searchParams.get('payload'))))
+
+        // taoSanPham đi goiLazada → lazadaFetch → fetch thật: thay fetch toàn cục, tắt proxy, đếm lượt gửi
+        const envCu = { a: process.env.PLATFORM_FORWARD_PROXY, b: process.env.SHOPEE_FORWARD_PROXY }
+        delete process.env.PLATFORM_FORWARD_PROXY; delete process.env.SHOPEE_FORWARD_PROXY
+        const fetchCu = globalThis.fetch
+        let soGui = 0
+        let traFetch: () => Promise<Response> = async () => new Response(json({ code: '0', data: { item_id: 3443468004, sku_list: [{ shop_sku: 'x', seller_sku: 'SHD1', sku_id: 22890118010 }], item_status: 'Pending QC' } }), { status: 200 })
+        ;(globalThis as any).fetch = async () => { soGui++; return traFetch() }
+        try {
+            const svc2: any = new LazadaService({ apiKey: 'k', apiSecret: 's', accessToken: 't' } as any)
+            const p = { Request: { Product: { PrimaryCategory: '111', Attributes: { name: 'Nồi', brand_id: '30768' }, Skus: { Sku: [{ SellerSku: 'SHD1', price: '100000' }] } } } }
+            const r1 = await svc2.taoSanPham(p)
+            dung('13a11. đăng: đọc item_id / sku_list / item_status (số ⇒ chuỗi)', r1.itemId === '3443468004' && r1.skus[0]?.skuId === '22890118010' && r1.skus[0]?.sellerSku === 'SHD1' && r1.trangThai === 'Pending QC' && soGui === 1, json(r1))
+            soGui = 0
+            traFetch = async () => { throw new Error('fetch failed') }
+            const e12 = await nem(() => svc2.taoSanPham(p))
+            dung('13a12. đăng gặp lỗi mạng ⇒ gửi ĐÚNG MỘT lần (không tự gửi lại — đẻ thêm sản phẩm), ném lỗi mạng', soGui === 1 && /fetch failed/.test(e12?.message || ''), `${soGui} ${e12?.message}`)
+            soGui = 0
+            const dai = { Request: { Product: { ...p.Request.Product, Attributes: { name: 'Nồi', brand_id: '1', description: 'Mô tả tiếng Việt có dấu. '.repeat(400) } } } }
+            const e13 = await nem(() => svc2.taoSanPham(dai))
+            dung('13a13. URL vượt trần ⇒ LoiChuaGuiLazada, KHÔNG gửi; doDaiUrlTaoSanPham ước tính vượt trần như vậy',
+                e13 instanceof LoiChuaGuiLazada && soGui === 0 && LazadaService.doDaiUrlTaoSanPham(dai) > LazadaService.TRAN_URL && LazadaService.doDaiUrlTaoSanPham(p) < LazadaService.TRAN_URL, e13?.message)
+            traFetch = async () => new Response('<html><body>414 Request-URI Too Large</body></html>', { status: 414, statusText: 'Request-URI Too Large' })
+            const e14 = await nem(() => svc2.taoSanPham(p))
+            dung('13a14. cổng trả trang HTML (414) ⇒ lỗi "HTTP 414 …" (chỗ gọi phân biệt được: Lazada chưa xử lý)', /^HTTP 414/.test(e14?.message || ''), e14?.message)
+            traFetch = async () => new Response(json({ code: '500', message: 'E500: Create product failed', detail: [{ field: 'brand_id', message: '[Brand ID] is not valid' }] }), { status: 200 })
+            const e15 = await nem(() => svc2.taoSanPham(p))
+            dung('13a15. Lazada từ chối ⇒ ném NGUYÊN VĂN kèm detail từng trường', e15?.message === 'Lazada product/create: [500] E500: Create product failed — brand_id [Brand ID] is not valid', e15?.message)
+        } finally {
+            ;(globalThis as any).fetch = fetchCu
+            if (envCu.a !== undefined) process.env.PLATFORM_FORWARD_PROXY = envCu.a
+            if (envCu.b !== undefined) process.env.SHOPEE_FORWARD_PROXY = envCu.b
+        }
+        LazadaService.xoaNhoDanhMuc()
+    }
+
     console.log(`\n${dat} ca đạt, ${loi} ca hỏng`)
     if (loi) process.exit(1)
 }
