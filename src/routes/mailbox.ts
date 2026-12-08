@@ -14,6 +14,7 @@ import {
     quetHoaDonXmlEmail, danhSachHoaDonXml, phanTichHoaDonXml, danhDauDaNhap,
     chuyenThanhChiPhi, boQuaHoaDonXml, veNhapHang, trongHangDoiXml,
 } from '../services/hoaDonXmlEmail'
+import { quetHoaDonTikTokEmail } from '../services/hoaDonTikTokEmail'
 
 // ═══════════════════════════════════════════════════════════════════════════════
 //  HỘP THƯ CỬA HÀNG (2026-08-04) — check mail ngay trong dashboard.
@@ -549,7 +550,12 @@ router.post('/hoa-don-xml/quet', authMiddleware, requirePermission('mailbox.mana
     try {
         const soNgay = Number(req.body?.soNgay) || undefined
         const accountId = typeof req.body?.accountId === 'string' && req.body.accountId.trim() ? req.body.accountId.trim() : undefined
-        res.json({ success: true, data: await quetHoaDonXmlEmail(req.storePrisma!, { cheDo: 'tay', soNgay, accountId }) })
+        const data: any = await quetHoaDonXmlEmail(req.storePrisma!, { cheDo: 'tay', soNgay, accountId })
+        // Hoá đơn quảng cáo TikTok (PDF, không XML) — cùng nút (08/12/2026). Hỏng riêng phần này thì
+        // vẫn trả kết quả XML, kèm lỗi ở data.tiktok.loiChung
+        try { data.tiktok = await quetHoaDonTikTokEmail(req.storePrisma!, { cheDo: 'tay', soNgay, accountId }) }
+        catch (e: any) { data.tiktok = { loiChung: moTaLoi(e).slice(0, 300) } }
+        res.json({ success: true, data })
     } catch (e: any) {
         // Hỏng hết hộp thư: kèm từng hộp để trang chỉ đúng hộp cần «Kết nối lại»
         if (Array.isArray(e?.hopThu)) return res.status(400).json({ success: false, error: moTaLoi(e).slice(0, 400), accounts: e.hopThu })

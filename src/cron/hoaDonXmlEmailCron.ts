@@ -14,6 +14,7 @@ import registryPrisma, { getStorePrisma } from '../lib/prisma'
 import { chayNeuLanhDao } from '../lib/leaderLock'
 import { moTaLoi } from '../lib/gomLoi'
 import { quetHoaDonXmlEmail, damBaoBang } from '../services/hoaDonXmlEmail'
+import { quetHoaDonTikTokEmail } from '../services/hoaDonTikTokEmail'
 
 const GIO_UTC = 16          // 23:00 giờ VN
 let timer: NodeJS.Timeout | null = null
@@ -41,6 +42,29 @@ async function baoTin(sp: any, tieuDe: string, noiDung: string): Promise<void> {
         const { sendPushToStore } = await import('../routes/notifications')
         sendPushToStore(sp, tieuDe, noiDung, { id: tin?.id, type: 'info' }).catch(() => { })
     } catch { /* thông báo web vẫn có */ }
+}
+
+/** Hoá đơn quảng cáo TikTok (PDF, không có XML) — cùng lượt 23:00, sau phần XML (08/12/2026).
+ *  Lỗi riêng phần này không làm hỏng phần XML đã xong; báo tin chỉ khi có phiếu MỚI hoặc tệp
+ *  đọc hỏng của thư mới tới (loiMoi) — không nhắc lại mỗi đêm một tệp hỏng cũ. */
+async function luotTikTok(sp: any, code: string): Promise<void> {
+    try {
+        const kq = await quetHoaDonTikTokEmail(sp, { cheDo: 'tu-dong' })
+        if (!kq.soTep && !kq.loi.length) return
+        console.log(`[HĐ TikTok email] ${code}: ${kq.soThu} thư, ${kq.soTep} tệp PDF → ${kq.moi} phiếu chi chờ duyệt ` +
+            `(${kq.tongTienMoi.toLocaleString('vi-VN')}đ), ${kq.daCo} đã có, ${kq.loi.length} lỗi`)
+        if (kq.moi > 0 || kq.loiMoi > 0) {
+            const tieuDe = kq.moi > 0 ? `📢 ${kq.moi} hoá đơn quảng cáo TikTok mới` : '⚠ Hoá đơn quảng cáo TikTok đọc lỗi'
+            const noiDung = [
+                kq.moi > 0 ? `${kq.tongTienMoi.toLocaleString('vi-VN')}đ — phiếu chi chờ duyệt (trang Chi phí)` : '',
+                kq.loiMoi > 0 ? `${kq.loiMoi} tệp PDF không đọc chắc được — nhập tay ở trang Chi phí` : '',
+            ].filter(Boolean).join(' · ')
+            await baoTin(sp, tieuDe, noiDung)
+        }
+    } catch (e) {
+        // hộp thư không đọc được thì phần XML ở trên đã báo; ở đây chỉ ghi log
+        console.error(`[HĐ TikTok email] ${code}: ${moTaLoi(e)}`)
+    }
 }
 
 export async function chayLuotHoaDonXml(): Promise<void> {
@@ -92,6 +116,7 @@ export async function chayLuotHoaDonXml(): Promise<void> {
                     ].filter(Boolean).join(' · ')
                     await baoTin(sp, tieuDe, noiDung)
                 }
+                await luotTikTok(sp, st.code)
             } catch (e) {
                 console.error(`[HĐ XML email] ${st.code}: ${moTaLoi(e)}`)
             }

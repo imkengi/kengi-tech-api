@@ -15140,6 +15140,36 @@ router.post('/quet-hoa-don-xml-email', async (req: Request, res: Response) => {
     }
 })
 
+/* HOÁ ĐƠN QUẢNG CÁO TIKTOK TRONG HỘP THƯ (08/12/2026) — services/hoaDonTikTokEmail.ts.
+ * GET  /admin/do-hoa-don-tiktok-email?storeCode=X&soNgay=90[&vanBan=1] — CHẠY THỬ, không ghi;
+ *      vanBan=1 kèm chữ PDF của tệp đọc HỎNG (≤3 tệp) để sửa bộ đọc mà không phải đoán.
+ * POST /admin/quet-hoa-don-tiktok-email?storeCode=X&soNgay=90 — GHI: chỉ phiếu chi CHỜ DUYỆT,
+ *      không gì vào sổ; chạy lại không đẻ trùng (khoá TIKTOK|MST|số). */
+router.get('/do-hoa-don-tiktok-email', async (req: Request, res: Response) => {
+    try {
+        const store = await registryPrisma.store.findFirst({ where: { code: String(req.query.storeCode || '').trim() }, select: { schema: true } })
+        if (!store) return res.status(404).json({ success: false, error: 'Không thấy cửa hàng' })
+        const { quetHoaDonTikTokEmail } = await import('../services/hoaDonTikTokEmail')
+        res.json({ success: true, data: await quetHoaDonTikTokEmail(getStorePrisma(store.schema), {
+            cheDo: 'chay-thu', soNgay: Number(req.query.soNgay) || undefined, kemVanBan: String(req.query.vanBan || '') === '1',
+        }) })
+    } catch (e) {
+        res.status(500).json({ success: false, error: moTaLoi(e) })
+    }
+})
+router.post('/quet-hoa-don-tiktok-email', async (req: Request, res: Response) => {
+    try {
+        const store = await registryPrisma.store.findFirst({ where: { code: String(req.query.storeCode || '').trim() }, select: { schema: true } })
+        if (!store) return res.status(404).json({ success: false, error: 'Không thấy cửa hàng' })
+        const { quetHoaDonTikTokEmail } = await import('../services/hoaDonTikTokEmail')
+        res.json({ success: true, data: await quetHoaDonTikTokEmail(getStorePrisma(store.schema), {
+            cheDo: 'tay', soNgay: Number(req.query.soNgay) || undefined,
+        }) })
+    } catch (e) {
+        res.status(500).json({ success: false, error: moTaLoi(e) })
+    }
+})
+
 /* TỰ KIỂM KHO ẢNH SẢN PHẨM (27/09/2026): ghi ảnh thử → đọc qua đường công khai → xoá.
  * POST /admin/thu-kho-anh-san-pham — không đụng dữ liệu cửa hàng nào. */
 router.post('/thu-kho-anh-san-pham', async (_req: Request, res: Response) => {

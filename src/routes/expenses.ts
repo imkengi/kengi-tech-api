@@ -225,11 +225,29 @@ router.post('/:id/approve', authMiddleware, requireRole('admin', 'manager'), asy
         if (!canAccessBranch(req, existing.branchId)) return res.status(404).json({ success: false, error: 'Không tìm thấy phiếu chi' })
         if (existing.status !== 'pending') return res.status(400).json({ success: false, error: 'Phiếu không ở trạng thái chờ duyệt' })
 
-        const expense = await prisma.expense.update({ where: { id }, data: { status: 'active' } })
+        /* Duyệt = xác nhận nghiệp vụ ⇒ GHI SỔ NGAY, cùng một khối (08/12/2026). Bản cũ chỉ đổi trạng thái:
+         * phiếu chi bóc từ hộp thư duyệt xong hiện ở thống kê nhưng sổ kế toán KHÔNG có Nợ 64x / Có 111|112
+         * cho tới khi ai đó bấm «Ghi bù» ở Đối chiếu sổ. VAT khấu trừ theo loại hình như đường Ghi bù
+         * (HKD/cá nhân ⇒ không tách 1331). Kỳ đã khoá sổ ⇒ PERIOD_LOCKED, phiếu vẫn CHỜ. Đổi trạng thái kiểu
+         * so-rồi-đổi: hai lần bấm cùng lúc chỉ một lần qua (ghi() cũng chặn trùng mã EXP-<id>). */
+        const loaiHinh = (await prisma.storeSettings.findFirst({ select: { businessType: true } }).catch(() => null))?.businessType || 'company'
+        const expense = await prisma.$transaction(async (t: any) => {
+            const doi = await t.expense.updateMany({ where: { id, status: 'pending' }, data: { status: 'active' } })
+            if (!doi.count) throw Object.assign(new Error('Phiếu không ở trạng thái chờ duyệt'), { status: 400 })
+            const row = await t.expense.findUnique({ where: { id } })
+            await postExpenseJournal(t, row as any, {
+                branchId: row.branchId || null,
+                userId: req.user?.userId || null,
+                vatKhauTru: !(loaiHinh === 'household' || loaiHinh === 'individual'),
+            })
+            return row
+        })
         cacheDel(`${req.user?.storeSchema || 'default'}:expenses:*`).catch(() => {})
         res.json({ success: true, data: expense })
         emitEntityEvent(prisma, 'expense.approved', expensePayload(expense), req.user?.storeSchema).catch(() => { })
-    } catch (err) {
+    } catch (err: any) {
+        if (err?.code === 'PERIOD_LOCKED') return res.status(423).json({ success: false, error: err.message, code: 'PERIOD_LOCKED' })
+        if (err?.status === 400) return res.status(400).json({ success: false, error: err.message })
         console.error('Approve expense error:', err)
         res.status(500).json({ success: false, error: 'Lỗi khi duyệt phiếu chi' })
     }
