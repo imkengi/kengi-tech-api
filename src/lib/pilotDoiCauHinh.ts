@@ -161,6 +161,11 @@ export const NHAN_LAZADA: NhanCauHinh = {
     // giá khuyến mãi Lazada (08/12/2026, lib/lazadaPilot — tab Khuyến mãi)
     'policy.maxDiscountRate': ['Giảm khuyến mãi tối đa', 'tyLe'],
     'policy.maxCampaignDays': ['Khuyến mãi dài tối đa (ngày)', 'so'],
+    // đăng sản phẩm mới theo hồ sơ (08/12/2026, lib/lazadaPilot mục «Đăng sản phẩm mới»)
+    'policy.automation.publishNewProducts': ['Tự đăng hàng mới theo hồ sơ', 'bat'],
+    'policy.maxPublishPerCycle': ['Đăng mới tối đa mỗi chu kỳ', 'so'],
+    // luuHoSoLazada / xoaHoSoLazada ghi MỘT hồ sơ trước → sau dạng câu
+    hoSoDang: ['Hồ sơ đăng hàng', 'chu'],
 }
 
 export const NHAN_FACEBOOK: NhanCauHinh = {

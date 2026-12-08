@@ -13,6 +13,10 @@
  * thông tin sản phẩm cũng chặn 9). Còn lại (ảnh vuông, cỡ từ khoảng 500 px, một số ngành đòi tối thiểu 3 ảnh, bảng size thời trang
  * / giày dép) ghi dạng "nên" / "nhiều ngành" — quy định từng ngành vẫn xem lúc đăng trên Seller Center. Giới hạn video (độ dài,
  * dung lượng) CHƯA kiểm được ⇒ không ghi số.
+ *
+ * Theo sàn (08/12/2026, Lazada Pilot đăng hàng): `san: 'lazada'` ⇒ tối đa 8 ảnh (Images của CreateProduct — Lazada Pilot gửi 8 ảnh
+ * đầu, ảnh chính trước), lời dặn / nguồn của Lazada, và câu "trên Shopee" trong cách chụp đổi sang lời chung — KHÔNG gán cho Lazada
+ * quy định chưa kiểm. Không truyền `san` = Shopee, chữ GIỮ NGUYÊN từng chữ như trước.
  */
 
 export type NganhAnh = 'thoi_trang' | 'giay_dep' | 'dung_cu' | 'dien_tu' | 'my_pham' | 'thuc_pham' | 'me_be' | 'gia_dung'
@@ -40,7 +44,7 @@ export interface GoiYAnh {
     /** cần thêm bao nhiêu ảnh để đủ mức nên có (0 khi đủ) */
     canThem: number
     tomTat: string
-    /** danh sách theo thứ tự ưu tiên — bắt buộc trước; Shopee nhận tối đa `toiDa` ảnh nên chọn từ trên xuống */
+    /** danh sách theo thứ tự ưu tiên — bắt buộc trước; sàn nhận tối đa `toiDa` ảnh (Shopee 9, Lazada 8) nên chọn từ trên xuống */
     anh: AnhCanChup[]
     video: string
     luuY: string[]
@@ -52,6 +56,10 @@ export const TOI_DA_ANH = 9
 export const NEN_CO_ANH = 7
 /** một số ngành Shopee không cho đăng dưới 3 ảnh — dùng làm mức "thiếu" cho mọi mặt hàng */
 export const TOI_THIEU_ANH = 3
+/** sàn đích của danh sách ảnh — không truyền = Shopee */
+export type SanAnh = 'shopee' | 'lazada'
+/** Lazada nhận tối đa 8 ảnh mỗi sản phẩm (Images của CreateProduct) */
+export const TOI_DA_ANH_LAZADA = 8
 
 const TEN_NGANH: Record<NganhAnh, string> = {
     thoi_trang: 'Thời trang', giay_dep: 'Giày dép', dung_cu: 'Dụng cụ / máy công cụ', dien_tu: 'Đồ điện / điện tử',
@@ -224,8 +232,21 @@ export const LUU_Y_ANH: string[] = [
 export const VIDEO_ANH = 'Nên có 1 video ngắn quay hàng thật: xoay quanh sản phẩm rồi cảnh đang dùng. Giới hạn độ dài / dung lượng video xem ngay lúc tải lên Seller Center.'
 export const NGUON_ANH = 'Theo hướng dẫn đăng bán của Shopee và kinh nghiệm bán hàng phổ biến; quy định riêng từng ngành xem lúc đăng trên Seller Center.'
 
-/** Đề xuất ảnh cho MỘT sản phẩm. `soAnh` = số ảnh đang có trong kho Kengi (trang Thông tin sản phẩm). */
-export function goiYAnh(o: { ten?: string | null; nhomHang?: string | null; nhomCha?: (string | null | undefined)[] | null; soAnh?: number | null }): GoiYAnh {
+/** Lời dặn khi đăng LAZADA — ba câu đầu viết lại (giới hạn 8 ảnh, bỏ tên Shopee), hai câu chụp ảnh dùng chung. */
+export const LUU_Y_ANH_LAZADA: string[] = [
+    `Lazada nhận tối đa ${TOI_DA_ANH_LAZADA} ảnh mỗi sản phẩm — Kengi gửi ${TOI_DA_ANH_LAZADA} ảnh đầu (ảnh chính trước, rồi theo thứ tự ở trang Thông tin sản phẩm): xếp ảnh bắt buộc lên đầu.`,
+    'Ảnh vuông (1:1), nên từ 1000×1000 px để khách phóng to xem chi tiết. Kengi tự nén cạnh dài về 2000 px khi tải lên.',
+    'Không chèn số điện thoại, Zalo, đường link, mã QR, logo hay tên sàn khác — sàn có thể hạ hiển thị hoặc khoá sản phẩm.',
+    ...LUU_Y_ANH.slice(3),
+]
+export const NGUON_ANH_LAZADA = `Giới hạn ${TOI_DA_ANH_LAZADA} ảnh theo Lazada Open Platform (đăng sản phẩm); thứ tự và cách chụp theo kinh nghiệm bán hàng phổ biến — quy định riêng từng ngành xem lúc đăng trên Lazada Seller Center.`
+/** Cách chụp nhắc "trên Shopee" ⇒ lời chung khi đăng sàn khác (chưa kiểm quy định ngành của Lazada thì không gán cho Lazada). */
+const loiChungSan = (s: string) => s.replace(/ trên Shopee /g, ' trên các sàn ').replace(/Shopee gắn được/g, 'Sàn gắn được')
+
+/** Đề xuất ảnh cho MỘT sản phẩm. `soAnh` = số ảnh đang có trong kho Kengi (trang Thông tin sản phẩm). `san` = sàn sẽ đăng (mặc định Shopee). */
+export function goiYAnh(o: { ten?: string | null; nhomHang?: string | null; nhomCha?: (string | null | undefined)[] | null; soAnh?: number | null; san?: SanAnh }): GoiYAnh {
+    const lazada = o.san === 'lazada'
+    const toiDa = lazada ? TOI_DA_ANH_LAZADA : TOI_DA_ANH
     const nganh = nhanNganhAnh(o)
     const soAnh = Math.max(0, Math.floor(Number(o.soAnh) || 0))
     const rieng = nganh.flatMap(n => RIENG[n])
@@ -236,18 +257,21 @@ export function goiYAnh(o: { ten?: string | null; nhomHang?: string | null; nhom
     const muc: GoiYAnh['muc'] = soAnh === 0 ? 'chua_co' : soAnh < TOI_THIEU_ANH ? 'thieu' : soAnh < NEN_CO_ANH ? 'nen_them' : 'du'
     const canThem = Math.max(0, NEN_CO_ANH - soAnh)
     const soBatBuoc = anhRa.filter(a => a.batBuoc).length
+    // kho Kengi giữ tới 9 ảnh, Lazada nhận 8 ⇒ đừng in "9/8 ảnh"
+    const dangCo = soAnh > toiDa ? `${soAnh} ảnh (${lazada ? 'Lazada' : 'sàn'} nhận ${toiDa} ảnh đầu)` : `${soAnh}/${toiDa} ảnh`
     const tomTat = muc === 'chua_co'
-        ? `Chưa có ảnh nào — chụp ít nhất ${soBatBuoc} ảnh bắt buộc bên dưới (nên đủ ${NEN_CO_ANH}–${TOI_DA_ANH} ảnh) rồi mới đăng.`
+        ? `Chưa có ảnh nào — chụp ít nhất ${soBatBuoc} ảnh bắt buộc bên dưới (nên đủ ${NEN_CO_ANH}–${toiDa} ảnh) rồi mới đăng.`
         : muc === 'thieu'
-            ? `Đang có ${soAnh}/${TOI_DA_ANH} ảnh — chưa đủ ${TOI_THIEU_ANH} ảnh (một số ngành Shopee không cho đăng). Chụp thêm theo thứ tự bên dưới.`
+            ? `Đang có ${dangCo} — chưa đủ ${TOI_THIEU_ANH} ảnh (${lazada ? 'ít nhất ảnh bìa, các góc, cận chi tiết' : 'một số ngành Shopee không cho đăng'}). Chụp thêm theo thứ tự bên dưới.`
             : muc === 'nen_them'
-                ? `Đang có ${soAnh}/${TOI_DA_ANH} ảnh — đăng được, nhưng nên thêm ${canThem} ảnh nữa (đủ ${NEN_CO_ANH}+) để khách đỡ hỏi, đỡ trả hàng.`
-                : `Đang có ${soAnh}/${TOI_DA_ANH} ảnh — đủ số lượng; soát lại xem đã có đủ các ảnh bắt buộc bên dưới chưa.`
+                ? `Đang có ${dangCo} — đăng được, nhưng nên thêm ${canThem} ảnh nữa (đủ ${NEN_CO_ANH}+) để khách đỡ hỏi, đỡ trả hàng.`
+                : `Đang có ${dangCo} — đủ số lượng; soát lại xem đã có đủ các ảnh bắt buộc bên dưới chưa.`
     return {
         nganh: nganh.map(ma => ({ ma, ten: TEN_NGANH[ma] })),
-        soAnh, toiDa: TOI_DA_ANH, nenCo: NEN_CO_ANH, toiThieu: TOI_THIEU_ANH,
+        soAnh, toiDa, nenCo: NEN_CO_ANH, toiThieu: TOI_THIEU_ANH,
         muc, canThem, tomTat,
-        anh: anhRa, video: VIDEO_ANH, luuY: LUU_Y_ANH, nguon: NGUON_ANH,
+        anh: lazada ? anhRa.map(a => ({ ...a, cach: loiChungSan(a.cach) })) : anhRa,
+        video: VIDEO_ANH, luuY: lazada ? LUU_Y_ANH_LAZADA : LUU_Y_ANH, nguon: lazada ? NGUON_ANH_LAZADA : NGUON_ANH,
     }
 }
 

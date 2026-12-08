@@ -25,21 +25,23 @@
  *      nguyên văn như lỗi thường.
  *  Trợ lý AI (tool lazada_*, routes/mcpLazadaTools): mục «Trợ lý AI» bên dưới — một người lập kế hoạch nữa, cùng rào chu kỳ.
  *  Khuyến mãi (SalePrice có hạn ngày, kế hoạch người duyệt): mục «Khuyến mãi» bên dưới.
- *  CHƯA làm: đăng sản phẩm mới, combo / quà tặng (Flexi Combo), flash sale trên Lazada.
+ *  Đăng sản phẩm mới (CreateProduct — kế hoạch người duyệt, hoặc chu kỳ theo HỒ SƠ ĐĂNG khi chủ shop bật): mục «Đăng sản phẩm mới».
+ *  CHƯA làm: combo / quà tặng (Flexi Combo), flash sale trên Lazada.
  * ═══════════════════════════════════════════════════════════════════════════════ */
 
 import crypto from 'crypto'
 import { ToolError } from './mcpTypes'
 import { tinhGiaDeXuat, danhGiaGia, chanGiaDuoiSan, lyDoPhiChuaDuTin, lyDoChuaBietPhi, dongChuKyChuaBietPhi, SO_DON_TU_GHI, type ThamSoGia, type KetQuaGia, type MauPhi } from './giaShopee'
-import { docMauPhiSanPham, docMauPhiTheoNganh, tomTatMauPhi, luuDanhMucSan } from './shopeeTuQuan'
+import { docMauPhiSanPham, docMauPhiTheoNganh, tomTatMauPhi, luuDanhMucSan, timHangKho, lyDoKhongDangDuoc, listingDaCo, tonBanDuoc, thuTuAnh, laDiaChiNoiBo } from './shopeeTuQuan'
 import { num, giaVonHangLoat, soBan14Ngay, daBanCuaListing, timUngVien, THIEU_MO_TA, type VonListing } from './shopeeThaoTac'
 import { chuanHoaChinhSach, quyetDinhGia, vuotBienDong, dauNgayVN, dayTonChuKy, cauConDuoiSan, nhomHangKho, NGHI_DOI_GIA_MS } from './shopeePilot'
-import { chuanHoaLaiRieng, polCua, khoaListing, moTaLaiRieng, docDsLaiRieng, TRAN_LAI_RIENG, type LaiRieng } from './laiRiengPilot'
+import { chuanHoaLaiRieng, polCua, khoaListing, khoaHangKho, moTaLaiRieng, docDsLaiRieng, TRAN_LAI_RIENG, type LaiRieng } from './laiRiengPilot'
+import { goiYAnh, tomTatAnh, TOI_DA_ANH_LAZADA } from './goiYAnhSanPham'
 import { baoChuShop, ketQuaDeBao } from './pilotBaoChuShop'
 import { ghiDoiCauHinh, NHAN_LAZADA } from './pilotDoiCauHinh'
 import { docTrangThaiMay, khoDoiCua, type KhoDoi } from './pilotDoi'
 import { apTonBanOnline } from './daChiNhanh'
-import { LazadaService } from '../services/platforms/lazada'
+import { LazadaService, LoiChuaGuiLazada, type NganhLazada, type ThuocTinhNganhLazada, type ThuongHieuLazada } from '../services/platforms/lazada'
 
 const docJson = (s: any, d: any = null) => { try { return s ? JSON.parse(s) : d } catch { return d } }
 const kep = (v: any, d: number, min: number, max: number) => Math.min(Math.max(num(v, d), min), max)
@@ -68,7 +70,10 @@ export interface ChinhSachLazada {
     maxDiscountRate: number
     /** khuyến mãi lập MỚI dài tối đa bao nhiêu ngày (tính cả ngày đầu lẫn ngày cuối) */
     maxCampaignDays: number
-    automation: { reprice: boolean; syncStock: boolean }
+    /** chu kỳ tự đăng tối đa bao nhiêu mặt hàng mới (theo hồ sơ đăng — 08/12/2026) */
+    maxPublishPerCycle: number
+    /** publishNewProducts: chu kỳ tự đăng hàng kho có HỒ SƠ ĐĂNG (mặc định TẮT — tạo mã mới trên sàn là việc chủ shop tự bật) */
+    automation: { reprice: boolean; syncStock: boolean; publishNewProducts: boolean }
     /** Lãi riêng theo nhóm hàng / mã hàng (08/12/2026, cùng lib/laiRiengPilot với Shopee Pilot) — vắng = mọi SKU theo hai biên lãi
      *  chung ở trên. Tính giá cho MỘT SKU thì lấy chính sách qua polSku / polCua, đừng đọc thẳng targetMarginRate / minMarginRate. */
     marginRules?: LaiRieng[]
@@ -88,9 +93,12 @@ export function chuanHoaChinhSachLazada(x: any): ChinhSachLazada {
         maxRepricePerCycle: Math.floor(kep(x?.maxRepricePerCycle, 10, 0, 50)),
         // khuyến mãi: kẹp như Shopee Pilot (1%–90%, 1–180 ngày) — Lazada còn tự chặn giá KM dưới 20% giá gốc (4119)
         maxDiscountRate: c.maxDiscountRate, maxCampaignDays: c.maxCampaignDays,
+        // đăng mới: cùng kẹp Shopee Pilot (0–20 / chu kỳ, mặc định 3) nhưng TẮT mặc định — Shopee bật sẵn vì có từ đầu
+        maxPublishPerCycle: Math.floor(kep(x?.maxPublishPerCycle, 3, 0, 20)),
         automation: {
             reprice: typeof tu.reprice === 'boolean' ? tu.reprice : true,
             syncStock: typeof tu.syncStock === 'boolean' ? tu.syncStock : false,
+            publishNewProducts: tu.publishNewProducts === true,
         },
     }
 }
@@ -152,10 +160,38 @@ export interface CauHinhLazada {
     lastRunAt: number | null
     lastResult: any
     updatedAt: number
+    /** hồ sơ đăng hàng (mục «Đăng sản phẩm mới») — CHỈ đổi qua luuHoSoLazada / xoaHoSoLazada (kho.luuHoSo); luuCauHinh không ghi
+     *  cột này: form chính sách mở từ trước gửi lại không đè mất hồ sơ vừa lưu ở tab khác */
+    profiles: HoSoDangLazada[]
 }
 
 function cauHinhMacDinh(): CauHinhLazada {
-    return { channelId: null, executionMode: 'preview', policy: chuanHoaChinhSachLazada({}), schedule: { ...LICH_LAZADA_MAC_DINH }, nextRunAt: null, lastRunAt: null, lastResult: null, updatedAt: 0 }
+    return { channelId: null, executionMode: 'preview', policy: chuanHoaChinhSachLazada({}), schedule: { ...LICH_LAZADA_MAC_DINH }, nextRunAt: null, lastRunAt: null, lastResult: null, updatedAt: 0, profiles: [] }
+}
+
+/**
+ * HỒ SƠ ĐĂNG HÀNG LAZADA (08/12/2026): kho Kengi không có ngành Lazada, thương hiệu, cân nặng / kích thước gói, thuộc tính ngành —
+ * chủ shop khai MỘT lần cho cả NHÓM HÀNG (tên nhóm trong kho) hoặc cho MỘT MÃ; form «Đăng lên Lazada» điền sẵn từ hồ sơ, chu kỳ Tự
+ * động dùng hồ sơ để tự đăng (khi chủ shop bật). Hồ sơ theo mã thắng hồ sơ theo nhóm (cùng luật Shopee Pilot). Không có tên / mô tả
+ * (lấy từ hàng kho lúc đăng). Thương hiệu: `brandId` của Lazada (GetBrandByPages) — vắng ⇒ "No Brand" tra lúc đăng.
+ */
+export interface HoSoDangLazada {
+    id: string
+    scope: 'nhom' | 'sku'
+    key: string
+    /** ngành LÁ Lazada (chuỗi số) */
+    categoryId: string
+    categoryPath?: string
+    brandId?: string
+    brandName?: string
+    /** gói hàng: cân nặng (gram), dài / rộng / cao (cm) — Lazada bắt buộc, tính phí vận chuyển theo đây */
+    weightGram: number
+    lengthCm: number
+    widthCm: number
+    heightCm: number
+    /** thuộc tính ngành theo TÊN khoá Lazada (`name` của GetCategoryAttributes) — giá trị lựa chọn gửi en_name */
+    attributes: { name: string; value: string }[]
+    updatedAt?: number
 }
 
 // ─── Kho lưu ────────────────────────────────────────────────────────────────────
@@ -163,8 +199,9 @@ function cauHinhMacDinh(): CauHinhLazada {
 export interface KeHoachLazada {
     id: string
     /** 'price' = đổi giá gốc MỘT SKU (data.khoa / data.price); 'promo' = giá khuyến mãi (data.op 'tao' | 'sua' | 'ket-thuc',
-     *  data.lines[] mỗi dòng một SKU — KHÔNG có data.khoa / data.price ở gốc) — mục «Khuyến mãi» bên dưới */
-    kind: 'price' | 'promo'
+     *  data.lines[] mỗi dòng một SKU — KHÔNG có data.khoa / data.price ở gốc) — mục «Khuyến mãi» bên dưới; 'listing' = đăng MỘT
+     *  mặt hàng kho thành mã Lazada mới (data.khoa = "listing:<mã kho>", data.price = giá đăng) — mục «Đăng sản phẩm mới» */
+    kind: 'price' | 'promo' | 'listing'
     status: string
     idempotencyKey: string | null
     data: any
@@ -177,7 +214,20 @@ export interface NhatKyLazada { id: string; action: string; status: string; plan
 
 export interface KhoLazadaPilot {
     docCauHinh(): Promise<CauHinhLazada | null>
+    /** ghi cấu hình — KHÔNG đụng cột hồ sơ đăng (`c.profiles` bỏ qua; đổi hồ sơ qua luuHoSo) */
     luuCauHinh(c: CauHinhLazada): Promise<void>
+    /** ghi CẢ danh sách hồ sơ đăng hàng (chỉ cột đó) */
+    luuHoSo(ds: HoSoDangLazada[]): Promise<void>
+    /* DANH BẠ THƯƠNG HIỆU (bảng "LazadaBrand" + cột "brandScan") */
+    docQuetThuongHieu(): Promise<QuetThuongHieu>
+    luuQuetThuongHieu(q: QuetThuongHieu): Promise<void>
+    /** ghi / cập nhật MỘT trang thương hiệu theo brand_id */
+    ghiThuongHieu(ds: ThuongHieuLazada[], luc: number): Promise<void>
+    /** thương hiệu có khoá tên HOẶC khoá tên tiếng Anh nằm trong `khoas` (so đúng khoá) */
+    thuongHieuTheoKhoa(khoas: string[]): Promise<ThuongHieuLazada[]>
+    /** khoá chứa chuỗi `khoa` — khớp đúng trước, tên ngắn trước; tối đa `lim` */
+    timThuongHieu(khoa: string, lim: number): Promise<ThuongHieuLazada[]>
+    demThuongHieu(): Promise<number>
     taoKeHoach(k: KeHoachLazada): Promise<KeHoachLazada>
     layKeHoach(id: string): Promise<KeHoachLazada | null>
     /** kế hoạch theo khoá idempotency, null khi chưa có — tool AI: gọi lại cùng việc trong ngày ⇒ cùng kế hoạch (08/12/2026) */
@@ -219,7 +269,30 @@ export const SQL_TAO_BANG_LAZADA_PILOT = [
         "payload" TEXT NOT NULL DEFAULT '{}', "response" TEXT, "createdAt" BIGINT NOT NULL,
         CONSTRAINT "LazadaPilotWrite_pkey" PRIMARY KEY ("id"))`,
     `CREATE INDEX IF NOT EXISTS "LazadaPilotWrite_createdAt_idx" ON "LazadaPilotWrite"("createdAt")`,
+    // 08/12/2026: hồ sơ đăng hàng (mục «Đăng sản phẩm mới») — bảng tạo trước ngày này thiếu cột
+    `ALTER TABLE "LazadaPilotConfig" ADD COLUMN IF NOT EXISTS "profiles" TEXT NOT NULL DEFAULT '[]'`,
+    /* 08/12/2026: DANH BẠ THƯƠNG HIỆU Lazada — CreateProduct bắt brand_id, GetProducts chỉ trả TÊN thương hiệu, GetBrandByPages
+     * không lọc theo tên (146.219 thương hiệu / 732 trang, không theo thứ tự chữ — đo 08/12) ⇒ quét dần MỘT lần rồi tra tại chỗ.
+     * khoa / khoaEn = LazadaService.khoaThuongHieu của tên / tên tiếng Anh. Tiến độ quét ở cột "brandScan" của cấu hình. */
+    `CREATE TABLE IF NOT EXISTS "LazadaBrand" (
+        "id" TEXT NOT NULL, "name" TEXT NOT NULL, "nameEn" TEXT NOT NULL DEFAULT '', "khoa" TEXT NOT NULL, "khoaEn" TEXT NOT NULL DEFAULT '',
+        "seenAt" BIGINT NOT NULL, CONSTRAINT "LazadaBrand_pkey" PRIMARY KEY ("id"))`,
+    `CREATE INDEX IF NOT EXISTS "LazadaBrand_khoa_idx" ON "LazadaBrand"("khoa")`,
+    `ALTER TABLE "LazadaPilotConfig" ADD COLUMN IF NOT EXISTS "brandScan" TEXT NOT NULL DEFAULT '{}'`,
 ]
+
+/** Tiến độ quét danh bạ thương hiệu (cột "brandScan"): `next` = startRow trang kế, `doneAt` = lúc quét xong lượt gần nhất. */
+export interface QuetThuongHieu { next: number; total: number | null; startedAt: number | null; doneAt: number | null; updatedAt: number | null; error?: string | null }
+const QUET_TH_TRONG: QuetThuongHieu = { next: 0, total: null, startedAt: null, doneAt: null, updatedAt: null }
+function chuanQuetTH(x: any): QuetThuongHieu {
+    const so = (v: any) => (v === null || v === undefined || v === '' || !Number.isFinite(Number(v)) ? null : Number(v))
+    return {
+        next: Math.max(0, Math.floor(Number(x?.next) || 0)), total: so(x?.total), startedAt: so(x?.startedAt), doneAt: so(x?.doneAt), updatedAt: so(x?.updatedAt),
+        ...(x?.error ? { error: String(x.error).slice(0, 300) } : {}),
+    }
+}
+/** Thoát ký tự đại diện của LIKE (\ % _) — khoá tìm thương hiệu do người gõ. */
+const thoatLike = (s: string) => s.replace(/[\\%_]/g, c => `\\${c}`)
 
 const daTaoBang = new WeakSet<object>()
 const COT_KH = `id, kind, status, "idempotencyKey", data, result, "createdBy", "createdAt"::float8 AS "createdAt", "updatedAt"::float8 AS "updatedAt"`
@@ -242,7 +315,7 @@ export function khoSqlLazada(prisma: any): KhoLazadaPilot {
     const x = async (sql: string, ...v: any[]) => { await chacBang(); return prisma.$executeRawUnsafe(sql, ...v) as Promise<number> }
     return {
         async docCauHinh() {
-            const [r] = await q(`SELECT "channelId", "executionMode", policy, schedule, "updatedAt"::float8 AS "updatedAt",
+            const [r] = await q(`SELECT "channelId", "executionMode", policy, schedule, profiles, "updatedAt"::float8 AS "updatedAt",
                                         "nextRunAt"::float8 AS "nextRunAt", "lastRunAt"::float8 AS "lastRunAt", "lastResult"
                                    FROM "LazadaPilotConfig" WHERE id = 'default'`)
             if (!r) return null
@@ -251,7 +324,56 @@ export function khoSqlLazada(prisma: any): KhoLazadaPilot {
                 policy: chuanHoaChinhSachLazada(docJson(r.policy, {})), schedule: chuanHoaLichLazada(docJson(r.schedule, {})),
                 nextRunAt: r.nextRunAt == null ? null : Number(r.nextRunAt), lastRunAt: r.lastRunAt == null ? null : Number(r.lastRunAt),
                 lastResult: docJson(r.lastResult, null), updatedAt: Number(r.updatedAt) || 0,
+                profiles: docDsHoSoLazada(r.profiles),
             }
+        },
+        async luuHoSo(ds) {
+            await x(`INSERT INTO "LazadaPilotConfig" (id, profiles, "updatedAt") VALUES ('default', $1, $2)
+                     ON CONFLICT (id) DO UPDATE SET profiles = EXCLUDED.profiles`, JSON.stringify(ds || []), Date.now())
+        },
+        async docQuetThuongHieu() {
+            const [r] = await q(`SELECT "brandScan" FROM "LazadaPilotConfig" WHERE id = 'default'`)
+            return chuanQuetTH(docJson(r?.brandScan, {}))
+        },
+        async luuQuetThuongHieu(qt) {
+            await x(`INSERT INTO "LazadaPilotConfig" (id, "brandScan", "updatedAt") VALUES ('default', $1, $2)
+                     ON CONFLICT (id) DO UPDATE SET "brandScan" = EXCLUDED."brandScan"`, JSON.stringify(chuanQuetTH(qt)), Date.now())
+        },
+        async ghiThuongHieu(ds, lucGhi) {
+            // trùng brand_id trong CÙNG một lệnh ⇒ Postgres từ chối ON CONFLICT DO UPDATE ("cannot affect row a second time")
+            const theoId = new Map<string, ThuongHieuLazada>()
+            for (const b of ds || []) if (b?.id && String(b.ten || b.tenEn || '').trim()) theoId.set(String(b.id), b)
+            const dong = [...theoId.values()]
+            for (let i = 0; i < dong.length; i += 250) {
+                const lo = dong.slice(i, i + 250)
+                const v: any[] = []
+                const giaTri = lo.map((b, j) => {
+                    const ten = String(b.ten || b.tenEn).trim().slice(0, 200), tenEn = String(b.tenEn || '').trim().slice(0, 200)
+                    v.push(String(b.id), ten, tenEn, LazadaService.khoaThuongHieu(ten), LazadaService.khoaThuongHieu(tenEn), lucGhi)
+                    const o = j * 6
+                    return `($${o + 1}, $${o + 2}, $${o + 3}, $${o + 4}, $${o + 5}, $${o + 6})`
+                })
+                await x(`INSERT INTO "LazadaBrand" (id, name, "nameEn", khoa, "khoaEn", "seenAt") VALUES ${giaTri.join(', ')}
+                         ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, "nameEn" = EXCLUDED."nameEn", khoa = EXCLUDED.khoa,
+                         "khoaEn" = EXCLUDED."khoaEn", "seenAt" = EXCLUDED."seenAt"`, ...v)
+            }
+        },
+        async thuongHieuTheoKhoa(khoas) {
+            const ks = [...new Set((khoas || []).filter(Boolean))]
+            if (!ks.length) return []
+            const rs = await q(`SELECT id, name, "nameEn" FROM "LazadaBrand" WHERE khoa = ANY($1::text[]) OR "khoaEn" = ANY($1::text[]) LIMIT 200`, ks)
+            return rs.map(r => ({ id: String(r.id), ten: String(r.name || ''), tenEn: String(r.nameEn || '') }))
+        },
+        async timThuongHieu(khoa, lim) {
+            if (!khoa) return []
+            const rs = await q(`SELECT id, name, "nameEn" FROM "LazadaBrand" WHERE khoa LIKE $1 ESCAPE '\\' OR "khoaEn" LIKE $1 ESCAPE '\\'
+                                ORDER BY (khoa = $2 OR "khoaEn" = $2) DESC, length(name) ASC, name ASC LIMIT $3`,
+                `%${thoatLike(khoa)}%`, khoa, Math.min(Math.max(Math.floor(lim) || 20, 1), 50))
+            return rs.map(r => ({ id: String(r.id), ten: String(r.name || ''), tenEn: String(r.nameEn || '') }))
+        },
+        async demThuongHieu() {
+            const [r] = await q(`SELECT COUNT(*)::int AS n FROM "LazadaBrand"`)
+            return Number(r?.n) || 0
         },
         async luuCauHinh(c) {
             // KHÔNG ghi lastRunAt / lastResult ở đây — đó là việc của lượt chạy theo lịch (ghiKetQuaLich)
@@ -320,15 +442,39 @@ export function khoSqlLazada(prisma: any): KhoLazadaPilot {
 }
 
 /** Kho trong bộ nhớ — cho bộ kiểm (cùng hợp đồng với khoSqlLazada). `dongHo` = đồng hồ đóng dấu updatedAt / createdAt sổ ghi. */
-export function khoBoNhoLazada(dongHo: () => number = () => Date.now()): KhoLazadaPilot & { _keHoach: KeHoachLazada[]; _nhatKy: NhatKyLazada[] } {
+export function khoBoNhoLazada(dongHo: () => number = () => Date.now()): KhoLazadaPilot & { _keHoach: KeHoachLazada[]; _nhatKy: NhatKyLazada[]; _danhBa: Map<string, ThuongHieuLazada & { khoa: string; khoaEn: string }> } {
     let cfg: CauHinhLazada | null = null
     const keHoach: KeHoachLazada[] = []
     const nhatKy: NhatKyLazada[] = []
+    let quetTH: QuetThuongHieu = { ...QUET_TH_TRONG }
+    const danhBa = new Map<string, ThuongHieuLazada & { khoa: string; khoaEn: string }>()
     const sao = <T>(v: T): T => JSON.parse(JSON.stringify(v))
     return {
-        _keHoach: keHoach, _nhatKy: nhatKy,
+        _keHoach: keHoach, _nhatKy: nhatKy, _danhBa: danhBa,
         async docCauHinh() { return cfg ? sao(cfg) : null },
-        async luuCauHinh(c) { cfg = sao({ ...c, lastRunAt: cfg?.lastRunAt ?? null, lastResult: cfg?.lastResult ?? null, updatedAt: Date.now() }) },
+        // như bản SQL: luuCauHinh KHÔNG ghi hồ sơ đăng (giữ bản đang lưu), luuHoSo chỉ ghi hồ sơ
+        async luuCauHinh(c) { cfg = sao({ ...c, lastRunAt: cfg?.lastRunAt ?? null, lastResult: cfg?.lastResult ?? null, updatedAt: Date.now(), profiles: cfg?.profiles ?? [] }) },
+        async luuHoSo(ds) { cfg = sao({ ...(cfg || cauHinhMacDinh()), profiles: ds || [] }) },
+        async docQuetThuongHieu() { return sao(quetTH) },
+        async luuQuetThuongHieu(qt) { quetTH = chuanQuetTH(qt) },
+        async ghiThuongHieu(ds) {
+            for (const b of ds || []) {
+                if (!b?.id || !String(b.ten || b.tenEn || '').trim()) continue
+                const ten = String(b.ten || b.tenEn).trim(), tenEn = String(b.tenEn || '').trim()
+                danhBa.set(String(b.id), { id: String(b.id), ten, tenEn, khoa: LazadaService.khoaThuongHieu(ten), khoaEn: LazadaService.khoaThuongHieu(tenEn) })
+            }
+        },
+        async thuongHieuTheoKhoa(khoas) {
+            const ks = new Set((khoas || []).filter(Boolean))
+            return [...danhBa.values()].filter(b => ks.has(b.khoa) || (!!b.khoaEn && ks.has(b.khoaEn))).map(b => ({ id: b.id, ten: b.ten, tenEn: b.tenEn }))
+        },
+        async timThuongHieu(khoa, lim) {
+            if (!khoa) return []
+            return [...danhBa.values()].filter(b => b.khoa.includes(khoa) || b.khoaEn.includes(khoa))
+                .sort((a, b) => Number(b.khoa === khoa || b.khoaEn === khoa) - Number(a.khoa === khoa || a.khoaEn === khoa) || a.ten.length - b.ten.length || a.ten.localeCompare(b.ten))
+                .slice(0, Math.min(Math.max(Math.floor(lim) || 20, 1), 50)).map(b => ({ id: b.id, ten: b.ten, tenEn: b.tenEn }))
+        },
+        async demThuongHieu() { return danhBa.size },
         async gianhLich(cu, moi) { if (!cfg || cfg.nextRunAt !== cu) return false; cfg.nextRunAt = moi; return true },
         async ghiKetQuaLich(luc, ketQua) { if (cfg) { cfg.lastRunAt = luc; cfg.lastResult = sao(ketQua) } },
         async taoKeHoach(k) {
@@ -368,6 +514,19 @@ export interface DichVuLazada {
     fetchProducts?(): Promise<{ products: any[]; total?: number }>
     /** giao dịch tài chính thô (QueryTransactionDetails) — bước kiểm kết nối; bộ kiểm không giả thì bỏ bước đó */
     docGiaoDichTaiChinh?(o: { tu: string; den: string; toiDaTrang?: number }): Promise<{ dong: any[]; catTai?: string }>
+    /* ĐĂNG SẢN PHẨM MỚI (08/12/2026, LazadaService mục «Đăng sản phẩm mới») — vắng ⇒ form / kế hoạch đăng báo "chưa hỗ trợ" */
+    /** cây ngành vi_VN đã trải phẳng (nhớ 12 giờ) — NÉM khi hỏng */
+    docCayNganh?(now?: number): Promise<NganhLazada[]>
+    /** ngành Lazada gợi ý theo tên + ảnh (đường ngành tiếng Anh — map sang cây vi_VN theo id) */
+    goiYNganh?(tenSp: string, anhUrl?: string | null): Promise<{ id: string; ten: string; duong: string }[]>
+    /** thuộc tính MỘT ngành (nhớ 12 giờ) */
+    docThuocTinhNganh?(categoryId: string | number, now?: number): Promise<ThuocTinhNganhLazada[]>
+    /** MỘT trang GetBrandByPages (≤ 200) — danh bạ thương hiệu quét dần (Lazada không lọc theo tên) */
+    trangThuongHieu?(startRow: number, pageSize?: number): Promise<{ ds: ThuongHieuLazada[]; tong: number | null; soTrang: number | null }>
+    /** MigrateImage — ảnh công khai ⇒ ảnh trên kho Lazada — GHI kho ảnh (không đụng sản phẩm) */
+    chuyenAnh?(url: string): Promise<string>
+    /** CreateProduct ĐÚNG MỘT lần — GHI SÀN THẬT, TẠO MÃ MỚI */
+    taoSanPham?(payload: any): Promise<{ itemId: string; skus: { sellerSku: string; skuId: string; shopSku: string }[]; trangThai: string }>
     /** moDichVuLazada ghi lý do khi làm mới token HỎNG — lượt đó không ghi gì lên Lazada */
     loiLamMoiToken?: string | null
 }
@@ -528,6 +687,8 @@ export interface SkuSongLazada {
     anh: string | null
     /** primary_category của mã */
     nganh: string | null
+    /** TÊN thương hiệu của mã (attributes.brand — GetProducts không trả brand_id, đo 08/12/2026); vắng khi không đọc sống */
+    thuongHieu?: string
 }
 
 export const khoaSkuLazada = (itemId: any, skuId: any, sellerSku?: any): string =>
@@ -541,6 +702,7 @@ export function skuTuMaLazada(it: any, now: number = Date.now()): SkuSongLazada[
     const ten = String(it?.attributes?.name || it?.attributes?.name_en || '').trim()
     const anhMa = (Array.isArray(it?.images) ? it.images : []).find((x: any) => typeof x === 'string' && x.trim()) || null
     const nganh = it?.primary_category != null && String(it.primary_category).trim() ? String(it.primary_category) : null
+    const thuongHieu = String(it?.attributes?.brand ?? '').trim()
     return skus.map(s => {
         const skuId = String(s?.SkuId ?? '').trim(), sellerSku = String(s?.SellerSku ?? '').trim()
         const anhSku = (Array.isArray(s?.Images) ? s.Images : []).find((x: any) => typeof x === 'string' && x.trim()) || null
@@ -561,6 +723,7 @@ export function skuTuMaLazada(it: any, now: number = Date.now()): SkuSongLazada[
             trangThaiMa: LazadaService.trangThaiMa(it?.status),
             trangThaiSku: String(s?.Status ?? '').trim(),
             anh: anhSku || anhMa, nganh,
+            ...(thuongHieu ? { thuongHieu } : {}),
         }
     })
 }
@@ -794,9 +957,12 @@ export async function xayTrangThaiLazada(ctx: NgCanhLazada): Promise<any> {
     const thue = await nhacThue(ctx.prisma, pol)
     // nhóm hàng kho (+ số mặt hàng một quy tắc nhóm phủ) cho bộ chọn lãi riêng — đọc hỏng ⇒ danh sách rỗng, trang vẫn mở
     const nhomKho = await nhomHangKho(ctx.prisma).catch(() => [])
+    // danh bạ thương hiệu Lazada (đăng sản phẩm mới) — đọc hỏng ⇒ null, trang vẫn mở
+    const danhBa = await docTinhTrangDanhBa(ctx).catch(() => null)
     const channels = kenh.map(c => ({ id: c.id, name: c.name, shopId: c.shopId, authorized: !!c.accessToken }))
     const status: any = {
         executionMode: cfg.executionMode, policy: pol, channels, khoGroups: nhomKho,
+        profiles: cfg.profiles, brandDirectory: danhBa,
         shop: ch ? { id: ch.id, name: ch.name, shopId: ch.shopId, authorized: !!ch.accessToken, tokenExpiresAt: ch.tokenExpiresAt ? new Date(ch.tokenExpiresAt).getTime() : null } : null,
         schedule: { ...cfg.schedule, nextRunAt: cfg.nextRunAt, lastRunAt: cfg.lastRunAt, lastResult: cfg.lastResult },
         ...(thue ? { taxNote: thue } : {}),
@@ -909,10 +1075,28 @@ export async function xayTrangThaiLazada(ctx: NgCanhLazada): Promise<any> {
     const hangDaCo = new Set([...von.values()].map(v => v.productId).filter(Boolean))
     const uv = await timUngVien(ctx.prisma, ch.id, { lim: 60 })
     const ungVien = uv.ungVien.filter(u => !skuSong.has(String(u.sku || '').trim().toLowerCase()) && !hangDaCo.has(u.id)).slice(0, 30)
-    const unlisted = ungVien.map(u => ({
-        sku: u.sku, name: u.ten, category: u.nhomHang || null, stock: u.tonBanDuoc, costPrice: u.giaVon || null, retailPrice: u.giaBanLe || null,
-        imageUrl: u.anhDau, missing: u.thieu.filter(t => t !== THIEU_MO_TA),
-    }))
+    const unlisted = ungVien.map(u => {
+        const thieu = u.thieu.filter(t => t !== THIEU_MO_TA)
+        const hoSo = timHoSoLazada(cfg.profiles, u.sku, u.nhomHang)
+        // giá đăng dự kiến theo phí NGÀNH của hồ sơ (chưa có hồ sơ ⇒ phí cả gian — ngành thật chọn ở form đăng)
+        const mp = bang.chon(hoSo?.categoryId)
+        const polH = polCua(pol, { skus: [u.sku], nhom: u.nhomHang, nhomCha: u.nhomCha })
+        const ts = thamSoTinh(polH, u.giaVon || 0, mp)
+        const kq = tinhGiaDeXuat(ts)
+        const chan = thieu.length ? `Thiếu ${thieu.join(', ')} trong kho — bổ sung trên kengi.vn rồi mới đăng được.`
+            : !String(u.sku || '').trim() ? 'Mã kho chưa có SKU — Lazada cần SellerSku.'
+                : mp.chuaBiet ? lyDoChuaBietPhi(mp.soDon, ch.name) : null
+        return {
+            sku: u.sku, name: u.ten, category: u.nhomHang || null, stock: u.tonBanDuoc, costPrice: u.giaVon || null, retailPrice: u.giaBanLe || null,
+            imageUrl: u.anhDau, missing: thieu, imageCount: u.soAnh,
+            // ảnh cần chụp trước khi đăng (lib/goiYAnhSanPham — bản gọn; đủ danh sách: thao tác image-guide)
+            imageNeed: tomTatAnh({ ten: u.ten, nhomHang: u.nhomHang, nhomCha: u.nhomCha, soAnh: u.soAnh, san: 'lazada' }),
+            profile: hoSo ? { id: hoSo.id, scope: hoSo.scope, key: hoSo.key, categoryId: hoSo.categoryId, categoryPath: hoSo.categoryPath || `Ngành ${hoSo.categoryId}`, weightGram: hoSo.weightGram } : null,
+            ...(u.giaVon > 0 ? { pricing: { ...giaUi(kq, ts, mp), fee: tomTatMauPhi(mp, bang) } } : {}),
+            ...(polH.laiRieng ? { marginRule: polH.laiRieng } : {}),
+            ...(chan ? { listBlock: chan } : {}),
+        }
+    })
     const soMa = ban ? ban.soMa : listing.length
     return {
         ...goc, products, unlisted,
@@ -987,6 +1171,8 @@ export async function thucThiLazada(ctx: NgCanhLazada, planId: string, tuyChon: 
     else await conLuotGhi(ctx, cfg.policy)
     if (!(await ctx.kho.gianhKeHoach(plan.id))) return (await ctx.kho.layKeHoach(plan.id)) || plan
     if (plan.kind === 'promo') return thucThiKmLazada(ctx, plan, cfg.policy, ch)
+    // đăng sản phẩm mới: MỘT lượt ghi (CreateProduct; chuyển ảnh vào kho ảnh Lazada không tính) — mục «Đăng sản phẩm mới»
+    if (plan.kind === 'listing') return thucThiDangLazada(ctx, plan, cfg.policy, ch, tuyChon.tuDong === true)
 
     const d = plan.data || {}
     const payload = { sku: d.sku, itemId: d.itemId, skuId: d.skuId, price: d.price }
@@ -1416,6 +1602,784 @@ async function thucThiKmLazada(ctx: NgCanhLazada, plan: KeHoachLazada, pol: Chin
     return (await ctx.kho.layKeHoach(plan.id)) || { ...plan, status, result }
 }
 
+// ─── Hồ sơ đăng hàng (08/12/2026) ───────────────────────────────────────────────
+
+/** Tối đa bao nhiêu hồ sơ đăng (cùng trần Shopee Pilot). */
+export const TRAN_HO_SO_LAZADA = 300
+/** Lazada: cân gói ≤ 40 kg (4164), dài + rộng + cao ≤ 300 cm (4165), hai số lẻ (4149). */
+export const CAN_TOI_DA_GRAM = 40_000
+export const TONG_CANH_TOI_DA_CM = 300
+
+const lamTron2 = (v: number) => Math.round(v * 100) / 100
+
+/** Một hồ sơ người gửi lên ⇒ HoSoDangLazada. Thiếu ngành / cân / kích thước ⇒ ToolError (không đoán). */
+export function chuanHoaHoSoLazada(x: any): HoSoDangLazada {
+    const scope = x?.scope === 'sku' ? 'sku' : 'nhom'
+    const key = String(x?.key ?? '').trim()
+    if (!key) throw new ToolError(scope === 'sku' ? 'Nhập mã hàng cho hồ sơ' : 'Chọn nhóm hàng cho hồ sơ')
+    const categoryId = String(x?.categoryId ?? '').trim()
+    if (!/^\d+$/.test(categoryId)) throw new ToolError('Chọn ngành hàng Lazada (ngành cấp cuối) cho hồ sơ')
+    const brandId = String(x?.brandId ?? '').trim()
+    return {
+        id: String(x?.id || crypto.randomUUID()),
+        scope, key: key.slice(0, 120), categoryId,
+        ...(String(x?.categoryPath ?? '').trim() ? { categoryPath: String(x.categoryPath).trim().slice(0, 300) } : {}),
+        ...(/^\d+$/.test(brandId) ? { brandId, brandName: String(x?.brandName ?? '').trim().slice(0, 100) } : {}),
+        ...chuanGoiHangLazada(x), attributes: chuanDsThuocTinhLazada(x?.attributes),
+        updatedAt: Date.now(),
+    }
+}
+
+/** Gói hàng người nhập ⇒ số Lazada nhận (cân gram nguyên, cạnh cm hai số lẻ). Sai / thiếu ⇒ ToolError (không đoán). */
+export function chuanGoiHangLazada(x: any): { weightGram: number; lengthCm: number; widthCm: number; heightCm: number } {
+    const weightGram = Math.round(num(x?.weightGram, 0))
+    if (!(weightGram > 0) || weightGram > CAN_TOI_DA_GRAM) throw new ToolError(`Cân nặng gói hàng phải là số gram thật (> 0, Lazada nhận tối đa ${CAN_TOI_DA_GRAM / 1000} kg)`)
+    const g = (v: any) => lamTron2(num(v, 0))
+    const lengthCm = g(x?.lengthCm), widthCm = g(x?.widthCm), heightCm = g(x?.heightCm)
+    if (!(lengthCm > 0 && widthCm > 0 && heightCm > 0)) throw new ToolError('Nhập đủ dài, rộng, cao của gói hàng (cm, > 0)')
+    if (lengthCm + widthCm + heightCm > TONG_CANH_TOI_DA_CM) throw new ToolError(`Dài + rộng + cao = ${lamTron2(lengthCm + widthCm + heightCm)} cm — Lazada nhận tối đa ${TONG_CANH_TOI_DA_CM} cm`)
+    return { weightGram, lengthCm, widthCm, heightCm }
+}
+
+/** Thuộc tính ngành người nhập: {name, value} chuỗi, bỏ dòng rỗng, trùng tên lấy dòng đầu, tối đa 60. */
+export function chuanDsThuocTinhLazada(ds: any): { name: string; value: string }[] {
+    const daCo = new Set<string>()
+    return (Array.isArray(ds) ? ds : [])
+        .map((a: any) => ({ name: String(a?.name ?? '').trim().slice(0, 80), value: String(a?.value ?? '').trim().slice(0, 500) }))
+        .filter((a: { name: string; value: string }) => a.name && a.value && !daCo.has(a.name.toLowerCase()) && (daCo.add(a.name.toLowerCase()), true))
+        .slice(0, 60)
+}
+
+/** Danh sách hồ sơ đọc từ cột JSON — dòng hỏng BỎ QUA (không làm hỏng cả trang / chu kỳ), không bao giờ ném. */
+export function docDsHoSoLazada(raw: any): HoSoDangLazada[] {
+    const ds = typeof raw === 'string' ? docJson(raw, []) : raw
+    const ra: HoSoDangLazada[] = []
+    for (const h of Array.isArray(ds) ? ds : []) {
+        try { ra.push({ ...chuanHoaHoSoLazada(h), id: String(h?.id || crypto.randomUUID()), updatedAt: Number(h?.updatedAt) || 0 }) } catch { /* bỏ dòng hỏng */ }
+    }
+    return ra
+}
+
+/** Hồ sơ áp cho một mặt hàng kho: theo mã trước, rồi theo nhóm (so tên không phân biệt hoa thường) — cùng luật Shopee Pilot. */
+export function timHoSoLazada(ds: HoSoDangLazada[] | null | undefined, sku: string | null | undefined, nhom?: string | null): HoSoDangLazada | null {
+    const t = (v: any) => String(v ?? '').trim().toLowerCase()
+    const list = ds || []
+    return (sku ? list.find(h => h.scope === 'sku' && t(h.key) === t(sku)) : undefined)
+        || (nhom ? list.find(h => h.scope === 'nhom' && t(h.key) === t(nhom)) : undefined)
+        || null
+}
+
+/** Thêm / sửa MỘT hồ sơ (trùng phạm vi + khoá ⇒ thay). Sổ «Đổi cấu hình» ghi MỘT dòng trước → sau. */
+export async function luuHoSoLazada(ctx: NgCanhLazada, b: any): Promise<{ profile: HoSoDangLazada; profiles: HoSoDangLazada[] }> {
+    const cfg = (await ctx.kho.docCauHinh()) || cauHinhMacDinh()
+    const moi = chuanHoaHoSoLazada(b?.profile ?? b)
+    const t = (v: string) => v.trim().toLowerCase()
+    const truoc = cfg.profiles.find(h => h.id === moi.id) || cfg.profiles.find(h => h.scope === moi.scope && t(h.key) === t(moi.key)) || null
+    const con = cfg.profiles.filter(h => h.id !== moi.id && !(h.scope === moi.scope && t(h.key) === t(moi.key)))
+    if (con.length >= TRAN_HO_SO_LAZADA) throw new ToolError(`Tối đa ${TRAN_HO_SO_LAZADA} hồ sơ đăng — xoá bớt hồ sơ cũ.`)
+    const profiles = [...con, moi]
+    await ctx.kho.luuHoSo(profiles)
+    await ghiDoiCauHinh(ctx.kho, { nguoi: ctx.nguoi, nhan: NHAN_LAZADA, cu: { hoSoDang: truoc ? moTaHoSoLazada(truoc) : null }, moi: { hoSoDang: moTaHoSoLazada(moi) } })
+    return { profile: moi, profiles }
+}
+
+/** Xoá MỘT hồ sơ theo id. */
+export async function xoaHoSoLazada(ctx: NgCanhLazada, b: { id?: any }): Promise<{ daXoa: boolean; profiles: HoSoDangLazada[] }> {
+    const cfg = (await ctx.kho.docCauHinh()) || cauHinhMacDinh()
+    const truoc = cfg.profiles.find(h => h.id === String(b?.id ?? ''))
+    if (!truoc) return { daXoa: false, profiles: cfg.profiles }
+    const profiles = cfg.profiles.filter(h => h !== truoc)
+    await ctx.kho.luuHoSo(profiles)
+    await ghiDoiCauHinh(ctx.kho, { nguoi: ctx.nguoi, nhan: NHAN_LAZADA, cu: { hoSoDang: moTaHoSoLazada(truoc) }, moi: { hoSoDang: null } })
+    return { daXoa: true, profiles }
+}
+
+/** Một câu tả hồ sơ cho sổ «Đổi cấu hình». */
+export function moTaHoSoLazada(h: HoSoDangLazada): string {
+    return `${h.scope === 'sku' ? 'mã' : 'nhóm'} «${h.key}»: ngành ${h.categoryPath || h.categoryId}${h.brandName ? `, thương hiệu ${h.brandName}` : ''}`
+        + `, gói ${h.weightGram} g ${h.lengthCm}×${h.widthCm}×${h.heightCm} cm${h.attributes.length ? `, ${h.attributes.length} thuộc tính` : ''}`
+}
+
+// ─── Danh bạ thương hiệu (08/12/2026) ───────────────────────────────────────────
+
+/** Danh bạ quét xong quá 30 ngày ⇒ lượt quét sau quét lại từ đầu (thương hiệu mới) — bản cũ vẫn dùng trong lúc quét. */
+const QUET_LAI_TH_MS = 30 * 86400_000
+/** Mỗi lần gọi `brand-scan` quét tối đa bấy nhiêu rồi trả tiến độ — giao diện gọi tiếp tới khi xong (yêu cầu web không treo lâu). */
+export const NGAN_SACH_QUET_TH_MS = 20_000
+const TRANG_TH = 200
+/** Trần số trang mỗi lần gọi — đồng hồ bộ kiểm đứng yên cũng không quét vô tận. */
+const TRANG_TH_MOI_LAN = 120
+/** Hai trang song song: trần tần suất GetBrandByPages là CHUNG mọi nhà phát triển (mã 901) — đừng dồn hơn. */
+const SONG_SONG_TH = 2
+const KHOA_NO_BRAND = LazadaService.khoaThuongHieu('No Brand')
+
+export interface TinhTrangDanhBa {
+    /** số thương hiệu đang có trong danh bạ */
+    count: number
+    total: number | null
+    next: number
+    /** quét xong trong 30 ngày qua */
+    done: boolean
+    doneAt: number | null
+    startedAt: number | null
+    updatedAt: number | null
+    percent: number | null
+    error?: string | null
+}
+
+function tinhTrangDanhBa(q: QuetThuongHieu, count: number, now: number): TinhTrangDanhBa {
+    const done = !!q.doneAt && now - q.doneAt < QUET_LAI_TH_MS
+    return {
+        count, total: q.total, next: q.next, done, doneAt: q.doneAt, startedAt: q.startedAt, updatedAt: q.updatedAt,
+        percent: done ? 100 : q.total ? Math.min(99, Math.floor((Math.min(q.next, q.total) / q.total) * 100)) : null,
+        ...(q.error ? { error: q.error } : {}),
+    }
+}
+
+async function docTinhTrangDanhBa(ctx: NgCanhLazada): Promise<TinhTrangDanhBa> {
+    const q = await ctx.kho.docQuetThuongHieu()
+    return tinhTrangDanhBa(q, await ctx.kho.demThuongHieu(), luc(ctx))   // tuần tự: pool Prisma cửa hàng 1 kết nối trên prod
+}
+
+/**
+ * QUÉT DANH BẠ THƯƠNG HIỆU Lazada vào bảng "LazadaBrand" — CreateProduct bắt brand_id mà Lazada không cho tìm thương hiệu theo tên
+ * (GetBrandByPages chỉ lật trang: 146.219 thương hiệu / 732 trang, không theo chữ cái — đo 08/12/2026). Mỗi lần gọi quét tiếp từ
+ * chỗ dừng (cột "brandScan"), tối đa `nganSachMs` rồi trả tiến độ; giao diện gọi tiếp tới khi `done`. Quét xong ⇒ 30 ngày không
+ * quét lại (trừ `batDauLai`). Chỉ ĐỌC Lazada, chỉ GHI bảng danh bạ của cửa hàng. Lazada trả lỗi ⇒ dừng, ghi `error`, lần sau tiếp.
+ */
+export async function quetDanhBaThuongHieuLazada(ctx: NgCanhLazada, b: { nganSachMs?: any; batDauLai?: any } = {}): Promise<TinhTrangDanhBa & { pagesThisCall: number }> {
+    const now = luc(ctx)
+    const { ch } = await canGian(ctx)
+    const batDauLai = b?.batDauLai === true
+    let q = await ctx.kho.docQuetThuongHieu()
+    if (!batDauLai && q.doneAt && now - q.doneAt < QUET_LAI_TH_MS) return { ...tinhTrangDanhBa(q, await ctx.kho.demThuongHieu(), now), pagesThisCall: 0 }
+    const fb = await dichVu(ctx, ch)
+    if (typeof fb.trangThuongHieu !== 'function') throw new ToolError('Máy chủ chưa hỗ trợ đọc danh bạ thương hiệu Lazada.')
+    if (fb.loiLamMoiToken) throw new LoiTokenLazada(fb.loiLamMoiToken, ch.name)
+    // lượt quét MỚI: chưa từng quét / bắt đầu lại / lượt trước xong đã quá 30 ngày — dòng cũ giữ nguyên, ghi đè theo brand_id
+    if (batDauLai || q.doneAt || q.startedAt == null) q = { next: 0, total: q.total, startedAt: now, doneAt: null, updatedAt: now }
+    q = { ...q, error: null }
+    const han = Date.now() + Math.min(Math.max(num(b?.nganSachMs, NGAN_SACH_QUET_TH_MS), 1000), 25_000)
+    let soTrang = 0
+    while (!q.doneAt && soTrang < TRANG_TH_MOI_LAN && Date.now() < han) {
+        const dau = q.next
+        const lo = Array.from({ length: SONG_SONG_TH }, (_, i) => dau + i * TRANG_TH).filter(r => r === dau || q.total == null || r < q.total)
+        let trang: { ds: ThuongHieuLazada[]; tong: number | null }[]
+        try {
+            trang = await Promise.all(lo.map(r => fb.trangThuongHieu!(r, TRANG_TH)))
+        } catch (e: any) {
+            const msg = String(e?.message || e)
+            q = { ...q, error: laLoiTokenLazada(e) ? cauUyQuyenLaiLazada(ch.name, msg) : `Lazada trả lỗi khi đọc danh bạ từ dòng ${dau}: ${msg.slice(0, 200)} — bấm quét tiếp sau ít phút.`, updatedAt: luc(ctx) }
+            await ctx.kho.luuQuetThuongHieu(q)
+            break
+        }
+        let het = false
+        for (const t of trang) {   // theo thứ tự trang: trang ngắn ở CUỐI danh bạ ⇒ xong, trang sau nó (nếu có) bỏ
+            if (het) break
+            await ctx.kho.ghiThuongHieu(t.ds, luc(ctx))
+            q.total = t.tong ?? q.total
+            q.next += TRANG_TH
+            soTrang++
+            if (t.ds.length < TRANG_TH && (q.total == null || q.next >= q.total)) het = true
+        }
+        if (het || (q.total != null && q.next >= q.total)) q.doneAt = luc(ctx)
+        q.updatedAt = luc(ctx)
+        await ctx.kho.luuQuetThuongHieu(q)
+    }
+    return { ...tinhTrangDanhBa(q, await ctx.kho.demThuongHieu(), luc(ctx)), pagesThisCall: soTrang }
+}
+
+/** Tìm thương hiệu trong danh bạ đã quét (khoá tên: bỏ hoa thường, khoảng trắng, gạch, chấm) — CHỈ đọc bảng, không gọi Lazada. */
+export async function timThuongHieuLazada(ctx: NgCanhLazada, b: { keyword?: any }): Promise<{ brands: { id: string; name: string; nameEn: string }[]; directory: TinhTrangDanhBa }> {
+    const khoa = LazadaService.khoaThuongHieu(String(b?.keyword ?? '').slice(0, 100))
+    const brands = khoa.length >= 2 ? (await ctx.kho.timThuongHieu(khoa, 30)).map(t => ({ id: t.id, name: t.ten, nameEn: t.tenEn })) : []
+    return { brands, directory: await docTinhTrangDanhBa(ctx) }
+}
+
+/** "No Brand" trong danh bạ (ưu tiên đúng tên) — thương hiệu mặc định khi người không chọn. Chưa quét ⇒ null. */
+async function timNoBrandLazada(ctx: NgCanhLazada): Promise<ThuongHieuLazada | null> {
+    const ds = await ctx.kho.thuongHieuTheoKhoa([KHOA_NO_BRAND])
+    return ds.find(t => t.ten.trim().toLowerCase() === 'no brand') || ds[0] || null
+}
+
+/** Thương hiệu gợi ý cho form đăng: thương hiệu các mã ĐANG có trên gian dùng (bản đọc sống — GetProducts chỉ trả TÊN) tra ra
+ *  brand_id trong danh bạ, nhiều mã trước; cuối cùng là No Brand. Danh bạ chưa quét ⇒ `id: null` (giao diện bảo quét). */
+async function thuongHieuGoiYLazada(ctx: NgCanhLazada, ban: BanDocLazada | null): Promise<{ id: string | null; name: string; uses: number; noBrand?: true }[]> {
+    const dem = new Map<string, { ten: string; n: number }>()
+    for (const ds of ban ? ban.theoMa.values() : []) {
+        const ten = ds[0]?.thuongHieu
+        const k = LazadaService.khoaThuongHieu(ten)
+        if (!ten || !k || k === KHOA_NO_BRAND) continue
+        const cu = dem.get(k)
+        if (cu) cu.n++; else dem.set(k, { ten, n: 1 })
+    }
+    const top = [...dem].sort((a, b) => b[1].n - a[1].n).slice(0, 10)
+    const tim = await ctx.kho.thuongHieuTheoKhoa([...top.map(([k]) => k), KHOA_NO_BRAND])
+    const theoKhoa = new Map<string, ThuongHieuLazada>()
+    // đúng tên trước (nhiều thương hiệu cùng khoá — "No Brand" / "NoBrand")
+    for (const t of [...tim].sort((a, b) => Number(b.ten.trim().toLowerCase() === 'no brand') - Number(a.ten.trim().toLowerCase() === 'no brand'))) {
+        for (const k of [LazadaService.khoaThuongHieu(t.ten), LazadaService.khoaThuongHieu(t.tenEn)]) if (k && !theoKhoa.has(k)) theoKhoa.set(k, t)
+    }
+    const ra: { id: string | null; name: string; uses: number; noBrand?: true }[] = top.map(([k, v]) => {
+        const t = theoKhoa.get(k)
+        return { id: t?.id || null, name: t?.ten || v.ten, uses: v.n }
+    })
+    const nb = theoKhoa.get(KHOA_NO_BRAND)
+    ra.push({ id: nb?.id || null, name: nb?.ten || 'No Brand', uses: 0, noBrand: true })
+    return ra
+}
+
+// ─── Đăng sản phẩm mới (08/12/2026, chủ shop "làm hết đi") ──────────────────────
+/*
+ * MỘT mặt hàng KHO ⇒ MỘT mã Lazada mới (CreateProduct, một SKU — SellerSku = mã kho ⇒ giá vốn, đổi giá, đẩy tồn nối ngay). Cùng
+ * khuôn kế hoạch → thực thi như đổi giá: LẬP kế hoạch (kind 'listing') soát đủ rào bằng số liệu thật; người duyệt (hoặc chu kỳ Tự
+ * động theo HỒ SƠ ĐĂNG khi chủ shop bật) thì THỰC THI soát lại từ đầu trên số liệu HIỆN TẠI rồi mới gửi. Giá đăng = giá đề xuất theo
+ * phí ĐÚNG ngành sẽ đăng + lãi riêng của mã / nhóm (form không có ô giá — như Shopee Pilot); dưới giá sàn ⇒ từ chối. Ảnh = ảnh sản
+ * phẩm trong kho (≤ 8, ảnh chính trước), lúc thực thi chuyển sang kho ảnh Lazada (MigrateImage) — CreateProduct chỉ nhận ảnh của
+ * Lazada. Trùng (mã kho đã nối / cùng SKU trên gian, SellerSku đọc THẲNG từ Lazada, kế hoạch đăng cùng mã đang chạy / vừa xong) ⇒
+ * từ chối. CreateProduct gửi ĐÚNG MỘT lần: mất kết nối sau khi gửi ⇒ 'uncertain', bảo đồng bộ + kiểm trước khi đăng lại.
+ */
+
+export const ANH_TOI_DA_LAZADA = TOI_DA_ANH_LAZADA
+export const TEN_TOI_DA_LAZADA = 255
+const MO_TA_TOI_DA_LAZADA = 25_000
+/** Lần đăng cùng mã vừa xong / không rõ trong khoảng này ⇒ chưa cho đăng lại (GetProducts có thể chưa kịp có mã mới). */
+const CHO_SAU_DANG_MS = 2 * 3600_000
+/** Ảnh giữ chỗ lúc LẬP kế hoạch (chưa chuyển ảnh) — dài cỡ đường ảnh Lazada thật, để ước độ dài yêu cầu. */
+const ANH_GIU_CHO = `https://vn-live-01.slatic.net/p/${'0'.repeat(40)}.jpg`
+
+/** Thuộc tính HỆ THỐNG điền (tên, mô tả, thương hiệu, mã, giá, tồn, gói hàng, ảnh…) — không hỏi người, không lấy từ hồ sơ. */
+const TT_HE_THONG = new Set(['name', 'name_en', 'description', 'description_en', 'short_description', 'short_description_en', 'brand', 'brand_id',
+    'sellersku', 'price', 'special_price', 'special_from_date', 'special_to_date', 'quantity', 'package_weight', 'package_length', 'package_width',
+    'package_height', 'package_content', '__images__', 'color_thumbnail', 'video', 'promotion_whitebkg_image', 'tax_class'])
+export const laThuocTinhHeThongLazada = (ten: any): boolean => TT_HE_THONG.has(String(ten ?? '').trim().toLowerCase())
+const laKieuAnh = (t: ThuocTinhNganhLazada) => /img|image/i.test(t.kieuNhap)
+
+/** Bỏ dấu tiếng Việt + chữ thường — tìm ngành không cần gõ dấu. */
+const boDauLazada = (s: any) => String(s ?? '').normalize('NFD').replace(/\p{M}+/gu, '').replace(/[đĐ]/g, 'd').toLowerCase()
+
+/** Mô tả trong kho có thể là HTML (trang Thông tin sản phẩm) ⇒ chữ thường để sửa trong form / dựng lại HTML gọn; chữ thường thì giữ. */
+export function chuThuanMoTa(s: any): string {
+    let t = String(s ?? '').replace(/\r\n?/g, '\n')
+    if (/<[a-z][^>]*>/i.test(t)) {
+        t = t.replace(/<br\s*\/?>/gi, '\n').replace(/<\/(p|div|li|h[1-6]|tr)>/gi, '\n').replace(/<li[^>]*>/gi, '• ')
+            .replace(/<[^>]+>/g, '').replace(/&nbsp;/gi, ' ').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>').replace(/&quot;/gi, '"').replace(/&amp;/gi, '&')
+    }
+    return t.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim().slice(0, MO_TA_TOI_DA_LAZADA)
+}
+
+const thoatHtml = (x: string) => x.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+
+/** Chữ thường ⇒ HTML mô tả Lazada: đoạn (cách dòng trống) ⇒ <p>, xuống dòng trong đoạn ⇒ <br>; < > & được thoát (Lazada 4129). */
+export function moTaHtmlLazada(s: string): string {
+    const t = String(s ?? '').trim()
+    if (!t) return ''
+    return t.split(/\n\s*\n/).map(d => d.trim()).filter(Boolean)
+        .map(d => `<p>${d.split('\n').map(x => thoatHtml(x.trim())).join('<br>')}</p>`).join('')
+}
+
+/** Mô tả ngắn (<ul><li>, ≤ 3 dòng đầu) — chỉ gửi khi ngành bắt buộc short_description. */
+function moTaNganLazada(s: string, ten: string): string {
+    const dong = String(s || '').split('\n').map(x => x.replace(/^[•*-]\s*/, '').trim()).filter(Boolean).slice(0, 3)
+    return `<ul>${(dong.length ? dong : [ten]).map(x => `<li>${thoatHtml(x.slice(0, 200))}</li>`).join('')}</ul>`
+}
+
+/** Cắt chữ ở ranh giới từ + "…". */
+function catChu(s: string, n: number): string {
+    if (s.length <= n) return s
+    const c = s.slice(0, n)
+    const i = c.search(/\s\S*$/)
+    return `${(i > n * 0.6 ? c.slice(0, i) : c).trimEnd()}…`
+}
+
+/** Giá trị GỬI Lazada của MỘT thuộc tính: lựa chọn ⇒ en_name (tài liệu 120946), nhiều lựa chọn cách dấu phẩy; số ⇒ số; sai ⇒ { loi }. */
+function giaTriGuiLazada(t: ThuocTinhNganhLazada, v: string): string | { loi: string } {
+    const s = String(v ?? '').trim()
+    if (!s) return { loi: 'chưa nhập' }
+    const kieu = t.kieuNhap.toLowerCase()
+    const khop = (x: string) => {
+        const k = x.trim().toLowerCase()
+        return t.luaChon.find(o => [o.tenEn, o.ten, o.id].some(y => !!y && y.trim().toLowerCase() === k))
+    }
+    const cac = kieu.startsWith('multi') ? s.split(',').map(x => x.trim()).filter(Boolean) : [s]
+    if (kieu === 'singleselect' || kieu === 'multiselect') {
+        if (!t.luaChon.length) return s   // Lazada không trả lựa chọn cho ngành này ⇒ gửi nguyên chữ
+        const gui: string[] = []
+        for (const x of cac) {
+            const o = khop(x)
+            if (!o) return { loi: `«${x}» không có trong lựa chọn của Lazada` }
+            gui.push(o.tenEn || o.ten)
+        }
+        return gui.join(',')
+    }
+    if (kieu === 'enuminput' || kieu === 'multienuminput') return cac.map(x => { const o = khop(x); return o ? o.tenEn || o.ten : x }).join(',')
+    if (kieu === 'numeric') {
+        const n = Number(s.replace(',', '.'))
+        return Number.isFinite(n) ? String(n) : { loi: `«${s}» không phải số` }
+    }
+    return s.slice(0, 500)
+}
+
+interface ThuocTinhDaXu { thuong: Record<string, string>; sku: Record<string, string>; thieu: string[]; sai: string[]; anh: string[]; boQua: string[]; moTaNgan: boolean }
+
+/** Thuộc tính ngành + giá trị người nhập ⇒ phần Attributes (loại 'normal') / phần Sku (loại 'sku', kể cả thuộc tính phân loại như
+ *  color_family — sản phẩm MỘT SKU thì Lazada nhận thẳng trong Sku). Bắt buộc mà thiếu / sai ⇒ `thieu` / `sai`; bắt buộc dạng ảnh ⇒
+ *  `anh` (chưa gửi được); tuỳ chọn mà sai / ngành không có ⇒ bỏ, ghi `boQua`. */
+function xuLyThuocTinhLazada(tt: ThuocTinhNganhLazada[], vao: { name: string; value: string }[]): ThuocTinhDaXu {
+    const ra: ThuocTinhDaXu = { thuong: {}, sku: {}, thieu: [], sai: [], anh: [], boQua: [], moTaNgan: false }
+    const theoTen = new Map(vao.map(a => [a.name.trim().toLowerCase(), a.value]))
+    const coTen = new Set(tt.map(t => t.ten.toLowerCase()))
+    for (const t of tt) {
+        const k = t.ten.toLowerCase()
+        if (laThuocTinhHeThongLazada(t.ten)) { if (k === 'short_description' && t.batBuoc) ra.moTaNgan = true; continue }
+        if (laKieuAnh(t)) { if (t.batBuoc) ra.anh.push(t.nhan || t.ten); continue }
+        const v = theoTen.get(k)
+        if (v === undefined || !String(v).trim()) { if (t.batBuoc) ra.thieu.push(t.nhan || t.ten); continue }
+        const g = giaTriGuiLazada(t, String(v))
+        if (typeof g !== 'string') { (t.batBuoc ? ra.sai : ra.boQua).push(`${t.nhan || t.ten}: ${g.loi}`); continue }
+        (t.loai === 'sku' ? ra.sku : ra.thuong)[t.ten] = g
+    }
+    for (const a of vao) if (!coTen.has(a.name.trim().toLowerCase()) && !laThuocTinhHeThongLazada(a.name)) ra.boQua.push(`${a.name}: ngành này không có`)
+    return ra
+}
+
+/** Kết quả soát MỘT lần đăng — đủ để dựng thân CreateProduct. */
+interface SoatDangLazada {
+    p: any
+    sellerSku: string
+    ten: string
+    /** mô tả chữ thường đã chuẩn — HTML dựng lúc gửi */
+    moTa: string
+    nganh: NganhLazada
+    brand: { id: string; ten: string; noBrand: boolean }
+    goi: { weightGram: number; lengthCm: number; widthCm: number; heightCm: number }
+    tt: ThuocTinhDaXu
+    vao: { name: string; value: string }[]
+    gia: number
+    ton: { ton: number; nguon: string }
+    anh: string[]
+    mauPhi: MauPhi
+    ts: ThamSoGia
+    kq: KetQuaGia
+    polH: ChinhSachLazada & { laiRieng?: LaiRieng }
+    feeWarning: string | null
+    canhBao: string[]
+}
+
+/** Câu chặn khi có kế hoạch đăng CÙNG mã kho: đang chạy; vừa xong / không rõ trong 2 giờ; (lúc lập) đang có nháp chờ duyệt. */
+async function lyDoDangTrungLazada(ctx: NgCanhLazada, sku: string, now: number, o: { boQua?: string; chanNhap?: boolean } = {}): Promise<string | null> {
+    const ma = String(sku || '').trim().toLowerCase()
+    for (const k of await ctx.kho.dsKeHoachTu(now - 30 * 86400_000)) {
+        if (k.kind !== 'listing' || k.id === o.boQua || String(k.data?.sku || '').trim().toLowerCase() !== ma) continue
+        if (k.status === 'running') return `Đang có lượt đăng ${sku} chạy dở — chờ xong rồi kiểm trên Lazada Seller Center.`
+        if ((k.status === 'succeeded' || k.status === 'uncertain') && now - k.updatedAt < CHO_SAU_DANG_MS) {
+            return k.status === 'succeeded'
+                ? `${sku} vừa được Pilot đăng lên Lazada lúc ${gioVN(k.updatedAt)} (mã ${k.result?.item_id || '?'}) — không đăng lại.`
+                : `Lần đăng ${sku} lúc ${gioVN(k.updatedAt)} KHÔNG RÕ Lazada đã tạo sản phẩm chưa — kiểm trên Lazada Seller Center; sau ${CHO_SAU_DANG_MS / 3600_000} giờ Pilot soát trùng bằng danh sách sản phẩm đọc thẳng từ Lazada.`
+        }
+        if (o.chanNhap && k.status === 'draft') return `Đang có kế hoạch đăng ${sku} chờ duyệt (lập ${gioVN(k.createdAt)}) — duyệt hoặc huỷ kế hoạch đó trước.`
+    }
+    return null
+}
+
+/**
+ * SOÁT MỘT lần đăng — chạy lúc LẬP kế hoạch và chạy LẠI lúc THỰC THI (số liệu có thể đã đổi): mặt hàng đăng riêng được; chưa có
+ * trên gian (mã kho đã nối / cùng SKU, SellerSku đọc THẲNG từ Lazada — Lazada KHÔNG chặn SellerSku trùng giữa hai mã từ 2023 —, kế
+ * hoạch đăng cùng mã); gói hàng; tên; giá vốn; ảnh; tồn; ngành LÁ của cây ngành Lazada VN; thuộc tính bắt buộc của ngành; thương
+ * hiệu (vắng ⇒ No Brand trong danh bạ); phí ĐÚNG ngành ⇒ giá đề xuất / giá sàn. `giaDat` (thực thi) = giá đã duyệt, soát lại với giá
+ * sàn HIỆN TẠI. Chỉ ĐỌC (Lazada + kho).
+ */
+async function soatDangLazada(ctx: NgCanhLazada, ch: any, pol: ChinhSachLazada, fb: DichVuLazada, a: any, o: { giaDat?: number; boQua?: string; chanNhap?: boolean } = {}): Promise<SoatDangLazada> {
+    const now = luc(ctx)
+    const p = await timHangKho(ctx.prisma, String(a?.sku || ''))
+    const sellerSku = String(p.sku || '').trim()
+    const khongDuoc = lyDoKhongDangDuoc(p)
+    if (khongDuoc) throw new ToolError(`Không đăng ${sellerSku || p.name}: ${khongDuoc}`)
+    if (!sellerSku) throw new ToolError(`«${p.name}» chưa có mã hàng (SKU) trong kho — Lazada cần SellerSku, đặt mã trước.`)
+    const daCo = await listingDaCo(ctx.prisma, ch.id, p)
+    if (daCo) throw new ToolError(`${sellerSku} ĐÃ CÓ trên gian "${ch.name}" (mã Lazada ${daCo.platformProductId}, giá ${vnd(Number(daCo.price) || 0)}) — đổi giá thay vì đăng lại.`)
+    const trungKh = await lyDoDangTrungLazada(ctx, sellerSku, now, o)
+    if (trungKh) throw new ToolError(trungKh)
+
+    const goi = chuanGoiHangLazada(a)
+    const vao = chuanDsThuocTinhLazada(a?.attributes)
+    const ten = String(String(a?.title ?? '').trim() || p.name || '').replace(/[<>]/g, ' ').replace(/\s+/g, ' ').trim()
+    if (!ten) throw new ToolError('Chưa có tên sản phẩm')
+    if (ten.length > TEN_TOI_DA_LAZADA) throw new ToolError(`Tên dài ${ten.length} ký tự — Lazada nhận tối đa ${TEN_TOI_DA_LAZADA}, rút gọn tên.`)
+    const moTa = chuThuanMoTa(a?.description !== undefined && a?.description !== null ? a.description : p.description)
+    const giaVon = Number(p.costPrice) || 0
+    if (!(giaVon > 0)) throw new ToolError(`${sellerSku} chưa có giá vốn trong kho — không đăng khi không biết lãi/lỗ.`)
+    const anh = thuTuAnh(p.images || []).filter(u => !laDiaChiNoiBo(u)).slice(0, ANH_TOI_DA_LAZADA)
+    if (!anh.length) throw new ToolError(`${sellerSku} chưa có ảnh — tải ảnh ở Thông tin sản phẩm (kengi.vn/dashboard-product-info) trước.`)
+    const ton = await tonBanDuoc(ctx.prisma, p)
+    if (ton.ton <= 0) throw new ToolError(`${sellerSku} hết hàng (${ton.nguon}) — không đăng.`)
+
+    if (typeof fb.docCayNganh !== 'function' || typeof fb.docThuocTinhNganh !== 'function') throw new ToolError('Máy chủ chưa hỗ trợ đăng sản phẩm Lazada.')
+    const categoryId = String(a?.categoryId ?? '').trim()
+    if (!/^\d+$/.test(categoryId)) throw new ToolError('Chọn ngành hàng Lazada (ngành cấp cuối)')
+    let ban: BanDocLazada
+    try { ban = await docSanLazada(ctx, ch, fb, TUOI_DOC_THUC_THI_MS) } catch (e: any) {
+        if (laLoiTokenLazada(e)) throw e
+        throw new ToolError(`Không đọc được danh sách sản phẩm trên Lazada để soát trùng mã — chưa đăng (${String(e?.message || e).slice(0, 200)}).`)
+    }
+    const trungSong = [...ban.theoMa.values()].flat().find(s => !!s.sellerSku && s.sellerSku.toLowerCase() === sellerSku.toLowerCase())
+    if (trungSong) throw new ToolError(`SellerSku ${sellerSku} ĐÃ CÓ trên Lazada (mã ${trungSong.itemId}, trạng thái ${trungSong.trangThaiMa}) — bấm Đồng bộ sản phẩm ở Kênh bán online để nối, đừng đăng thêm mã trùng.`)
+    const cay = await fb.docCayNganh(now)
+    const nganh = cay.find(n => n.id === categoryId)
+    if (!nganh) throw new ToolError(`Ngành ${categoryId} không có trong cây ngành Lazada VN — chọn lại ngành.`)
+    if (!nganh.la) throw new ToolError(`«${nganh.duong}» không phải ngành cấp cuối — Lazada chỉ nhận ngành cấp cuối (4134).`)
+    const tt = xuLyThuocTinhLazada(await fb.docThuocTinhNganh(categoryId, now), vao)
+    if (tt.anh.length) throw new ToolError(`Ngành «${nganh.ten}» bắt buộc ${tt.anh.map(x => `«${x}»`).join(', ')} dạng ảnh — Kengi chưa gửi được loại này; chọn ngành khác hoặc đăng tay trên Lazada Seller Center.`)
+    if (tt.thieu.length || tt.sai.length) {
+        throw new ToolError(`Ngành «${nganh.ten}» bắt buộc: ${[...tt.thieu.map(x => `${x} (chưa nhập)`), ...tt.sai].join('; ')} — điền ở form đăng hoặc hồ sơ đăng hàng.`)
+    }
+    const brandId = String(a?.brandId ?? '').trim()
+    let brand: SoatDangLazada['brand']
+    if (/^\d+$/.test(brandId)) brand = { id: brandId, ten: String(a?.brandName ?? '').trim() || `Thương hiệu ${brandId}`, noBrand: false }
+    else {
+        const nb = await timNoBrandLazada(ctx)
+        if (!nb) throw new ToolError('Chưa chọn thương hiệu, mà danh bạ thương hiệu Lazada chưa có «No Brand» — bấm «Quét danh bạ thương hiệu» (một lần, khoảng 5 phút) rồi chọn thương hiệu.')
+        brand = { id: nb.id, ten: nb.ten, noBrand: true }
+    }
+
+    const bang = await docMauPhiTheoNganh(ctx.prisma, ch)
+    const mauPhi = bang.chon(categoryId)   // phí của ĐÚNG ngành sẽ đăng (chưa đo riêng ⇒ phí cả gian, ghi rõ trong ghi chú)
+    if (mauPhi.chuaBiet) throw new ToolError(lyDoChuaBietPhi(mauPhi.soDon, ch.name))
+    const polH = polCua(pol, khoaHangKho(p, sellerSku))   // lãi riêng theo mã / nhóm hàng kho
+    const ts = thamSoTinh(polH, giaVon, mauPhi)
+    const kq = tinhGiaDeXuat(ts)
+    let gia: number
+    if (o.giaDat != null) {
+        gia = Math.round(Number(o.giaDat) || 0)
+        if (!(gia > 0)) throw new ToolError('Kế hoạch không có giá đăng — lập lại.')
+        const chan = chanGiaDuoiSan(gia, kq)
+        if (chan) throw new ToolError(`Giá vốn / phí / chính sách đã đổi từ lúc lập kế hoạch: ${chan} — lập lại kế hoạch.`)
+    } else {
+        if (!kq.hopLe) throw new ToolError(`Không tính được giá đăng cho ${sellerSku}: ${kq.lyDo}`)
+        gia = kq.giaDeXuat
+        const chan = chanGiaDuoiSan(gia, kq)
+        if (chan) throw new ToolError(chan)
+    }
+    const canhBao: string[] = []
+    if (!moTa) canhBao.push('Chưa có mô tả — Lazada vẫn nhận, nhưng nên viết mô tả (ở form đăng hoặc trang Thông tin sản phẩm).')
+    if (tt.boQua.length) canhBao.push(`Bỏ thuộc tính: ${tt.boQua.slice(0, 5).join('; ')}${tt.boQua.length > 5 ? '; …' : ''}`)
+    if (ban.catTai) canhBao.push(`Bản đọc sản phẩm Lazada bị cắt (${ban.catTai}) — soát trùng SellerSku chỉ trên phần đọc được.`)
+    if (brand.noBrand) canhBao.push('Thương hiệu: No Brand (chưa chọn) — gian LazMall không dùng được No Brand (Lazada từ chối 4156).')
+    return {
+        p, sellerSku, ten, moTa, nganh, brand, goi, tt, vao, gia, ton, anh, mauPhi, ts, kq, polH,
+        feeWarning: lyDoPhiChuaDuTin(gia, mauPhi, polH.minMarginRate * 100), canhBao,
+    }
+}
+
+/** Thân CreateProduct (JSON — mọi giá trị là CHUỖI; Images.Image / Skus.Sku là MẢNG kể cả một phần tử: tài liệu 120949). */
+function dungPayloadDangLazada(sx: SoatDangLazada, anh: string[], moTa: string): any {
+    const html = moTaHtmlLazada(moTa)
+    return {
+        Request: {
+            Product: {
+                PrimaryCategory: sx.nganh.id,
+                Images: { Image: anh },
+                Attributes: {
+                    name: sx.ten,
+                    ...(html ? { description: html } : {}),
+                    ...(sx.tt.moTaNgan ? { short_description: moTaNganLazada(moTa, sx.ten) } : {}),
+                    brand_id: sx.brand.id,
+                    ...sx.tt.thuong,
+                },
+                Skus: {
+                    Sku: [{
+                        SellerSku: sx.sellerSku, quantity: String(sx.ton.ton), price: String(sx.gia),
+                        package_weight: String(Math.max(0.01, lamTron2(sx.goi.weightGram / 1000))),
+                        package_length: String(sx.goi.lengthCm), package_width: String(sx.goi.widthCm), package_height: String(sx.goi.heightCm),
+                        ...sx.tt.sku,
+                    }],
+                },
+            },
+        },
+    }
+}
+
+/** Dựng thân yêu cầu VỪA trần độ dài URL (LazadaService.TRAN_URL — tham số Lazada đi trên URL qua máy trung chuyển): dài quá ⇒ cắt mô
+ *  tả dần (ranh giới từ). Bỏ hẳn mô tả vẫn quá ⇒ ToolError (chưa gửi gì). */
+function vuaUrlDangLazada(sx: SoatDangLazada, anh: string[]): { payload: any; moTa: string; cat: boolean; dai: number } {
+    let moTa = sx.moTa
+    let payload = dungPayloadDangLazada(sx, anh, moTa)
+    let dai = LazadaService.doDaiUrlTaoSanPham(payload)
+    while (dai > LazadaService.TRAN_URL && moTa) {
+        const n = Math.floor(moTa.length * 0.8)
+        moTa = n >= 40 ? catChu(sx.moTa, n) : ''
+        payload = dungPayloadDangLazada(sx, anh, moTa)
+        dai = LazadaService.doDaiUrlTaoSanPham(payload)
+    }
+    if (dai > LazadaService.TRAN_URL) throw new ToolError(`Yêu cầu đăng dài ${dai} ký tự (trần ${LazadaService.TRAN_URL}) cả khi bỏ mô tả — rút gọn tên / bớt thuộc tính.`)
+    return { payload, moTa, cat: moTa.length < sx.moTa.length, dai }
+}
+
+/**
+ * Lập kế hoạch ĐĂNG MỘT mặt hàng kho (form «Đăng lên Lazada», chu kỳ theo hồ sơ). Soát đủ (soatDangLazada), cắt mô tả cho vừa đường
+ * gửi (người duyệt thấy đúng mô tả sẽ gửi). `saveProfile` 'nhom' | 'sku' ⇒ lưu luôn ngành + gói + thuộc tính + thương hiệu làm hồ sơ
+ * cho nhóm hàng / mã này. KHÔNG ghi gì lên Lazada.
+ */
+export async function taoKeHoachDangLazada(ctx: NgCanhLazada, b: any): Promise<KeHoachLazada> {
+    const now = luc(ctx)
+    const khoa = b?.idempotencyKey ? String(b.idempotencyKey).slice(0, 200) : null
+    if (khoa) { const cu = await ctx.kho.timKeHoachTheoKhoa(khoa); if (cu) return cu }
+    const { cfg, ch } = await canGian(ctx)
+    const fb = await dichVu(ctx, ch)
+    if (typeof fb.taoSanPham !== 'function' || typeof fb.chuyenAnh !== 'function') throw new ToolError('Máy chủ chưa hỗ trợ đăng sản phẩm Lazada.')
+    if (fb.loiLamMoiToken) throw new LoiTokenLazada(fb.loiLamMoiToken, ch.name)
+    const sx = await soatDangLazada(ctx, ch, cfg.policy, fb, b, { chanNhap: true })
+    const vua = vuaUrlDangLazada(sx, sx.anh.map(() => ANH_GIU_CHO))
+    const dk = danhGiaGia(sx.gia, sx.ts), xau = danhGiaGia(sx.gia, sx.ts, true)
+    const args = {
+        sku: sx.sellerSku, title: sx.ten, description: vua.moTa, categoryId: sx.nganh.id, categoryPath: sx.nganh.duong,
+        ...(sx.brand.noBrand ? {} : { brandId: sx.brand.id, brandName: sx.brand.ten }),
+        ...sx.goi, attributes: sx.vao,
+    }
+    const canhBao = [...sx.canhBao]
+    if (b?.saveProfile === 'nhom' || b?.saveProfile === 'sku') {
+        const key = b.saveProfile === 'sku' ? sx.sellerSku : sx.p.category?.name
+        if (key) await luuHoSoLazada(ctx, { scope: b.saveProfile, key, ...args, sku: undefined, title: undefined, description: undefined })
+        else canhBao.push('Mặt hàng không thuộc nhóm hàng nào — chưa lưu hồ sơ theo nhóm (lưu theo mã hàng thay thế).')
+    }
+    return ctx.kho.taoKeHoach(keHoachMoi({
+        khoa: `listing:${sx.sellerSku.toLowerCase()}`, sku: sx.sellerSku, productId: sx.p.id, name: sx.ten, price: sx.gia,
+        stock: sx.ton.ton, stockSource: sx.ton.nguon, category: { id: sx.nganh.id, path: sx.nganh.duong },
+        brand: { id: sx.brand.id, name: sx.brand.ten, noBrand: sx.brand.noBrand }, package: sx.goi, images: sx.anh,
+        attributes: { ...sx.tt.thuong, ...sx.tt.sku }, args,
+        economics: {
+            marginRate: dk.bienPct / 100, profit: dk.loiNhuan, floor: sx.kq.giaSan, suggested: sx.kq.hopLe ? sx.kq.giaDeXuat : null, cost: Number(sx.p.costPrice) || 0,
+            fee: tomTatMauPhi(sx.mauPhi),
+            ...(sx.kq.thamSo.phiAffiliatePct > 0 ? { affiliateProfit: xau.loiNhuan, affiliateMarginRate: xau.bienPct / 100 } : {}),
+            ...(sx.polH.laiRieng ? { marginRule: sx.polH.laiRieng } : {}),
+        },
+        ...(sx.feeWarning ? { feeWarning: sx.feeWarning } : {}),
+        ...(vua.cat ? {
+            descriptionCut: { kept: vua.moTa.length, original: sx.moTa.length },
+            urlWarning: `Mô tả cắt còn ${vua.moTa.length}/${sx.moTa.length} ký tự — đường gửi lên Lazada (qua máy trung chuyển) giới hạn độ dài yêu cầu. Bổ sung mô tả đầy đủ trên Lazada Seller Center sau khi đăng nếu cần.`,
+        } : {}),
+        ...(canhBao.length ? { warnings: canhBao } : {}),
+        payloadPreview: vua.payload,
+        ...(b?.reason && String(b.reason).trim() ? { reason: String(b.reason).trim().slice(0, 300) } : {}),
+    }, khoa, ctx.nguoi, now, 'draft', 'listing'))
+}
+
+/** Lần đăng KHÔNG RÕ kết quả (đã gửi CreateProduct, không biết Lazada nhận chưa) ⇒ kế hoạch 'uncertain'. */
+class LoiKhongRoDangLazada extends Error { }
+
+/** Lỗi của lời gọi CreateProduct mà CHẮC CHẮN chưa tạo gì: chưa gửi (quá dài, ngắt mạch máy trung chuyển), Lazada TRẢ LỜI từ chối
+ *  (có mã lỗi), HTTP 4xx. Còn lại (mất kết nối, quá hạn, HTTP 5xx, phản hồi không phải của Lazada) ⇒ KHÔNG RÕ. */
+export function loiDangChacChuaTao(e: any): boolean {
+    if (e instanceof LoiChuaGuiLazada || e instanceof ToolError || e?.chuaGui === true || e?.ngatMachProxy === true) return true
+    const m = String(e?.message || e || '')
+    if (/^Lazada (product\/create|từ chối kênh):/.test(m)) return true
+    const h = /^HTTP (\d{3})\b/.exec(m)
+    return !!h && Number(h[1]) >= 400 && Number(h[1]) < 500
+}
+
+/** THỰC THI kế hoạch đăng: soát LẠI từ đầu (giá đã duyệt so giá sàn hiện tại) → chuyển ảnh → CreateProduct MỘT lần → lưu mã mới
+ *  vào danh mục (nối mã kho) → nhật ký 'listing' (một lượt ghi). Ảnh hỏng một phần ⇒ đăng với ảnh còn lại + ghi chú; hỏng hết ⇒
+ *  không đăng. */
+async function thucThiDangLazada(ctx: NgCanhLazada, plan: KeHoachLazada, pol: ChinhSachLazada, ch: any, tuDong: boolean): Promise<KeHoachLazada> {
+    const d = plan.data || {}
+    const a = d.args || {}
+    const nkPayload = { sku: d.sku, price: d.price, categoryId: a.categoryId, brandId: a.brandId || null }
+    let status = 'succeeded', result: any = null
+    try {
+        const fb = await dichVu(ctx, ch)
+        if (fb.loiLamMoiToken) throw new LoiTokenLazada(fb.loiLamMoiToken, ch.name)
+        if (typeof fb.taoSanPham !== 'function' || typeof fb.chuyenAnh !== 'function') throw new ToolError('Máy chủ chưa hỗ trợ đăng sản phẩm Lazada.')
+        const sx = await soatDangLazada(ctx, ch, pol, fb, a, { giaDat: Number(d.price), boQua: plan.id })
+        // máy tự chạy + phí chưa đủ tin ⇒ không tự đăng (người duyệt thì được — kế hoạch đã ghi cảnh báo)
+        if (tuDong && sx.feeWarning) throw new ToolError(`Không tự đăng: ${sx.feeWarning}`)
+        const anhLaz: string[] = [], loiAnh: string[] = []
+        for (const url of sx.anh) {
+            try { anhLaz.push(await fb.chuyenAnh(url)) } catch (e: any) {
+                if (laLoiTokenLazada(e)) throw e
+                loiAnh.push(`…${url.slice(-40)}: ${String(e?.message || e).slice(0, 160)}`)
+            }
+        }
+        if (!anhLaz.length) throw new ToolError(`Không chuyển được ảnh nào sang kho ảnh Lazada — chưa đăng: ${loiAnh.join(' | ')}`)
+        const vua = vuaUrlDangLazada(sx, anhLaz)
+        let tao: Awaited<ReturnType<NonNullable<DichVuLazada['taoSanPham']>>>
+        try {
+            tao = await fb.taoSanPham(vua.payload)
+        } catch (e: any) {
+            if (loiDangChacChuaTao(e)) throw e
+            throw new LoiKhongRoDangLazada(`KHÔNG RÕ Lazada đã tạo sản phẩm ${sx.sellerSku} chưa (${String(e?.message || e).slice(0, 200)}). ĐỪNG đăng lại ngay: bấm Đồng bộ sản phẩm ở Kênh bán online rồi kiểm ${sx.sellerSku} trên Lazada Seller Center trước.`)
+        }
+        if (!tao.itemId) throw new LoiKhongRoDangLazada(`Lazada báo đăng xong nhưng không trả mã sản phẩm cho ${sx.sellerSku} — kiểm trên Lazada Seller Center trước khi đăng lại.`)
+        const skuDau = tao.skus.find(s => s.sellerSku.toLowerCase() === sx.sellerSku.toLowerCase()) || tao.skus[0]
+        await ctx.prisma.onlineProduct.upsert({
+            where: { channelId_platformProductId: { channelId: ch.id, platformProductId: tao.itemId } },
+            create: {
+                channelId: ch.id, platform: 'lazada', platformProductId: tao.itemId, name: sx.ten, sku: sx.sellerSku, price: sx.gia, stock: sx.ton.ton,
+                status: LazadaService.trangThaiMa(tao.trangThai), imageUrl: anhLaz[0], categoryId: sx.nganh.id, categoryName: sx.nganh.duong,
+                localProductId: sx.p.id, syncedAt: new Date(),
+            },
+            update: { name: sx.ten, sku: sx.sellerSku, price: sx.gia, stock: sx.ton.ton, localProductId: sx.p.id, categoryId: sx.nganh.id, syncedAt: new Date() },
+        }).catch((e: any) => console.error(`[LazadaPilot] đăng ${sx.sellerSku} xong (mã ${tao.itemId}) nhưng ghi danh mục hỏng — bấm Đồng bộ sản phẩm:`, e?.message || e))
+        xoaBoNhoDocLazada(ctx.prisma)
+        console.log(`[LazadaPilot] ĐĂNG ${sx.sellerSku} → ${ch.name} mã ${tao.itemId} giá ${sx.gia} (${tao.trangThai || '?'})`)
+        result = {
+            item_id: tao.itemId, sku_id: skuDau?.skuId || null, seller_sku: skuDau?.sellerSku || sx.sellerSku, item_status: tao.trangThai || null,
+            price: sx.gia, stock: sx.ton.ton, images: anhLaz.length,
+            message: `Đã đăng ${sx.sellerSku} lên Lazada — mã ${tao.itemId}${tao.trangThai ? `, trạng thái ${tao.trangThai}` : ''}`
+                + `${/pending/i.test(tao.trangThai) ? ' (Lazada duyệt nội dung, thường trong 24 giờ, rồi mới hiện cho khách)' : ''}.`,
+            ...(loiAnh.length ? { imageWarning: `${loiAnh.length} ảnh không chuyển được — đăng với ${anhLaz.length} ảnh: ${loiAnh.join(' | ')}` } : {}),
+            ...(vua.cat ? { descriptionCut: { kept: vua.moTa.length, original: sx.moTa.length } } : {}),
+        }
+        await ctx.kho.ghiNhatKy({ action: 'listing', status, planId: plan.id, payload: nkPayload, response: result })
+            .catch((e: any) => console.error(`[LazadaPilot] ghi nhật ký đăng ${plan.id} hỏng (không vào trần ghi / ngày):`, e?.message || e))
+    } catch (e: any) {
+        const msg = String(e?.message || e).slice(0, 800)
+        status = e instanceof LoiKhongRoDangLazada ? 'uncertain' : 'failed'
+        result = { message: msg }
+        if (laLoiTokenLazada(e)) { result.loiToken = true; result.lyDoToken = e instanceof LoiTokenLazada ? e.lyDo : msg.slice(0, 300) }
+        await ctx.kho.ghiNhatKy({ action: 'listing', status, planId: plan.id, payload: nkPayload, response: result })
+            .catch((e2: any) => console.error(`[LazadaPilot] ghi nhật ký đăng ${plan.id} hỏng:`, e2?.message || e2))
+        if (!(e instanceof ToolError) && status !== 'uncertain') console.error(`[LazadaPilot] đăng ${plan.id} lỗi:`, e?.message || e)
+    }
+    await ctx.kho.capNhatKeHoach(plan.id, status, result)
+    return (await ctx.kho.layKeHoach(plan.id)) || { ...plan, status, result }
+}
+
+/**
+ * Dữ liệu cho form «Đăng lên Lazada» của MỘT mặt hàng kho — CHỈ ĐỌC: tên / mô tả / ảnh / tồn / giá vốn; hồ sơ đăng áp được; ngành
+ * gợi ý (hồ sơ, Lazada gợi ý theo tên + ảnh — đường tiếng Anh đổi sang cây tiếng Việt —, ngành gian đang dùng, tìm theo từ khoá) kèm
+ * GIÁ theo phí của từng ngành; thương hiệu gợi ý + tình trạng danh bạ; lý do chưa đăng được (nếu có).
+ */
+export async function tuyChonDangLazada(ctx: NgCanhLazada, b: { sku?: any; keyword?: any }): Promise<any> {
+    const now = luc(ctx)
+    const { cfg, ch } = await canGian(ctx)
+    const p = await timHangKho(ctx.prisma, String(b?.sku || ''))
+    const fb = await dichVu(ctx, ch)
+    const chan: string[] = []
+    const khongDuoc = lyDoKhongDangDuoc(p)
+    if (khongDuoc) chan.push(khongDuoc)
+    const daCo = await listingDaCo(ctx.prisma, ch.id, p)
+    if (daCo) chan.push(`ĐÃ CÓ trên gian (mã Lazada ${daCo.platformProductId}) — đổi giá thay vì đăng lại.`)
+    const trungKh = await lyDoDangTrungLazada(ctx, p.sku, now, { chanNhap: true })
+    if (trungKh) chan.push(trungKh)
+    const giaVon = Number(p.costPrice) || 0
+    if (!(giaVon > 0)) chan.push('Mã kho chưa có giá vốn — không tính được giá đăng.')
+    let ton = { ton: 0, nguon: '' }
+    try { ton = await tonBanDuoc(ctx.prisma, p) } catch (e: any) { chan.push(`Không đọc được tồn bán được: ${String(e?.message || e).slice(0, 160)}`) }
+    if (ton.nguon && ton.ton <= 0) chan.push(`Hết hàng (${ton.nguon}).`)
+    const anh = thuTuAnh(p.images || []).filter(u => !laDiaChiNoiBo(u)).slice(0, ANH_TOI_DA_LAZADA)
+    if (!anh.length) chan.push('Chưa có ảnh — tải ảnh ở Thông tin sản phẩm (kengi.vn/dashboard-product-info).')
+    let ban: BanDocLazada | null = null, readError: string | undefined
+    try { ban = await docSanLazada(ctx, ch, fb, TUOI_DOC_TRANG_MS) } catch (e: any) {
+        readError = laLoiTokenLazada(e) ? cauUyQuyenLaiLazada(ch.name, String(e?.message || e)) : `Không đọc được sản phẩm trên Lazada: ${String(e?.message || e).slice(0, 200)}`
+    }
+    const trungSong = ban ? [...ban.theoMa.values()].flat().find(s => !!s.sellerSku && s.sellerSku.toLowerCase() === String(p.sku || '').toLowerCase()) : null
+    if (trungSong) chan.push(`SellerSku ${p.sku} ĐÃ CÓ trên Lazada (mã ${trungSong.itemId}) — bấm Đồng bộ sản phẩm ở Kênh bán online để nối.`)
+    const hoSo = timHoSoLazada(cfg.profiles, p.sku, p.category?.name)
+
+    // ngành: hồ sơ → Lazada gợi ý → ngành gian đang dùng → tìm theo từ khoá; chỉ ngành LÁ có trong cây tiếng Việt
+    let cay: NganhLazada[] = [], loiNganh: string | undefined
+    if (typeof fb.docCayNganh === 'function') {
+        try { cay = await fb.docCayNganh(now) } catch (e: any) { loiNganh = `Không đọc được cây ngành Lazada: ${String(e?.message || e).slice(0, 200)}` }
+    } else loiNganh = 'Máy chủ chưa hỗ trợ đọc ngành Lazada.'
+    const theoId = new Map(cay.map(n => [n.id, n]))
+    const nganh = new Map<string, { id: string; path: string; source: string }>()
+    const them = (id: any, nguon: string) => {
+        const n = theoId.get(String(id ?? ''))
+        if (n && n.la && !nganh.has(n.id)) nganh.set(n.id, { id: n.id, path: n.duong, source: nguon })
+    }
+    if (hoSo) them(hoSo.categoryId, 'profile')
+    if (cay.length && typeof fb.goiYNganh === 'function') {
+        try { for (const g of await fb.goiYNganh(String(b?.keyword || p.name), anh[0] || null)) them(g.id, 'suggest') } catch (e: any) {
+            loiNganh = `Lazada không gợi ý được ngành: ${String(e?.message || e).slice(0, 200)}`
+        }
+    }
+    const dsNganhGian: any[] = await ctx.prisma.onlineProduct.findMany({ where: { channelId: ch.id }, select: { categoryId: true }, take: 2000 }).catch(() => [])
+    const demNganh = new Map<string, number>()
+    for (const l of dsNganhGian) { const k = String(l.categoryId ?? '').trim(); if (k) demNganh.set(k, (demNganh.get(k) || 0) + 1) }
+    for (const [id] of [...demNganh].sort((x, y) => y[1] - x[1]).slice(0, 8)) them(id, 'shop')
+    if (String(b?.keyword || '').trim()) for (const c of (await timNganhLazada(ctx, { keyword: b.keyword })).categories) them(c.id, 'search')
+
+    const bang = await docMauPhiTheoNganh(ctx.prisma, ch)
+    const polH = polCua(cfg.policy, khoaHangKho(p, p.sku))
+    const giaTheo = (mp: MauPhi) => {
+        const ts = thamSoTinh(polH, giaVon, mp)
+        return { ...giaUi(tinhGiaDeXuat(ts), ts, mp), fee: tomTatMauPhi(mp, bang) }
+    }
+    return {
+        sku: p.sku, productId: p.id, title: String(p.name || '').replace(/[<>]/g, ' ').replace(/\s+/g, ' ').trim(),
+        description: chuThuanMoTa(p.description), category: p.category?.name || null,
+        stock: ton.ton, stockSource: ton.nguon || null, costPrice: giaVon || null, images: anh,
+        imageGuide: goiYAnh({ ten: p.name, nhomHang: p.category?.name ?? null, nhomCha: [p.category?.parent?.name, p.category?.parent?.parent?.name], soAnh: Array.isArray(p.images) ? p.images.length : 0, san: 'lazada' }),
+        profile: hoSo,
+        categories: [...nganh.values()].map(n => ({ ...n, pricing: giaTheo(bang.chon(n.id)) })),
+        ...(loiNganh ? { categoryError: loiNganh } : {}),
+        pricing: giaTheo(bang.toanGian),
+        ...(polH.laiRieng ? { marginRule: polH.laiRieng } : {}),
+        brand: { suggestions: await thuongHieuGoiYLazada(ctx, ban), directory: await docTinhTrangDanhBa(ctx) },
+        blocked: chan.length ? chan : null,
+        ...(readError ? { readError } : {}),
+        limits: { titleMax: TEN_TOI_DA_LAZADA, imagesMax: ANH_TOI_DA_LAZADA, weightMaxGram: CAN_TOI_DA_GRAM, sidesMaxCm: TONG_CANH_TOI_DA_CM },
+    }
+}
+
+/** Thuộc tính BẮT BUỘC người phải điền của MỘT ngành (bỏ thuộc tính hệ thống tự điền) — CHỈ ĐỌC. Lựa chọn: `value` = en_name (gửi
+ *  Lazada), `label` = tên tiếng Việt. Ngành không phải lá / bắt buộc thuộc tính dạng ảnh ⇒ `blocked`. */
+export async function thuocTinhNganhLazada(ctx: NgCanhLazada, b: { categoryId?: any }): Promise<any> {
+    const now = luc(ctx)
+    const { ch } = await canGian(ctx)
+    const id = String(b?.categoryId ?? '').trim()
+    if (!/^\d+$/.test(id)) throw new ToolError('Chọn ngành hàng Lazada')
+    const fb = await dichVu(ctx, ch)
+    if (typeof fb.docThuocTinhNganh !== 'function') throw new ToolError('Máy chủ chưa hỗ trợ đọc thuộc tính ngành Lazada.')
+    let nut: NganhLazada | undefined
+    if (typeof fb.docCayNganh === 'function') { try { nut = (await fb.docCayNganh(now)).find(n => n.id === id) } catch { /* không có đường ngành thì thôi */ } }
+    const ds = await fb.docThuocTinhNganh(id, now)
+    const canHoi = ds.filter(t => t.batBuoc && !laThuocTinhHeThongLazada(t.ten))
+    const anh = canHoi.filter(laKieuAnh)
+    const chan = nut && !nut.la ? 'Không phải ngành cấp cuối — Lazada chỉ nhận ngành cấp cuối (4134).'
+        : anh.length ? `Ngành này bắt buộc ${anh.map(t => `«${t.nhan}»`).join(', ')} dạng ảnh — Kengi chưa gửi được loại này; chọn ngành khác hoặc đăng tay trên Lazada Seller Center.` : null
+    return {
+        categoryId: id, ...(nut ? { path: nut.duong, leaf: nut.la } : {}),
+        attributes: canHoi.filter(t => !laKieuAnh(t)).map(t => ({
+            name: t.ten, label: t.nhan, type: t.loai, input: t.kieuNhap, saleProp: t.laPhanLoai,
+            options: t.luaChon.map(o => ({ value: o.tenEn || o.ten, label: o.ten || o.tenEn })),
+            ...(t.donVi ? { units: t.donVi } : {}),
+        })),
+        ...(chan ? { blocked: chan } : {}),
+    }
+}
+
+/** Tìm ngành LÁ trong cây ngành Lazada VN theo từ khoá (không cần dấu, mọi từ đều có trong đường ngành) — tối đa 25, CHỈ ĐỌC. */
+export async function timNganhLazada(ctx: NgCanhLazada, b: { keyword?: any }): Promise<{ categories: { id: string; path: string; leaf: true }[]; categoryError?: string }> {
+    const tk = boDauLazada(String(b?.keyword ?? '').trim()).replace(/\s+/g, ' ').slice(0, 80)
+    if (tk.length < 2) return { categories: [] }
+    const { ch } = await canGian(ctx)
+    const fb = await dichVu(ctx, ch)
+    if (typeof fb.docCayNganh !== 'function') return { categories: [], categoryError: 'Máy chủ chưa hỗ trợ đọc ngành Lazada.' }
+    try {
+        const tu = tk.split(' ').filter(Boolean)
+        const ra = (await fb.docCayNganh(luc(ctx))).filter(n => n.la)
+            .map(n => ({ n, k: boDauLazada(n.duong), kt: boDauLazada(n.ten) }))
+            .filter(x => tu.every(w => x.k.includes(w)))
+            .sort((x, y) => Number(y.kt.includes(tk)) - Number(x.kt.includes(tk)) || x.n.duong.length - y.n.duong.length)
+            .slice(0, 25)
+            .map(x => ({ id: x.n.id, path: x.n.duong, leaf: true as const }))
+        return { categories: ra }
+    } catch (e: any) {
+        return { categories: [], categoryError: `Không đọc được cây ngành Lazada: ${String(e?.message || e).slice(0, 200)}` }
+    }
+}
+
+/** Ảnh cần chụp cho MỘT mặt hàng kho (lib/goiYAnhSanPham, bản Lazada: tối đa 8 ảnh, lời dặn không nhắc Shopee) — đọc thuần, không
+ *  gọi Lazada. Kengi gửi 8 ảnh đầu (ảnh chính trước). */
+export async function goiYAnhChoSkuLazada(ctx: NgCanhLazada, b: { sku?: any }): Promise<any> {
+    const p = await timHangKho(ctx.prisma, String(b?.sku || ''))
+    return {
+        sku: p.sku, productId: p.id, ten: p.name,
+        ...goiYAnh({ ten: p.name, nhomHang: p.category?.name ?? null, nhomCha: [p.category?.parent?.name, p.category?.parent?.parent?.name], soAnh: Array.isArray(p.images) ? p.images.length : 0, san: 'lazada' }),
+    }
+}
+
 // ─── Chu kỳ ─────────────────────────────────────────────────────────────────────
 
 /** Nháp CHỜ NGƯỜI DUYỆT mới tối đa mỗi chu kỳ — nháp không ăn trần đổi giá. */
@@ -1431,11 +2395,45 @@ const TUOI_DANH_MUC_MS = 2 * 3600_000
  *    (đổi giá gốc lúc kế hoạch khuyến mãi chờ duyệt là làm hỏng kế hoạch đó — thực thi so lại giá gốc);
  *  - `km`: đang có kế hoạch khuyến mãi mở / người vừa huỷ kế hoạch KHUYẾN MÃI (14 ngày) ⇒ chu kỳ không lập lại nháp nâng giá KM.
  *  Người huỷ kế hoạch khuyến mãi KHÔNG chặn đổi giá gốc (và ngược lại) — hai việc khác nhau.
+ *  - `dang`: MÃ KHO (chữ thường) có kế hoạch ĐĂNG SẢN PHẨM (kind 'listing') đang chờ duyệt / đang chạy / đã đăng / không rõ, hoặc
+ *    người vừa huỷ (14 ngày) ⇒ chu kỳ không lập lại kế hoạch đăng mã đó. Đăng HỎNG (Lazada từ chối) thì không chặn — lượt sau thử lại.
  */
-async function donKeHoachMoLazada(ctx: NgCanhLazada, tuDong: boolean, results: any[], now: number): Promise<{ gia: Set<string>; km: Set<string> }> {
-    const gia = new Set<string>(), km = new Set<string>()
+async function donKeHoachMoLazada(ctx: NgCanhLazada, tuDong: boolean, results: any[], now: number): Promise<{ gia: Set<string>; km: Set<string>; dang: Set<string> }> {
+    const gia = new Set<string>(), km = new Set<string>(), dang = new Set<string>()
     let soHuy = 0
     for (const k of await ctx.kho.dsKeHoachTu(now - 30 * 86400_000)) {
+        if (k.kind === 'listing') {
+            const ma = String(k.data?.sku ?? '').trim().toLowerCase()
+            if (k.status === 'cancelled') {
+                if (!k.result?.tuHuy && now - k.updatedAt < 14 * 86400_000 && ma) dang.add(ma)
+                continue
+            }
+            if (k.status === 'running' && now - k.updatedAt > KET_THUC_THI_MS) {
+                const message = `Lượt đăng ${k.data?.sku || ''} dừng giữa chừng (máy chủ khởi động lại?) — KHÔNG RÕ Lazada đã tạo sản phẩm chưa. Bấm Đồng bộ sản phẩm ở Kênh bán online rồi kiểm trên Lazada Seller Center trước khi đăng lại.`
+                await ctx.kho.capNhatKeHoach(k.id, 'uncertain', { message })
+                results.push({ action: 'listing', status: 'uncertain', sku: k.data?.sku, planId: k.id, canNguoi: true, message })
+                if (ma) dang.add(ma)
+                continue
+            }
+            if (k.status === 'running' || k.status === 'succeeded' || k.status === 'uncertain') { if (ma) dang.add(ma); continue }
+            if (k.status !== 'draft') continue   // 'failed' ⇒ lượt sau được thử lại (khoá chu kỳ theo NGÀY nên hôm sau)
+            if (String(k.idempotencyKey || '').startsWith('cycle:')) {
+                const quaHan = now - k.createdAt > HAN_NHAP_MS
+                // nháp đăng chờ người (phí chưa đủ tin) giữ tới hạn 3 ngày; nháp của lượt Xem trước / chưa kịp ghi thì Tự động lập lại
+                if (quaHan || (tuDong && !k.data?.feeWarning)) {
+                    if (await ctx.kho.huyKeHoach(k.id)) {
+                        const lyDo = quaHan ? 'Nháp đăng máy lập quá 3 ngày chưa duyệt — tự huỷ.'
+                            : String(k.idempotencyKey).startsWith('cycle:xem:') ? 'Nháp đăng của lượt Xem trước — chế độ Tự động lập lại theo số liệu hiện tại.'
+                                : 'Nháp đăng máy lập chưa kịp ghi (hết lượt ghi hôm nay / lượt trước dừng giữa chừng) — tự huỷ, lập lại theo số liệu hiện tại.'
+                        await ctx.kho.capNhatKeHoach(k.id, 'cancelled', { tuHuy: true, message: lyDo })
+                        soHuy++
+                    }
+                    continue
+                }
+            }
+            if (ma) dang.add(ma)
+            continue
+        }
         const laKm = k.kind === 'promo'
         const khoas: string[] = laKm
             ? (Array.isArray(k.data?.lines) ? k.data.lines : []).map((d: any) => String(d?.khoa ?? '')).filter(Boolean)
@@ -1473,7 +2471,7 @@ async function donKeHoachMoLazada(ctx: NgCanhLazada, tuDong: boolean, results: a
         for (const x of khoas) { gia.add(x); if (laKm) km.add(x) }
     }
     if (soHuy) results.push({ action: 'plan', status: 'skipped', message: `Huỷ ${soHuy} nháp cũ của máy (quá 3 ngày chưa duyệt / còn từ lượt Xem trước / chưa kịp ghi).` })
-    return { gia, km }
+    return { gia, km, dang }
 }
 
 /** Danh mục cũ hơn 2 giờ ⇒ đồng bộ lại (cùng đường ghi với nút "Đồng bộ": upsert theo kênh + mã, không xoá, giữ mã kho đã nối).
@@ -1493,6 +2491,90 @@ async function lamMoiDanhMucLazada(ctx: NgCanhLazada, ch: any, now: number, baoT
         if (laLoiTokenLazada(e)) { baoToken(String(e?.message || e), e); return null }
         return { action: 'catalog', status: 'failed', message: `Không đồng bộ được danh mục từ Lazada: ${String(e?.message || e).slice(0, 200)}` }
     }
+}
+
+/**
+ * Bước ĐĂNG MỚI của chu kỳ (chủ shop bật «Tự đăng hàng mới» — mặc định TẮT). CHỈ hàng kho có HỒ SƠ ĐĂNG (ngành + gói hàng + thuộc
+ * tính + thương hiệu chủ shop khai theo nhóm hàng / mã): không đoán ngành, không đoán cân nặng. Ứng viên = còn tồn, có giá vốn, có ảnh,
+ * chưa có trên gian (danh mục đã đồng bộ + SellerSku đọc THẲNG từ Lazada), không có kế hoạch đăng đang mở (`moDang`). Mỗi chu kỳ tối
+ * đa maxPublishPerCycle; Tự động + phí chưa đủ tin ⇒ nháp CHỜ NGƯỜI DUYỆT (máy không tự đăng); Xem trước ⇒ nháp. Mỗi lần đăng MỘT
+ * lượt ghi (thucThiLazada soát lại từ đầu trước khi gửi).
+ */
+async function buocDangMoiLazada(ctx: NgCanhLazada, o: {
+    ch: any; cfg: CauHinhLazada; tuDong: boolean; moDang: Set<string>; now: number; results: any[]
+    tokenHong: () => boolean; baoToken: (lyDo: string, e?: any) => void
+}): Promise<void> {
+    const { ch, cfg, tuDong, moDang, now, results, tokenHong, baoToken } = o
+    const pol = cfg.policy
+    if (tokenHong()) { results.push({ action: 'listing', status: 'skipped', message: 'Không đăng mới lượt này — token Lazada của gian cần uỷ quyền lại (xem dòng token).' }); return }
+    if (!(pol.maxPublishPerCycle > 0)) { results.push({ action: 'listing', status: 'skipped', message: 'Tự đăng hàng mới đang bật nhưng «Đăng mới tối đa mỗi chu kỳ» = 0 — không đăng mặt hàng nào.' }); return }
+    // SellerSku đang có trên Lazada (đọc thẳng) — mã chưa đồng bộ về danh mục, hay SKU phân loại của mã khác, cũng không bị đăng trùng
+    let ban: BanDocLazada
+    try { ban = await docSanLazada(ctx, ch, await dichVu(ctx, ch), TUOI_DOC_THUC_THI_MS) } catch (e: any) {
+        if (laLoiTokenLazada(e)) baoToken(String(e?.message || e), e)
+        else results.push({ action: 'listing', status: 'failed', message: `Không đọc được danh sách sản phẩm trên Lazada để soát trùng — chu kỳ không đăng mặt hàng nào (${String(e?.message || e).slice(0, 200)}).` })
+        return
+    }
+    const daCoSong = new Set<string>()
+    for (const ds of ban.theoMa.values()) for (const s of ds) if (s.sellerSku) daCoSong.add(s.sellerSku.trim().toLowerCase())
+    const ma = (u: { sku?: any }) => String(u.sku ?? '').trim().toLowerCase()
+    const uv = await timUngVien(ctx.prisma, ch.id, { lim: 100, chiDuDieuKien: true })
+    const conLai = uv.ungVien.filter(u => !daCoSong.has(ma(u)))
+    const coHoSo = conLai.map(u => ({ u, hs: timHoSoLazada(cfg.profiles, u.sku, u.nhomHang) })).filter(x => !!x.hs) as { u: typeof conLai[number]; hs: HoSoDangLazada }[]
+    const xet = coHoSo.filter(x => !moDang.has(ma(x.u)))
+    const chuaHoSo = conLai.filter(u => !timHoSoLazada(cfg.profiles, u.sku, u.nhomHang))
+    let daDang = 0, soNhapDang = 0, hetLuot = false, i = 0
+    for (; i < xet.length; i++) {
+        if (daDang >= pol.maxPublishPerCycle || tokenHong()) break
+        const { u, hs } = xet[i]
+        const nhan = `Theo hồ sơ ${hs.scope === 'sku' ? 'mã' : 'nhóm'} «${hs.key}»`
+        try {
+            let plan: any = await taoKeHoachDangLazada(ctx, {
+                sku: u.sku, categoryId: hs.categoryId, categoryPath: hs.categoryPath, brandId: hs.brandId, brandName: hs.brandName,
+                weightGram: hs.weightGram, lengthCm: hs.lengthCm, widthCm: hs.widthCm, heightCm: hs.heightCm, attributes: hs.attributes,
+                idempotencyKey: `${tuDong ? 'cycle' : 'cycle:xem'}:listing:${ch.id}:${u.sku}:${ngayVN(now)}`,
+            })
+            if (plan.status !== 'draft') continue   // cùng khoá hôm nay đã đăng / hỏng / huỷ — đã báo ở lượt đó
+            const choDuyet = tuDong ? (plan.data?.feeWarning as string | undefined) : undefined
+            if (choDuyet) { if (soNhapDang >= TRAN_NHAP_MOI_CHU_KY) continue; soNhapDang++ } else daDang++
+            if (tuDong && !choDuyet) plan = await thucThiLazada(ctx, plan.id, { tuDong: true })
+            const kh = plan.plan || plan
+            // Lazada báo token hỏng lúc đăng ⇒ MỘT dòng 'token' thay cho dòng đăng này, dừng ghi cả lượt
+            if (kh.result?.loiToken) { baoToken(String(kh.result.lyDoToken || kh.result.message || '')); break }
+            results.push({
+                action: 'listing', status: kh.status, sku: u.sku, planId: kh.id,
+                ...(choDuyet || kh.status === 'uncertain' || kh.status === 'failed' ? { canNguoi: true } : {}),
+                message: `${nhan} · ngành ${hs.categoryPath || hs.categoryId} · giá ${vnd(Number(kh.data?.price) || 0)}`
+                    + `${kh.result?.message ? ` — ${kh.result.message}` : ''}${choDuyet ? ` — CHỜ NGƯỜI DUYỆT: ${choDuyet}` : ''}`,
+            })
+        } catch (e: any) {
+            if (e instanceof LoiHetLuotGhi) { hetLuot = true; break }
+            if (laLoiTokenLazada(e)) { baoToken(String(e?.message || e), e); break }
+            daDang++   // lỗi lập kế hoạch cũng tính một suất — chu kỳ không quay mãi trên mặt hàng hỏng
+            results.push({ action: 'listing', status: 'failed', sku: u.sku, canNguoi: true, message: `${nhan}: ${String(e?.message || e).slice(0, 300)}` })
+        }
+    }
+    const con = xet.length - i
+    if (hetLuot) {
+        const daGhi = await ctx.kho.demGhiTuLuc(dauNgayVN(now))
+        results.push({ action: 'listing', status: 'skipped', message: `Đã hết lượt ghi hôm nay (${daGhi}/${pol.maxWritesPerDay} theo chính sách) — còn ${con} mặt hàng có hồ sơ để mai đăng.` })
+    } else if (!tokenHong() && con > 0) {
+        results.push({ action: 'listing', status: 'skipped', message: `Còn ${con} mặt hàng có hồ sơ chờ chu kỳ sau — mỗi chu kỳ đăng tối đa ${pol.maxPublishPerCycle}.` })
+    }
+    const dangMo = coHoSo.length - xet.length
+    if (dangMo) results.push({ action: 'listing', status: 'skipped', message: `${dangMo} mặt hàng có hồ sơ đang có kế hoạch đăng (chờ duyệt / vừa đăng / không rõ kết quả / người vừa huỷ) — không lập thêm.` })
+    if (chuaHoSo.length) {
+        const theoNhom = new Map<string, number>()
+        for (const u of chuaHoSo) { const n = u.nhomHang || '(không nhóm)'; theoNhom.set(n, (theoNhom.get(n) || 0) + 1) }
+        results.push({
+            action: 'listing', status: 'skipped', canNguoi: true,
+            message: `${chuaHoSo.length}${uv.ungVien.length >= 100 ? '+' : ''} mặt hàng đủ điều kiện nhưng CHƯA CÓ HỒ SƠ ĐĂNG (ngành + gói hàng): `
+                + `${[...theoNhom].sort((x, y) => y[1] - x[1]).slice(0, 8).map(([n, c]) => `${n} (${c})`).join(', ')}. Khai ở Lazada Pilot → Tự động hóa → Hồ sơ đăng hàng, `
+                + 'hoặc bấm «Đăng lên Lazada» một mã rồi chọn lưu làm hồ sơ.',
+        })
+    }
+    if (!uv.ungVien.length) results.push({ action: 'listing', status: 'unchanged', message: 'Không còn mặt hàng kho đủ điều kiện (còn tồn, có giá vốn, có ảnh) mà chưa có trên gian.' })
+    else if (!conLai.length) results.push({ action: 'listing', status: 'unchanged', message: 'Mọi mặt hàng kho đủ điều kiện đều đã có SellerSku trên Lazada — bấm Đồng bộ sản phẩm ở Kênh bán online để nối mã.' })
 }
 
 export async function chayChuKyLazada(ctx0: NgCanhLazada): Promise<any> {
@@ -1518,7 +2600,7 @@ export async function chayChuKyLazada(ctx0: NgCanhLazada): Promise<any> {
         loiToken = e instanceof LoiTokenLazada ? e.lyDo : lyDo
         results.push({ action: 'token', status: 'failed', canNguoi: true, message: cauUyQuyenLaiLazada(ch.name, loiToken) })
     }
-    const { gia: moNhap, km: moKm } = await donKeHoachMoLazada(ctx, tuDong, results, now)
+    const { gia: moNhap, km: moKm, dang: moDang } = await donKeHoachMoLazada(ctx, tuDong, results, now)
     const fb0 = await dichVu(ctx, ch)
     if (fb0.loiLamMoiToken) baoToken(fb0.loiLamMoiToken)
     const danhMuc = loiToken ? null : await lamMoiDanhMucLazada(ctx, ch, now, baoToken)
@@ -1537,9 +2619,15 @@ export async function chayChuKyLazada(ctx0: NgCanhLazada): Promise<any> {
 
     /* CHƯA BIẾT PHÍ sàn của gian (chưa đủ đơn để đo, chưa khai phí — KHÔNG mượn số đo gian khác) ⇒ không giá nào tính / ghi được:
      * MỘT dòng kèm đường khai phí, khỏi đọc Lazada vô ích. Đẩy tồn vẫn chạy. */
-    const bangPhi = pol.automation.reprice && pol.maxRepricePerCycle > 0 ? await docMauPhiTheoNganh(ctx.prisma, ch) : null
-    const chuaBietPhi = !!bangPhi?.toanGian.chuaBiet && !bangPhi.theoNganh.size
-    if (chuaBietPhi) results.push({ action: 'cycle', status: 'skipped', canNguoi: true, message: dongChuKyChuaBietPhi(bangPhi!.toanGian.soDon, ch.name, 'chưa đổi giá SKU nào') })
+    const lamGia = pol.automation.reprice && pol.maxRepricePerCycle > 0
+    const lamDang = pol.automation.publishNewProducts
+    const bangPhiGian = lamGia || lamDang ? await docMauPhiTheoNganh(ctx.prisma, ch) : null
+    const chuaBietPhi = !!bangPhiGian?.toanGian.chuaBiet && !bangPhiGian.theoNganh.size
+    if (chuaBietPhi) {
+        const viec = [lamGia && 'chưa đổi giá SKU nào', lamDang && 'chưa đăng mặt hàng mới nào'].filter(Boolean).join(', ')
+        results.push({ action: 'cycle', status: 'skipped', canNguoi: true, message: dongChuKyChuaBietPhi(bangPhiGian!.toanGian.soDon, ch.name, viec) })
+    }
+    const bangPhi = lamGia ? bangPhiGian : null
 
     if (bangPhi && !chuaBietPhi && loiToken) {
         results.push({ action: 'price', status: 'skipped', message: 'Không đổi giá lượt này — token Lazada của gian cần uỷ quyền lại (xem dòng token).' })
@@ -1760,6 +2848,8 @@ export async function chayChuKyLazada(ctx0: NgCanhLazada): Promise<any> {
             }
         }
     }
+    // Bước 5 — ĐĂNG HÀNG MỚI theo hồ sơ đăng (chủ shop tự bật; mặc định TẮT). Chưa biết phí ⇒ đã có MỘT dòng ở trên.
+    if (lamDang && !chuaBietPhi) await buocDangMoiLazada(ctx, { ch, cfg, tuDong, moDang, now, results, tokenHong: () => !!loiToken, baoToken })
     if (!results.length) results.push({ action: 'cycle', status: 'unchanged', message: 'Chính sách đang tắt cả đổi giá lẫn đẩy tồn.' })
     // dừng khẩn cấp / gian tạm dừng: lượt chạy như Xem trước ⇒ báo như Xem trước (không ghi gì lên sàn)
     return { executionMode: tuDong ? 'auto' : 'preview', results }
@@ -1795,6 +2885,21 @@ export async function kiemKetNoiLazada(ctx: NgCanhLazada): Promise<any> {
             return `${n}${r?.catTai ? '+' : ''} dòng giao dịch ${tu} → ${den} — đọc được API tài chính (phí THẬT từng đơn ghi mỗi 6 giờ).`
         })
     }
+    // đăng sản phẩm mới: cây ngành (đọc nhớ 24 giờ) + danh bạ thương hiệu (bảng của cửa hàng) — chưa quét danh bạ không phải lỗi
+    if (typeof fb.docCayNganh === 'function') {
+        await thu('Cây ngành hàng Lazada VN (category/tree/get)', async () => {
+            const cay = await fb.docCayNganh!(now)
+            return `${cay.length} ngành (${cay.filter(n => n.la).length} ngành cấp cuối) — dùng khi «Đăng lên Lazada».`
+        })
+    }
+    await thu('Danh bạ thương hiệu (brands/query)', async () => {
+        const d = await docTinhTrangDanhBa(ctx)
+        if (d.error) throw new Error(d.error)
+        if (d.done) return `${d.count.toLocaleString('vi-VN')} thương hiệu — quét xong lúc ${gioVN(d.doneAt!)}.`
+        if (d.doneAt) return `${d.count.toLocaleString('vi-VN')} thương hiệu — quét lần cuối lúc ${gioVN(d.doneAt)} (quá 30 ngày, vẫn dùng được; quét lại ở form «Đăng lên Lazada» để có thương hiệu mới).`
+        if (d.startedAt != null) return `Đang quét dở: ${d.count.toLocaleString('vi-VN')}${d.total ? `/${d.total.toLocaleString('vi-VN')}` : ''} thương hiệu${d.percent != null ? ` (${d.percent}%)` : ''} — mở form «Đăng lên Lazada» để quét tiếp.`
+        return 'Chưa quét — chỉ cần khi đăng sản phẩm mới (form «Đăng lên Lazada» → «Quét danh bạ thương hiệu», một lần khoảng 5 phút).'
+    })
     const het = ch.tokenExpiresAt ? new Date(ch.tokenExpiresAt).getTime() : null
     buoc.push({
         ten: 'Token API', ok: !!ch.accessToken && !fb.loiLamMoiToken,
@@ -2431,6 +3536,28 @@ Pilot chạy trên máy chủ Kengi, dữ liệu lấy thẳng từ kho của c�
      Tự động ⇒ AI ghi thật nhưng đủ rào như chu kỳ: giá sàn, biên độ mỗi lần, mỗi SKU 1 lần / 24 giờ, giá chủ shop sửa tay để yên
      7 ngày, SKU chủ shop vừa huỷ kế hoạch để yên 14 ngày, tính chung trần thao tác ghi mỗi ngày. Kế hoạch AI lập ghi người lập «ai:…».
 
-8. Chưa làm
-   - Đăng sản phẩm mới lên Lazada, combo / quà tặng (Flexi Combo), flash sale.
+8. Đăng sản phẩm mới
+   - Tab Sản phẩm → bảng «Hàng kho chưa có trên gian»: bấm «Đăng lên Lazada →». Form lấy tên, mô tả, ảnh (8 ảnh đầu, ảnh chính
+     trước), tồn bán được và giá vốn từ kho. Chọn NGÀNH (Lazada gợi ý theo tên + ảnh, ngành gian đang dùng, hoặc gõ tìm không cần
+     dấu — chỉ ngành cấp cuối), điền thuộc tính BẮT BUỘC của ngành, THƯƠNG HIỆU và GÓI HÀNG (cân nặng gram; dài, rộng, cao cm —
+     Lazada nhận tối đa 40 kg, dài + rộng + cao ≤ 300 cm). Giá đăng = giá đề xuất theo phí của ĐÚNG ngành đó (muốn khác thì đặt
+     lãi riêng cho mã / nhóm).
+   - Thương hiệu: Lazada không cho tìm thương hiệu theo tên, nên Kengi quét DANH BẠ THƯƠNG HIỆU của Lazada một lần (khoảng 5 phút;
+     form tự quét tiếp tới khi xong; 30 ngày quét lại). Không chọn ⇒ No Brand — gian LazMall không dùng được No Brand.
+   - «Lập kế hoạch đăng» chỉ tạo KẾ HOẠCH, chưa gửi gì lên Lazada. Duyệt ở Kế hoạch (chế độ Tự động) thì Pilot soát lại từ đầu (giá
+     vốn, phí, tồn, mã trùng trên Lazada), chuyển ảnh sang kho ảnh Lazada rồi tạo sản phẩm ĐÚNG MỘT lần. Mã mới vào danh mục gian và
+     nối luôn mã kho — đổi giá, đẩy tồn dùng được ngay. Sản phẩm mới ở trạng thái Pending QC: Lazada duyệt nội dung (thường trong 24
+     giờ) rồi mới hiện cho khách.
+   - Chống trùng: mã kho đã có trên gian, hoặc SellerSku đã có trên Lazada (đọc thẳng — Lazada không chặn SellerSku trùng giữa hai
+     mã) ⇒ không lập được. Mất kết nối lúc tạo ⇒ KẾT QUẢ KHÔNG RÕ: đừng đăng lại ngay — bấm Đồng bộ sản phẩm rồi kiểm trên Lazada
+     Seller Center; 2 giờ sau Pilot mới cho đăng lại mã đó (soát bằng danh sách đọc thẳng từ Lazada).
+   - Hồ sơ đăng hàng (Tự động hóa → «Hồ sơ đăng hàng», hoặc chọn «lưu làm hồ sơ» ở form): ngành + gói hàng + thuộc tính + thương hiệu
+     theo NHÓM HÀNG kho hoặc theo MÃ. Bật «Tự đăng hàng mới» ở Sửa chính sách (mặc định TẮT) thì chu kỳ đăng tối đa N mặt hàng mỗi
+     lượt — chỉ hàng CÓ HỒ SƠ, còn tồn, có giá vốn, có ảnh; hàng chưa có hồ sơ được báo theo nhóm. Ngành chưa đủ đơn để đo phí riêng
+     ⇒ máy không tự đăng, lập nháp chờ người duyệt. Mỗi lần đăng tính một thao tác ghi.
+   - Mô tả quá dài cho đường gửi (máy trung chuyển giới hạn độ dài yêu cầu) thì Kengi cắt bớt và ghi rõ trong kế hoạch — bổ sung trên
+     Seller Center sau nếu cần. Ngành đòi thuộc tính dạng ẢNH (giấy chứng nhận…): Kengi chưa gửi được — đăng tay trên Seller Center.
+
+9. Chưa làm
+   - Combo / quà tặng (Flexi Combo), flash sale.
 `

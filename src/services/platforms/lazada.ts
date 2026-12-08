@@ -144,6 +144,8 @@ export class LazadaService extends PlatformService {
 
     private static banBaoNhieuGiay(data: any): number | null {
         const msg = String(data?.message ?? '')
+        // 901 "Limit service request speed…" — trần QPS CHUNG mọi nhà phát triển của từng API (tài liệu: thử lại giây sau)
+        if (String(data?.code ?? '') === '901' && /limit|speed|frequen/i.test(msg)) return 1
         if (!/frequency exceeds|ApiCallLimit|too many request/i.test(`${msg} ${data?.code ?? ''}`)) return null
         const m = /last\s+(\d+)\s*second/i.exec(msg)
         return Math.min(Math.max(m ? Number(m[1]) : 1, 1), 30)
@@ -984,6 +986,11 @@ export class LazadaService extends PlatformService {
             throw new LoiChuaGuiLazada(`Yêu cầu đăng sản phẩm dài ${url.length} ký tự (trần ${LazadaService.TRAN_URL}) — rút gọn mô tả / tên rồi lập lại. Chưa gửi gì lên Lazada.`)
         }
         const data = await this.goiLazada(url, 'POST', {}, { thuLai: false })
+        // phản hồi KHÔNG có `code` = không phải lời Lazada (máy trung chuyển hỏng giữa đường…) ⇒ KHÔNG được coi là "Lazada từ chối" —
+        // câu lỗi không mang nhãn "Lazada product/create:" để chỗ gọi xếp 'uncertain' (lib/lazadaPilot.loiDangChacChuaTao)
+        if (data?.code === undefined || data?.code === null || data?.code === '') {
+            throw new Error(`Phản hồi đăng sản phẩm không phải của Lazada (không có mã code): ${JSON.stringify(data ?? null).slice(0, 300)}`)
+        }
         if (data.code !== '0' && data.code !== 0) throw LazadaService.loiGhi(data, 'product/create')
         const d = data?.data || {}
         const skus = (Array.isArray(d?.sku_list) ? d.sku_list : []).map((s: any) => ({

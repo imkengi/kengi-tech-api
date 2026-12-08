@@ -9,6 +9,10 @@
 //  Khác TikTok: kế hoạch giá theo TỪNG SKU — POST /price nhận { itemId, skuId?, sellerSku?, price }.
 //  Khuyến mãi (08/12/2026, giá special price có hạn — lib/lazadaPilot mục «Khuyến mãi»): POST /promo-create { keys[], discountRate,
 //  startDate, endDate, name? } · /promo-edit { key, salePrice } · /promo-end { key } — đều chỉ LẬP kế hoạch; ghi lên Lazada qua /execute.
+//  Đăng sản phẩm mới (08/12/2026 — lib/lazadaPilot mục «Đăng sản phẩm mới»): đọc /listing-options { sku, keyword? } · /listing-attributes
+//  { categoryId } · /category-search { keyword } · /brand-search { keyword } · /image-guide { sku }; ghi /brand-scan { restart? } (ĐỌC
+//  Lazada, chỉ ghi bảng danh bạ thương hiệu của cửa hàng) · /listing { sku, categoryId, …gói hàng, attributes, brandId?, saveProfile? }
+//  (chỉ LẬP kế hoạch — ghi lên Lazada qua /execute) · /profile-save · /profile-delete { id }.
 // ═══════════════════════════════════════════════════════════════════════════════
 
 import { Router, Response, NextFunction } from 'express'
@@ -21,6 +25,8 @@ import {
     khoSqlLazada, xayTrangThaiLazada, chayChuKyLazada, thucThiLazada, taoKeHoachGiaLazada, huyKeHoachLazada,
     kiemKetNoiLazada, luuCauHinhLazada, luuLaiRiengLazada, xoaLaiRiengLazada, timHangKhoLazada, HUONG_DAN_LAZADA_PILOT, type NgCanhLazada,
     taoKeHoachKmLazada, taoKeHoachSuaKmLazada, taoKeHoachKetThucKmLazada,
+    tuyChonDangLazada, thuocTinhNganhLazada, timNganhLazada, timThuongHieuLazada, goiYAnhChoSkuLazada, quetDanhBaThuongHieuLazada,
+    taoKeHoachDangLazada, luuHoSoLazada, xoaHoSoLazada,
 } from '../lib/lazadaPilot'
 
 const router = Router()
@@ -91,6 +97,17 @@ const VIEC: Record<string, { ghi: boolean; chay: Viec }> = {
     // tìm mã hàng trong kho cho bộ chọn lãi riêng — chỉ đọc
     'product-search': { ghi: false, chay: (ctx, b) => timHangKhoLazada(ctx, { keyword: b?.keyword }) },
     connection: { ghi: false, chay: ctx => kiemKetNoiLazada(ctx) },
+    // Đăng sản phẩm mới — đọc (form) …
+    'listing-options': { ghi: false, chay: (ctx, b) => tuyChonDangLazada(ctx, { sku: b?.sku, keyword: b?.keyword }) },
+    'listing-attributes': { ghi: false, chay: (ctx, b) => thuocTinhNganhLazada(ctx, { categoryId: b?.categoryId }) },
+    'category-search': { ghi: false, chay: (ctx, b) => timNganhLazada(ctx, { keyword: b?.keyword }) },
+    'brand-search': { ghi: false, chay: (ctx, b) => timThuongHieuLazada(ctx, { keyword: b?.keyword }) },
+    'image-guide': { ghi: false, chay: (ctx, b) => goiYAnhChoSkuLazada(ctx, { sku: b?.sku }) },
+    // … và ghi: quét danh bạ thương hiệu (ĐỌC Lazada, chỉ ghi bảng của cửa hàng), lập kế hoạch đăng, hồ sơ đăng hàng
+    'brand-scan': { ghi: true, chay: (ctx, b) => quetDanhBaThuongHieuLazada(ctx, { batDauLai: b?.restart === true }) },
+    listing: { ghi: true, chay: (ctx, b) => taoKeHoachDangLazada(ctx, b) },
+    'profile-save': { ghi: true, chay: (ctx, b) => luuHoSoLazada(ctx, b) },
+    'profile-delete': { ghi: true, chay: (ctx, b) => xoaHoSoLazada(ctx, { id: b?.id }) },
 }
 
 router.post('/:action', authMiddleware, chanChuaBat, chanXem, async (req: AuthRequest, res: Response) => {
