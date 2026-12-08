@@ -15,15 +15,17 @@
  *      hoặc SellerSku = SKU lưu của listing — dùng mã kho đã nối), cùng luật nút "Đẩy giá lên sàn" (lib/dayGiaLenSan).
  *    - Giá đang bán đọc THẲNG GetProducts cả gian (mọi SKU trong 1–2 lời gọi) — hệ thống không có bảng phân loại Lazada. Trang
  *      dùng bản đọc ≤ 5 phút; chu kỳ đọc mới; thực thi dùng bản đọc ≤ 60 giây (chu kỳ vừa đọc thì khỏi đọc lại từng mã).
- *    - SKU có special_price > 0 ⇒ máy để yên CẢ HAI chiều, người cũng không lập được kế hoạch: khách trả giá khuyến mãi (đo 13/11:
- *      đơn thật bán đúng special_price) nên đổi giá gốc không đổi giá khách trả; nâng giá gốc lên trên giá khuyến mãi đang tắt là
- *      bật lại nó; Lazada còn có thể từ chối (4119 SPECIAL_PRICE_RATE_OUT_OF_RANGE). Kengi chưa ghi SalePrice (tài liệu không nói
- *      cách đặt / gỡ) ⇒ đổi ở Lazada Seller Center. SKU khuyến mãi mà DƯỚI GIÁ SÀN ⇒ chu kỳ báo chủ shop.
+ *    - SKU có special_price CÒN HIỆU LỰC (đang / sắp chạy — hết hạn thì thôi, LazadaService.kmCuaSku) ⇒ máy để yên GIÁ GỐC cả hai
+ *      chiều, người cũng không lập được kế hoạch giá gốc: khách trả giá khuyến mãi (đo 13/11: đơn thật bán đúng special_price) nên
+ *      đổi giá gốc không đổi giá khách trả; nâng giá gốc lên trên giá khuyến mãi đang tắt là bật lại nó; Lazada còn có thể từ chối
+ *      (4119 SPECIAL_PRICE_RATE_OUT_OF_RANGE). Giá khuyến mãi đi kế hoạch RIÊNG (kind 'promo', mục «Khuyến mãi» — 08/12/2026); giá KM
+ *      DƯỚI GIÁ SÀN ⇒ chu kỳ lập NHÁP nâng lên sàn cho người duyệt (không tự ghi).
  *    - Token: Lazada trả IllegalAccessToken / InvalidToken / AccessTokenExpire ⇒ cần uỷ quyền lại (MỘT dòng 'token', dừng ghi
  *      lượt đó). "IP whitelist" KHÔNG phải token — là đường ra mạng của máy chủ (proxy IP tĩnh) — uỷ quyền lại không ích gì ⇒ báo
  *      nguyên văn như lỗi thường.
  *  Trợ lý AI (tool lazada_*, routes/mcpLazadaTools): mục «Trợ lý AI» bên dưới — một người lập kế hoạch nữa, cùng rào chu kỳ.
- *  CHƯA làm: đăng sản phẩm mới, khuyến mãi (SalePrice / flash sale) trên Lazada.
+ *  Khuyến mãi (SalePrice có hạn ngày, kế hoạch người duyệt): mục «Khuyến mãi» bên dưới.
+ *  CHƯA làm: đăng sản phẩm mới, combo / quà tặng (Flexi Combo), flash sale trên Lazada.
  * ═══════════════════════════════════════════════════════════════════════════════ */
 
 import crypto from 'crypto'
@@ -62,6 +64,10 @@ export interface ChinhSachLazada {
     vatRate: number
     /** chu kỳ đổi giá tối đa bao nhiêu SKU */
     maxRepricePerCycle: number
+    /** giá khuyến mãi (special price) lập MỚI / hạ: giảm tối đa bao nhiêu so với giá gốc (08/12/2026 — cùng nút Shopee Pilot) */
+    maxDiscountRate: number
+    /** khuyến mãi lập MỚI dài tối đa bao nhiêu ngày (tính cả ngày đầu lẫn ngày cuối) */
+    maxCampaignDays: number
     automation: { reprice: boolean; syncStock: boolean }
     /** Lãi riêng theo nhóm hàng / mã hàng (08/12/2026, cùng lib/laiRiengPilot với Shopee Pilot) — vắng = mọi SKU theo hai biên lãi
      *  chung ở trên. Tính giá cho MỘT SKU thì lấy chính sách qua polSku / polCua, đừng đọc thẳng targetMarginRate / minMarginRate. */
@@ -80,6 +86,8 @@ export function chuanHoaChinhSachLazada(x: any): ChinhSachLazada {
         maxWritesPerDay: c.maxWritesPerDay, priceStep: c.priceStep, packagingCost: c.packagingCost, adsRate: c.adsRate,
         affiliateRate: c.affiliateRate, vatRate: c.vatRate,
         maxRepricePerCycle: Math.floor(kep(x?.maxRepricePerCycle, 10, 0, 50)),
+        // khuyến mãi: kẹp như Shopee Pilot (1%–90%, 1–180 ngày) — Lazada còn tự chặn giá KM dưới 20% giá gốc (4119)
+        maxDiscountRate: c.maxDiscountRate, maxCampaignDays: c.maxCampaignDays,
         automation: {
             reprice: typeof tu.reprice === 'boolean' ? tu.reprice : true,
             syncStock: typeof tu.syncStock === 'boolean' ? tu.syncStock : false,
@@ -154,7 +162,9 @@ function cauHinhMacDinh(): CauHinhLazada {
 
 export interface KeHoachLazada {
     id: string
-    kind: 'price'
+    /** 'price' = đổi giá gốc MỘT SKU (data.khoa / data.price); 'promo' = giá khuyến mãi (data.op 'tao' | 'sua' | 'ket-thuc',
+     *  data.lines[] mỗi dòng một SKU — KHÔNG có data.khoa / data.price ở gốc) — mục «Khuyến mãi» bên dưới */
+    kind: 'price' | 'promo'
     status: string
     idempotencyKey: string | null
     data: any
@@ -351,6 +361,9 @@ export interface DichVuLazada {
     docSanPhamTho(o?: { options1?: boolean; toiDaTrang?: number }): Promise<{ items: any[]; tong: number; catTai?: string }>
     /** UpdatePriceQuantity MỘT SKU, chỉ <Price> — GHI SÀN THẬT */
     updatePrice(itemId: string, price: number, skuId?: string, sellerSku?: string): Promise<void>
+    /** UpdatePriceQuantity MỘT SKU: Price + SalePrice + SaleStartDate / SaleEndDate (ngày VN, "" cả hai = Long Time) — GHI SÀN THẬT.
+     *  Vắng ⇒ kế hoạch khuyến mãi không ghi được (báo, không đoán đường khác). */
+    updateSalePrice?(o: { itemId: string; skuId?: string; sellerSku?: string; gia: number; giaKm: number; tuNgay: string; denNgay: string }): Promise<void>
     /** danh mục gian (cùng đường nút "Đồng bộ") — chu kỳ tự làm mới khi bản lưu cũ; bộ kiểm không giả thì chu kỳ bỏ bước này */
     fetchProducts?(): Promise<{ products: any[]; total?: number }>
     /** giao dịch tài chính thô (QueryTransactionDetails) — bước kiểm kết nối; bộ kiểm không giả thì bỏ bước đó */
@@ -497,8 +510,16 @@ export interface SkuSongLazada {
     soSku: number
     /** giá gốc `price` (0 = rỗng / hỏng) */
     giaGoc: number
-    /** `special_price` (0 = không có) */
+    /** `special_price` CÒN HIỆU LỰC (đang chạy hoặc sắp chạy — LazadaService.kmCuaSku); 0 = không có / ĐÃ HẾT HẠN */
     giaKm: number
+    /** giá khuyến mãi CHƯA tới ngày bắt đầu: khách đang trả giá gốc, nhưng đổi giá gốc lúc này vẫn làm lệch mức giảm đã đặt */
+    kmSap: boolean
+    /** ngày khuyến mãi VN "yyyy-MM-dd" để GỬI LẠI khi sửa giá KM ('' cả hai = Long Time — vĩnh viễn) */
+    kmTuNgay: string
+    kmDenNgay: string
+    /** mốc giờ khuyến mãi (epoch ms) — null khi không có (Long Time) */
+    kmTu: number | null
+    kmDen: number | null
     ton: number
     /** trạng thái MÃ đã chuẩn hoá (LazadaService.trangThaiMa: NORMAL / UNLIST / DELETED / BANNED / giá trị lạ) */
     trangThaiMa: string
@@ -512,8 +533,8 @@ export interface SkuSongLazada {
 export const khoaSkuLazada = (itemId: any, skuId: any, sellerSku?: any): string =>
     `${String(itemId)}:${String(skuId ?? '').trim() || `s:${String(sellerSku ?? '').trim()}`}`
 
-/** Mọi SKU của MỘT mã GetProducts. */
-export function skuTuMaLazada(it: any): SkuSongLazada[] {
+/** Mọi SKU của MỘT mã GetProducts. `now` = giờ xét hạn giá khuyến mãi (hết hạn ⇒ giaKm 0: khách trả giá gốc, đổi giá như thường). */
+export function skuTuMaLazada(it: any, now: number = Date.now()): SkuSongLazada[] {
     const itemId = String(it?.item_id ?? '').trim()
     if (!itemId) return []
     const skus: any[] = (Array.isArray(it?.skus) ? it.skus : []).filter(Boolean)
@@ -523,14 +544,19 @@ export function skuTuMaLazada(it: any): SkuSongLazada[] {
     return skus.map(s => {
         const skuId = String(s?.SkuId ?? '').trim(), sellerSku = String(s?.SellerSku ?? '').trim()
         const anhSku = (Array.isArray(s?.Images) ? s.Images : []).find((x: any) => typeof x === 'string' && x.trim()) || null
-        const goc = Number(s?.price), km = Number(s?.special_price)
+        const goc = Number(s?.price)
+        const km = LazadaService.kmCuaSku(s, now)
+        const conHieuLuc = km.trangThai === 'dang-chay' || km.trangThai === 'sap-chay'
         return {
             itemId, skuId, sellerSku, khoa: khoaSkuLazada(itemId, skuId, sellerSku),
             ten: ten || sellerSku || itemId,
             phanLoai: skus.length > 1 ? LazadaService.tenPhanLoaiSku(s) : '',
             soSku: skus.length,
             giaGoc: Number.isFinite(goc) && goc > 0 ? goc : 0,
-            giaKm: Number.isFinite(km) && km > 0 ? km : 0,
+            giaKm: conHieuLuc ? km.gia : 0,
+            kmSap: km.trangThai === 'sap-chay',
+            kmTuNgay: conHieuLuc ? km.tuNgay : '', kmDenNgay: conHieuLuc ? km.denNgay : '',
+            kmTu: conHieuLuc ? km.tu : null, kmDen: conHieuLuc && !km.vinhVien ? km.den : null,
             ton: LazadaService.tonDangBanSku(s),
             trangThaiMa: LazadaService.trangThaiMa(it?.status),
             trangThaiSku: String(s?.Status ?? '').trim(),
@@ -546,14 +572,24 @@ export const skuDangBanLazada = (s: SkuSongLazada) => s.trangThaiMa === 'NORMAL'
 export const laSkuDaiDien = (l: any, s: SkuSongLazada) => s.soSku === 1
     || (!!String(l?.sku || '').trim() && s.sellerSku.toLowerCase() === String(l.sku).trim().toLowerCase())
 
-/** Giá khách trả của SKU (special_price khi thấp hơn giá gốc). */
-const giaKhachTra = (s: SkuSongLazada) => (s.giaKm > 0 && (s.giaGoc <= 0 || s.giaKm < s.giaGoc) ? s.giaKm : s.giaGoc)
+/** Giá khách trả của SKU (special_price ĐANG CHẠY khi thấp hơn giá gốc; sắp chạy / hết hạn ⇒ giá gốc). */
+const giaKhachTra = (s: SkuSongLazada) => (s.giaKm > 0 && !s.kmSap && (s.giaGoc <= 0 || s.giaKm < s.giaGoc) ? s.giaKm : s.giaGoc)
 
-/** Lý do để yên SKU có special_price — cùng lời nút "Đẩy giá lên sàn" (lib/dayGiaLenSan.lyDoKhuyenMaiLazada). */
-export function lyDoKhuyenMaiLazada(s: Pick<SkuSongLazada, 'giaGoc' | 'giaKm'>): string {
-    const xem = 'Kengi chưa ghi giá khuyến mãi Lazada — để yên; đổi ở Lazada Seller Center.'
+/** "dd/mm" của ngày VN "yyyy-MM-dd" ('' ⇒ '') */
+const ngayNgan = (d: string) => (d ? `${d.slice(8, 10)}/${d.slice(5, 7)}` : '')
+/** Hạn khuyến mãi của SKU cho câu báo: "từ dd/mm tới dd/mm" / "tới dd/mm" / "không hạn". */
+export function hanKmLazada(s: Pick<SkuSongLazada, 'kmSap' | 'kmTuNgay' | 'kmDenNgay'>): string {
+    if (!s.kmDenNgay) return s.kmSap && s.kmTuNgay ? `từ ${ngayNgan(s.kmTuNgay)}, không hạn` : 'không hạn'
+    return s.kmSap ? `từ ${ngayNgan(s.kmTuNgay)} tới ${ngayNgan(s.kmDenNgay)}` : `tới hết ${ngayNgan(s.kmDenNgay)}`
+}
+
+/** Lý do để yên GIÁ GỐC của SKU có special_price còn hiệu lực — cùng lời nút "Đẩy giá lên sàn" (lib/dayGiaLenSan.lyDoKhuyenMaiLazada). */
+export function lyDoKhuyenMaiLazada(s: Pick<SkuSongLazada, 'giaGoc' | 'giaKm'> & Partial<Pick<SkuSongLazada, 'kmSap' | 'kmTuNgay' | 'kmDenNgay'>>): string {
+    const xem = 'Giá gốc để yên; sửa giá khuyến mãi ở tab Khuyến mãi (hoặc Lazada Seller Center).'
+    const han = hanKmLazada({ kmSap: !!s.kmSap, kmTuNgay: s.kmTuNgay || '', kmDenNgay: s.kmDenNgay || '' })
+    if (s.kmSap) return `Sắp chạy giá khuyến mãi ${vnd(s.giaKm)} (${han}, giá gốc ${vnd(s.giaGoc)}) — đổi giá gốc lúc này làm lệch mức giảm đã đặt. ${xem}`
     return s.giaGoc > 0 && s.giaKm < s.giaGoc
-        ? `Đang có giá khuyến mãi ${vnd(s.giaKm)} (giá gốc ${vnd(s.giaGoc)}) — khách trả giá khuyến mãi, đổi giá gốc không đổi giá khách trả. ${xem}`
+        ? `Đang có giá khuyến mãi ${vnd(s.giaKm)} (${han}, giá gốc ${vnd(s.giaGoc)}) — khách trả giá khuyến mãi, đổi giá gốc không đổi giá khách trả. ${xem}`
         : `Có giá khuyến mãi ${vnd(s.giaKm)} đang tắt (không thấp hơn giá gốc ${vnd(s.giaGoc)}) — nâng giá gốc lên trên mức này là bật lại giá khuyến mãi, Lazada cũng có thể từ chối. ${xem}`
 }
 
@@ -581,7 +617,7 @@ export async function docSanLazada(ctx: NgCanhLazada, ch: any, fb: DichVuLazada,
     const theoMa = new Map<string, SkuSongLazada[]>()
     let soSku = 0
     for (const it of r?.items || []) {
-        const ds = skuTuMaLazada(it)
+        const ds = skuTuMaLazada(it, now)
         if (!ds.length || theoMa.has(ds[0].itemId)) continue
         theoMa.set(ds[0].itemId, ds)
         soSku += ds.length
@@ -807,6 +843,7 @@ export async function xayTrangThaiLazada(ctx: NgCanhLazada): Promise<any> {
                 l, s: {
                     itemId: String(l.platformProductId), skuId: '', sellerSku: String(l.sku || ''), khoa: khoaSkuLazada(l.platformProductId, '', l.sku),
                     ten: l.name, phanLoai: '', soSku: 1, giaGoc: Number(l.price) || 0, giaKm: 0, ton: Number(l.stock) || 0,
+                    kmSap: false, kmTuNgay: '', kmDenNgay: '', kmTu: null, kmDen: null,
                     trangThaiMa: String(l.status || ''), trangThaiSku: '', anh: l.imageUrl || null, nganh: l.categoryId || null,
                 },
             })
@@ -842,6 +879,21 @@ export async function xayTrangThaiLazada(ctx: NgCanhLazada): Promise<any> {
             imageUrl: s.anh || l?.imageUrl || null, costPrice: giaVon || null,
             currentPrice: s.giaGoc || null, promoPrice: s.giaKm || null, customerPrice: khach || null, stock: s.ton,
             ...(hienTai ? { currentProfit: hienTai.loiNhuan, currentMarginRate: hienTai.bienPct / 100 } : {}),
+            // khuyến mãi (tab Khuyến mãi): hạn theo ngày VN ('' = không hạn), lãi ở chính giá KM, lý do chưa làm KM được
+            ...(s.giaKm > 0 ? {
+                promoStartDate: s.kmTuNgay || null, promoEndDate: s.kmDenNgay || null, promoUpcoming: s.kmSap, promoLongTime: !s.kmDenNgay,
+                ...(giaVon > 0 && !mp.chuaBiet ? (() => { const k = danhGiaGia(s.giaKm, ts); return { promoProfit: k.loiNhuan, promoMarginRate: k.bienPct / 100 } })() : {}),
+            } : {}),
+            ...(() => {
+                const chan = !ban ? 'Chưa đọc được giá đang bán trên Lazada — tải lại trang.'
+                    : !l ? 'Mã chưa có trong hệ thống — bấm Đồng bộ sản phẩm ở Kênh bán online.'
+                        : !dangBan ? `Đang ở trạng thái ${s.trangThaiMa}${s.trangThaiSku ? ` / ${s.trangThaiSku}` : ''} trên Lazada — chỉ làm khuyến mãi cho SKU đang bán.`
+                            : !v || !giaVon ? 'Chưa có giá vốn (chưa nối mã kho / mã kho chưa có giá vốn) — không làm khuyến mãi khi không biết lãi/lỗ.'
+                                : mp.chuaBiet ? lyDoChuaBietPhi(mp.soDon, ch.name)
+                                    : !(s.giaGoc > 0) ? 'Lazada trả giá gốc 0 / rỗng.'
+                                        : !(kq.giaSan > 0) ? kq.lyDo || 'Không tính được giá sàn.' : null
+                return chan ? { promoBlock: chan } : {}
+            })(),
             sold14: daBan ? daBanCuaListing(daBan, { sku: s.sellerSku, localProductId: v?.productId || (l && laSkuDaiDien(l, s) ? l.localProductId : null) }) : null,
             mapped: !!v, localSku: v?.sku || null, localCategory: v?.nhomHang || null,
             ...(polH.laiRieng ? { marginRule: polH.laiRieng } : {}),
@@ -872,8 +924,8 @@ export async function xayTrangThaiLazada(ctx: NgCanhLazada): Promise<any> {
 
 // ─── Kế hoạch ───────────────────────────────────────────────────────────────────
 
-function keHoachMoi(data: any, khoa: string | null | undefined, nguoi: string | null | undefined, now: number, status = 'draft'): KeHoachLazada {
-    return { id: crypto.randomUUID(), kind: 'price', status, idempotencyKey: khoa ? String(khoa).slice(0, 200) : null, data, result: null, createdBy: nguoi ?? null, createdAt: now, updatedAt: now }
+function keHoachMoi(data: any, khoa: string | null | undefined, nguoi: string | null | undefined, now: number, status = 'draft', kind: KeHoachLazada['kind'] = 'price'): KeHoachLazada {
+    return { id: crypto.randomUUID(), kind, status, idempotencyKey: khoa ? String(khoa).slice(0, 200) : null, data, result: null, createdBy: nguoi ?? null, createdAt: now, updatedAt: now }
 }
 
 /** Kế hoạch đổi giá MỘT SKU (item_id + SkuId / SellerSku; mã một SKU thì item_id là đủ). Dưới sàn / vượt biên độ / SKU khuyến mãi
@@ -930,8 +982,11 @@ export async function thucThiLazada(ctx: NgCanhLazada, planId: string, tuyChon: 
         const may = await docTrangThaiMay(khoDoiCua(ctx), 'lazada', ch.id, ch.name)
         if (may.chanMay) throw new ToolError(may.chanMay)
     }
-    await conLuotGhi(ctx, cfg.policy)
+    // khuyến mãi: mỗi SKU MỘT lượt ghi ⇒ đủ lượt cho CẢ kế hoạch mới bắt đầu (không ghi nửa chừng rồi hết lượt)
+    if (plan.kind === 'promo') await conLuotGhiKm(ctx, cfg.policy, Array.isArray(plan.data?.lines) ? plan.data.lines.length : 1)
+    else await conLuotGhi(ctx, cfg.policy)
     if (!(await ctx.kho.gianhKeHoach(plan.id))) return (await ctx.kho.layKeHoach(plan.id)) || plan
+    if (plan.kind === 'promo') return thucThiKmLazada(ctx, plan, cfg.policy, ch)
 
     const d = plan.data || {}
     const payload = { sku: d.sku, itemId: d.itemId, skuId: d.skuId, price: d.price }
@@ -999,6 +1054,368 @@ async function doiGiaLazada(ctx: NgCanhLazada, ch: any, d: any, pol: ChinhSachLa
     }
 }
 
+// ─── Khuyến mãi: giá special price có hạn ngày (08/12/2026, chủ shop "làm hết đi") ─────────────────
+/*
+ * Lazada không có "chương trình giảm giá" cho người bán qua API: giá khuyến mãi là SalePrice TỪNG SKU (UpdatePriceQuantity —
+ * LazadaService.updateSalePrice) kèm ngày bắt đầu / kết thúc (ngày VN; cả hai rỗng = Long Time, vĩnh viễn). Ba việc, mỗi việc MỘT
+ * kế hoạch kind 'promo' do NGƯỜI duyệt — chu kỳ / tool AI KHÔNG tự ghi khuyến mãi (chu kỳ chỉ lập NHÁP nâng giá KM dưới sàn):
+ *  - 'tao'      đặt khuyến mãi MỚI có hạn cho nhiều SKU đang KHÔNG có giá khuyến mãi: giảm X% giá gốc (≤ maxDiscountRate; Lazada
+ *               chặn dưới 20% giá gốc), dài ≤ maxCampaignDays, bắt đầu từ hôm nay; dòng dưới giá sàn ⇒ nâng lên sàn; sàn ≥ giá gốc ⇒ loại.
+ *  - 'sua'      sửa giá khuyến mãi đang có của MỘT SKU, GIỮ hạn: Long Time vẫn Long Time; đang chạy có hạn ⇒ gửi bắt đầu = hôm nay
+ *               (cùng hiệu lực, khỏi gửi ngày quá khứ); sắp chạy ⇒ giữ nguyên hai ngày. Giá mới ≥ giá sàn, < giá gốc; HẠ thì theo
+ *               maxDiscountRate + maxPriceChangeRate so với giá KM đang có — NÂNG luôn được (lãi tăng).
+ *  - 'ket-thuc' kết thúc sớm: Lazada KHÔNG có lệnh gỡ giá KM (tài liệu A3) ⇒ ngày kết thúc = HÔM NAY, giữ giá KM. CHƯA RÕ Lazada cắt
+ *               lúc 0 giờ hay 24 giờ hôm nay — câu báo nói thật vậy. KM chưa bắt đầu ⇒ không làm được (đặt hôm nay là BẬT nó).
+ * Thực thi: đọc lại giá SỐNG ngay trước khi ghi; giá gốc / giá KM / hạn KM khác lúc lập ⇒ dòng đó hỏng, KHÔNG ghi (lập lại); soát
+ * lại giá sàn theo vốn / phí / lãi riêng HIỆN TẠI; mỗi dòng MỘT lời gọi + MỘT dòng sổ 'promo' (tính trần ghi / ngày; đủ lượt cho CẢ
+ * kế hoạch mới bắt đầu); mất kết nối ⇒ dòng đó 'uncertain', các dòng sau KHÔNG gửi; token hỏng ⇒ dừng như chu kỳ.
+ */
+
+/** Mỗi kế hoạch khuyến mãi tối đa bao nhiêu SKU (mỗi SKU một lời gọi + một lượt ghi). */
+export const TRAN_SKU_KM = 50
+/** Lazada chặn giá KM dưới 20% giá gốc (4119) ⇒ chính sách cho giảm hơn thì vẫn chỉ tới 80%. */
+const GIAM_TOI_DA_LAZADA = 1 - LazadaService.KM_TY_LE_TOI_THIEU
+
+/** Ngày "yyyy-MM-dd" có thật (2026-02-30 ⇒ null). */
+function ngayThat(v: any): string | null {
+    const t = String(v ?? '').trim()
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(t)) return null
+    const d = new Date(`${t}T00:00:00Z`)
+    return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === t ? t : null
+}
+/** Số ngày từ `tu` tới `den`, tính cả hai đầu. */
+const soNgayKm = (tu: string, den: string) => Math.round((Date.parse(`${den}T00:00:00Z`) - Date.parse(`${tu}T00:00:00Z`)) / 86400_000) + 1
+
+/** Đủ lượt ghi hôm nay cho `n` lời gọi (kế hoạch khuyến mãi nhiều SKU) — thiếu ⇒ LoiHetLuotGhi, kế hoạch giữ nháp. */
+async function conLuotGhiKm(ctx: NgCanhLazada, pol: ChinhSachLazada, n: number) {
+    const dem = await ctx.kho.demGhiTuLuc(dauNgayVN(luc(ctx)))
+    const can = Math.max(1, n)
+    if (dem + can > pol.maxWritesPerDay) {
+        throw new LoiHetLuotGhi(`Kế hoạch cần ${can} lượt ghi, hôm nay còn ${Math.max(0, pol.maxWritesPerDay - dem)}/${pol.maxWritesPerDay} theo chính sách — để mai, bớt SKU, hoặc nâng «Thao tác ghi mỗi ngày» ở Sửa chính sách.`)
+    }
+}
+
+/** Bản đọc SỐNG của gian cho khuyến mãi — đọc hỏng ⇒ ToolError (token ⇒ LoiTokenLazada), không lập / ghi theo bản lưu. */
+async function banDocKm(ctx: NgCanhLazada, ch: any, tuoi: number): Promise<BanDocLazada> {
+    const fb = await dichVu(ctx, ch)
+    if (fb.loiLamMoiToken) throw new LoiTokenLazada(fb.loiLamMoiToken, ch.name)
+    try { return await docSanLazada(ctx, ch, fb, tuoi) } catch (e: any) {
+        const loi = String(e?.message || e).slice(0, 200)
+        if (laLoiTokenLazada(e)) throw new LoiTokenLazada(e instanceof LoiTokenLazada ? e.lyDo : loi, ch.name)
+        throw new ToolError(`Không đọc được giá đang bán trên Lazada — không lập / ghi khuyến mãi. (${loi})`)
+    }
+}
+
+/** SKU theo khoá `<item_id>:<SkuId>` / `<item_id>:s:<SellerSku>` trong bản đọc. */
+function skuTheoKhoa(ban: BanDocLazada, khoa: string): SkuSongLazada | null {
+    const itemId = String(khoa ?? '').split(':')[0]
+    return (ban.theoMa.get(itemId) || []).find(s => s.khoa === String(khoa)) || null
+}
+
+/** SKU đang nằm trong kế hoạch khuyến mãi MỞ (nháp / đang chạy) — không lập chồng; chu kỳ không đổi giá gốc của chúng. */
+async function skuKmDangMo(ctx: NgCanhLazada): Promise<Map<string, KeHoachLazada>> {
+    const ra = new Map<string, KeHoachLazada>()
+    for (const k of await ctx.kho.dsKeHoachTheoTrangThai(['draft', 'running'], 0)) {
+        if (k.kind !== 'promo') continue
+        for (const d of Array.isArray(k.data?.lines) ? k.data.lines : []) if (d?.khoa && !ra.has(String(d.khoa))) ra.set(String(d.khoa), k)
+    }
+    return ra
+}
+
+/** Hạn gửi cho 'sua' theo hạn SỐNG của SKU: Long Time ⇒ "" ""; đang chạy có hạn ⇒ hôm nay → ngày kết thúc; sắp chạy ⇒ giữ nguyên. */
+function hanGuiSuaKm(s: SkuSongLazada, homNay: string): { tu: string; den: string } {
+    if (s.kmSap) {
+        if (!s.kmDenNgay || !s.kmTuNgay) throw new ToolError('Giá khuyến mãi vĩnh viễn chưa tới ngày bắt đầu — sửa trên Lazada Seller Center (gửi lại là bật nó ngay).')
+        return { tu: s.kmTuNgay, den: s.kmDenNgay }
+    }
+    if (!s.kmDenNgay) return { tu: '', den: '' }
+    if (s.kmDenNgay < homNay) throw new ToolError(`Khuyến mãi đã hết hạn (${ngayNgan(s.kmDenNgay)}) — đặt khuyến mãi mới.`)
+    return { tu: homNay, den: s.kmDenNgay }
+}
+
+/** Dòng kế hoạch khuyến mãi của MỘT SKU — ảnh chụp giá / hạn lúc lập (thực thi so lại) + kinh tế ở giá KM. */
+function dongKm(s: SkuSongLazada, kt: Awaited<ReturnType<typeof kinhTeSkuLazada>>, giaKm: number, them: Record<string, any>) {
+    const dk = danhGiaGia(giaKm, kt.ts)
+    return {
+        khoa: s.khoa, itemId: s.itemId, skuId: s.skuId || null, sellerSku: s.sellerSku || null, sku: s.sellerSku || s.skuId,
+        name: s.ten, ...(s.phanLoai ? { variant: s.phanLoai } : {}),
+        price: s.giaGoc, salePrice: giaKm, oldSalePrice: s.giaKm || 0, oldStartDate: s.kmTuNgay, oldEndDate: s.kmDenNgay,
+        discountRate: s.giaGoc > 0 ? 1 - giaKm / s.giaGoc : 0,
+        floor: kt.kq.giaSan || null, cost: kt.v?.giaVon || null, profit: dk.loiNhuan, marginRate: dk.bienPct / 100,
+        fee: tomTatMauPhi(kt.mauPhi),
+        ...(kt.polH.laiRieng ? { marginRule: kt.polH.laiRieng } : {}),
+        ...them,
+    }
+}
+
+/** Soát chung một SKU trước khi lập khuyến mãi: đang bán, có giá gốc, có mã ghi, có listing + giá vốn + phí + giá sàn. */
+async function soatSkuKm(ctx: NgCanhLazada, ch: any, s: SkuSongLazada, pol: ChinhSachLazada, bang?: Awaited<ReturnType<typeof docMauPhiTheoNganh>>) {
+    if (!skuDangBanLazada(s)) throw new ToolError(`Đang ở trạng thái ${s.trangThaiMa}${s.trangThaiSku ? ` / ${s.trangThaiSku}` : ''} trên Lazada — chỉ làm khuyến mãi cho SKU đang bán.`)
+    if (!(s.giaGoc > 0)) throw new ToolError('Lazada trả giá gốc 0 / rỗng — không đọc được giá đang bán.')
+    if (!s.skuId && !s.sellerSku) throw new ToolError('Lazada không trả SkuId lẫn SellerSku — không biết ghi SKU nào.')
+    const l = await timListingLazada(ctx.prisma, ch.id, s.itemId)
+    const kt = await kinhTeSkuLazada(ctx.prisma, ch, l, s, pol, bang)
+    if (!kt.v || !(kt.v.giaVon > 0)) throw new ToolError('Chưa có giá vốn trong kho — không làm khuyến mãi khi không biết lãi/lỗ.')
+    if (kt.mauPhi.chuaBiet) throw new ToolError(lyDoChuaBietPhi(kt.mauPhi.soDon, ch.name))
+    if (!(kt.kq.giaSan > 0)) throw new ToolError(kt.kq.lyDo || 'Không tính được giá sàn.')
+    return { l, kt }
+}
+
+/**
+ * KẾ HOẠCH 'tao' — đặt khuyến mãi MỚI có hạn cho nhiều SKU (khoá SKU từ bảng Lazada Pilot). Giảm `discountRate` giá gốc, làm tròn
+ * LÊN theo bước giá; dưới giá sàn của chính SKU ⇒ nâng lên sàn (ghi 'Nâng lên giá sàn'); sàn ≥ giá gốc / SKU đang có KM / chưa vốn /
+ * chưa biết phí / đang trong kế hoạch KM khác ⇒ loại, nói lý do từng SKU. Không SKU nào được ⇒ ToolError.
+ */
+export async function taoKeHoachKmLazada(ctx: NgCanhLazada, b: { keys?: any; discountRate?: any; startDate?: any; endDate?: any; name?: any; idempotencyKey?: any }): Promise<KeHoachLazada> {
+    const now = luc(ctx)
+    const khoaYc = b?.idempotencyKey ? String(b.idempotencyKey).slice(0, 200) : null
+    if (khoaYc) { const cu = await ctx.kho.timKeHoachTheoKhoa(khoaYc); if (cu) return cu }
+    const { cfg, ch } = await canGian(ctx)
+    const pol = cfg.policy
+    const khoas = [...new Set((Array.isArray(b?.keys) ? b.keys : []).map((x: any) => String(x ?? '').trim()).filter(Boolean))] as string[]
+    if (!khoas.length) throw new ToolError('Chọn ít nhất một SKU.')
+    if (khoas.length > TRAN_SKU_KM) throw new ToolError(`Mỗi kế hoạch khuyến mãi tối đa ${TRAN_SKU_KM} SKU — chia làm nhiều lần.`)
+    const giam = num(b?.discountRate, 0)
+    const giamToiDa = Math.min(pol.maxDiscountRate, GIAM_TOI_DA_LAZADA)
+    if (!(giam >= 0.01 - 1e-9) || giam > giamToiDa + 1e-9) {
+        throw new ToolError(`Mức giảm phải trong khoảng 1%–${pctLai(giamToiDa)} theo chính sách${pol.maxDiscountRate > GIAM_TOI_DA_LAZADA ? ' (Lazada không nhận giá khuyến mãi dưới 20% giá gốc)' : ''}.`)
+    }
+    const homNay = ngayVN(now)
+    const tu = ngayThat(b?.startDate), den = ngayThat(b?.endDate)
+    if (!tu || !den) throw new ToolError('Ngày bắt đầu / kết thúc phải là ngày có thật, dạng yyyy-MM-dd.')
+    if (tu < homNay) throw new ToolError(`Ngày bắt đầu không được trước hôm nay (${ngayNgan(homNay)}).`)
+    if (den < tu) throw new ToolError('Ngày kết thúc phải từ ngày bắt đầu trở đi.')
+    if (soNgayKm(tu, den) > pol.maxCampaignDays) throw new ToolError(`Khuyến mãi dài tối đa ${pol.maxCampaignDays} ngày theo chính sách (đang chọn ${soNgayKm(tu, den)} ngày) — nâng ở Sửa chính sách nếu cần.`)
+    const bang = await docMauPhiTheoNganh(ctx.prisma, ch)
+    if (bang.toanGian.chuaBiet && !bang.theoNganh.size) throw new ToolError(lyDoChuaBietPhi(bang.toanGian.soDon, ch.name))
+    const ban = await banDocKm(ctx, ch, TUOI_DOC_THUC_THI_MS)
+    const dangMo = await skuKmDangMo(ctx)
+    const buoc = pol.priceStep
+    const lines: any[] = [], rejected: { key: string; sku: string; reason: string }[] = []
+    const phiChuaTin: string[] = []
+    for (const khoa of khoas) {
+        const s = skuTheoKhoa(ban, khoa)
+        const nhan = s ? s.sellerSku || s.skuId : khoa
+        try {
+            if (!s) throw new ToolError(`Lazada không trả SKU này lúc đọc (đã xoá / đổi mã${ban.catTai ? ` / ${ban.catTai}` : ''}).`)
+            if (s.giaKm > 0) throw new ToolError(`Đang có giá khuyến mãi ${vnd(s.giaKm)} (${hanKmLazada(s)}) — sửa hoặc kết thúc khuyến mãi đó, không đặt chồng.`)
+            if (dangMo.has(khoa)) throw new ToolError('Đang nằm trong kế hoạch khuyến mãi khác chờ duyệt — duyệt hoặc huỷ kế hoạch đó trước.')
+            const { kt } = await soatSkuKm(ctx, ch, s, pol, bang)
+            let giaKm = Math.ceil((s.giaGoc * (1 - giam)) / buoc) * buoc
+            let dieuChinh = false
+            if (giaKm < kt.kq.giaSan) { giaKm = Math.ceil(kt.kq.giaSan / buoc) * buoc; dieuChinh = true }
+            if (giaKm >= s.giaGoc) throw new ToolError(`Giá sàn ${vnd(kt.kq.giaSan)} không thấp hơn giá gốc ${vnd(s.giaGoc)} — không giảm được.`)
+            const chuaTin = lyDoPhiChuaDuTin(giaKm, kt.mauPhi, kt.polH.minMarginRate * 100)
+            if (chuaTin) phiChuaTin.push(chuaTin)
+            lines.push(dongKm(s, kt, giaKm, { startDate: tu, endDate: den, ...(dieuChinh ? { adjusted: 'Nâng lên giá sàn' } : {}) }))
+        } catch (e: any) {
+            if (!(e instanceof ToolError)) throw e   // đọc CSDL hỏng ≠ "SKU không đủ điều kiện"
+            rejected.push({ key: khoa, sku: nhan, reason: e.message })
+        }
+    }
+    if (!lines.length) throw new ToolError(`Không SKU nào đặt được khuyến mãi: ${rejected.map(r => `${r.sku} (${r.reason})`).join('; ').slice(0, 900)}`)
+    const ten = String(b?.name ?? '').trim().slice(0, 100) || `Giảm ${pctLai(giam)} ${ngayNgan(tu)}–${ngayNgan(den)}`
+    return ctx.kho.taoKeHoach(keHoachMoi({
+        op: 'tao', name: ten, discountRate: giam, startDate: tu, endDate: den, lines, rejected, channelId: ch.id, channelName: ch.name,
+        ...(phiChuaTin.length ? { feeWarning: phiChuaTin[0] } : {}),
+    }, khoaYc, ctx.nguoi, now, 'draft', 'promo'))
+}
+
+/**
+ * KẾ HOẠCH 'sua' — sửa giá khuyến mãi ĐANG CÓ của MỘT SKU (`key` từ bảng, hoặc item_id + SkuId / SellerSku), giữ hạn (hanGuiSuaKm).
+ * `song`: chu kỳ vừa đọc cả gian — khỏi đọc lại (nháp nâng giá KM dưới sàn).
+ */
+export async function taoKeHoachSuaKmLazada(ctx: NgCanhLazada, b: { key?: any; itemId?: any; skuId?: any; sellerSku?: any; salePrice?: any; idempotencyKey?: any; song?: SkuSongLazada; lyDo?: any; bang?: Awaited<ReturnType<typeof docMauPhiTheoNganh>> }): Promise<KeHoachLazada> {
+    const now = luc(ctx)
+    const khoaYc = b?.idempotencyKey ? String(b.idempotencyKey).slice(0, 200) : null
+    if (khoaYc) { const cu = await ctx.kho.timKeHoachTheoKhoa(khoaYc); if (cu) return cu }
+    const { cfg, ch } = await canGian(ctx)
+    const pol = cfg.policy
+    const gia = Math.round(num(b?.salePrice, 0))
+    if (!(gia > 0)) throw new ToolError('Giá khuyến mãi mới không hợp lệ.')
+    let s = b?.song || null
+    if (!s) {
+        const ban = await banDocKm(ctx, ch, TUOI_DOC_THUC_THI_MS)
+        s = b?.key ? skuTheoKhoa(ban, String(b.key)) : b?.itemId ? timSkuTrongBan(ban, String(b.itemId), { skuId: b?.skuId, sellerSku: b?.sellerSku }) : null
+        if (!s) throw new ToolError(`Lazada không trả SKU này lúc đọc (đã xoá / đổi mã${ban.catTai ? ` / ${ban.catTai}` : ''}).`)
+    }
+    const nhan = s.sellerSku || s.skuId
+    if (!(s.giaKm > 0)) throw new ToolError(`${nhan} không có giá khuyến mãi đang chạy / sắp chạy — dùng «Đặt khuyến mãi» để đặt mới.`)
+    if ((await skuKmDangMo(ctx)).has(s.khoa)) throw new ToolError(`${nhan} đang nằm trong kế hoạch khuyến mãi khác chờ duyệt — duyệt hoặc huỷ kế hoạch đó trước.`)
+    const { kt } = await soatSkuKm(ctx, ch, s, pol, b?.bang)
+    if (Math.abs(gia - s.giaKm) < 1) throw new ToolError(`Giá khuyến mãi đang là ${vnd(s.giaKm)} — không có gì để đổi.`)
+    if (gia >= s.giaGoc) throw new ToolError(`Giá khuyến mãi phải THẤP HƠN giá gốc ${vnd(s.giaGoc)} (Lazada từ chối 4157). Muốn bỏ khuyến mãi thì dùng «Kết thúc».`)
+    if (gia / s.giaGoc < LazadaService.KM_TY_LE_TOI_THIEU - 1e-9) throw new ToolError(`Giá khuyến mãi không được dưới 20% giá gốc (${vnd(Math.ceil(s.giaGoc * LazadaService.KM_TY_LE_TOI_THIEU))}) — Lazada từ chối (4119).`)
+    const chan = chanGiaDuoiSan(gia, kt.kq)
+    if (chan) throw new ToolError(chan)
+    // HẠ giá KM: theo mức giảm tối đa + biên độ mỗi lần như đổi giá gốc; NÂNG thì luôn được (lãi mỗi đơn tăng)
+    if (gia < s.giaKm) {
+        const giamToiDa = Math.min(pol.maxDiscountRate, GIAM_TOI_DA_LAZADA)
+        if (1 - gia / s.giaGoc > giamToiDa + 1e-9) throw new ToolError(`Giảm ${pctLai(1 - gia / s.giaGoc)} so với giá gốc ${vnd(s.giaGoc)} — vượt mức giảm tối đa ${pctLai(giamToiDa)} theo chính sách.`)
+        const bien = vuotBienDong(s.giaKm, gia, pol.maxPriceChangeRate, kt.kq.giaSan)
+        if (bien) throw new ToolError(bien.replace('giá đang bán', 'giá khuyến mãi đang có'))
+    }
+    const han = hanGuiSuaKm(s, ngayVN(now))
+    const chuaTin = lyDoPhiChuaDuTin(gia, kt.mauPhi, kt.polH.minMarginRate * 100)
+    return ctx.kho.taoKeHoach(keHoachMoi({
+        op: 'sua', name: `Sửa giá khuyến mãi ${nhan}${s.phanLoai ? ` (${s.phanLoai})` : ''}`,
+        lines: [dongKm(s, kt, gia, { startDate: han.tu, endDate: han.den, ...(gia > s.giaKm && s.giaKm < kt.kq.giaSan ? { adjusted: 'Nâng lên giá sàn' } : {}) })],
+        rejected: [], channelId: ch.id, channelName: ch.name,
+        ...(chuaTin ? { feeWarning: chuaTin } : {}),
+        ...(b?.lyDo && String(b.lyDo).trim() ? { reason: String(b.lyDo).trim().slice(0, 300) } : {}),
+    }, khoaYc, ctx.nguoi, now, 'draft', 'promo'))
+}
+
+/**
+ * KẾ HOẠCH 'ket-thuc' — kết thúc sớm giá khuyến mãi đang chạy của MỘT SKU: gửi lại CHÍNH giá KM đó với hạn hôm nay → hôm nay.
+ * Lazada không có lệnh gỡ ⇒ đây là cách duy nhất qua API; Lazada cắt lúc 0 giờ hay hết ngày CHƯA RÕ ⇒ nói thật trong cảnh báo.
+ */
+export async function taoKeHoachKetThucKmLazada(ctx: NgCanhLazada, b: { key?: any; idempotencyKey?: any }): Promise<KeHoachLazada> {
+    const now = luc(ctx)
+    const khoaYc = b?.idempotencyKey ? String(b.idempotencyKey).slice(0, 200) : null
+    if (khoaYc) { const cu = await ctx.kho.timKeHoachTheoKhoa(khoaYc); if (cu) return cu }
+    const { cfg, ch } = await canGian(ctx)
+    const pol = cfg.policy
+    const ban = await banDocKm(ctx, ch, TUOI_DOC_THUC_THI_MS)
+    const s = skuTheoKhoa(ban, String(b?.key ?? ''))
+    if (!s) throw new ToolError(`Lazada không trả SKU này lúc đọc (đã xoá / đổi mã${ban.catTai ? ` / ${ban.catTai}` : ''}).`)
+    const nhan = s.sellerSku || s.skuId
+    if (!(s.giaKm > 0)) throw new ToolError(`${nhan} không có giá khuyến mãi đang chạy — không có gì để kết thúc.`)
+    if (s.kmSap) throw new ToolError(`Giá khuyến mãi của ${nhan} chưa bắt đầu (${hanKmLazada(s)}) — Kengi không gỡ được (đặt hạn hôm nay là BẬT nó); huỷ trên Lazada Seller Center.`)
+    if (!(s.giaKm < s.giaGoc)) throw new ToolError(`Giá khuyến mãi ${vnd(s.giaKm)} không thấp hơn giá gốc ${vnd(s.giaGoc)} — đang tắt, khách đã trả giá gốc.`)
+    const homNay = ngayVN(now)
+    if (s.kmDenNgay && s.kmDenNgay <= homNay) throw new ToolError(`Khuyến mãi của ${nhan} tự hết hạn hết ngày ${ngayNgan(s.kmDenNgay)} — không cần kết thúc sớm.`)
+    if ((await skuKmDangMo(ctx)).has(s.khoa)) throw new ToolError(`${nhan} đang nằm trong kế hoạch khuyến mãi khác chờ duyệt — duyệt hoặc huỷ kế hoạch đó trước.`)
+    const { kt } = await soatSkuKm(ctx, ch, s, pol)
+    const sau = danhGiaGia(s.giaGoc, kt.ts)   // sau khi hết KM khách trả giá gốc
+    return ctx.kho.taoKeHoach(keHoachMoi({
+        op: 'ket-thuc', name: `Kết thúc khuyến mãi ${nhan}${s.phanLoai ? ` (${s.phanLoai})` : ''}`,
+        lines: [dongKm(s, kt, s.giaKm, { startDate: homNay, endDate: homNay, priceAfter: s.giaGoc, profitAfter: sau.loiNhuan, marginRateAfter: sau.bienPct / 100 })],
+        rejected: [], channelId: ch.id, channelName: ch.name,
+        warning: `Lazada không có lệnh gỡ giá khuyến mãi — Kengi đặt hạn khuyến mãi là hôm nay (${ngayNgan(homNay)}). Lazada chưa nói rõ cắt lúc 0 giờ hay hết ngày: chậm nhất hết hôm nay khách trả giá gốc ${vnd(s.giaGoc)}.`
+            + (s.giaGoc < kt.kq.giaSan ? ` Giá gốc ${vnd(s.giaGoc)} cũng DƯỚI giá sàn ${vnd(kt.kq.giaSan)} — nâng giá gốc sau đó.` : ''),
+    }, khoaYc, ctx.nguoi, now, 'draft', 'promo'))
+}
+
+/** Ghi MỘT dòng khuyến mãi: soát lại theo giá SỐNG (vừa đọc) + vốn / phí / chính sách HIỆN TẠI rồi gọi Lazada. Soát hỏng ⇒ ToolError
+ *  (chưa gửi gì). Thành công ⇒ sửa bản đọc nhớ + giá listing của SKU đại diện. */
+async function ghiDongKm(ctx: NgCanhLazada, ch: any, fb: DichVuLazada, ban: BanDocLazada, op: string, d: any, pol: ChinhSachLazada, bang?: Awaited<ReturnType<typeof docMauPhiTheoNganh>>): Promise<any> {
+    const homNay = ngayVN(luc(ctx))
+    const s = skuTheoKhoa(ban, String(d?.khoa ?? ''))
+    if (!s) throw new ToolError(`Lazada không trả SKU này lúc đọc (đã xoá / đổi mã${ban.catTai ? ` / ${ban.catTai}` : ''}) — không ghi.`)
+    if (!skuDangBanLazada(s)) throw new ToolError(`SKU đang ở trạng thái ${s.trangThaiMa}${s.trangThaiSku ? ` / ${s.trangThaiSku}` : ''} trên Lazada — không ghi.`)
+    if (d.sellerSku && s.sellerSku && String(d.sellerSku).toLowerCase() !== s.sellerSku.toLowerCase()) {
+        throw new ToolError(`SellerSku của SKU đã đổi trên Lazada (${d.sellerSku} → ${s.sellerSku}) — giá vốn có thể khác, lập lại kế hoạch.`)
+    }
+    if (!(s.giaGoc > 0) || Math.abs(s.giaGoc - Number(d.price)) >= 1) throw new ToolError(`Giá gốc trên Lazada đã đổi từ lúc lập kế hoạch (${vnd(Number(d.price) || 0)} → ${vnd(s.giaGoc)}) — lập lại.`)
+    let tu: string, den: string
+    if (op === 'tao') {
+        if (s.giaKm > 0) throw new ToolError(`SKU vừa có giá khuyến mãi ${vnd(s.giaKm)} (${hanKmLazada(s)}) — không đặt chồng; lập lại nếu vẫn cần.`)
+        den = String(d.endDate || '')
+        if (!ngayThat(den) || den < homNay) throw new ToolError(`Ngày kết thúc ${ngayNgan(den)} đã qua — lập lại kế hoạch.`)
+        // duyệt muộn: ngày bắt đầu đã qua ⇒ bắt đầu từ hôm nay (chỉ NGẮN lại, không dài thêm)
+        tu = String(d.startDate || '') < homNay ? homNay : String(d.startDate)
+    } else {
+        if (!(s.giaKm > 0)) throw new ToolError('SKU không còn giá khuyến mãi (đã hết hạn / bị gỡ) — lập lại.')
+        if (Math.abs(s.giaKm - Number(d.oldSalePrice)) >= 1 || s.kmTuNgay !== String(d.oldStartDate ?? '') || s.kmDenNgay !== String(d.oldEndDate ?? '')) {
+            throw new ToolError(`Giá / hạn khuyến mãi trên Lazada đã đổi từ lúc lập kế hoạch (nay ${vnd(s.giaKm)}, ${hanKmLazada(s)}) — lập lại.`)
+        }
+        if (op === 'ket-thuc') {
+            if (s.kmSap) throw new ToolError('Khuyến mãi chưa bắt đầu — đặt hạn hôm nay là BẬT nó; huỷ trên Lazada Seller Center.')
+            if (s.kmDenNgay && s.kmDenNgay <= homNay) throw new ToolError(`Khuyến mãi tự hết hạn hết ngày ${ngayNgan(s.kmDenNgay)} — không cần kết thúc sớm.`)
+            tu = homNay; den = homNay
+        } else {
+            ({ tu, den } = hanGuiSuaKm(s, homNay))
+        }
+    }
+    const giaKm = op === 'ket-thuc' ? s.giaKm : Math.round(Number(d.salePrice) || 0)
+    const l = await timListingLazada(ctx.prisma, ch.id, s.itemId)
+    const kt = await kinhTeSkuLazada(ctx.prisma, ch, l, s, pol, bang)
+    if (!kt.v || !(kt.v.giaVon > 0)) throw new ToolError(`${s.sellerSku || s.skuId} thiếu giá vốn — không ghi khi không biết lãi/lỗ.`)
+    // lãi riêng / vốn / phí ĐỌC LẠI lúc ghi — kết thúc KM thì khách về giá gốc (lãi tăng), khỏi rào sàn trên giá KM cũ
+    if (op !== 'ket-thuc') {
+        const chan = chanGiaDuoiSan(giaKm, kt.kq)
+        if (chan) throw new ToolError(`Giá vốn / phí / chính sách đã đổi từ lúc lập kế hoạch: ${chan}`)
+    }
+    if (typeof fb.updateSalePrice !== 'function') throw new ToolError('Dịch vụ Lazada của máy chủ chưa ghi được giá khuyến mãi — không ghi.')
+    const cu = { giaKm: s.giaKm, tu: s.kmTuNgay, den: s.kmDenNgay }
+    await fb.updateSalePrice({ itemId: s.itemId, skuId: s.skuId || undefined, sellerSku: s.sellerSku || undefined, gia: s.giaGoc, giaKm, tuNgay: tu, denNgay: den })
+    // bản đọc nhớ theo giá vừa ghi (trang / dòng kế tiếp khỏi thấy giá cũ) — `s` là chính đối tượng trong bản đọc
+    Object.assign(s, {
+        giaKm, kmSap: !!tu && tu > homNay, kmTuNgay: tu, kmDenNgay: den,
+        kmTu: tu ? LazadaService.msNgayLazada(tu) : null, kmDen: den ? LazadaService.msNgayLazada(den, true) : null,
+    })
+    if (laSkuDaiDien(l, s)) {
+        const khach = giaKhachTra(s)
+        if (Math.abs((Number(l.price) || 0) - khach) >= 1) await ctx.prisma.onlineProduct.update({ where: { id: l.id }, data: { price: khach } }).catch(() => { })
+    }
+    console.log(`[LazadaPilot] KHUYẾN MÃI ${op} ${s.sellerSku || s.skuId} (${ch.name}) ${cu.giaKm || '—'} → ${giaKm} [${tu || '∞'} → ${den || '∞'}]`)
+    return {
+        item_id: s.itemId, sku_id: s.skuId || null, seller_sku: s.sellerSku || null, price: s.giaGoc,
+        old_sale_price: cu.giaKm || null, new_sale_price: giaKm, start_date: tu, end_date: den,
+        ...(op === 'tao' && tu !== String(d.startDate) ? { note: `Duyệt sau ngày bắt đầu đã đặt — khuyến mãi chạy từ hôm nay ${ngayNgan(tu)}.` } : {}),
+    }
+}
+
+/** Thực thi kế hoạch khuyến mãi (đã giành 'running'): từng dòng tuần tự, mỗi dòng một dòng sổ 'promo'. */
+async function thucThiKmLazada(ctx: NgCanhLazada, plan: KeHoachLazada, pol: ChinhSachLazada, ch: any): Promise<KeHoachLazada> {
+    const d = plan.data || {}
+    const op = String(d.op || '')
+    const dong: any[] = Array.isArray(d.lines) ? d.lines : []
+    const ketQua: any[] = []
+    let loiToken: string | null = null, matKetNoi = false, loiDoc: string | null = null
+    let ban: BanDocLazada | null = null
+    let fb: DichVuLazada | null = null
+    // phí cả gian đọc MỘT lần cho mọi dòng; đọc hỏng thì từng dòng tự đọc (kinhTeSkuLazada) — hỏng nữa là dòng đó hỏng
+    const bang = await docMauPhiTheoNganh(ctx.prisma, ch).catch((e: any) => {
+        console.error('[LazadaPilot] khuyến mãi: đọc bảng phí cả gian hỏng — từng dòng đọc lại:', e?.message || e)
+        return undefined
+    })
+    try {
+        fb = await dichVu(ctx, ch)
+        if (fb.loiLamMoiToken) loiToken = fb.loiLamMoiToken
+        else ban = await docSanLazada(ctx, ch, fb, TUOI_DOC_THUC_THI_MS)
+    } catch (e: any) {
+        const loi = String(e?.message || e).slice(0, 300)
+        if (laLoiTokenLazada(e)) loiToken = e instanceof LoiTokenLazada ? e.lyDo : loi
+        else loiDoc = loi
+    }
+    for (const x of dong) {
+        const nhan = x?.sku || x?.khoa
+        const goc = { key: x?.khoa, sku: nhan }
+        if (loiToken) { ketQua.push({ ...goc, status: 'skipped', message: 'Chưa gửi — token Lazada của gian cần uỷ quyền lại.' }); continue }
+        if (matKetNoi) { ketQua.push({ ...goc, status: 'skipped', message: 'Chưa gửi — dòng trước mất kết nối với Lazada, không gửi tiếp cho tới khi kiểm xong.' }); continue }
+        const payload = { op, sku: nhan, itemId: x?.itemId, skuId: x?.skuId, price: x?.price, salePrice: op === 'ket-thuc' ? x?.oldSalePrice : x?.salePrice, startDate: x?.startDate, endDate: x?.endDate }
+        let status = 'succeeded', response: any = null
+        try {
+            if (!ban || !fb) throw new ToolError(`Không đọc được giá đang bán trên Lazada — không ghi. (${loiDoc || 'không rõ'})`)
+            response = await ghiDongKm(ctx, ch, fb, ban, op, x, pol, bang)
+        } catch (e: any) {
+            const msg = String(e?.message || e).slice(0, 600)
+            status = laLoiMang(e) ? 'uncertain' : 'failed'
+            response = { message: status === 'uncertain' ? `Mất kết nối giữa chừng — không rõ Lazada đã nhận giá khuyến mãi chưa. Kiểm trên Lazada Seller Center trước khi lập lại. (${msg})` : msg }
+            if (status === 'uncertain') matKetNoi = true
+            if (laLoiTokenLazada(e)) loiToken = e instanceof LoiTokenLazada ? e.lyDo : msg.slice(0, 300)
+            if (!(e instanceof ToolError) && status !== 'uncertain') console.error(`[LazadaPilot] khuyến mãi ${plan.id} / ${nhan} lỗi:`, e?.message || e)
+        }
+        // nhật ký là dấu vết + bộ đếm trần ghi / ngày — ghi hỏng thì không chặn kết quả (Lazada đã nhận / từ chối rồi) nhưng PHẢI ra log
+        await ctx.kho.ghiNhatKy({ action: 'promo', status, planId: plan.id, payload, response })
+            .catch((e: any) => console.error(`[LazadaPilot] ghi nhật ký khuyến mãi ${plan.id} / ${nhan} hỏng (dòng này không vào trần ghi / ngày):`, e?.message || e))
+        ketQua.push({ ...goc, status, ...(status === 'succeeded' ? response : { message: response?.message }) })
+    }
+    const ok = ketQua.filter(r => r.status === 'succeeded').length
+    const khongRo = ketQua.filter(r => r.status === 'uncertain').length
+    const status = khongRo ? 'uncertain' : ok === ketQua.length && ok > 0 ? 'succeeded' : ok > 0 ? 'partial' : 'failed'
+    const result: any = {
+        lines: ketQua,
+        message: `${ok}/${ketQua.length} SKU đã ghi lên Lazada${khongRo ? ` — ${khongRo} SKU KHÔNG RÕ Lazada đã nhận chưa (mất kết nối), kiểm trên Lazada Seller Center` : ''}${ok < ketQua.length && !khongRo ? ` — ${ketQua.length - ok} SKU không ghi (xem từng dòng)` : ''}.`,
+        ...(loiToken ? { loiToken: true, lyDoToken: loiToken } : {}),
+    }
+    if (loiToken) result.message += ` ${cauUyQuyenLaiLazada(ch.name, loiToken)}`
+    await ctx.kho.capNhatKeHoach(plan.id, status, result)
+    return (await ctx.kho.layKeHoach(plan.id)) || { ...plan, status, result }
+}
+
 // ─── Chu kỳ ─────────────────────────────────────────────────────────────────────
 
 /** Nháp CHỜ NGƯỜI DUYỆT mới tối đa mỗi chu kỳ — nháp không ăn trần đổi giá. */
@@ -1009,28 +1426,39 @@ const TUOI_DANH_MUC_MS = 2 * 3600_000
 
 /**
  * Kế hoạch còn mở: 'running' quá 1 giờ ⇒ 'uncertain' (máy chết giữa lượt ghi — báo chủ shop kiểm Seller Center); nháp máy lập quá
- * 3 ngày, hoặc nháp của lượt Xem trước khi đã sang Tự động ⇒ huỷ. Trả KHOÁ SKU đang có nháp chờ duyệt / người vừa huỷ (14 ngày).
+ * 3 ngày, hoặc nháp của lượt Xem trước khi đã sang Tự động ⇒ huỷ. Trả KHOÁ SKU:
+ *  - `gia`: đang có nháp (giá HAY khuyến mãi) chờ duyệt / người vừa huỷ kế hoạch GIÁ (14 ngày) ⇒ chu kỳ không đổi giá gốc SKU đó
+ *    (đổi giá gốc lúc kế hoạch khuyến mãi chờ duyệt là làm hỏng kế hoạch đó — thực thi so lại giá gốc);
+ *  - `km`: đang có kế hoạch khuyến mãi mở / người vừa huỷ kế hoạch KHUYẾN MÃI (14 ngày) ⇒ chu kỳ không lập lại nháp nâng giá KM.
+ *  Người huỷ kế hoạch khuyến mãi KHÔNG chặn đổi giá gốc (và ngược lại) — hai việc khác nhau.
  */
-async function donKeHoachMoLazada(ctx: NgCanhLazada, tuDong: boolean, results: any[], now: number): Promise<Set<string>> {
-    const choDuyet = new Set<string>()
+async function donKeHoachMoLazada(ctx: NgCanhLazada, tuDong: boolean, results: any[], now: number): Promise<{ gia: Set<string>; km: Set<string> }> {
+    const gia = new Set<string>(), km = new Set<string>()
     let soHuy = 0
     for (const k of await ctx.kho.dsKeHoachTu(now - 30 * 86400_000)) {
-        const khoa = k.data?.khoa ? String(k.data.khoa) : ''
+        const laKm = k.kind === 'promo'
+        const khoas: string[] = laKm
+            ? (Array.isArray(k.data?.lines) ? k.data.lines : []).map((d: any) => String(d?.khoa ?? '')).filter(Boolean)
+            : k.data?.khoa ? [String(k.data.khoa)] : []
         // người huỷ (14 ngày) ⇒ né; máy tự huỷ (quá hạn / Xem trước) thì lượt sau được lập lại
-        if (k.status === 'cancelled') { if (!k.result?.tuHuy && now - k.updatedAt < 14 * 86400_000 && khoa) choDuyet.add(khoa); continue }
+        if (k.status === 'cancelled') {
+            if (!k.result?.tuHuy && now - k.updatedAt < 14 * 86400_000) for (const x of khoas) (laKm ? km : gia).add(x)
+            continue
+        }
         if (k.status === 'running') {
             if (now - k.updatedAt > KET_THUC_THI_MS) {
-                const message = 'Lượt thực thi dừng giữa chừng (máy chủ khởi động lại?) — không rõ Lazada đã nhận giá mới chưa. Kiểm trên Lazada Seller Center rồi lập lại nếu cần.'
+                const message = `Lượt thực thi dừng giữa chừng (máy chủ khởi động lại?) — không rõ Lazada đã nhận ${laKm ? 'giá khuyến mãi' : 'giá mới'} chưa. Kiểm trên Lazada Seller Center rồi lập lại nếu cần.`
                 await ctx.kho.capNhatKeHoach(k.id, 'uncertain', { message })
-                results.push({ action: 'price', status: 'uncertain', sku: k.data?.sku || k.data?.itemId, planId: k.id, message })
-            }
+                results.push({ action: laKm ? 'promo' : 'price', status: 'uncertain', sku: laKm ? k.data?.name : k.data?.sku || k.data?.itemId, planId: k.id, message })
+            } else if (laKm) for (const x of khoas) { gia.add(x); km.add(x) }
             continue
         }
         if (k.status !== 'draft') continue
         if (String(k.idempotencyKey || '').startsWith('cycle:')) {
             const quaHan = now - k.createdAt > HAN_NHAP_MS
-            // nháp HẠ giá chờ người (phí chưa đủ tin) — máy không tự huỷ, người duyệt / huỷ / hết 3 ngày
-            const canDuyet = !!k.data?.feeWarning && !(Number(k.data?.price) > Number(k.data?.snapshot?.price))
+            // nháp khuyến mãi máy lập (nâng giá KM dưới sàn) LUÔN chờ người — Tự động cũng không tự ghi khuyến mãi; nháp HẠ giá chờ
+            // người (phí chưa đủ tin) — máy không tự huỷ, người duyệt / huỷ / hết 3 ngày
+            const canDuyet = laKm || (!!k.data?.feeWarning && !(Number(k.data?.price) > Number(k.data?.snapshot?.price)))
             if (quaHan || (tuDong && !canDuyet)) {
                 if (await ctx.kho.huyKeHoach(k.id)) {
                     const lyDo = quaHan ? 'Nháp máy lập quá 3 ngày chưa duyệt — tự huỷ.'
@@ -1042,10 +1470,10 @@ async function donKeHoachMoLazada(ctx: NgCanhLazada, tuDong: boolean, results: a
                 continue
             }
         }
-        if (khoa) choDuyet.add(khoa)
+        for (const x of khoas) { gia.add(x); if (laKm) km.add(x) }
     }
     if (soHuy) results.push({ action: 'plan', status: 'skipped', message: `Huỷ ${soHuy} nháp cũ của máy (quá 3 ngày chưa duyệt / còn từ lượt Xem trước / chưa kịp ghi).` })
-    return choDuyet
+    return { gia, km }
 }
 
 /** Danh mục cũ hơn 2 giờ ⇒ đồng bộ lại (cùng đường ghi với nút "Đồng bộ": upsert theo kênh + mã, không xoá, giữ mã kho đã nối).
@@ -1090,7 +1518,7 @@ export async function chayChuKyLazada(ctx0: NgCanhLazada): Promise<any> {
         loiToken = e instanceof LoiTokenLazada ? e.lyDo : lyDo
         results.push({ action: 'token', status: 'failed', canNguoi: true, message: cauUyQuyenLaiLazada(ch.name, loiToken) })
     }
-    const moNhap = await donKeHoachMoLazada(ctx, tuDong, results, now)
+    const { gia: moNhap, km: moKm } = await donKeHoachMoLazada(ctx, tuDong, results, now)
     const fb0 = await dichVu(ctx, ch)
     if (fb0.loiLamMoiToken) baoToken(fb0.loiLamMoiToken)
     const danhMuc = loiToken ? null : await lamMoiDanhMucLazada(ctx, ch, now, baoToken)
@@ -1130,6 +1558,8 @@ export async function chayChuKyLazada(ctx0: NgCanhLazada): Promise<any> {
             const bo = { chuaDongBo: 0, khongGia: 0, nguoiSua: 0, nguoiSuaDuoiSan: 0, khuyenMai: 0 }
             let denNguoiSua = 0
             const vdKm: string[] = [], duoiSanKm: string[] = []
+            // giá khuyến mãi DƯỚI GIÁ SÀN còn nâng được (sàn < giá gốc) ⇒ nháp nâng lên sàn cho NGƯỜI duyệt (bước 4)
+            const kmNang: { s: SkuSongLazada; gia: number; giaSan: number }[] = []
             // Bước 2 — lọc bằng dữ liệu trong hệ thống: SKU đang bán, mã đã đồng bộ, nháp chờ duyệt
             const dong: { l: any; s: SkuSongLazada }[] = []
             for (const [itemId, ds] of ban.theoMa) {
@@ -1165,12 +1595,17 @@ export async function chayChuKyLazada(ctx0: NgCanhLazada): Promise<any> {
                 const polH = polSku(pol, s, v)   // lãi riêng theo mã / nhóm hàng của SKU — mục tiêu, sàn, quyết định giá
                 const ts = thamSoTinh(polH, v.giaVon, mauPhi)
                 const kq = tinhGiaDeXuat(ts)
-                /* GIÁ KHUYẾN MÃI (special_price) ⇒ để yên cả hai chiều. Dưới giá sàn (theo giá KHÁCH TRẢ) mà kẹt khuyến mãi ⇒ máy
-                 * không nâng được ⇒ chủ shop phải biết (dòng riêng, cần người). */
+                /* GIÁ KHUYẾN MÃI (special_price đang / sắp chạy) ⇒ máy để yên GIÁ GỐC cả hai chiều. Giá KM dưới giá sàn ⇒ nháp NÂNG giá KM
+                 * lên sàn cho người duyệt (máy không tự ghi khuyến mãi); sàn ≥ giá gốc (nâng KM không đủ) hoặc người vừa huỷ nháp đó
+                 * (14 ngày) ⇒ chỉ báo chủ shop (dòng riêng, cần người). */
                 if (s.giaKm > 0) {
                     bo.khuyenMai++
                     if (vdKm.length < 3) vdKm.push(`${nhan} ${vnd(giaKhachTra(s))}`)
-                    if (kq.giaSan > 0 && giaKhachTra(s) < kq.giaSan) duoiSanKm.push(`${nhan} ${vnd(giaKhachTra(s))} < sàn ${vnd(kq.giaSan)}`)
+                    if (kq.giaSan > 0 && s.giaKm < kq.giaSan) {
+                        const giaNang = Math.ceil(kq.giaSan / polH.priceStep) * polH.priceStep
+                        if (giaNang < s.giaGoc && !moKm.has(s.khoa)) kmNang.push({ s, gia: giaNang, giaSan: kq.giaSan })
+                        else duoiSanKm.push(`${nhan} KM ${vnd(s.giaKm)} < sàn ${vnd(kq.giaSan)}${giaNang >= s.giaGoc ? ` (giá gốc ${vnd(s.giaGoc)} cũng không trên sàn)` : ''}`)
+                    }
                     continue
                 }
                 if (!(s.giaGoc > 0) || (!s.skuId && !s.sellerSku)) { bo.khongGia++; continue }
@@ -1260,6 +1695,29 @@ export async function chayChuKyLazada(ctx0: NgCanhLazada): Promise<any> {
                     }
                 }
             }
+            /* Bước 4 — NHÁP NÂNG GIÁ KHUYẾN MÃI dưới sàn (Xem trước lẫn Tự động: khuyến mãi luôn chờ NGƯỜI duyệt — tab Khuyến mãi /
+             * Kế hoạch). Mỗi SKU một nháp / ngày / mức giá; đang có nháp ⇒ không lập thêm (moNhap đã loại); tối đa TRAN_NHAP_MOI_CHU_KY. */
+            let soNhapKm = 0
+            for (const u of kmNang) {
+                const nhan = u.s.sellerSku || u.s.skuId
+                if (loiToken || soNhapKm >= TRAN_NHAP_MOI_CHU_KY) { duoiSanKm.push(`${nhan} KM ${vnd(u.s.giaKm)} < sàn ${vnd(u.giaSan)}`); continue }
+                try {
+                    const p = await taoKeHoachSuaKmLazada(ctx, {
+                        song: u.s, salePrice: u.gia, bang: bangPhi,
+                        idempotencyKey: `cycle:km:${u.s.khoa}:${ngayVN(now)}:${u.gia}`,
+                        lyDo: `Giá khuyến mãi ${vnd(u.s.giaKm)} dưới giá sàn ${vnd(u.giaSan)} — chu kỳ đề xuất nâng lên sàn.`,
+                    })
+                    if (p.status !== 'draft') continue   // cùng khoá trong ngày đã duyệt / huỷ — đã báo ở lượt đó
+                    soNhapKm++
+                    results.push({
+                        action: 'promo', status: 'draft', sku: nhan, planId: p.id, canNguoi: true,
+                        message: `Giá khuyến mãi ${vnd(u.s.giaKm)} DƯỚI GIÁ SÀN ${vnd(u.giaSan)} — nháp nâng lên ${vnd(u.gia)} (${hanKmLazada(u.s)}), CHỜ NGƯỜI DUYỆT ở tab Khuyến mãi.`,
+                    })
+                } catch (e: any) {
+                    if (laLoiTokenLazada(e)) { baoToken(String(e?.message || e), e); duoiSanKm.push(`${nhan} KM ${vnd(u.s.giaKm)} < sàn ${vnd(u.giaSan)}`); continue }
+                    results.push({ action: 'promo', status: 'failed', sku: nhan, canNguoi: true, message: `Giá khuyến mãi ${vnd(u.s.giaKm)} dưới giá sàn ${vnd(u.giaSan)} — không lập được nháp nâng: ${String(e?.message || e).slice(0, 240)}` })
+                }
+            }
             const con = uv.length - i   // ứng viên chưa tới lượt
             if (soVuaDoi) results.push({ action: 'price', status: 'skipped', message: `${soVuaDoi} SKU vừa đổi giá trong 24 giờ — chờ xem đơn rồi mới đổi tiếp.` })
             if (soChoDuyet) results.push({ action: 'price', status: 'skipped', message: `${soChoDuyet} SKU đang có nháp chờ duyệt / người vừa huỷ — duyệt hoặc huỷ trên Lazada Pilot (nháp máy lập tự huỷ sau 3 ngày, SKU người huỷ thì 14 ngày không đề xuất lại).` })
@@ -1272,13 +1730,13 @@ export async function chayChuKyLazada(ctx0: NgCanhLazada): Promise<any> {
             if (duoiSanKm.length) {
                 results.push({
                     action: 'price', status: 'skipped', canNguoi: true,
-                    message: `${duoiSanKm.length} SKU DƯỚI GIÁ SÀN đang chạy giá khuyến mãi Lazada — Pilot không đổi giá khuyến mãi, sửa trên Lazada Seller Center: ${duoiSanKm.slice(0, 3).join('; ')}${duoiSanKm.length > 3 ? '; …' : ''}.`,
+                    message: `${duoiSanKm.length} SKU có giá khuyến mãi DƯỚI GIÁ SÀN — Pilot không tự ghi khuyến mãi; sửa / kết thúc ở tab Khuyến mãi (hoặc Lazada Seller Center): ${duoiSanKm.slice(0, 3).join('; ')}${duoiSanKm.length > 3 ? '; …' : ''}.`,
                 })
             }
             if (bo.khuyenMai) {
                 results.push({
                     action: 'price', status: 'skipped',
-                    message: `${bo.khuyenMai} SKU đang có giá khuyến mãi Lazada — Pilot để yên giá gốc (khách trả giá khuyến mãi; Kengi chưa ghi giá khuyến mãi): ${vdKm.join('; ')}${bo.khuyenMai > vdKm.length ? '; …' : ''}.`,
+                    message: `${bo.khuyenMai} SKU đang có giá khuyến mãi Lazada — Pilot để yên giá gốc (khách trả giá khuyến mãi; giá khuyến mãi sửa ở tab Khuyến mãi): ${vdKm.join('; ')}${bo.khuyenMai > vdKm.length ? '; …' : ''}.`,
                 })
             }
             const boQua = [bo.khongGia && `${bo.khongGia} SKU Lazada trả giá gốc 0 / rỗng`, bo.chuaDongBo && `${bo.chuaDongBo} SKU của mã chưa đồng bộ vào hệ thống`].filter(Boolean).join(', ')
@@ -1546,9 +2004,10 @@ async function timSkuChoAi(ctx: NgCanhLazada, ch: any, a: any, tuoi: number): Pr
 }
 
 /** Giá vốn + phí ĐÚNG ngành + chính sách RIÊNG (lãi riêng) của MỘT SKU ⇒ giá sàn / đề xuất — cùng phép tính lúc lập kế hoạch. */
-async function kinhTeSkuLazada(prisma: any, ch: any, l: any, s: SkuSongLazada, pol: ChinhSachLazada) {
+async function kinhTeSkuLazada(prisma: any, ch: any, l: any, s: SkuSongLazada, pol: ChinhSachLazada, bang?: Awaited<ReturnType<typeof docMauPhiTheoNganh>>) {
     const v = await vonSku(prisma, l, s)
-    const mauPhi = await docMauPhiSanPham(prisma, ch, l.categoryId || s.nganh)
+    // `bang`: bảng phí đã đọc một lần cho cả lượt (khuyến mãi nhiều SKU) — khỏi đọc lại phí cả gian từng SKU
+    const mauPhi = bang ? bang.chon(l.categoryId || s.nganh) : await docMauPhiSanPham(prisma, ch, l.categoryId || s.nganh)
     const polH = polSku(pol, s, v)
     const ts = thamSoTinh(polH, v && v.giaVon > 0 ? v.giaVon : 0, mauPhi)
     return { v, mauPhi, polH, ts, kq: tinhGiaDeXuat(ts) }
@@ -1922,9 +2381,9 @@ Pilot chạy trên máy chủ Kengi, dữ liệu lấy thẳng từ kho của c�
      khai) thì CHƯA BIẾT PHÍ: không tính được giá, không đổi được giá nào cho tới khi khai phí; chu kỳ báo một dòng.
    - Giá đề xuất = đạt lãi mục tiêu sau phí Lazada, đóng gói, quảng cáo, thuế GTGT (nếu khai). Giá sàn = lãi tối thiểu NGAY CẢ KHI
      đơn đi qua affiliate (cộng trọn "Hoa hồng affiliate"). Máy chủ từ chối mọi giá dưới giá sàn.
-   - Pilot chỉ đổi GIÁ GỐC (Price). SKU đang có GIÁ KHUYẾN MÃI (special price) thì để yên cả hai chiều — khách trả giá khuyến mãi;
-     nâng giá gốc lên trên giá khuyến mãi đang tắt là bật lại nó. Đổi giá khuyến mãi ở Lazada Seller Center. SKU khuyến mãi mà
-     giá khách trả DƯỚI GIÁ SÀN thì chu kỳ báo chủ shop.
+   - Đổi giá ở đây là GIÁ GỐC (Price). SKU đang (hoặc sắp) chạy GIÁ KHUYẾN MÃI thì giá gốc để yên cả hai chiều — khách trả giá
+     khuyến mãi; nâng giá gốc lên trên giá khuyến mãi đang tắt là bật lại nó. Giá khuyến mãi làm ở tab Khuyến mãi (mục 6).
+     Khuyến mãi đã hết hạn thì khách trả giá gốc — Pilot đổi giá gốc như thường.
    - Giá đang bán luôn đọc THẲNG từ Lazada (trang: bản đọc ≤ 5 phút; chu kỳ: đọc mới; thực thi: bản đọc ≤ 60 giây). Lazada trả giá
      0 / rỗng hoặc đọc hỏng ⇒ không đổi giá SKU đó; chu kỳ đọc hỏng ⇒ không đổi giá SKU nào, báo một dòng lý do.
    - Máy (chu kỳ Tự động) chỉ tự HẠ giá khi phí đã đo từ ≥ 30 đơn và đủ chắc ở mức giá đó. TĂNG giá thì máy vẫn tự làm.
@@ -1951,13 +2410,27 @@ Pilot chạy trên máy chủ Kengi, dữ liệu lấy thẳng từ kho của c�
    - Token Lazada hỏng (làm mới không được, Lazada báo token sai / hết hạn): Pilot DỪNG ghi lên Lazada lượt đó, báo "Cần uỷ quyền
      lại gian Lazada" — Đơn Hàng Online → nút «Kênh bán hàng» → nút «Cấp lại quyền» ở dòng của gian.
 
-6. Trợ lý AI
+6. Khuyến mãi (giá giảm có hạn ngày)
+   - Tab Khuyến mãi: đặt giá khuyến mãi (special price) cho SKU, sửa giá khuyến mãi đang chạy, kết thúc sớm. Mọi việc lập KẾ HOẠCH
+     trước, người duyệt rồi mới ghi lên Lazada (chế độ Xem trước: không ghi). Máy không bao giờ tự ghi khuyến mãi.
+   - Đặt khuyến mãi: chọn SKU đang KHÔNG có giá khuyến mãi, mức giảm %, ngày bắt đầu (từ hôm nay) và ngày kết thúc. Giảm tối đa và
+     số ngày tối đa đặt ở Sửa chính sách (mặc định 30%, 7 ngày); Lazada không nhận giá khuyến mãi dưới 20% giá gốc. Giá khuyến mãi
+     dưới giá sàn của SKU thì tự nâng lên giá sàn; giá sàn không thấp hơn giá gốc thì SKU đó bị loại, có ghi lý do.
+   - Sửa giá khuyến mãi: giữ nguyên hạn (khuyến mãi không hạn vẫn không hạn). Giá mới phải ≥ giá sàn và < giá gốc; HẠ thì theo mức
+     giảm tối đa + biên độ mỗi lần như đổi giá gốc, NÂNG thì luôn được.
+   - Kết thúc sớm: Lazada không có lệnh gỡ giá khuyến mãi, nên Kengi đặt ngày kết thúc là HÔM NAY. Lazada chưa nói rõ cắt lúc 0 giờ
+     hay hết ngày — chậm nhất hết hôm nay khách trả giá gốc. Khuyến mãi chưa bắt đầu thì huỷ trên Lazada Seller Center.
+   - Lúc ghi, Pilot đọc lại giá trên Lazada: giá gốc / giá khuyến mãi / hạn đã khác lúc lập (sửa ở nơi khác) thì SKU đó không ghi —
+     lập lại. Mỗi SKU tính một thao tác ghi; kế hoạch chỉ chạy khi còn đủ lượt ghi cho mọi SKU trong đó.
+   - Chu kỳ thấy giá khuyến mãi DƯỚI GIÁ SÀN: lập nháp nâng lên giá sàn, báo chủ shop duyệt (Huỷ nháp = 14 ngày không đề xuất lại).
+
+7. Trợ lý AI
    - Trợ Lý AI (và AI ngoài nối bằng API key qua MCP) quản được giá gian Lazada qua Pilot: xem gian + chính sách, soát giá từng
      SKU, tính giá sàn / đề xuất, đổi giá. Tài khoản không có quyền «Giá vốn» hoặc «Lợi nhuận» thì Trợ Lý AI không làm được việc này.
    - AI đổi giá đi đúng cửa Pilot: Xem trước (hoặc Trung tâm Pilot đang dừng máy) ⇒ AI chỉ lập NHÁP, chủ shop duyệt ở Kế hoạch;
      Tự động ⇒ AI ghi thật nhưng đủ rào như chu kỳ: giá sàn, biên độ mỗi lần, mỗi SKU 1 lần / 24 giờ, giá chủ shop sửa tay để yên
      7 ngày, SKU chủ shop vừa huỷ kế hoạch để yên 14 ngày, tính chung trần thao tác ghi mỗi ngày. Kế hoạch AI lập ghi người lập «ai:…».
 
-7. Chưa làm
-   - Đăng sản phẩm mới lên Lazada, tạo / sửa giá khuyến mãi (special price, flash sale).
+8. Chưa làm
+   - Đăng sản phẩm mới lên Lazada, combo / quà tặng (Flexi Combo), flash sale.
 `

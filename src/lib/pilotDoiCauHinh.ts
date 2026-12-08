@@ -158,6 +158,9 @@ export const NHAN_LAZADA: NhanCauHinh = {
     // lib/lazadaPilot.luuLaiRiengLazada ghi MỘT quy tắc trước → sau dạng câu (08/12/2026, như Shopee)
     'policy.marginRules': ['Lãi riêng theo nhóm / mã hàng', 'chu'],
     'policy.maxRepricePerCycle': ['Đổi giá tối đa mỗi chu kỳ (SKU)', 'so'],
+    // giá khuyến mãi Lazada (08/12/2026, lib/lazadaPilot — tab Khuyến mãi)
+    'policy.maxDiscountRate': ['Giảm khuyến mãi tối đa', 'tyLe'],
+    'policy.maxCampaignDays': ['Khuyến mãi dài tối đa (ngày)', 'so'],
 }
 
 export const NHAN_FACEBOOK: NhanCauHinh = {

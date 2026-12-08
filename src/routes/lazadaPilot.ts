@@ -7,6 +7,8 @@
 //  Tiện ích theo cửa hàng: chỉ cửa hàng được quản trị bật `lazada_pilot` (lib/tienIchCuaHang) mới đọc / ghi được —
 //  chưa bật ⇒ 403 { ma: 'chua_bat_tien_ich' }, đọc registry hỏng ⇒ 503 (vẫn chặn, nói thật).
 //  Khác TikTok: kế hoạch giá theo TỪNG SKU — POST /price nhận { itemId, skuId?, sellerSku?, price }.
+//  Khuyến mãi (08/12/2026, giá special price có hạn — lib/lazadaPilot mục «Khuyến mãi»): POST /promo-create { keys[], discountRate,
+//  startDate, endDate, name? } · /promo-edit { key, salePrice } · /promo-end { key } — đều chỉ LẬP kế hoạch; ghi lên Lazada qua /execute.
 // ═══════════════════════════════════════════════════════════════════════════════
 
 import { Router, Response, NextFunction } from 'express'
@@ -18,6 +20,7 @@ import { chanXemPilot } from '../lib/quyenXemPilot'
 import {
     khoSqlLazada, xayTrangThaiLazada, chayChuKyLazada, thucThiLazada, taoKeHoachGiaLazada, huyKeHoachLazada,
     kiemKetNoiLazada, luuCauHinhLazada, luuLaiRiengLazada, xoaLaiRiengLazada, timHangKhoLazada, HUONG_DAN_LAZADA_PILOT, type NgCanhLazada,
+    taoKeHoachKmLazada, taoKeHoachSuaKmLazada, taoKeHoachKetThucKmLazada,
 } from '../lib/lazadaPilot'
 
 const router = Router()
@@ -74,6 +77,13 @@ const VIEC: Record<string, { ghi: boolean; chay: Viec }> = {
         }),
     },
     cancel: { ghi: true, chay: (ctx, b) => huyKeHoachLazada(ctx, String(b?.planId || '')) },
+    // khuyến mãi — lập kế hoạch kind 'promo' (người duyệt rồi /execute mới ghi lên Lazada)
+    'promo-create': {
+        ghi: true,
+        chay: (ctx, b) => taoKeHoachKmLazada(ctx, { keys: b?.keys, discountRate: b?.discountRate, startDate: b?.startDate, endDate: b?.endDate, name: b?.name, idempotencyKey: b?.idempotencyKey }),
+    },
+    'promo-edit': { ghi: true, chay: (ctx, b) => taoKeHoachSuaKmLazada(ctx, { key: b?.key, salePrice: b?.salePrice, idempotencyKey: b?.idempotencyKey }) },
+    'promo-end': { ghi: true, chay: (ctx, b) => taoKeHoachKetThucKmLazada(ctx, { key: b?.key, idempotencyKey: b?.idempotencyKey }) },
     config: { ghi: true, chay: (ctx, b) => luuCauHinhLazada(ctx, b) },
     // Lãi riêng theo nhóm hàng / mã hàng (08/12/2026) — cùng hợp đồng với Shopee Pilot (lib/laiRiengPilot)
     'margin-rule-save': { ghi: true, chay: (ctx, b) => luuLaiRiengLazada(ctx, b) },

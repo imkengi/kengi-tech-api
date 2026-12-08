@@ -29,6 +29,11 @@
  *     ⇒ chỉ NHÁP; Tự động ⇒ ghi ĐÚNG MỘT lần, gọi lại không ghi lần hai; rào như chu kỳ (nháp chờ, người huỷ 14 ngày, giá người
  *     sửa tay, nghỉ 24 giờ trừ nâng lên sàn); phí chưa đủ tin ⇒ hạ thành nháp chờ người; trần ghi / ngày; khuyến mãi; mất mạng ⇒
  *     KHÔNG RÕ (gọi lại không ghi); hỏng ⇒ lượt thử mới; token ⇒ câu uỷ quyền lại.
+ * 12. Khuyến mãi — giá special price có hạn ngày (08/12/2026): đọc hạn (Long Time / có hạn / sắp chạy / hết hạn + biên 1 giờ / +100
+ *     năm), payload JSON + rào trước khi gửi; KM hết hạn ⇒ đổi giá gốc như thường, sắp chạy ⇒ để yên; đặt mới (giảm %, hạn, nâng
+ *     lên sàn, loại từng SKU, chồng kế hoạch), sửa (giữ hạn; hạ theo mức giảm + biên độ, nâng luôn được), kết thúc sớm (hạn hôm
+ *     nay); thực thi: Xem trước không ghi, Tự động mỗi SKU một lời gọi + một dòng sổ, đủ lượt cho cả kế hoạch, soát lại giá / KM /
+ *     vốn lúc ghi, mất mạng ⇒ KHÔNG RÕ + dừng, lỗi thường ⇒ từng dòng, token ⇒ dừng, duyệt muộn ⇒ chạy từ hôm nay.
  */
 import * as fs from 'fs'
 import * as path from 'path'
@@ -37,6 +42,7 @@ import {
     chayChuKyLazada, luuCauHinhLazada, huyKeHoachLazada, chayTheoLichLazada, kiemKetNoiLazada, moDichVuLazada,
     laLoiTokenLazada, skuTuMaLazada, khoaSkuLazada, xoaBoNhoDocLazada, LoiKhuyenMaiLazada, LoiHetLuotGhi,
     luuLaiRiengLazada, xoaLaiRiengLazada, timHangKhoLazada, polSku,
+    taoKeHoachKmLazada, taoKeHoachSuaKmLazada, taoKeHoachKetThucKmLazada,
     doiGiaLazadaQuaPilot, thongTinLazadaChoAi, soatSkuLazadaChoAi, tinhGiaSkuLazadaChoAi, LoiKhongRoLazada, LoiTokenLazada,
     type NgCanhLazada, type DichVuLazada,
 } from '../src/lib/lazadaPilot'
@@ -50,6 +56,7 @@ import { dauNgayVN } from '../src/lib/shopeePilot'
 import { ToolError } from '../src/lib/mcpTypes'
 import { khoDoiBoNho, datKhanCap, suaGianDoi } from '../src/lib/pilotDoi'
 import { lyDoChanPilot, datDemTienIch, giuTienIchQuanTri, TIEN_ICH_LAZADA_PILOT } from '../src/lib/tienIchCuaHang'
+import { NHAN_LAZADA } from '../src/lib/pilotDoiCauHinh'
 
 let loi = 0, dat = 0
 const dung = (ten: string, ok: boolean, chiTiet = '') => { ok ? dat++ : loi++; console.log(`${ok ? '✓' : '✗'} ${ten}${chiTiet && !ok ? ' — ' + chiTiet : ''}`) }
@@ -177,6 +184,8 @@ const goi: any[] = []
 let items: any[] = []
 let loiDoc: any = null
 let loiGia: any = null
+/** lỗi lệnh ghi GIÁ KHUYẾN MÃI (updateSalePrice) — mục 12 */
+let loiKm: any = null
 /** ghi giá thành công ⇒ giá trên Lazada giả đổi theo */
 let giaSongTheoGhi = true
 let loiLamMoi: string | null = null
@@ -197,7 +206,7 @@ function datLazada() {
         maLz(404, 'Hàng đang tắt', [skuLz(4041, 'TAT', 100000)], { status: 'inactive' }),
         maLz(505, 'Mã chưa đồng bộ', [skuLz(5051, 'MOI', 100000)]),
     ]
-    loiDoc = null; loiGia = null; giaSongTheoGhi = true; loiLamMoi = null; coFetch = false
+    loiDoc = null; loiGia = null; loiKm = null; giaSongTheoGhi = true; loiLamMoi = null; coFetch = false
     xoaBoNhoDocLazada(prisma)
 }
 const lzGia = async (): Promise<DichVuLazada> => {
@@ -216,6 +225,18 @@ const lzGia = async (): Promise<DichVuLazada> => {
                 if (s) s.price = price
             }
         },
+        updateSalePrice: async (o: any) => {
+            goi.push(['promo', { ...o }])
+            if (loiKm) throw loiKm
+            // payload thật đi qua bộ dựng JSON của LazadaService — rào trước khi gửi (giá KM < giá gốc, tỷ lệ, ngày) chạy y hệt
+            LazadaService.jsonKmMotSku(o)
+            const s = items.find(i => String(i.item_id) === String(o.itemId))?.skus.find((x: any) => String(x.SkuId) === String(o.skuId ?? '') || (!o.skuId && x.SellerSku === o.sellerSku))
+            if (s && giaSongTheoGhi) {
+                s.special_price = o.giaKm
+                for (const k of ['special_from_date', 'special_to_date', 'special_from_time', 'special_to_time']) delete s[k]
+                if (o.tuNgay) Object.assign(s, { special_from_date: o.tuNgay, special_to_date: o.denNgay })
+            }
+        },
         docGiaoDichTaiChinh: async (o: any) => { goi.push(['taichinh', o]); return { dong: [{ a: 1 }, { a: 2 }] } },
         ...(coFetch ? {
             fetchProducts: async () => { goi.push(['fetch']); return { products: items.map(it => LazadaService.chuyenSanPham(it)).filter(Boolean) as any[] } },
@@ -226,6 +247,8 @@ const lzGia = async (): Promise<DichVuLazada> => {
 }
 const doc = () => goi.filter(g => g[0] === 'doc')
 const ghiLz = () => goi.filter(g => g[0] === 'price')
+/** lệnh ghi giá khuyến mãi đã gửi Lazada giả (mục 12) */
+const ghiKm = () => goi.filter(g => g[0] === 'promo').map(g => g[1])
 /** SKU thô trên Lazada giả theo SellerSku */
 const skuCua = (sellerSku: string): any => {
     for (const it of items) for (const s of it.skus) if (s.SellerSku === sellerSku) return s
@@ -504,12 +527,17 @@ async function main() {
         datLai(); datLazada(); goi.length = 0; daySo.length = 0; bayGio = NOW
         const ctx = ngCanh()
         const kq = await chayChuKyLazada(ctx)
-        const nhap = ctx.kho._keHoach.filter(k => k.status === 'draft')
+        const nhap = ctx.kho._keHoach.filter(k => k.status === 'draft' && k.kind === 'price')
         dung('6a. Xem trước: chỉ lập nháp (OC4 120.000 → 132.000 vì dưới sàn), KHÔNG gọi ghi Lazada',
             ghiLz().length === 0 && nhap.length === 1 && nhap[0].data.khoa === '101:1011' && nhap[0].data.price === 132000 && String(nhap[0].idempotencyKey).startsWith('cycle:xem:'), json(kq.results))
         dung('6b. chu kỳ đọc Lazada ĐÚNG một lần cho cả gian', doc().length === 1)
-        const kmDuoi = kq.results.find((r: any) => r.canNguoi && /DƯỚI GIÁ SÀN đang chạy giá khuyến mãi/.test(r.message))
-        dung('6c. SKU khuyến mãi mà giá khách trả DƯỚI SÀN ⇒ dòng cần người (KM 120.000đ < sàn 127.200đ)', !!kmDuoi && /KM 120\.000đ < sàn 127\.200đ/.test(kmDuoi.message), json(kq.results))
+        const kmDuoi = kq.results.find((r: any) => r.action === 'promo' && r.canNguoi && r.status === 'draft')
+        const nhapKm = ctx.kho._keHoach.filter(k => k.status === 'draft' && k.kind === 'promo')
+        dung('6c. giá KHUYẾN MÃI dưới sàn (KM 120.000 < sàn 127.200) ⇒ NHÁP "sua" nâng lên 128.000 (giữ không hạn), dòng cần người CHỜ NGƯỜI DUYỆT, không ghi',
+            !!kmDuoi && /Giá khuyến mãi 120\.000đ DƯỚI GIÁ SÀN 127\.200đ — nháp nâng lên 128\.000đ \(không hạn\), CHỜ NGƯỜI DUYỆT/.test(kmDuoi.message)
+            && nhapKm.length === 1 && nhapKm[0].data.op === 'sua' && nhapKm[0].data.lines[0].khoa === '303:3031' && nhapKm[0].data.lines[0].salePrice === 128000
+            && nhapKm[0].data.lines[0].startDate === '' && nhapKm[0].data.lines[0].endDate === '' && String(nhapKm[0].idempotencyKey).startsWith('cycle:km:303:3031:')
+            && ghiKm().length === 0, json(kq.results))
         dung('6d. SKU khuyến mãi để yên (đếm), mã chưa đồng bộ nói ra, SKU tắt KHÔNG báo',
             kq.results.some((r: any) => /1 SKU đang có giá khuyến mãi/.test(r.message)) && kq.results.some((r: any) => /1 SKU của mã chưa đồng bộ/.test(r.message))
             && !kq.results.some((r: any) => /TAT/.test(r.message || '')), json(kq.results))
@@ -517,8 +545,9 @@ async function main() {
         const bao = viecCanNguoi(ketQuaDeBao({ ok: true, results: kq.results }, true).results).dong
         dung('6f. Xem trước: báo chủ shop KHÔNG kể nháp / khuyến mãi (chưa đụng sàn)', bao.length === 0, json(bao))
         const kq2 = await chayChuKyLazada(ngCanh(ctx.kho))
-        dung('6g. Xem trước lần hai: nháp cũ GIỮ, không lập trùng, nói "đang có nháp chờ duyệt"',
-            ctx.kho._keHoach.filter(k => k.status === 'draft').length === 1 && kq2.results.some((r: any) => /1 SKU đang có nháp chờ duyệt/.test(r.message)), json(kq2.results))
+        dung('6g. Xem trước lần hai: nháp cũ GIỮ (giá + khuyến mãi), không lập trùng, nói "đang có nháp chờ duyệt"',
+            ctx.kho._keHoach.filter(k => k.status === 'draft' && k.kind === 'price').length === 1 && ctx.kho._keHoach.filter(k => k.status === 'draft' && k.kind === 'promo').length === 1
+            && kq2.results.some((r: any) => /2 SKU đang có nháp chờ duyệt/.test(r.message)), json(kq2.results))
 
         await luuCauHinhLazada(ctx, { executionMode: 'auto' })
         const kq3 = await chayChuKyLazada(ngCanh(ctx.kho))
@@ -529,7 +558,8 @@ async function main() {
             && kq3.results.some((r: any) => r.action === 'plan' && /Huỷ 1 nháp/.test(r.message)), json(kq3.results))
         const dong = kq3.results.find((r: any) => r.action === 'price' && r.sku === 'OC4')
         dung('6i. dòng kết quả: succeeded, giá cũ → giá mới + lý do', dong?.status === 'succeeded' && /120\.000đ → 132\.000đ: Đang dưới giá sàn/.test(dong?.message || ''), json(dong))
-        dung('6j. Tự động: báo chủ shop có dòng SKU khuyến mãi dưới sàn (cần người)', viecCanNguoi(kq3.results).dong.some(d => /DƯỚI GIÁ SÀN/.test(d)))
+        dung('6j. Tự động: nháp nâng giá KM (từ lượt Xem trước) GIỮ — không tự huỷ, không lập trùng, máy KHÔNG ghi khuyến mãi',
+            ctx.kho._keHoach.filter(k => k.kind === 'promo').length === 1 && ctx.kho._keHoach.find(k => k.kind === 'promo')?.status === 'draft' && ghiKm().length === 0, json(kq3.results))
 
         bayGio = NOW + 2 * GIO
         const kq4 = await chayChuKyLazada(ngCanh(ctx.kho))
@@ -551,6 +581,15 @@ async function main() {
         bayGio = NOW + 50 * GIO + 8 * NGAY
         const kq7 = await chayChuKyLazada(ngCanh(ctx.kho))
         dung('6p. hết 7 ngày để yên ⇒ xét lại như thường (140.000 → 146.000)', ghiLz().length === 3 && ghiLz()[2][2] === 146000, json(kq7.results))
+    }
+    {
+        // gian sang Tự động ngay từ đầu: lượt đầu lập nháp KM ⇒ dòng cần người "DƯỚI GIÁ SÀN … CHỜ NGƯỜI DUYỆT" (báo chủ shop)
+        datLai(); datLazada(); goi.length = 0; bayGio = NOW
+        const ctx = ngCanh()
+        await luuCauHinhLazada(ctx, { executionMode: 'auto' })
+        const kq = await chayChuKyLazada(ctx)
+        dung('6j2. Tự động lượt đầu: báo chủ shop dòng giá khuyến mãi DƯỚI GIÁ SÀN — nháp chờ duyệt, máy KHÔNG ghi khuyến mãi',
+            viecCanNguoi(kq.results).dong.some(d => /DƯỚI GIÁ SÀN/.test(d) && /CHỜ NGƯỜI DUYỆT/.test(d)) && ghiKm().length === 0, json(kq.results))
     }
     {
         datLai(); datLazada(); goi.length = 0; bayGio = NOW
@@ -621,7 +660,8 @@ async function main() {
         dung('6y. hết lượt ghi trước chu kỳ ⇒ MỘT dòng skipped (không failed), CẦN NGƯỜI vì OC4 đang dưới sàn, chỉ Lazada Seller Center',
             het.length === 1 && het[0].status === 'skipped' && het[0].canNguoi === true && /OC4 120\.000đ < sàn 127\.200đ/.test(het[0].message) && /Lazada Seller Center/.test(het[0].message)
             && ghiLz().length === 0 && !kq.results.some((r: any) => r.status === 'failed'), json(kq.results))
-        dung('6z. hết lượt ghi ⇒ không để nháp sót', ctx.kho._keHoach.filter(k => k.status === 'draft').length === 0)
+        dung('6z. hết lượt ghi ⇒ không để nháp GIÁ sót (nháp khuyến mãi chờ người thì vẫn lập — nháp không phải lệnh ghi)',
+            ctx.kho._keHoach.filter(k => k.status === 'draft' && k.kind === 'price').length === 0 && ctx.kho._keHoach.filter(k => k.status === 'draft' && k.kind === 'promo').length === 1)
     }
     {
         datLai(); datLazada(); goi.length = 0; bayGio = NOW
@@ -638,12 +678,12 @@ async function main() {
         await luuCauHinhLazada(ctx, { executionMode: 'auto' })
         const kq = await chayChuKyLazada(ctx)
         const g = ghiLz()
-        const nhap = ctx.kho._keHoach.filter(k => k.status === 'draft')
+        const nhap = ctx.kho._keHoach.filter(k => k.status === 'draft' && k.kind === 'price')
         dung('6B. phí KHAI: máy TĂNG OC4 thẳng lên sàn (142.900) ⇒ ghi; HẠ AO-S ⇒ nháp CHỜ NGƯỜI DUYỆT, không ghi',
             g.length === 1 && g[0][1] === '101' && g[0][2] === 142900 && nhap.length === 1 && nhap[0].data.sellerSku === 'AO-S'
             && kq.results.some((r: any) => r.canNguoi && /CHỜ NGƯỜI DUYỆT/.test(r.message)), json(kq.results))
         const kq2 = await chayChuKyLazada(ngCanh(ctx.kho))
-        dung('6C. nháp HẠ giá chờ người: lượt Tự động sau KHÔNG tự huỷ, không lập trùng', ctx.kho._keHoach.filter(k => k.status === 'draft').length === 1 && (await ctx.kho.layKeHoach(nhap[0].id))?.status === 'draft', json(kq2.results))
+        dung('6C. nháp HẠ giá chờ người: lượt Tự động sau KHÔNG tự huỷ, không lập trùng', ctx.kho._keHoach.filter(k => k.status === 'draft' && k.kind === 'price').length === 1 && (await ctx.kho.layKeHoach(nhap[0].id))?.status === 'draft', json(kq2.results))
     }
     {
         datLai(); datLazada(); goi.length = 0; bayGio = NOW
@@ -660,7 +700,8 @@ async function main() {
         await huyKeHoachLazada(ctx, moi.id)
         bayGio = NOW + 2 * NGAY
         const kq2 = await chayChuKyLazada(ngCanh(ctx.kho))
-        dung('6E. NGƯỜI huỷ ⇒ 14 ngày không đề xuất lại', ctx.kho._keHoach.filter(k => k.status === 'draft').length === 0 && kq2.results.some((r: any) => /1 SKU đang có nháp chờ duyệt \/ người vừa huỷ/.test(r.message)), json(kq2.results))
+        // OC4: người huỷ nháp giá; KM: nháp khuyến mãi của lượt đầu còn chờ ⇒ 2 SKU
+        dung('6E. NGƯỜI huỷ ⇒ 14 ngày không đề xuất lại', ctx.kho._keHoach.filter(k => k.status === 'draft' && k.kind === 'price').length === 0 && kq2.results.some((r: any) => /2 SKU đang có nháp chờ duyệt \/ người vừa huỷ/.test(r.message)), json(kq2.results))
         bayGio = NOW + 15 * NGAY
         await chayChuKyLazada(ngCanh(ctx.kho))
         dung('6F. quá 14 ngày ⇒ đề xuất lại', ctx.kho._keHoach.some(k => k.status === 'draft' && k.data?.khoa === '101:1011'))
@@ -1284,6 +1325,304 @@ async function main() {
         const e2 = await tool('lazada_shop_info').run({}, ctxTool)
         dung('11z4. qua tool (tiện ích bật): update lập nháp, người lập "ai:MCP (chu@shop)"; shop_info thấy 1 nháp chờ duyệt; không ghi Lazada',
             e1.nhap === true && khoT._keHoach[0]?.createdBy === 'ai:MCP (chu@shop)' && e2.soNhapChoDuyet === 1 && ghiLz().length === 0, json({ e1, nhap: e2.soNhapChoDuyet }))
+    }
+
+    // ─── 12. Khuyến mãi — giá special price có hạn ngày (08/12/2026) ─────────────
+    {
+        const ngay = (ms: number) => new Date(ms + 7 * GIO).toISOString().slice(0, 10)
+        const dau = dauNgayVN(NOW)
+        const H = ngay(NOW), HQ = ngay(NOW - NGAY), MAI = ngay(NOW + NGAY), M2 = ngay(NOW + 2 * NGAY), M3 = ngay(NOW + 3 * NGAY)
+        const ms = (v: any, cuoi?: boolean) => LazadaService.msNgayLazada(v, cuoi)
+        dung('12a. ngày Lazada: ngày trơn = 0 giờ VN, cuoiNgay = HẾT ngày; giờ phút theo giờ VN; chuỗi số = epoch ms; lạ / rỗng ⇒ null',
+            ms(H) === dau && ms(H, true) === dau + NGAY - 1 && ms(`${H} 10:30`) === dau + 10.5 * GIO && ms(`${H} 10:30`, true) === dau + 10.5 * GIO
+            && ms(String(NOW)) === NOW && ms('abc') === null && ms('') === null && ms(undefined) === null, json([ms(H), dau]))
+        const km = (s: any, now = NOW) => LazadaService.kmCuaSku(s, now)
+        const lt = km({ special_price: 120000 })
+        const chay = km({ special_price: 100000, special_from_date: H, special_to_date: M2 })
+        const sap = km({ special_price: 100000, special_from_date: MAI, special_to_date: M3 })
+        const het = km({ special_price: 100000, special_from_date: HQ, special_to_date: HQ })
+        const bien = km({ special_price: 100000, special_from_date: HQ, special_to_date: HQ }, dau + 30 * 60_000)
+        const cu100 = km({ special_price: 100000, special_from_date: '2020-01-01', special_to_date: '2126-12-31' })
+        const gio = km({ special_price: 100000, special_from_time: `${HQ} 08:00`, special_to_time: `${H} 07:00`, special_to_date: H })
+        const khong = km({ special_price: '0', special_from_date: H, special_to_date: M2 })
+        dung('12b. hạn khuyến mãi: không ngày = Long Time (ngày rỗng); có hạn đang chạy / sắp chạy; hết hạn = qua giờ kết thúc + 1 giờ (0:30 sáng nay, KM hết hôm qua vẫn tính chạy); +100 năm = Long Time; giờ thắng ngày trơn; giá 0 = không',
+            lt.trangThai === 'dang-chay' && lt.vinhVien && lt.tuNgay === '' && lt.denNgay === ''
+            && chay.trangThai === 'dang-chay' && chay.tuNgay === H && chay.denNgay === M2 && !chay.vinhVien
+            && sap.trangThai === 'sap-chay' && sap.tuNgay === MAI && sap.denNgay === M3
+            && het.trangThai === 'het-han' && bien.trangThai === 'dang-chay'
+            && cu100.vinhVien && cu100.trangThai === 'dang-chay' && cu100.tuNgay === '' && cu100.denNgay === ''
+            && gio.trangThai === 'het-han' && khong.trangThai === 'khong' && khong.gia === 0, json({ lt, chay, sap, het, bien, cu100, gio, khong }))
+        const gb = (s: any) => LazadaService.giaDangBanSku(s, NOW)
+        dung('12c. giá khách trả: KM đang chạy ⇒ giá KM; KM hết hạn / sắp chạy ⇒ giá gốc',
+            gb({ price: 150000, special_price: 120000 }) === 120000
+            && gb({ price: 150000, special_price: 120000, special_from_date: HQ, special_to_date: HQ }) === 150000
+            && gb({ price: 150000, special_price: 120000, special_from_date: MAI, special_to_date: M3 }) === 150000)
+
+        const sku = JSON.parse(LazadaService.jsonKmMotSku({ itemId: '101', skuId: '1011', sellerSku: 'OC4', gia: 120000, giaKm: 108000, tuNgay: H, denNgay: M2 }))?.Request?.Product?.Skus?.Sku
+        const skuLt = JSON.parse(LazadaService.jsonKmMotSku({ itemId: '303', sellerSku: 'KM', gia: 150000, giaKm: 128000, tuNgay: '', denNgay: '' }))?.Request?.Product?.Skus?.Sku
+        dung('12d. payload khuyến mãi: mọi giá trị là CHUỖI, kèm Price gốc, ngày VN, KHÔNG có Quantity; Long Time = hai ngày rỗng; không SkuId thì SellerSku',
+            sku?.ItemId === '101' && sku?.SkuId === '1011' && sku?.SellerSku === 'OC4' && sku?.Price === '120000' && sku?.SalePrice === '108000'
+            && sku?.SaleStartDate === H && sku?.SaleEndDate === M2 && !('Quantity' in sku)
+            && skuLt?.SaleStartDate === '' && skuLt?.SaleEndDate === '' && !('SkuId' in skuLt) && skuLt?.SellerSku === 'KM', json({ sku, skuLt }))
+        const loiJson = (o: any) => { try { LazadaService.jsonKmMotSku({ itemId: '1', skuId: '2', tuNgay: '', denNgay: '', ...o }); return null } catch (e: any) { return String(e?.message) } }
+        const sai = [
+            loiJson({ gia: 100000, giaKm: 100000 }), loiJson({ gia: 100000, giaKm: 19999 }), loiJson({ gia: 100000, giaKm: 0 }),
+            loiJson({ gia: 100000, giaKm: 90000, tuNgay: H }), loiJson({ gia: 100000, giaKm: 90000, tuNgay: M2, denNgay: H }),
+            loiJson({ gia: 100000, giaKm: 90000, tuNgay: '08/12/2026', denNgay: '09/12/2026' }), loiJson({ gia: 100000, giaKm: 90000, skuId: '' }),
+        ]
+        dung('12e. rào trước khi gửi: giá KM ≥ giá gốc (4157) / dưới 20% (4119) / 0 / một ngày rỗng / bắt đầu sau kết thúc (4117) / sai dạng ngày / thiếu cả SkuId lẫn SellerSku ⇒ NÉM, không gửi',
+            sai.every(m => !!m && /KHÔNG gửi/.test(m)) && /thấp hơn giá gốc/.test(sai[0]!) && /4119/.test(sai[1]!) && /4117/.test(sai[4]!) && /SellerSku/.test(sai[6]!), json(sai))
+
+        // ── trạng thái: KM hết hạn / sắp chạy / Long Time
+        datLai(); datLazada(); goi.length = 0; bayGio = NOW
+        doiSan(() => {
+            Object.assign(skuCua('OC4'), { special_price: 100000, special_from_date: HQ, special_to_date: HQ })   // KM có hạn ĐÃ HẾT (hết hôm qua)
+            Object.assign(skuCua('AO-M'), { special_price: 85000, special_from_date: MAI, special_to_date: M3 })   // KM SẮP chạy
+        })
+        const c0 = ngCanh()
+        const st = await xayTrangThaiLazada(c0)
+        const oc = dongSku(st, 'OC4'), am = dongSku(st, 'AO-M'), kmd = dongSku(st, 'KM')
+        dung('12f. KM có hạn ĐÃ HẾT ⇒ như không có KM: khách trả giá gốc, Pilot đổi giá gốc như thường (không kẹt mãi sau một đợt KM)',
+            oc?.promoPrice === null && oc?.customerPrice === 120000 && oc?.enabled === true && !('promoEndDate' in oc), json(oc))
+        dung('12g. KM SẮP chạy ⇒ khách còn trả giá gốc nhưng Pilot KHÔNG đổi giá gốc (lệch mức giảm đã đặt); hiện hạn + "Sắp chạy"',
+            am?.promoPrice === 85000 && am?.customerPrice === 95000 && am?.enabled === false && am?.promoUpcoming === true && am?.promoStartDate === MAI && am?.promoEndDate === M3
+            && /Sắp chạy giá khuyến mãi 85\.000đ \(từ \d\d\/\d\d tới \d\d\/\d\d/.test(am?.error || ''), json(am))
+        dung('12h. KM Long Time: promoLongTime, ngày rỗng, lãi ở CHÍNH giá KM, làm KM được (không promoBlock); AO-L chưa vốn / TAT đang tắt ⇒ promoBlock nói lý do',
+            kmd?.promoLongTime === true && kmd?.promoStartDate === null && kmd?.promoEndDate === null && kmd?.promoUpcoming === false
+            && typeof kmd?.promoProfit === 'number' && typeof kmd?.promoMarginRate === 'number' && !kmd?.promoBlock && !oc?.promoBlock
+            && /giá vốn/.test(dongSku(st, 'AO-L')?.promoBlock || '') && /đang bán/.test(dongSku(st, 'TAT')?.promoBlock || ''), json([kmd, dongSku(st, 'AO-L')?.promoBlock]))
+        const kOc = await taoKeHoachGiaLazada(c0, { itemId: '101', price: 132000 })
+        const kAm = await nem(() => taoKeHoachGiaLazada(c0, { itemId: '202', skuId: '2022', price: 100000 }))
+        dung('12i. kế hoạch GIÁ GỐC: SKU có KM đã hết hạn ⇒ lập được; SKU có KM sắp chạy ⇒ từ chối (LoiKhuyenMaiLazada)',
+            kOc.status === 'draft' && kOc.data.price === 132000 && kAm instanceof LoiKhuyenMaiLazada && /Sắp chạy/.test(kAm.message), kAm?.message)
+        const m0 = chuanHoaChinhSachLazada({}), k0 = chuanHoaChinhSachLazada({ maxDiscountRate: 5, maxCampaignDays: 999 })
+        dung('12j. chính sách khuyến mãi: mặc định giảm tối đa 30%, dài tối đa 7 ngày; kẹp 90% / 180 ngày; nhãn sổ «Đổi cấu hình»',
+            m0.maxDiscountRate === 0.3 && m0.maxCampaignDays === 7 && k0.maxDiscountRate === 0.9 && k0.maxCampaignDays === 180
+            && NHAN_LAZADA['policy.maxDiscountRate']?.[0] === 'Giảm khuyến mãi tối đa' && NHAN_LAZADA['policy.maxCampaignDays']?.[0] === 'Khuyến mãi dài tối đa (ngày)', json([m0, k0]))
+
+        // ── đặt khuyến mãi mới ('tao')
+        datLai(); datLazada(); goi.length = 0; bayGio = NOW
+        const c1 = ngCanh()
+        const tao1 = (b: any) => nem(() => taoKeHoachKmLazada(c1, { keys: ['202:2021'], discountRate: 0.1, startDate: H, endDate: M2, ...b }))
+        const v: any[] = []
+        for (const b of [{ keys: [] }, { keys: Array.from({ length: 51 }, (_, i) => `9:${i}`) }, { discountRate: 0.005 }, { discountRate: 0.31 },
+            { startDate: HQ }, { startDate: M2, endDate: H }, { endDate: ngay(NOW + 7 * NGAY) }, { startDate: '2026-02-30' }]) v.push(await tao1(b))
+        dung('12k. đặt KM: ≥ 1 SKU, ≤ 50 SKU; giảm 1%–30% (chính sách); bắt đầu ≥ hôm nay; kết thúc ≥ bắt đầu; ≤ 7 ngày; ngày có thật ⇒ từ chối, không lập, không ghi',
+            v.every(e => e instanceof ToolError) && /ít nhất một SKU/.test(v[0].message) && /tối đa 50 SKU/.test(v[1].message) && /1%–30%/.test(v[2].message)
+            && /1%–30%/.test(v[3].message) && /trước hôm nay/.test(v[4].message) && /từ ngày bắt đầu/.test(v[5].message) && /tối đa 7 ngày.*8 ngày/.test(v[6].message)
+            && /ngày có thật/.test(v[7].message) && c1.kho._keHoach.length === 0 && ghiKm().length === 0, json(v.map(e => e?.message)))
+        await luuCauHinhLazada(c1, { policy: { maxDiscountRate: 0.9 } })
+        const v9 = await tao1({ discountRate: 0.85 })
+        dung('12k2. chính sách cho giảm 90% ⇒ vẫn chỉ tới 80% (Lazada không nhận giá KM dưới 20% giá gốc — 4119)',
+            v9 instanceof ToolError && /1%–80%/.test(v9.message) && /20% giá gốc/.test(v9.message), v9?.message)
+        datLai(5); datLazada(); goi.length = 0
+        const v5 = await nem(() => taoKeHoachKmLazada(ngCanh(), { keys: ['202:2021'], discountRate: 0.1, startDate: H, endDate: M2 }))
+        dung('12l. chưa biết phí (< 8 đơn, chưa khai) ⇒ không đặt KM', v5 instanceof ToolError && /Chưa biết phí sàn/.test(v5.message) && ghiKm().length === 0, v5?.message)
+
+        datLai(); datLazada(); goi.length = 0; bayGio = NOW
+        const c2 = ngCanh()
+        const st2 = await xayTrangThaiLazada(c2)
+        const sanAS = dongSku(st2, 'AO-S')?.pricing?.floor
+        const p = await taoKeHoachKmLazada(c2, { keys: ['202:2021', '202:2022', '101:1011', '303:3031', '404:4041', '202:2023', '999:1', '202:2021'], discountRate: 0.1, startDate: H, endDate: M2, idempotencyKey: 'km-1' })
+        const dong = (k: any, s: string) => (k.data.lines || []).find((l: any) => l.sellerSku === s)
+        const lyDo = (s: string) => (p.data.rejected || []).find((r: any) => r.sku === s)?.reason || ''
+        const lAS = dong(p, 'AO-S'), lAM = dong(p, 'AO-M')
+        dung('12m. đặt KM 10% từ hôm nay: AO-S 81.000 / AO-M 86.000 (85.500 làm tròn LÊN bước giá); dòng giữ ảnh chụp giá gốc + hạn + giá sàn + lãi ở giá KM; kế hoạch promo NHÁP, op tao, tên tự đặt',
+            p.kind === 'promo' && p.status === 'draft' && p.data.op === 'tao' && p.data.lines.length === 2 && lAS?.khoa === '202:2021' && lAS?.salePrice === 81000 && lAS?.price === 90000
+            && lAS?.startDate === H && lAS?.endDate === M2 && lAS?.oldSalePrice === 0 && Math.abs(lAS?.discountRate - 0.1) < 1e-9 && sanAS > 0 && lAS?.floor === sanAS && typeof lAS?.profit === 'number'
+            && lAM?.salePrice === 86000 && /^Giảm 10% /.test(p.data.name) && ghiKm().length === 0, json(p.data))
+        dung('12n. SKU không đặt được ⇒ loại TỪNG SKU kèm lý do: giá sàn ≥ giá gốc (OC4) / đang có KM (KM) / đang tắt (TAT) / chưa vốn (AO-L) / Lazada không trả (999:1); khoá trùng gộp',
+            p.data.rejected.length === 5 && /không thấp hơn giá gốc/.test(lyDo('OC4')) && /Đang có giá khuyến mãi 120\.000đ \(không hạn\)/.test(lyDo('KM'))
+            && /đang bán/.test(lyDo('TAT')) && /giá vốn/.test(lyDo('AO-L')) && /không trả SKU/.test(lyDo('999:1')), json(p.data.rejected))
+        const p2 = await taoKeHoachKmLazada(c2, { keys: ['202:2021'], discountRate: 0.2, startDate: H, endDate: H, idempotencyKey: 'km-1' })
+        const p3 = await nem(() => taoKeHoachKmLazada(c2, { keys: ['202:2021', '202:2022'], discountRate: 0.2, startDate: H, endDate: H }))
+        dung('12o. cùng khoá idempotency ⇒ trả kế hoạch cũ; SKU đang trong kế hoạch KM khác chờ duyệt ⇒ không lập chồng',
+            p2.id === p.id && p3 instanceof ToolError && /kế hoạch khuyến mãi khác/.test(p3.message) && c2.kho._keHoach.length === 1, p3?.message)
+
+        // ── thực thi
+        const xem = await thucThiLazada(c2, p.id)
+        dung('12p. Xem trước: duyệt kế hoạch KM KHÔNG gọi Lazada, kế hoạch vẫn nháp', xem.executed === false && ghiKm().length === 0 && (await c2.kho.layKeHoach(p.id))?.status === 'draft')
+        await luuCauHinhLazada(c2, { executionMode: 'auto' })
+        await Promise.all([thucThiLazada(c2, p.id), thucThiLazada(c2, p.id)])
+        const g = ghiKm()
+        const xong = await c2.kho.layKeHoach(p.id)
+        dung('12q. Tự động: hai tab cùng bấm ⇒ MỖI SKU đúng MỘT lời gọi, đúng item / SkuId / SellerSku / giá gốc / giá KM / ngày VN',
+            g.length === 2 && g[0].itemId === '202' && g[0].skuId === '2021' && g[0].sellerSku === 'AO-S' && g[0].gia === 90000 && g[0].giaKm === 81000
+            && g[0].tuNgay === H && g[0].denNgay === M2 && g[1].skuId === '2022' && g[1].giaKm === 86000, json(g))
+        dung('12r. succeeded: mỗi SKU MỘT dòng sổ "promo" (ăn trần ghi / ngày), kết quả từng dòng; giá lưu listing (SKU đại diện AO-S) = giá khách trả',
+            xong?.status === 'succeeded' && c2.kho._nhatKy.filter(w => w.action === 'promo' && w.status === 'succeeded').length === 2
+            && (await c2.kho.demGhiTuLuc(dauNgayVN(bayGio))) === 2 && xong?.result?.lines?.[0]?.new_sale_price === 81000 && /^2\/2 SKU/.test(xong?.result?.message || '')
+            && listingCua('op2')?.price === 81000, json(xong?.result))
+        const as3 = dongSku(await xayTrangThaiLazada(c2), 'AO-S')
+        dung('12s. ghi xong ⇒ trang hiện giá KM + hạn mới ngay (bản đọc nhớ); AO-S thôi được đổi giá gốc',
+            as3?.promoPrice === 81000 && as3?.promoStartDate === H && as3?.promoEndDate === M2 && as3?.customerPrice === 81000 && as3?.enabled === false, json(as3))
+
+        datLai(); datLazada(); goi.length = 0; bayGio = NOW
+        const c3 = ngCanh()
+        await luuCauHinhLazada(c3, { executionMode: 'auto', policy: { maxWritesPerDay: 3 } })
+        for (let i = 0; i < 2; i++) await c3.kho.ghiNhatKy({ action: 'price', status: 'succeeded', planId: null, payload: {}, response: null })
+        const p4 = await taoKeHoachKmLazada(c3, { keys: ['202:2021', '202:2022'], discountRate: 0.1, startDate: H, endDate: M2 })
+        const r4 = await nem(() => thucThiLazada(c3, p4.id))
+        dung('12t. thiếu lượt ghi cho CẢ kế hoạch (cần 2, còn 1/3) ⇒ hết lượt, kế hoạch GIỮ nháp, không gửi dòng nào (không ghi nửa chừng)',
+            r4 instanceof LoiHetLuotGhi && /cần 2 lượt ghi, hôm nay còn 1\/3/.test(r4.message) && (await c3.kho.layKeHoach(p4.id))?.status === 'draft' && ghiKm().length === 0, r4?.message)
+
+        datLai(); datLazada(); goi.length = 0; bayGio = NOW
+        const c4 = ngCanh()
+        await luuCauHinhLazada(c4, { executionMode: 'auto' })
+        const p5 = await taoKeHoachKmLazada(c4, { keys: ['202:2021', '202:2022'], discountRate: 0.1, startDate: H, endDate: M2 })
+        doiSan(() => { skuCua('AO-M').price = 99000 })   // người sửa giá gốc AO-M trên Seller Center sau khi lập
+        const r5 = await thucThiLazada(c4, p5.id)
+        const d5 = (s: string) => (r5.result?.lines || []).find((l: any) => l.sku === s)
+        dung('12u. giá gốc đổi sau khi lập ⇒ dòng đó failed (KHÔNG gửi), dòng kia vẫn ghi ⇒ kế hoạch partial; cả hai dòng vào sổ',
+            r5.status === 'partial' && d5('AO-S')?.status === 'succeeded' && d5('AO-M')?.status === 'failed' && /Giá gốc trên Lazada đã đổi/.test(d5('AO-M')?.message || '')
+            && ghiKm().length === 1 && ghiKm()[0].skuId === '2021' && c4.kho._nhatKy.filter(w => w.action === 'promo').length === 2 && /1 SKU không ghi/.test(r5.result?.message || ''), json(r5.result))
+
+        datLai(); datLazada(); goi.length = 0; bayGio = NOW
+        const c5 = ngCanh()
+        await luuCauHinhLazada(c5, { executionMode: 'auto' })
+        const p6 = await taoKeHoachKmLazada(c5, { keys: ['202:2021'], discountRate: 0.1, startDate: H, endDate: M2 })
+        doiSan(() => { skuCua('AO-S').special_price = 85000 })   // vừa đặt KM trên Seller Center
+        const r6 = await thucThiLazada(c5, p6.id)
+        dung('12v. SKU vừa có giá KM (đặt trên Seller Center) ⇒ không đặt chồng: failed, không gửi',
+            r6.status === 'failed' && /vừa có giá khuyến mãi 85\.000đ/.test(r6.result?.lines?.[0]?.message || '') && ghiKm().length === 0, json(r6.result))
+
+        datLai(); datLazada(); goi.length = 0; bayGio = NOW
+        const c6 = ngCanh()
+        await luuCauHinhLazada(c6, { executionMode: 'auto' })
+        const p7 = await taoKeHoachKmLazada(c6, { keys: ['202:2021'], discountRate: 0.1, startDate: H, endDate: M2 })
+        hang.find(h => h.id === 'p3')!.costPrice = 70000   // giá vốn tăng sau khi lập ⇒ sàn mới cao hơn 81.000
+        const r7 = await thucThiLazada(c6, p7.id)
+        dung('12w. giá vốn tăng sau khi lập (sàn mới cao hơn giá KM) ⇒ soát lại lúc ghi: failed, không gửi',
+            r7.status === 'failed' && /đã đổi từ lúc lập kế hoạch.*GIÁ SÀN/.test(r7.result?.lines?.[0]?.message || '') && ghiKm().length === 0, json(r7.result))
+
+        datLai(); datLazada(); goi.length = 0; bayGio = NOW
+        const c7 = ngCanh()
+        await luuCauHinhLazada(c7, { executionMode: 'auto' })
+        const p8 = await taoKeHoachKmLazada(c7, { keys: ['202:2021', '202:2022'], discountRate: 0.1, startDate: H, endDate: M2 })
+        loiKm = new Error('fetch failed')
+        const r8 = await thucThiLazada(c7, p8.id)
+        loiKm = null
+        dung('12x. mất kết nối ở dòng 1 ⇒ dòng 1 KHÔNG RÕ (kiểm Seller Center), dòng 2 KHÔNG gửi; kế hoạch uncertain',
+            r8.status === 'uncertain' && r8.result?.lines?.[0]?.status === 'uncertain' && /Seller Center/.test(r8.result?.lines?.[0]?.message || '')
+            && r8.result?.lines?.[1]?.status === 'skipped' && ghiKm().length === 1 && /KHÔNG RÕ/.test(r8.result?.message || ''), json(r8.result))
+
+        datLai(); datLazada(); goi.length = 0; bayGio = NOW
+        const c8 = ngCanh()
+        await luuCauHinhLazada(c8, { executionMode: 'auto' })
+        const p9 = await taoKeHoachKmLazada(c8, { keys: ['202:2021', '202:2022'], discountRate: 0.1, startDate: H, endDate: M2 })
+        loiKm = new Error('Lazada price_quantity/update (khuyến mãi): [501] E501: Update product failed')
+        const r9 = await thucThiLazada(c8, p9.id)
+        loiKm = null
+        dung('12y. Lazada từ chối (lỗi thường) ⇒ từng dòng failed NGUYÊN VĂN lỗi, vẫn gửi dòng sau; kế hoạch failed',
+            r9.status === 'failed' && (r9.result?.lines || []).length === 2 && r9.result.lines.every((l: any) => l.status === 'failed' && /E501/.test(l.message || '')) && ghiKm().length === 2, json(r9.result))
+
+        datLai(); datLazada(); goi.length = 0; bayGio = NOW
+        const c9 = ngCanh()
+        await luuCauHinhLazada(c9, { executionMode: 'auto' })
+        const p10 = await taoKeHoachKmLazada(c9, { keys: ['202:2021', '202:2022'], discountRate: 0.1, startDate: H, endDate: M2 })
+        loiKm = new Error('Lazada từ chối kênh: [IllegalAccessToken] The specified access token is invalid or expired')
+        const r10 = await thucThiLazada(c9, p10.id)
+        loiKm = null
+        dung('12z. token hỏng lúc ghi ⇒ dừng: dòng sau KHÔNG gửi, cờ loiToken + câu «Cấp lại quyền»',
+            r10.status === 'failed' && r10.result?.loiToken === true && /Cấp lại quyền/.test(r10.result?.message || '') && r10.result?.lines?.[1]?.status === 'skipped'
+            && ghiKm().length === 1, json(r10.result))
+
+        datLai(); datLazada(); goi.length = 0; bayGio = NOW
+        const c10 = ngCanh()
+        const p11 = await taoKeHoachKmLazada(c10, { keys: ['202:2021'], discountRate: 0.1, startDate: MAI, endDate: M3 })
+        const p12 = await taoKeHoachKmLazada(c10, { keys: ['202:2022'], discountRate: 0.1, startDate: H, endDate: MAI })
+        bayGio = NOW + 2 * NGAY   // duyệt muộn: p11 đã qua ngày bắt đầu (mai); p12 đã qua ngày kết thúc
+        await luuCauHinhLazada(c10, { executionMode: 'auto' })
+        const r11 = await thucThiLazada(c10, p11.id)
+        const r12 = await thucThiLazada(c10, p12.id)
+        dung('12z1. duyệt SAU ngày bắt đầu ⇒ chạy từ HÔM NAY (chỉ ngắn lại, có ghi chú), giữ ngày kết thúc; duyệt sau ngày kết thúc ⇒ failed, không gửi',
+            r11.status === 'succeeded' && ghiKm().length === 1 && ghiKm()[0].tuNgay === M2 && ghiKm()[0].denNgay === M3 && /Duyệt sau ngày bắt đầu/.test(r11.result?.lines?.[0]?.note || '')
+            && r12.status === 'failed' && /đã qua/.test(r12.result?.lines?.[0]?.message || ''), json([r11.result, r12.result]))
+        bayGio = NOW
+
+        // ── sửa giá khuyến mãi đang có ('sua')
+        datLai(); datLazada(); goi.length = 0; bayGio = NOW
+        const cS = ngCanh()
+        const sua = (b: any) => nem(() => taoKeHoachSuaKmLazada(cS, { key: '303:3031', ...b }))
+        const s1 = await sua({ salePrice: 125000 }), s2 = await sua({ salePrice: 150000 }), s3 = await sua({ salePrice: 120000 })
+        const s4 = await sua({ key: '101:1011', salePrice: 110000 }), s5 = await sua({ salePrice: 25000 })
+        dung('12z2. sửa giá KM: dưới giá sàn / ≥ giá gốc (4157) / không đổi / SKU không có KM / dưới 20% giá gốc (4119) ⇒ từ chối, không lập',
+            /GIÁ SÀN 127\.200đ/.test(s1?.message || '') && /THẤP HƠN giá gốc/.test(s2?.message || '') && /không có gì để đổi/.test(s3?.message || '')
+            && /không có giá khuyến mãi/.test(s4?.message || '') && /20% giá gốc/.test(s5?.message || '') && cS.kho._keHoach.length === 0, json([s1, s2, s3, s4, s5].map(e => e?.message)))
+        const sOk = await taoKeHoachSuaKmLazada(cS, { key: '303:3031', salePrice: 128000, idempotencyKey: 'sua-1' })
+        const dS = sOk.data.lines?.[0]
+        dung('12z3. sửa giá KM Long Time 120.000 → 128.000 (lên trên sàn): kế hoạch promo op sua, hạn GIỮ không hạn (hai ngày rỗng), ghi chú nâng lên sàn',
+            sOk.kind === 'promo' && sOk.data.op === 'sua' && dS?.salePrice === 128000 && dS?.oldSalePrice === 120000 && dS?.startDate === '' && dS?.endDate === ''
+            && dS?.oldStartDate === '' && dS?.oldEndDate === '' && dS?.adjusted === 'Nâng lên giá sàn', json(sOk.data))
+        await luuCauHinhLazada(cS, { executionMode: 'auto' })
+        const rS = await thucThiLazada(cS, sOk.id)
+        const gS = ghiKm()[0]
+        dung('12z4. ghi sửa: MỘT lời gọi giá gốc 150.000 + giá KM 128.000, hai ngày RỖNG (vẫn Long Time); trang thấy giá KM mới',
+            rS.status === 'succeeded' && ghiKm().length === 1 && gS?.gia === 150000 && gS?.giaKm === 128000 && gS?.tuNgay === '' && gS?.denNgay === '' && gS?.skuId === '3031'
+            && dongSku(await xayTrangThaiLazada(cS), 'KM')?.promoPrice === 128000, json({ r: rS.result, gS }))
+
+        datLai(); datLazada(); goi.length = 0; bayGio = NOW
+        doiSan(() => Object.assign(skuCua('AO-S'), { special_price: 81000, special_from_date: HQ, special_to_date: M3 }))
+        const cH = ngCanh()
+        const h0 = await nem(() => taoKeHoachSuaKmLazada(cH, { key: '202:2021', salePrice: 62000 }))
+        const h1 = await nem(() => taoKeHoachSuaKmLazada(cH, { key: '202:2021', salePrice: 70000 }))
+        const h2 = await taoKeHoachSuaKmLazada(cH, { key: '202:2021', salePrice: 74000 })
+        dung('12z5. HẠ giá KM: theo mức giảm tối đa (30% giá gốc) + biên độ 10% mỗi lần so với giá KM đang có; KM có hạn ĐANG chạy ⇒ gửi bắt đầu = HÔM NAY, giữ ngày kết thúc',
+            /vượt mức giảm tối đa 30%/.test(h0?.message || '') && /so với giá khuyến mãi đang có 81\.000đ/.test(h1?.message || '')
+            && h2.data.lines?.[0]?.salePrice === 74000 && h2.data.lines?.[0]?.startDate === H && h2.data.lines?.[0]?.endDate === M3 && h2.data.lines?.[0]?.oldStartDate === HQ,
+            json([h0?.message, h1?.message, h2.data.lines?.[0]]))
+        await huyKeHoachLazada(cH, h2.id)
+        const h3 = await taoKeHoachSuaKmLazada(cH, { key: '202:2021', salePrice: 89900 })
+        dung('12z6. NÂNG giá KM luôn được (lãi tăng) dù vượt biên độ 10%; người huỷ kế hoạch cũ thì lập lại được ngay',
+            h3.data.lines?.[0]?.salePrice === 89900 && !h3.data.lines?.[0]?.adjusted, json(h3.data.lines?.[0]))
+
+        datLai(); datLazada(); goi.length = 0; bayGio = NOW
+        doiSan(() => Object.assign(skuCua('AO-M'), { special_price: 85000, special_from_date: MAI, special_to_date: M3 }))
+        const cU = ngCanh()
+        const u1 = await taoKeHoachSuaKmLazada(cU, { key: '202:2022', salePrice: 86000 })
+        const u2 = await nem(() => taoKeHoachKetThucKmLazada(cU, { key: '202:2022' }))
+        dung('12z7. KM SẮP chạy: sửa giữ NGUYÊN hai ngày (không bật sớm); kết thúc ⇒ từ chối (đặt hạn hôm nay là BẬT nó) — chỉ Seller Center',
+            u1.data.lines?.[0]?.startDate === MAI && u1.data.lines?.[0]?.endDate === M3 && u2 instanceof ToolError && /chưa bắt đầu/.test(u2.message) && /Seller Center/.test(u2.message),
+            json([u1.data.lines?.[0], u2?.message]))
+        doiSan(() => { skuCua('AO-M').special_price = 84000 })   // người đổi giá KM trên Seller Center sau khi lập
+        await luuCauHinhLazada(cU, { executionMode: 'auto' })
+        const rU = await thucThiLazada(cU, u1.id)
+        dung('12z8. giá / hạn KM trên Lazada đổi sau khi lập ⇒ failed, không gửi',
+            rU.status === 'failed' && /đã đổi từ lúc lập kế hoạch/.test(rU.result?.lines?.[0]?.message || '') && ghiKm().length === 0, json(rU.result))
+
+        // ── kết thúc sớm ('ket-thuc')
+        datLai(); datLazada(); goi.length = 0; bayGio = NOW
+        const cK = ngCanh()
+        const k1 = await nem(() => taoKeHoachKetThucKmLazada(cK, { key: '101:1011' }))
+        const kt = await taoKeHoachKetThucKmLazada(cK, { key: '303:3031' })
+        const dK = kt.data.lines?.[0]
+        dung('12z9. kết thúc sớm: SKU không có KM ⇒ từ chối; KM Long Time ⇒ giữ giá KM 120.000, hạn hôm nay → hôm nay, NÓI THẬT chưa rõ 0 giờ hay hết ngày; lãi sau = ở giá gốc',
+            k1 instanceof ToolError && /không có giá khuyến mãi/.test(k1.message) && kt.kind === 'promo' && kt.data.op === 'ket-thuc' && dK?.salePrice === 120000
+            && dK?.startDate === H && dK?.endDate === H && dK?.priceAfter === 150000 && /không có lệnh gỡ/.test(kt.data.warning || '') && /chậm nhất hết hôm nay/.test(kt.data.warning || '')
+            && dK?.profitAfter > dK?.profit, json(kt.data))
+        await luuCauHinhLazada(cK, { executionMode: 'auto' })
+        const rK = await thucThiLazada(cK, kt.id)
+        const gK = ghiKm()[0]
+        dung('12z10. ghi kết thúc: gửi lại CHÍNH giá KM 120.000 với hạn hôm nay → hôm nay (Lazada không có lệnh gỡ)',
+            rK.status === 'succeeded' && ghiKm().length === 1 && gK?.giaKm === 120000 && gK?.gia === 150000 && gK?.tuNgay === H && gK?.denNgay === H, json(gK))
+        const sau1 = dongSku(await xayTrangThaiLazada(cK), 'KM')
+        bayGio = dau + NGAY + 2 * GIO   // 2 giờ sáng mai: qua hết hôm nay + biên 1 giờ
+        const sau2 = dongSku(await xayTrangThaiLazada(cK), 'KM')
+        const kG = await taoKeHoachGiaLazada(cK, { itemId: '303', price: 155000 })
+        dung('12z11. tới hết hôm nay khách vẫn trả 120.000; qua hôm nay + biên 1 giờ ⇒ hết hạn: khách trả giá gốc, Pilot đổi giá gốc được',
+            sau1?.promoPrice === 120000 && sau1?.promoEndDate === H && sau1?.customerPrice === 120000 && sau2?.promoPrice === null && sau2?.customerPrice === 150000
+            && sau2?.enabled === true && kG.status === 'draft' && kG.data.price === 155000, json([sau1, sau2]))
+        bayGio = NOW
+
+        datLai(); datLazada(); goi.length = 0; bayGio = NOW
+        doiSan(() => Object.assign(skuCua('KM'), { special_from_date: HQ, special_to_date: H }))
+        const k2 = await nem(() => taoKeHoachKetThucKmLazada(ngCanh(), { key: '303:3031' }))
+        dung('12z12. KM có hạn tự hết hết hôm nay ⇒ không cần kết thúc sớm (không lập)', k2 instanceof ToolError && /tự hết hạn hết ngày/.test(k2.message), k2?.message)
+
+        const rt12 = fs.readFileSync(path.join(__dirname, '..', 'src', 'routes', 'lazadaPilot.ts'), 'utf8')
+        dung('12z13. route: promo-create / promo-edit / promo-end là việc GHI (chỉ quản lý), chỉ LẬP kế hoạch — ghi lên Lazada qua /execute',
+            /'promo-create':\s*\{\s*ghi:\s*true,\s*chay:[^\n]*taoKeHoachKmLazada\(/.test(rt12) && /'promo-edit':\s*\{\s*ghi:\s*true,[^\n]*taoKeHoachSuaKmLazada\(/.test(rt12)
+            && /'promo-end':\s*\{\s*ghi:\s*true,[^\n]*taoKeHoachKetThucKmLazada\(/.test(rt12))
     }
 
     console.log(`\n${dat} ca đạt, ${loi} ca hỏng`)

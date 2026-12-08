@@ -526,11 +526,56 @@ export class LazadaService extends PlatformService {
         return ten || String(s?.SellerSku ?? s?.SkuId ?? '').trim()
     }
 
-    /** Giá khách đang trả của một SKU: special_price khi có và thấp hơn price (đo 13/11: đơn thật bán đúng special_price). */
-    static giaDangBanSku(s: any): number {
+    /** Giá khách đang trả của một SKU: special_price khi ĐANG HIỆU LỰC (kmCuaSku) và thấp hơn price (đo 13/11: đơn thật bán đúng
+     *  special_price). Giá khuyến mãi đã hết hạn / chưa tới ngày bắt đầu ⇒ khách trả giá gốc. */
+    static giaDangBanSku(s: any, now: number = Date.now()): number {
         const goc = Number(s?.price) || 0
-        const km = Number(s?.special_price) || 0
-        return km > 0 && (goc <= 0 || km < goc) ? km : goc
+        const km = LazadaService.kmCuaSku(s, now)
+        return km.trangThai === 'dang-chay' && (goc <= 0 || km.gia < goc) ? km.gia : goc
+    }
+
+    /** Biên an toàn khi coi giá khuyến mãi là ĐÃ HẾT: múi giờ ngày khuyến mãi chỉ SUY RA (giờ địa phương VN) — lệch thì thà coi
+     *  còn chạy thêm một giờ (để yên giá gốc) còn hơn đổi giá gốc lúc khách vẫn trả giá khuyến mãi. */
+    static readonly KM_HET_BIEN_MS = 3600_000
+
+    /**
+     * Ngày "yyyy-MM-dd" / "yyyy-MM-dd HH:mm[:ss]" của Lazada (giờ địa phương VN — SUY RA, tài liệu không nói múi giờ: ví dụ
+     * GetProductItem của Indonesia lệch đúng +7 giờ so với updatedTime) ⇒ epoch ms; `cuoiNgay` = ngày trơn tính tới HẾT ngày đó.
+     * Chuỗi số ≥ 12 chữ số = epoch ms. Không hiểu ⇒ null.
+     */
+    static msNgayLazada(v: any, cuoiNgay = false): number | null {
+        const t = String(v ?? '').trim()
+        if (!t) return null
+        if (/^\d{12,}$/.test(t)) return Number(t)
+        const m = t.match(/^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?)?$/)
+        if (!m) return null
+        const [y, mo, d] = [Number(m[1]), Number(m[2]) - 1, Number(m[3])]
+        const coGio = m[4] !== undefined
+        const ms = Date.UTC(y, mo, d, coGio ? Number(m[4]) : 0, coGio ? Number(m[5]) : 0, coGio && m[6] ? Number(m[6]) : 0) - 7 * 3600_000
+        if (!Number.isFinite(ms)) return null
+        return !coGio && cuoiNgay ? ms + 86400_000 - 1 : ms
+    }
+
+    /**
+     * Giá khuyến mãi (special_price) của MỘT SKU đọc từ GetProducts, theo NGÀY (08/12/2026 — Lazada Pilot ghi giá khuyến mãi có hạn):
+     *  - `special_price` ≤ 0 ⇒ 'khong';
+     *  - KHÔNG trường ngày nào ⇒ "Long Time" (vĩnh viễn, ANN 1747 — đo 13/11: 58/89 SKU gian thật đều kiểu này) ⇒ 'dang-chay';
+     *  - ngày lấy `special_*_time` ("yyyy-MM-dd HH:mm") trước, không có thì `special_*_date` (ngày trơn: bắt đầu đầu ngày, kết
+     *    thúc HẾT ngày); hết hạn = qua giờ kết thúc + KM_HET_BIEN_MS ⇒ 'het-han'; chưa tới giờ bắt đầu ⇒ 'sap-chay';
+     *  - ngày không hiểu được ⇒ coi như không có mốc đó (an toàn: còn chạy).
+     * `tuNgay` / `denNgay` = ngày VN "yyyy-MM-dd" để GỬI LẠI khi sửa giá (rỗng = Long Time).
+     */
+    static kmCuaSku(s: any, now: number = Date.now()): { gia: number; trangThai: 'khong' | 'dang-chay' | 'sap-chay' | 'het-han'; tu: number | null; den: number | null; tuNgay: string; denNgay: string; vinhVien: boolean } {
+        const gia = Number(s?.special_price)
+        const tu = LazadaService.msNgayLazada(s?.special_from_time) ?? LazadaService.msNgayLazada(s?.special_from_date)
+        const den = LazadaService.msNgayLazada(s?.special_to_time) ?? LazadaService.msNgayLazada(s?.special_to_date, true)
+        const ngay = (ms: number | null) => (ms == null ? '' : new Date(ms + 7 * 3600_000).toISOString().slice(0, 10))
+        // Long Time kiểu cũ: ngày kết thúc +100 năm
+        const vinhVien = den == null || den - now > 50 * 365 * 86400_000
+        const goc = { tu, den, tuNgay: vinhVien ? '' : ngay(tu), denNgay: vinhVien ? '' : ngay(den), vinhVien }
+        if (!(Number.isFinite(gia) && gia > 0)) return { gia: 0, trangThai: 'khong', ...goc }
+        const trangThai = den != null && now > den + LazadaService.KM_HET_BIEN_MS ? 'het-han' : tu != null && now < tu ? 'sap-chay' : 'dang-chay'
+        return { gia, trangThai, ...goc }
     }
 
     /** Trạng thái mã → bộ chữ chung của bảng sản phẩm sàn (NORMAL / UNLIST / DELETED / BANNED). Giá trị lạ giữ NGUYÊN. */
@@ -595,14 +640,42 @@ export class LazadaService extends PlatformService {
      * (đọc 14/11/2026): mỗi <Sku> mang ItemId / SkuId / SellerSku + Price / SalePrice / SaleStartDate / SaleEndDate / Quantity,
      * trường nào không gửi thì không đổi; ≤ 50 SKU một lần. Cố ý KHÔNG gửi:
      *  - Quantity — đổi giá không được đụng tồn (tồn đi đường riêng UpdateSellableQuantity, có cầu dao);
-     *  - SalePrice / ngày khuyến mãi — tài liệu không nói SalePrice có bắt buộc kèm ngày không, cũng không nói cách XOÁ giá
-     *    khuyến mãi ⇒ không đoán (lõi đẩy giá để yên SKU đang có special_price).
+     *  - SalePrice / ngày khuyến mãi — giá khuyến mãi đi đường riêng `updateSalePrice` (Lazada Pilot, kế hoạch người duyệt); lõi
+     *    đẩy giá để yên SKU đang có special_price CÒN HIỆU LỰC (kmCuaSku).
      * VND không có phần lẻ ⇒ số nguyên (lỗi 4104 "price precision" của Lazada). Giá ≤ 0 ⇒ ném, không gửi.
      */
     static xmlGiaMotSku(o: { itemId?: string; skuId?: string; sellerSku?: string; gia: number }): string {
         const gia = Math.round(Number(o.gia))
         if (!Number.isFinite(gia) || gia <= 0) throw new Error(`Lazada: giá không hợp lệ (${o.gia}) — KHÔNG gửi`)
         return '<Request><Product><Skus><Sku>' + LazadaService.theMaSku(o) + `<Price>${gia}</Price>` + '</Sku></Skus></Product></Request>'
+    }
+
+    /** Tỷ lệ giá khuyến mãi / giá gốc Lazada nhận (lỗi 4119 "Special Price rate … is out of range 0.20 ~ 1.00", bài cộng đồng 465). */
+    static readonly KM_TY_LE_TOI_THIEU = 0.2
+
+    /**
+     * `payload` JSON của UpdatePriceQuantity cho MỘT SKU — GIÁ KHUYẾN MÃI (08/12/2026, Lazada Pilot «Khuyến mãi»). Theo ví dụ chính
+     * thức JSON (tài liệu 120759 §3.1, ANN 1747 cho Long Time): mọi giá trị là CHUỖI; luôn gửi kèm Price hiện tại (tỷ lệ 4119 so với
+     * Price); `SaleStartDate` / `SaleEndDate` "yyyy-MM-dd" theo ngày VN, cả hai "" = Long Time (vĩnh viễn). Cố ý KHÔNG gửi Quantity
+     * (đổi giá không được đụng tồn). Rào trước khi gửi (sai ⇒ NÉM, không gửi): giá nguyên dương, giá KM < giá gốc (4157), tỷ lệ
+     * ≥ 0,20 (4119), ngày đúng dạng hoặc cùng rỗng, bắt đầu ≤ kết thúc (4117). VND không phần lẻ ⇒ số nguyên (4104 / 4121).
+     */
+    static jsonKmMotSku(o: { itemId?: string; skuId?: string; sellerSku?: string; gia: number; giaKm: number; tuNgay: string; denNgay: string }): string {
+        const gia = Math.round(Number(o.gia)), giaKm = Math.round(Number(o.giaKm))
+        if (!Number.isFinite(gia) || gia <= 0) throw new Error(`Lazada: giá gốc không hợp lệ (${o.gia}) — KHÔNG gửi`)
+        if (!Number.isFinite(giaKm) || giaKm <= 0) throw new Error(`Lazada: giá khuyến mãi không hợp lệ (${o.giaKm}) — KHÔNG gửi`)
+        if (giaKm >= gia) throw new Error(`Lazada: giá khuyến mãi ${giaKm} phải thấp hơn giá gốc ${gia} — KHÔNG gửi`)
+        if (giaKm / gia < LazadaService.KM_TY_LE_TOI_THIEU - 1e-9) throw new Error(`Lazada: giá khuyến mãi ${giaKm} dưới ${LazadaService.KM_TY_LE_TOI_THIEU * 100}% giá gốc ${gia} (Lazada từ chối 4119) — KHÔNG gửi`)
+        const tu = String(o.tuNgay ?? '').trim(), den = String(o.denNgay ?? '').trim()
+        const dang = /^\d{4}-\d{2}-\d{2}$/
+        if ((tu || den) && !(dang.test(tu) && dang.test(den))) throw new Error(`Lazada: ngày khuyến mãi phải cùng dạng yyyy-MM-dd hoặc cùng rỗng (${tu || '""'} → ${den || '""'}) — KHÔNG gửi`)
+        if (tu && tu > den) throw new Error(`Lazada: ngày bắt đầu ${tu} sau ngày kết thúc ${den} (Lazada từ chối 4117) — KHÔNG gửi`)
+        const ma: Record<string, string> = {}
+        for (const [k, v] of [['ItemId', o.itemId], ['SkuId', o.skuId], ['SellerSku', o.sellerSku]] as const) {
+            if (v !== undefined && v !== null && String(v).trim() !== '') ma[k] = String(v).trim()
+        }
+        if (!ma.SkuId && !ma.SellerSku) throw new Error(`Lazada: mã ${o.itemId || '?'} thiếu cả SkuId lẫn SellerSku — không biết ghi giá khuyến mãi cho SKU nào, KHÔNG gửi`)
+        return JSON.stringify({ Request: { Product: { Skus: { Sku: { ...ma, Price: String(gia), SalePrice: String(giaKm), SaleStartDate: tu, SaleEndDate: den } } } } })
     }
 
     /** Câu lỗi NGUYÊN VĂN của một lời gọi GHI (kèm `detail` từng SKU khi Lazada trả) — lỗi kênh (token) gắn nhãn riêng. */
@@ -648,6 +721,20 @@ export class LazadaService extends PlatformService {
         const payload = LazadaService.xmlGiaMotSku({ itemId, skuId, sellerSku, gia: price })
         const data = await this.httpPost(this.buildUrl('/product/price_quantity/update', { payload }), {})
         if (data.code !== '0' && data.code !== 0) throw LazadaService.loiGhi(data, 'price_quantity/update')
+    }
+
+    /**
+     * Đặt / sửa GIÁ KHUYẾN MÃI (SalePrice + SaleStartDate / SaleEndDate) của MỘT SKU — UpdatePriceQuantity, payload JSON
+     * (jsonKmMotSku). 08/12/2026, chủ shop "làm hết đi" (Lazada Pilot thiếu khuyến mãi).
+     *
+     * ⚠ GHI SÀN THẬT. Chỉ Lazada Pilot gọi, qua kế hoạch NGƯỜI duyệt (lib/lazadaPilot — rào giá sàn, chính sách, đọc lại giá sống
+     * ngay trước khi ghi). Lazada KHÔNG có API gỡ giá khuyến mãi: "kết thúc sớm" = ngày kết thúc hôm nay. Lỗi Lazada (kể cả
+     * `detail` từng SKU — 4119 tỷ lệ, 4157 KM ≥ giá gốc, 4162 bị chiến dịch khoá) ném NGUYÊN VĂN.
+     */
+    async updateSalePrice(o: { itemId: string; skuId?: string; sellerSku?: string; gia: number; giaKm: number; tuNgay: string; denNgay: string }): Promise<void> {
+        const payload = LazadaService.jsonKmMotSku(o)
+        const data = await this.httpPost(this.buildUrl('/product/price_quantity/update', { payload }), {})
+        if (data.code !== '0' && data.code !== 0) throw LazadaService.loiGhi(data, 'price_quantity/update (khuyến mãi)')
     }
 
     /**

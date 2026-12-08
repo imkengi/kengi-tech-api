@@ -31,9 +31,10 @@
 //  GetProducts cả gian ở mỗi lượt (chạy thử lẫn thật) — đọc hỏng / mã không thấy trên sàn ⇒ KHÔNG đổi (không có "cách cũ"
 //  theo giá lưu, như đẩy tồn Lazada). Mỗi SKU: giá bán lẻ của mã kho trùng SellerSku (SKU đại diện dùng mã kho đã nối),
 //  giá vốn + phí ngành của mã + rào giá sàn như trên. Giá khách đang trả = special_price khi thấp hơn price (đo 13/11:
-//  đơn thật bán đúng special_price) ⇒ SKU CÓ special_price thì ĐỂ YÊN (nhóm 'khuyenMai'): đổi Price không đổi giá khách trả,
-//  có thể bật lại một giá khuyến mãi đang tắt, hoặc bị Lazada chặn (4119); tài liệu UpdatePriceQuantity không nói cách gỡ
-//  giá khuyến mãi ⇒ không đoán. Ghi: UpdatePriceQuantity MỘT SKU một lời gọi, CHỈ thẻ <Price> (không Quantity / SalePrice).
+//  đơn thật bán đúng special_price) ⇒ SKU CÓ special_price CÒN HIỆU LỰC (đang / sắp chạy; hết hạn thì thôi — 08/12/2026,
+//  LazadaService.kmCuaSku) thì ĐỂ YÊN (nhóm 'khuyenMai'): đổi Price không đổi giá khách trả, có thể bật lại một giá khuyến mãi
+//  đang tắt, hoặc bị Lazada chặn (4119); giá khuyến mãi sửa ở Lazada Pilot (tab Khuyến mãi, kế hoạch người duyệt).
+//  Ghi: UpdatePriceQuantity MỘT SKU một lời gọi, CHỈ thẻ <Price> (không Quantity / SalePrice).
 //  Lazada ⇒ chính sách của Lazada Pilot (14/11/2026; chưa lưu ⇒ MẶC ĐỊNH; đọc hỏng ⇒ dừng như hai sàn kia) — không mượn
 //  chính sách Pilot sàn khác.
 //
@@ -120,9 +121,11 @@ function cauChinhSachLazada(pol: Parameters<typeof thamSoTinh>[0]): string {
         + '. Chỉ đổi GIÁ GỐC từng SKU; SKU đang có giá khuyến mãi để yên.'
 }
 
-/** SKU Lazada có special_price ⇒ để yên — lý do theo đúng tình trạng giá khuyến mãi (đang bật / đang tắt). */
-function lyDoKhuyenMaiLazada(km: number, goc: number): string {
-    const xem = 'Kengi chưa ghi giá khuyến mãi Lazada (tài liệu Lazada không nói cách đặt / gỡ giá khuyến mãi) — để yên; đổi ở Lazada Seller Center.'
+/** SKU Lazada có special_price CÒN HIỆU LỰC (đang chạy / sắp chạy — LazadaService.kmCuaSku) ⇒ để yên — lý do theo đúng tình trạng
+ *  giá khuyến mãi (đang bật / đang tắt / sắp chạy). Giá khuyến mãi ĐÃ HẾT HẠN thì khách trả giá gốc ⇒ SKU đổi giá như thường. */
+function lyDoKhuyenMaiLazada(km: number, goc: number, sapChayTu?: string): string {
+    const xem = 'Nút này chỉ đổi giá gốc — để yên; sửa giá khuyến mãi ở Lazada Pilot (tab Khuyến mãi) hoặc Lazada Seller Center.'
+    if (sapChayTu) return `Sắp chạy giá khuyến mãi ${vnd(km)} từ ${sapChayTu.split('-').reverse().join('/')} (giá gốc ${vnd(goc)}) — đổi giá gốc lúc này làm lệch mức giảm đã đặt. ${xem}`
     return goc > 0 && km < goc
         ? `Đang có giá khuyến mãi ${vnd(km)} (giá gốc ${vnd(goc)}) — khách trả giá khuyến mãi, đổi giá gốc không đổi giá khách trả. ${xem}`
         : `Có giá khuyến mãi ${vnd(km)} đang tắt (không thấp hơn giá gốc ${vnd(goc)}) — nâng giá gốc lên trên mức này là bật lại giá khuyến mãi, Lazada cũng có thể từ chối. ${xem}`
@@ -135,7 +138,7 @@ function lyDoKhuyenMaiLazada(km: number, goc: number): string {
  *     không có / giá lẻ ≤ 0 ⇒ bỏ qua (ghi chú "chưa nối kho");
  *  2. giá khách đang trả (giaDangBanSku) = giá cần đẩy ⇒ giữ nguyên (trừ force);
  *  3. rào giá sàn: giá vốn của chính SKU (giaVonHangLoat), phí theo ngành của mã, chính sách `pol`;
- *  4. SKU có special_price ⇒ để yên (nhóm 'khuyenMai').
+ *  4. SKU có special_price còn hiệu lực (đang / sắp chạy — hết hạn thì thôi) ⇒ để yên (nhóm 'khuyenMai').
  * `skipped` đếm mã không thấy trên sàn (mỗi mã một) + SKU bị bỏ ở bước 1–4.
  */
 async function lapKeHoachLazada(prisma: any, service: any, onlineProducts: any[], o: { force: boolean; pol: Parameters<typeof thamSoTinh>[0]; bangPhi: Awaited<ReturnType<typeof docMauPhiTheoNganh>> }): Promise<{ keHoach: DongKeHoach[]; boQua: DongBoQua[]; skipped: number; docSan: string[] }> {
@@ -193,10 +196,10 @@ async function lapKeHoachLazada(prisma: any, service: any, onlineProducts: any[]
         const chan = chanGiaDuoiSan(targetPrice, kq)
         if (chan) { skipped++; boQua.push({ id: d.p.id, sku: nhan, gia: targetPrice, lyDo: chan, nhom: nhomRao(giaVon, mp, kq, targetPrice) }); continue }
 
-        const km = Number(d.s?.special_price) || 0
-        if (km > 0) {
+        const km = LazadaService.kmCuaSku(d.s)
+        if (km.trangThai === 'dang-chay' || km.trangThai === 'sap-chay') {
             skipped++
-            boQua.push({ id: d.p.id, sku: nhan, gia: targetPrice, lyDo: lyDoKhuyenMaiLazada(km, Number(d.s?.price) || 0), nhom: 'khuyenMai' })
+            boQua.push({ id: d.p.id, sku: nhan, gia: targetPrice, lyDo: lyDoKhuyenMaiLazada(km.gia, Number(d.s?.price) || 0, km.trangThai === 'sap-chay' ? km.tuNgay || undefined : undefined), nhom: 'khuyenMai' })
             continue
         }
         keHoach.push({ p: d.p, targetPrice, sku: nhan, giaCu, lz: { ...(d.skuId ? { skuId: d.skuId } : {}), ...(d.sellerSku ? { sellerSku: d.sellerSku } : {}), daiDien: d.daiDien } })

@@ -7,6 +7,7 @@
  *     rào giá sàn từng SKU, SKU có special_price để yên, mã không thấy / SKU chưa nối kho nói ra, đọc hỏng ⇒ không ghi gì,
  *     chạy thử không gọi ghi sàn, chạy thật gọi đúng SkuId + SellerSku, chỉ SKU đại diện cập nhật giá lưu, chính sách của
  *     LAZADA PILOT (chưa lưu ⇒ mặc định; đọc hỏng ⇒ dừng; không mượn chính sách Shopee / TikTok Pilot), chưa biết phí ⇒ không ghi.
+ *     Giá khuyến mãi có HẠN (08/12/2026): KM đã hết hạn ⇒ khách trả giá gốc, đẩy giá như thường; KM sắp chạy ⇒ để yên.
  *
  * Không gọi mạng, không đụng CSDL. Chạy: npm run check:lazada-gia
  */
@@ -140,7 +141,8 @@ async function main() {
         }
         return { pz, ghi, listing }
     }
-    const sanGia = (o: { hongDoc?: boolean; loiGhi?: Record<string, string> } = {}) => {
+    /** `kmHan`: trường thêm cho SKU khuyến mãi KM / KMT (ngày special_from_date / special_to_date — B19) */
+    const sanGia = (o: { hongDoc?: boolean; loiGhi?: Record<string, string>; kmHan?: { KM?: any; KMT?: any } } = {}) => {
         const goi: string[] = [], doc: string[] = []
         return {
             goi, doc,
@@ -153,8 +155,8 @@ async function main() {
                         tong: 7, items: [
                             ma(201, 'Một SKU', [sku(5101, 'MOT', 180000)]),
                             ma(202, 'Ba phân loại', [sku(5201, 'PA', 150000), sku(5202, 'PB', 130000), sku(5203, 'PC', 110000)]),
-                            ma(203, 'Khuyến mãi bật', [sku(5301, 'KM', 250000, { special_price: 150000 })]),
-                            ma(204, 'Khuyến mãi tắt', [sku(5401, 'KMT', 250000, { special_price: 300000 })]),
+                            ma(203, 'Khuyến mãi bật', [sku(5301, 'KM', 250000, { special_price: 150000, ...(o.kmHan?.KM || {}) })]),
+                            ma(204, 'Khuyến mãi tắt', [sku(5401, 'KMT', 250000, { special_price: 300000, ...(o.kmHan?.KMT || {}) })]),
                             ma(206, 'Hạ giá', [sku(5601, 'HA', 200000), sku(5602, 'HB', 250000)]),
                             ma(207, 'SKU phụ', [sku(5701, 'RA', 170000), sku(5702, 'RB', 170000)]),
                             ma(208, 'Giá lẻ', [sku(5801, 'LE', 200000)]),
@@ -287,6 +289,23 @@ async function main() {
             && (thu.data?.docSan || []).length === 1 && /PC\.$/.test(thu.data?.docSan?.[0] || ''), JSON.stringify(thu.data))
     }
 
+    {
+        // ngày VN theo ĐỒNG HỒ THẬT (lõi đẩy giá xét hạn theo Date.now()): hết hạn 2 ngày trước (qua hẳn biên 1 giờ), sắp chạy từ 2 ngày nữa
+        const ngay = (ms: number) => new Date(ms + 7 * 3600_000).toISOString().slice(0, 10)
+        const N = 86400_000, bay = Date.now()
+        const g = taoCuaHang(), san = sanGia({ kmHan: {
+            KM: { special_from_date: ngay(bay - 5 * N), special_to_date: ngay(bay - 2 * N) },
+            KMT: { special_price: 200000, special_from_date: ngay(bay + 2 * N), special_to_date: ngay(bay + 5 * N) },
+        } })
+        const thu = await dayGiaLenSan(g.pz, 'chL', { dryRun: true, giaLap: { dichVu: san.dichVu } })
+        const d = thu.data || {}
+        const vd = (s: string) => (d.viDuBoQua || []).find((x: any) => x.sku === s)
+        const doi = (d.viDuDoi || []).map((x: any) => `${x.sku}:${x.giaCu}>${x.giaMoi}`).join()
+        ca('B19 KM có HẠN: KM đã hết hạn ⇒ khách trả giá gốc 250k, đẩy giá kho 220k như thường; KMT sắp chạy (giá KM 200k) ⇒ để yên, nói "Sắp chạy" + ngày bắt đầu',
+            thu.ok && d.seDay === 4 && /KM:250000>220000/.test(doi) && d.demBoQua?.khuyenMai === 1
+            && /^Sắp chạy giá khuyến mãi 200\.000đ từ \d\d\/\d\d\/\d{4} \(giá gốc 250\.000đ\)/.test(vd('KMT')?.lyDo || '') && /Lazada Seller Center/.test(vd('KMT')?.lyDo || ''),
+            JSON.stringify({ seDay: d.seDay, doi, dem: d.demBoQua, KMT: vd('KMT'), KM: vd('KM') }))
+    }
     console.log(`\n${dat}/${dat + hong} ca đạt`)
     if (hong) process.exit(1)
 }
