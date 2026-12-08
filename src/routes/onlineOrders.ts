@@ -1511,6 +1511,41 @@ router.put('/products/:id', authMiddleware, requirePermission('online_orders.man
     res.json({ success: true, data: { id: req.params.id, ...req.body } })
 })
 
+// ─── Kích thước + cân nặng GÓI HÀNG của sản phẩm TikTok (08/12/2026) — lõi lib/kichThuocGoiTikTok ───────────────
+// GET  /products/:id/kich-thuoc-goi — số ĐANG KHAI trên TikTok (đọc sống) + cân quy đổi (D×R×C/6000) + cân tính phí
+//      (số lớn hơn, làm tròn lên 0,5 kg) + lần Kengi gửi gần nhất (TikTok còn phải duyệt nên GET sàn vẫn ra số cũ một lúc).
+// POST /products/kich-thuoc-goi — body { items: [{ onlineProductId, dai, rong, cao, canNangGram }], gui?: boolean }.
+//      gui khác true ⇒ chỉ kiểm + tính, KHÔNG gọi TikTok. ≤ 50 sản phẩm / lượt. Ghi = partial_edit CHỈ package_dimensions +
+//      package_weight (không bao giờ skus[]). Quyền: cặp route ghi hàng xóm + quyền lẻ online_products.edit_info (Cài đặt).
+router.get('/products/:id/kich-thuoc-goi', authMiddleware, requirePermission('online_products.view', 'online_orders.view', 'orders.view'), async (req: AuthRequest, res: Response) => {
+    try {
+        const { docKichThuocGoi } = await import('../lib/kichThuocGoiTikTok')
+        const kq = await docKichThuocGoi(req.storePrisma!, String(req.params.id))
+        if (!kq.ok) { res.status(kq.http).json({ success: false, error: kq.loi }); return }
+        res.json({ success: true, data: kq.data })
+    } catch (err: any) {
+        console.error('Doc kich thuoc goi TikTok error:', err)
+        res.status(500).json({ success: false, error: errMsg(err) })
+    }
+})
+
+router.post('/products/kich-thuoc-goi', authMiddleware, requirePermission('online_products.edit_info', 'online_orders.manage', 'orders.edit'), async (req: AuthRequest, res: Response) => {
+    try {
+        const { suaKichThuocGoi } = await import('../lib/kichThuocGoiTikTok')
+        const { ipNguoiGoi } = await import('../lib/ipNguoiGoi')
+        const kq = await suaKichThuocGoi(req.storePrisma!, req.body || {}, {
+            userId: req.user?.userId || null,
+            userName: req.user?.email || null,
+            ip: ipNguoiGoi(req),
+        })
+        if (!kq.ok) { res.status(kq.http).json({ success: false, error: kq.loi }); return }
+        res.json({ success: true, data: kq.data })
+    } catch (err: any) {
+        console.error('Sua kich thuoc goi TikTok error:', err)
+        res.status(500).json({ success: false, error: errMsg(err) })
+    }
+})
+
 
 
 // GET /api/online-orders/:id

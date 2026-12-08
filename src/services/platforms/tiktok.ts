@@ -679,6 +679,27 @@ export class TikTokService extends PlatformService {
         if (data.code !== 0) throw new Error(`TikTok prices/update: [${data.code}] ${data.message || 'Unknown error'}`)
     }
 
+    /**
+     * Sửa KÍCH THƯỚC + CÂN NẶNG GÓI HÀNG (08/12/2026) — POST /product/202309/products/{id}/partial_edit
+     * (quyền seller.product.write, cùng quyền đẩy giá/tồn). Thân dựng ở lib/kichThuocGoiTikTok.thanPartialEdit.
+     * ⛔ CHỈ nhận đúng package_dimensions + package_weight: partial_edit coi skus[] là DANH SÁCH ĐỦ — SKU id vắng mặt
+     * bị TikTok XOÁ phân loại, trường con vắng bị ghi rỗng. Khoá lạ ⇒ ném lỗi, không gửi.
+     * Sửa xong TikTok duyệt lại sản phẩm (bản cũ vẫn bán trong lúc duyệt; bị từ chối thì giữ bản cũ).
+     */
+    async suaKichThuocGoi(productId: string, than: { package_dimensions: Record<string, string>; package_weight: Record<string, string> }): Promise<any> {
+        const khoa = Object.keys(than || {})
+        const la = khoa.filter(k => k !== 'package_dimensions' && k !== 'package_weight')
+        if (la.length || !than?.package_dimensions || !than?.package_weight) {
+            throw new Error(`Chặn gửi partial_edit: thân chỉ được có package_dimensions + package_weight (có: ${khoa.join(', ') || 'trống'})`)
+        }
+        const path = `/product/202309/products/${encodeURIComponent(String(productId))}/partial_edit`
+        const bodyObj = { package_dimensions: than.package_dimensions, package_weight: than.package_weight }
+        const { url, headers } = this.buildUrl(path, {}, JSON.stringify(bodyObj))
+        const data = await this.httpPost(url, bodyObj, headers)
+        if (data.code !== 0) throw new Error(`TikTok partial_edit: [${data.code}] ${data.message || 'Unknown error'}`)
+        return data.data
+    }
+
     // ─── Shipping Documents ────────────────────────────────────────────────────
 
     /**
