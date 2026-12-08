@@ -54,7 +54,7 @@ const THANG: Record<string, number> = {
     july: 7, august: 8, september: 9, october: 10, november: 11, december: 12,
 }
 
-/** "1,851,983" → 1851983; "2011983.0" → 2011983. Không đọc được ⇒ NaN. */
+/** "1,234,567" → 1234567; "7654321.0" → 7654321. Không đọc được ⇒ NaN. */
 export function docSoTien(s: string): number {
     const n = parseFloat(String(s ?? '').replace(/,/g, ''))
     return Number.isFinite(n) ? Math.round(n) : NaN

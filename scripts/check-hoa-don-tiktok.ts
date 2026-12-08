@@ -144,8 +144,8 @@ function phanA() {
         && soHoaDonTuTenTep('VNTT12.pdf') === null && soHoaDonTuTenTep('Invoice.pdf') === null
         && soHoaDonTuTenTep('VNTT100000000001-x-Invoice.pdf.exe') === null && soHoaDonTuTenTep('a/VNTT100000000001.pdf') === null
         && soHoaDonTuTenTep('') === null)
-    ca('A22 docSoTien: "1,851,983" ⇒ 1851983; "2011983.0" ⇒ 2011983; rác ⇒ NaN',
-        docSoTien('1,851,983') === 1_851_983 && docSoTien('2011983.0') === 2_011_983 && Number.isNaN(docSoTien('abc')))
+    ca('A22 docSoTien: "1,234,567" ⇒ 1234567; "7654321.0" ⇒ 7654321; rác ⇒ NaN',
+        docSoTien('1,234,567') === 1_234_567 && docSoTien('7654321.0') === 7_654_321 && Number.isNaN(docSoTien('abc')))
     ca('A23 khoá chống trùng TIKTOK|MST|số', !!hd && khoaHoaDonTikTok(hd) === `TIKTOK|${MST}|VNTT100000000001`)
     ca('A24 ngày hoá đơn = 00:00 giờ VN (không lệch sang hôm trước dù máy chạy UTC)', ngayVn('2026-12-07').toISOString() === '2026-12-06T17:00:00.000Z')
     const mt = hd ? moTaChiPhiTikTok(hd) : ''
@@ -472,6 +472,8 @@ function phanD() {
     ca('D5 quét mở hộp thư CHỈ ĐỌC và không ghi gì vào hộp thư', /readOnly: true/.test(sv) && !/messageFlagsAdd|messageDelete|messageMove/.test(sv))
     const pkg = JSON.parse(doc('package.json'))
     ca('D6 có trong check:all', String(pkg.scripts['check:all-goc']).includes('check:hoa-don-tiktok') && !!pkg.scripts['check:hoa-don-tiktok'])
+    ca('D7 «Chi phí (30 ngày)» ở chi tiết chi nhánh chỉ đếm phiếu đã duyệt, bỏ trả nợ NCC (phiếu chờ duyệt từ hộp thư không lọt vào)',
+        /prisma\.expense\.aggregate\(\{\s*where: \{ \.\.\.locCN, date: \{ gte: thirtyDaysAgo \}, \.\.\.DIEU_KIEN_CHI_PHI_HIEU_LUC \}/.test(doc('src/routes/branches.ts')))
 }
 
 async function main() {

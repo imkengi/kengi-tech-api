@@ -6,6 +6,7 @@ import { requirePermission } from '../middleware/permissionMiddleware'
 import { errMsg } from '../lib/errorResponse'
 import { cacheGet, cacheSet, cacheDel } from '../lib/cache'
 import { ensureDefaultWarehouses } from './warehouses'
+import { DIEU_KIEN_CHI_PHI_HIEU_LUC } from '../lib/luatThueHKD'
 
 const router = Router()
 
@@ -247,9 +248,11 @@ router.get('/:id/detail', authMiddleware, async (req: AuthRequest, res: Response
                 _count: true,
                 _sum: { total: true },
             }).catch(() => ({ _count: 0, _sum: { total: 0 } })),
-            // Expense stats (30 days)
+            /* Chi phí 30 ngày — CHỈ phiếu đã duyệt, bỏ trả nợ NCC (08/12/2026). Bản cũ cộng MỌI trạng thái: phiếu đã huỷ,
+             * phiếu CHỜ DUYỆT bóc từ hộp thư (hoá đơn XML, quảng cáo TikTok) và supplier_payment (trả nợ NCC — tiền hàng
+             * đã nằm trong giá vốn) ⇒ ô "Chi phí" phình, "Lợi nhuận (30 ngày)" tụt. Cùng điều kiện thẻ Lãi/Lỗ, sổ thuế HKD. */
             () => prisma.expense.aggregate({
-                where: { ...locCN, date: { gte: thirtyDaysAgo } },
+                where: { ...locCN, date: { gte: thirtyDaysAgo }, ...DIEU_KIEN_CHI_PHI_HIEU_LUC },
                 _count: true,
                 _sum: { amount: true },
             }).catch(() => ({ _count: 0, _sum: { amount: 0 } })),
