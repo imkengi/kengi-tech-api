@@ -21,6 +21,9 @@
  *  7. Lịch; cửa hàng bật tiện ích mà CHƯA mở trang (bảng chưa có) ⇒ 'chua-cau-hinh' êm: chỉ câu dò to_regclass, không câu nào
  *     đụng bảng thiếu (Prisma khỏi in 42P01 mỗi phút), ≤ MỘT dòng info / cửa hàng / tiến trình; bảng có ⇒ y như cũ; lỗi khác ⇒ ném.
  *  8. Kiểm kết nối (chỉ đọc), làm mới token.  9. Tiện ích lazada_pilot chỉ-quản-trị + nối dây (soát mã nguồn).
+ * 10. Lãi riêng theo nhóm / mã hàng (08/12/2026): trạng thái / kế hoạch / thực thi (đọc lại quy tắc) / chu kỳ theo quy tắc của
+ *     chính SKU; mã thắng nhóm, nhóm cha phủ nhóm con; SKU đại diện không lan sang phân loại khác; form chung không đè; trần 500;
+ *     cảnh báo sàn riêng thấp hơn sàn chung; cùng khoá với nút «Đẩy giá lên sàn»; soát nguồn mọi chỗ tính giá đi qua polSku.
  */
 import * as fs from 'fs'
 import * as path from 'path'
@@ -28,8 +31,10 @@ import {
     khoBoNhoLazada, chuanHoaChinhSachLazada, docChinhSachLazada, xayTrangThaiLazada, taoKeHoachGiaLazada, thucThiLazada,
     chayChuKyLazada, luuCauHinhLazada, huyKeHoachLazada, chayTheoLichLazada, kiemKetNoiLazada, moDichVuLazada,
     laLoiTokenLazada, skuTuMaLazada, khoaSkuLazada, xoaBoNhoDocLazada, LoiKhuyenMaiLazada, LoiHetLuotGhi,
+    luuLaiRiengLazada, xoaLaiRiengLazada, timHangKhoLazada, polSku,
     type NgCanhLazada, type DichVuLazada,
 } from '../src/lib/lazadaPilot'
+import { polCua, khoaListing } from '../src/lib/laiRiengPilot'
 import { LazadaService } from '../src/services/platforms/lazada'
 import { xoaDemPhiTheoNganh } from '../src/lib/shopeeTuQuan'
 import { viecCanNguoi, ketQuaDeBao } from '../src/lib/pilotBaoChuShop'
@@ -136,7 +141,10 @@ const prisma: any = {
     },
     product: {
         findMany: async ({ where, select, take }: any) => hang.filter(h => h.productType === 'goods' && !h.mergedIntoId && !h.bundleId
-            && (where?.stock?.gt === undefined || h.stock > where.stock.gt))
+            && (where?.stock?.gt === undefined || h.stock > where.stock.gt)
+            // tìm mã (timHangKhoLazada): tên / SKU chứa từ khoá, không phân biệt hoa thường
+            && (!where?.OR || where.OR.some((d: any) => (d.name?.contains && h.name.toLowerCase().includes(d.name.contains.toLowerCase()))
+                || (d.sku?.contains && h.sku.toLowerCase().includes(d.sku.contains.toLowerCase())))))
             .sort((a, b) => b.stock - a.stock).slice(0, take ?? 1e9).map(h => chon(h, select)),
     },
     skuMapping: { findMany: async () => [] },
@@ -148,8 +156,9 @@ const prisma: any = {
         if (sql.includes('"OnlineOrderItem"')) return daBan.map(d => ({ ...d }))
         if (sql.includes('FROM "Product"')) {
             const ids: string[] = v[0] || [], skus: string[] = v[1] || []
+            // nhomHang / nhomCha1 = cột COT_NHOM_SQL (lãi riêng theo nhóm hàng kho, mục 10)
             return hang.filter(h => ids.includes(h.id) || skus.includes(h.sku.toLowerCase()))
-                .map(h => ({ id: h.id, sku: h.sku, name: h.name, description: h.description, costPrice: h.costPrice, mergedIntoId: null, mergedRate: 1 }))
+                .map(h => ({ id: h.id, sku: h.sku, name: h.name, description: h.description, costPrice: h.costPrice, mergedIntoId: null, mergedRate: 1, nhomHang: h.category?.name ?? null, nhomCha1: h.nhomCha1 ?? null, nhomCha2: null }))
         }
         return []
     },
@@ -918,6 +927,114 @@ async function main() {
             && /router\.post\('\/:action', authMiddleware, chanChuaBat, chanXem,/.test(rt) && /router\.get\('\/state', authMiddleware, chanChuaBat, chanXem,/.test(rt))
         dung('9i. nút "Đẩy giá lên sàn" kênh Lazada theo chính sách Lazada Pilot', /await docChinhSachLazada\(prisma\)/.test(dg))
         dung('9j. sổ đổi cấu hình có nhãn Lazada (gian, SKU / chu kỳ)', /export const NHAN_LAZADA/.test(dc) && /Gian Lazada Pilot quản/.test(dc))
+    }
+
+    // ─── 10. Lãi riêng theo nhóm / mã hàng (08/12/2026) ─────────────────────────
+    {
+        datLai(); datLazada(); goi.length = 0; bayGio = NOW
+        // nhóm hàng kho: AO-M (pAM) thuộc «Áo», nhóm cha «Thời trang»; các mã khác «Nhóm»
+        const pAM = hang.find(h => h.id === 'pAM')!
+        pAM.category = { name: 'Áo' }; pAM.nhomCha1 = 'Thời trang'
+        const ctx = ngCanh()
+        const st0 = await xayTrangThaiLazada(ctx)
+        const san0 = dongSku(st0, 'OC4')?.pricing.floor, sanAs0 = dongSku(st0, 'AO-S')?.pricing.floor
+        const r1 = await luuLaiRiengLazada(ctx, { rule: { scope: 'sku', key: 'OC4', targetMarginRate: 0.3, minMarginRate: 0.2 } })
+        dung('10a. lưu quy tắc theo mã ⇒ trả danh sách, không cảnh báo (sàn riêng ≥ sàn chung)', r1.rules.length === 1 && r1.rule.key === 'OC4' && !r1.warning, json(r1))
+        const st1 = await xayTrangThaiLazada(ctx)
+        const oc = dongSku(st1, 'OC4')
+        dung('10b. trạng thái: SKU có quy tắc ⇒ giá đề xuất / sàn theo lãi riêng, dòng mang marginRule; SKU khác giữ mức chung',
+            san0 === 127200 && oc?.pricing.floor > 132000 && oc?.pricing.price > 146000 && oc?.marginRule?.key === 'OC4'
+            && dongSku(st1, 'AO-S')?.pricing.floor === sanAs0 && !dongSku(st1, 'AO-S')?.marginRule, json(oc))
+        dung('10c. trạng thái có danh sách nhóm hàng kho (khoGroups) và nhóm của từng SKU (localCategory)',
+            Array.isArray(st1.status.khoGroups) && dongSku(st1, 'AO-M')?.localCategory === 'Áo' && dongSku(st1, 'OC4')?.localCategory === 'Nhóm')
+        const duoi = await nem(() => taoKeHoachGiaLazada(ctx, { itemId: '101', price: 132000 }))
+        dung('10d. kế hoạch: giá trên sàn CHUNG (127.200) nhưng dưới sàn RIÊNG ⇒ từ chối', duoi instanceof ToolError, duoi?.message)
+        const kLen = await taoKeHoachGiaLazada(ctx, { itemId: '101', price: oc.pricing.floor })
+        dung('10e. nâng đúng lên sàn riêng (vượt biên độ 10%) được; kế hoạch ghi quy tắc đang áp + sàn riêng',
+            kLen.status === 'draft' && kLen.data.economics.marginRule?.key === 'OC4' && kLen.data.economics.floor === oc.pricing.floor, json(kLen.data.economics))
+
+        const r2 = await luuLaiRiengLazada(ctx, { rule: { scope: 'nhom', key: 'Thời trang', targetMarginRate: 0.25, minMarginRate: 0.03 } })
+        dung('10f. sàn riêng THẤP hơn sàn chung ⇒ vẫn lưu, kèm cảnh báo', r2.rules.length === 2 && /THẤP hơn biên tối thiểu chung/.test(r2.warning || ''), json(r2))
+        const st2 = await xayTrangThaiLazada(ctx)
+        dung('10g. quy tắc nhóm CHA («Thời trang») phủ SKU thuộc nhóm con («Áo»); AO-S (nhóm khác) giữ mức chung',
+            dongSku(st2, 'AO-M')?.marginRule?.key === 'Thời trang' && !dongSku(st2, 'AO-S')?.marginRule, json(dongSku(st2, 'AO-M')?.marginRule))
+        await luuLaiRiengLazada(ctx, { rule: { scope: 'sku', key: 'ao-m', targetMarginRate: 0.4, minMarginRate: 0.1 } })
+        await luuLaiRiengLazada(ctx, { rule: { scope: 'sku', key: 'AO-S', targetMarginRate: 0.4, minMarginRate: 0.3 } })
+        const st3 = await xayTrangThaiLazada(ctx)
+        dung('10h. quy tắc theo MÃ thắng quy tắc nhóm (khoá không phân biệt hoa thường)', /^ao-m$/i.test(dongSku(st3, 'AO-M')?.marginRule?.key || ''), json(dongSku(st3, 'AO-M')?.marginRule))
+        dung('10i. quy tắc của SKU đại diện (AO-S) KHÔNG lan sang phân loại khác của cùng mã (AO-L)',
+            dongSku(st3, 'AO-S')?.marginRule?.key === 'AO-S' && !dongSku(st3, 'AO-L')?.marginRule, json(dongSku(st3, 'AO-L')))
+
+        await luuCauHinhLazada(ctx, { policy: { marginRules: [], targetMarginRate: 0.2 } })
+        const cfgSau = await ctx.kho.docCauHinh()
+        dung('10j. form chính sách chung KHÔNG đè / xoá quy tắc lãi riêng', cfgSau?.policy.marginRules?.length === 4 && cfgSau?.policy.targetMarginRate === 0.2, json(cfgSau?.policy))
+        const soDoi = ctx.kho._nhatKy.filter(w => w.action === 'config' && /Lãi riêng theo nhóm \/ mã hàng/.test(w.payload?.tomTat || ''))
+        dung('10k. sổ "Đổi cấu hình" ghi TỪNG quy tắc (một dòng mỗi lần lưu) dưới nhãn Lazada', soDoi.length === 4 && /OC4/.test(soDoi[0].payload.tomTat) && !/Thời trang/.test(soDoi[0].payload.tomTat), json(soDoi.map(w => w.payload.tomTat)))
+
+        const x1 = await xoaLaiRiengLazada(ctx, { scope: 'sku', key: 'oc4' })
+        const nSo = ctx.kho._nhatKy.length
+        const x2 = await xoaLaiRiengLazada(ctx, { scope: 'sku', key: 'KHONG-CO' })
+        const st4 = await xayTrangThaiLazada(ctx)
+        dung('10l. xoá quy tắc ⇒ SKU về mức chung; xoá quy tắc không có ⇒ daXoa false, không ghi sổ',
+            x1.daXoa && x1.rules.length === 3 && !x2.daXoa && ctx.kho._nhatKy.length === nSo && !dongSku(st4, 'OC4')?.marginRule, json({ x1, x2 }))
+
+        // thực thi đọc lại quy tắc HIỆN TẠI: lập theo sàn chung, chủ shop thêm quy tắc nâng sàn rồi mới duyệt ⇒ không ghi Lazada
+        datLai(); datLazada(); goi.length = 0; bayGio = NOW
+        const ctx2 = ngCanh()
+        const k2 = await taoKeHoachGiaLazada(ctx2, { itemId: '101', price: 132000 })
+        await luuCauHinhLazada(ctx2, { executionMode: 'auto' })
+        await luuLaiRiengLazada(ctx2, { rule: { scope: 'sku', key: 'OC4', targetMarginRate: 0.3, minMarginRate: 0.2 } })
+        const r = await thucThiLazada(ctx2, k2.id)
+        dung('10m. thực thi đọc lại lãi riêng: quy tắc thêm SAU khi lập ⇒ failed, KHÔNG ghi Lazada',
+            r.status === 'failed' && /đã đổi từ lúc lập kế hoạch/.test(r.result?.message || '') && ghiLz().length === 0, json(r.result))
+
+        // chu kỳ: OC4 theo quy tắc riêng — kế hoạch mang quy tắc, giá ≥ sàn riêng
+        datLai(); datLazada(); goi.length = 0; bayGio = NOW
+        const ctx3 = ngCanh()
+        await luuLaiRiengLazada(ctx3, { rule: { scope: 'sku', key: 'OC4', targetMarginRate: 0.3, minMarginRate: 0.2 } })
+        const sanRieng = dongSku(await xayTrangThaiLazada(ctx3), 'OC4')?.pricing.floor
+        await chayChuKyLazada(ctx3)
+        const kOc = ctx3.kho._keHoach.find(k => k.data?.sellerSku === 'OC4')
+        dung('10n. chu kỳ: SKU theo lãi riêng — kế hoạch mang quy tắc, giá không dưới sàn riêng',
+            kOc?.data?.economics?.marginRule?.key === 'OC4' && kOc.data.price >= sanRieng && kOc.data.economics.floor === sanRieng, json(kOc?.data))
+
+        // trần 500 quy tắc — sửa quy tắc đã có khi đầy vẫn được
+        const ctx4 = ngCanh()
+        for (let i = 0; i < 500; i++) await luuLaiRiengLazada(ctx4, { scope: 'sku', key: `M${i}`, targetMarginRate: 0.2, minMarginRate: 0.1 })
+        const tran = await nem(() => luuLaiRiengLazada(ctx4, { scope: 'sku', key: 'M500', targetMarginRate: 0.2, minMarginRate: 0.1 }))
+        const sua = await luuLaiRiengLazada(ctx4, { scope: 'sku', key: 'M7', targetMarginRate: 0.3, minMarginRate: 0.1 })
+        dung('10o. tối đa 500 quy tắc; sửa quy tắc đã có khi đầy vẫn được', tran instanceof ToolError && /Tối đa 500/.test(tran.message) && sua.rules.length === 500, tran?.message)
+
+        // cùng khoá với nút «Đẩy giá lên sàn» (lib/dayGiaLenSan nhánh Lazada: khoaListing({ sku: SellerSku }, vốn))
+        const pol = chuanHoaChinhSachLazada({ marginRules: [{ scope: 'nhom', key: 'Áo', targetMarginRate: 0.3, minMarginRate: 0.2 }, { scope: 'sku', key: 'X1', targetMarginRate: 0.4, minMarginRate: 0.25 }] })
+        const v = { giaVon: 1, sku: 'KHO-1', nhomHang: 'Áo', nhomCha: [] as string[] }
+        const a = polSku(pol, { sellerSku: 'X1' }, v), b = polCua(pol, khoaListing({ sku: 'X1' }, v))
+        const c = polSku(pol, { sellerSku: 'Y' }, v), d = polCua(pol, khoaListing({ sku: 'Y' }, v))
+        const e = polSku(pol, { sellerSku: 'Y' }, { ...v, sku: 'X1' })
+        dung('10p. polSku = đúng khoá của nút «Đẩy giá lên sàn»: SellerSku, rồi mã kho, rồi nhóm',
+            a.laiRieng?.key === 'X1' && b.laiRieng?.key === 'X1' && c.laiRieng?.key === 'Áo' && d.laiRieng?.key === 'Áo' && e.laiRieng?.key === 'X1' && a.minMarginRate === 0.25)
+
+        const nguon = (p: string) => fs.readFileSync(path.join(__dirname, '..', p), 'utf8')
+        const lz = nguon('src/lib/lazadaPilot.ts'), rt = nguon('src/routes/lazadaPilot.ts'), dc = nguon('src/lib/pilotDoiCauHinh.ts')
+        const goiTinh = (lz.match(/thamSoTinh\(/g) || []).length - 1   // trừ chính dòng khai báo hàm
+        dung('10q. lazadaPilot: MỌI thamSoTinh(…) theo chính sách của SKU (polH), không theo chính sách cả gian',
+            goiTinh >= 4 && goiTinh === (lz.match(/thamSoTinh\(polH,/g) || []).length, `${goiTinh} lời gọi`)
+        dung('10r. lyDoPhiChuaDuTin theo biên của SKU, không theo biên cả gian', !/lyDoPhiChuaDuTin\([^)]*\b(pol|cfg\.policy|polS)\.minMarginRate/.test(lz))
+        dung('10s. route: margin-rule-save / -delete là thao tác GHI', /'margin-rule-save': \{ ghi: true/.test(rt) && /'margin-rule-delete': \{ ghi: true/.test(rt))
+        dung('10t. form chính sách bỏ marginRules; sổ đổi cấu hình Lazada có nhãn lãi riêng',
+            /marginRules: _boQua/.test(lz) && /export const NHAN_LAZADA[\s\S]*?'policy\.marginRules'[\s\S]*?\n\}/.test(dc) && /NHAN_LAZADA[^}]*'policy\.marginRules'/.test(dc))
+
+        // bộ chọn «Một mã hàng»: tìm trong kho, chỉ đọc
+        datLai(); datLazada(); goi.length = 0
+        const ctx5 = ngCanh()
+        const tim = await timHangKhoLazada(ctx5, { keyword: 'ao' })
+        const tSku = tim.products.map((p: any) => p.sku).sort()
+        const tS = tim.products.find((p: any) => p.sku === 'AOTHUN-S'), tM = tim.products.find((p: any) => p.sku === 'AO-M')
+        dung('10u. tìm mã hàng trong kho theo tên / SKU; mã kho đã nối với gian ⇒ listed; trường đủ cho bộ chọn; không gọi Lazada',
+            JSON.stringify(tSku) === JSON.stringify(['AO-M', 'AOTHUN-S']) && tS?.listed === true && tM?.listed === false && tS?.hasCost === true && tS?.hasImage === true
+            && tS?.category === 'Nhóm' && goi.length === 0 && ctx5.kho._nhatKy.length === 0, json(tim))
+        dung('10v. từ khoá rỗng ⇒ không tìm; route product-search là thao tác ĐỌC',
+            (await timHangKhoLazada(ctx5, { keyword: '  ' })).products.length === 0 && /'product-search': \{ ghi: false/.test(rt))
     }
 
     console.log(`\n${dat} ca đạt, ${loi} ca hỏng`)

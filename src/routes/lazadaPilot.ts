@@ -17,7 +17,7 @@ import { lyDoChanPilot, TIEN_ICH_LAZADA_PILOT } from '../lib/tienIchCuaHang'
 import { chanXemPilot } from '../lib/quyenXemPilot'
 import {
     khoSqlLazada, xayTrangThaiLazada, chayChuKyLazada, thucThiLazada, taoKeHoachGiaLazada, huyKeHoachLazada,
-    kiemKetNoiLazada, luuCauHinhLazada, HUONG_DAN_LAZADA_PILOT, type NgCanhLazada,
+    kiemKetNoiLazada, luuCauHinhLazada, luuLaiRiengLazada, xoaLaiRiengLazada, timHangKhoLazada, HUONG_DAN_LAZADA_PILOT, type NgCanhLazada,
 } from '../lib/lazadaPilot'
 
 const router = Router()
@@ -75,6 +75,11 @@ const VIEC: Record<string, { ghi: boolean; chay: Viec }> = {
     },
     cancel: { ghi: true, chay: (ctx, b) => huyKeHoachLazada(ctx, String(b?.planId || '')) },
     config: { ghi: true, chay: (ctx, b) => luuCauHinhLazada(ctx, b) },
+    // Lãi riêng theo nhóm hàng / mã hàng (08/12/2026) — cùng hợp đồng với Shopee Pilot (lib/laiRiengPilot)
+    'margin-rule-save': { ghi: true, chay: (ctx, b) => luuLaiRiengLazada(ctx, b) },
+    'margin-rule-delete': { ghi: true, chay: (ctx, b) => xoaLaiRiengLazada(ctx, { scope: b?.scope, key: b?.key }) },
+    // tìm mã hàng trong kho cho bộ chọn lãi riêng — chỉ đọc
+    'product-search': { ghi: false, chay: (ctx, b) => timHangKhoLazada(ctx, { keyword: b?.keyword }) },
     connection: { ghi: false, chay: ctx => kiemKetNoiLazada(ctx) },
 }
 

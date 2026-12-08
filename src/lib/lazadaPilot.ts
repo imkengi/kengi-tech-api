@@ -30,10 +30,12 @@ import { ToolError } from './mcpTypes'
 import { tinhGiaDeXuat, danhGiaGia, chanGiaDuoiSan, lyDoPhiChuaDuTin, lyDoChuaBietPhi, dongChuKyChuaBietPhi, SO_DON_TU_GHI, type ThamSoGia, type KetQuaGia, type MauPhi } from './giaShopee'
 import { docMauPhiSanPham, docMauPhiTheoNganh, tomTatMauPhi, luuDanhMucSan } from './shopeeTuQuan'
 import { num, giaVonHangLoat, soBan14Ngay, daBanCuaListing, timUngVien, THIEU_MO_TA, type VonListing } from './shopeeThaoTac'
-import { chuanHoaChinhSach, quyetDinhGia, vuotBienDong, dauNgayVN, dayTonChuKy, cauConDuoiSan, NGHI_DOI_GIA_MS } from './shopeePilot'
+import { chuanHoaChinhSach, quyetDinhGia, vuotBienDong, dauNgayVN, dayTonChuKy, cauConDuoiSan, nhomHangKho, NGHI_DOI_GIA_MS } from './shopeePilot'
+import { chuanHoaLaiRieng, polCua, khoaListing, moTaLaiRieng, TRAN_LAI_RIENG, type LaiRieng } from './laiRiengPilot'
 import { baoChuShop, ketQuaDeBao } from './pilotBaoChuShop'
 import { ghiDoiCauHinh, NHAN_LAZADA } from './pilotDoiCauHinh'
 import { docTrangThaiMay, khoDoiCua, type KhoDoi } from './pilotDoi'
+import { apTonBanOnline } from './daChiNhanh'
 import { LazadaService } from '../services/platforms/lazada'
 
 const docJson = (s: any, d: any = null) => { try { return s ? JSON.parse(s) : d } catch { return d } }
@@ -60,6 +62,9 @@ export interface ChinhSachLazada {
     /** chu kỳ đổi giá tối đa bao nhiêu SKU */
     maxRepricePerCycle: number
     automation: { reprice: boolean; syncStock: boolean }
+    /** Lãi riêng theo nhóm hàng / mã hàng (08/12/2026, cùng lib/laiRiengPilot với Shopee Pilot) — vắng = mọi SKU theo hai biên lãi
+     *  chung ở trên. Tính giá cho MỘT SKU thì lấy chính sách qua polSku / polCua, đừng đọc thẳng targetMarginRate / minMarginRate. */
+    marginRules?: LaiRieng[]
 }
 
 /** Chuẩn hoá chính sách — phần chung kẹp đúng như Shopee Pilot (lib/shopeePilot.chuanHoaChinhSach), phần riêng ở đây
@@ -68,6 +73,8 @@ export function chuanHoaChinhSachLazada(x: any): ChinhSachLazada {
     const c = chuanHoaChinhSach(x)
     const tu = x?.automation || {}
     return {
+        // chỉ mang trường khi có quy tắc — chính sách chưa khai giữ đúng hình cũ (sổ "Đổi cấu hình" không đổi)
+        ...(c.marginRules?.length ? { marginRules: c.marginRules } : {}),
         targetMarginRate: c.targetMarginRate, minMarginRate: c.minMarginRate, maxPriceChangeRate: c.maxPriceChangeRate,
         maxWritesPerDay: c.maxWritesPerDay, priceStep: c.priceStep, packagingCost: c.packagingCost, adsRate: c.adsRate,
         affiliateRate: c.affiliateRate, vatRate: c.vatRate,
@@ -95,6 +102,17 @@ export async function docChinhSachLazada(prisma: any): Promise<ChinhSachLazada> 
         throw new ToolError('Không đọc được chính sách Lazada Pilot của cửa hàng — không ghi giá khi chưa biết giá sàn chủ shop đặt. Thử lại sau.')
     }
     return chuanHoaChinhSachLazada(docJson(r?.policy, {}))
+}
+
+/**
+ * Chính sách cho MỘT SKU Lazada: lãi riêng theo mã (SellerSku của SKU → mã kho của SKU) rồi theo nhóm hàng kho (+ hai cấp cha)
+ * của mã kho SKU đó. Không quy tắc nào khớp ⇒ nguyên `pol`. KHOÁ y hệt nút «Đẩy giá lên sàn» (lib/dayGiaLenSan, nhánh Lazada:
+ * khoaListing({ sku: SellerSku }, vốn của SKU)) — hai đường cùng một giá sàn cho cùng một SKU. KHÔNG lấy SKU lưu của listing làm
+ * khoá: Lazada bắt buộc SellerSku từng SKU, phân loại B không được ăn quy tắc của mã A chỉ vì A là SKU đại diện.
+ * MỌI chỗ tính giá / giá sàn của một SKU phải đi qua đây — quên một chỗ là chỗ đó hạ dưới sàn riêng (check-lazada-pilot soát nguồn).
+ */
+export function polSku<T extends ChinhSachLazada>(pol: T, s: { sellerSku?: string | null } | null | undefined, v?: VonListing | null): T & { laiRieng?: LaiRieng } {
+    return polCua(pol, khoaListing({ sku: s?.sellerSku || null }, v || null))
 }
 
 function thamSoTinh(p: ChinhSachLazada, giaVon: number, phi: MauPhi): ThamSoGia {
@@ -730,9 +748,11 @@ export async function xayTrangThaiLazada(ctx: NgCanhLazada): Promise<any> {
     const audit = await ctx.kho.dsNhatKy(100)
     const todayWrites = await ctx.kho.demGhiTuLuc(dauNgayVN(now))
     const thue = await nhacThue(ctx.prisma, pol)
+    // nhóm hàng kho (+ số mặt hàng một quy tắc nhóm phủ) cho bộ chọn lãi riêng — đọc hỏng ⇒ danh sách rỗng, trang vẫn mở
+    const nhomKho = await nhomHangKho(ctx.prisma).catch(() => [])
     const channels = kenh.map(c => ({ id: c.id, name: c.name, shopId: c.shopId, authorized: !!c.accessToken }))
     const status: any = {
-        executionMode: cfg.executionMode, policy: pol, channels,
+        executionMode: cfg.executionMode, policy: pol, channels, khoGroups: nhomKho,
         shop: ch ? { id: ch.id, name: ch.name, shopId: ch.shopId, authorized: !!ch.accessToken, tokenExpiresAt: ch.tokenExpiresAt ? new Date(ch.tokenExpiresAt).getTime() : null } : null,
         schedule: { ...cfg.schedule, nextRunAt: cfg.nextRunAt, lastRunAt: cfg.lastRunAt, lastResult: cfg.lastResult },
         ...(thue ? { taxNote: thue } : {}),
@@ -793,7 +813,8 @@ export async function xayTrangThaiLazada(ctx: NgCanhLazada): Promise<any> {
         const v = von.get(s.khoa)
         const giaVon = v && v.giaVon > 0 ? v.giaVon : 0
         const mp = bang.chon(l?.categoryId || s.nganh)
-        const ts = thamSoTinh(pol, giaVon, mp)
+        const polH = polSku(pol, s, v)   // lãi riêng theo mã / nhóm hàng của SKU
+        const ts = thamSoTinh(polH, giaVon, mp)
         const kq = tinhGiaDeXuat(ts)
         const dangBan = skuDangBanLazada(s)
         const hold = lyDoDeYen(deYen, s.khoa, s.giaGoc)
@@ -810,7 +831,8 @@ export async function xayTrangThaiLazada(ctx: NgCanhLazada): Promise<any> {
             imageUrl: s.anh || l?.imageUrl || null, costPrice: giaVon || null,
             currentPrice: s.giaGoc || null, promoPrice: s.giaKm || null, customerPrice: giaKhachTra(s) || null, stock: s.ton,
             sold14: daBan ? daBanCuaListing(daBan, { sku: s.sellerSku, localProductId: v?.productId || (l && laSkuDaiDien(l, s) ? l.localProductId : null) }) : null,
-            mapped: !!v, localSku: v?.sku || null,
+            mapped: !!v, localSku: v?.sku || null, localCategory: v?.nhomHang || null,
+            ...(polH.laiRieng ? { marginRule: polH.laiRieng } : {}),
             enabled: !loi,
             ...(hold ? { hold } : {}),
             pricing: { ...giaUi(kq, ts, mp), fee: tomTatMauPhi(mp, bang), snapshot: { price: s.giaGoc, stock: s.ton } },
@@ -855,14 +877,15 @@ export async function taoKeHoachGiaLazada(ctx: NgCanhLazada, b: { itemId?: strin
     const v = await vonSku(ctx.prisma, l, s)
     if (!v || !(v.giaVon > 0)) throw new ToolError(`${nhan} chưa có giá vốn trong kho — không đổi giá khi không biết lãi/lỗ.`)
     const mauPhi = await docMauPhiSanPham(ctx.prisma, ch, l.categoryId || s.nganh)   // phí ĐÚNG ngành của mã
-    const ts = thamSoTinh(cfg.policy, v.giaVon, mauPhi)
+    const polH = polSku(cfg.policy, s, v)   // lãi riêng theo mã / nhóm hàng của SKU
+    const ts = thamSoTinh(polH, v.giaVon, mauPhi)
     const kq = tinhGiaDeXuat(ts)
     if (!kq.hopLe && !(kq.giaSan > 0)) throw new ToolError(mauPhi.chuaBiet ? lyDoChuaBietPhi(mauPhi.soDon, ch.name) : kq.lyDo || 'Không tính được giá sàn')
     const giaCu = s.giaGoc
     const chan = chanGiaDuoiSan(gia, kq) || vuotBienDong(giaCu, gia, cfg.policy.maxPriceChangeRate, kq.giaSan)
     if (chan) throw new ToolError(chan)
     const dk = danhGiaGia(gia, ts), xau = danhGiaGia(gia, ts, true)
-    const phiChuaTin = lyDoPhiChuaDuTin(gia, mauPhi, cfg.policy.minMarginRate * 100)
+    const phiChuaTin = lyDoPhiChuaDuTin(gia, mauPhi, polH.minMarginRate * 100)
     return ctx.kho.taoKeHoach(keHoachMoi({
         khoa: s.khoa, itemId: s.itemId, skuId: s.skuId || null, sellerSku: s.sellerSku || null, sku: nhan,
         name: s.ten, ...(s.phanLoai ? { variant: s.phanLoai } : {}), price: gia,
@@ -871,6 +894,7 @@ export async function taoKeHoachGiaLazada(ctx: NgCanhLazada, b: { itemId?: strin
             marginRate: dk.bienPct / 100, profit: dk.loiNhuan, floor: kq.giaSan, suggested: kq.hopLe ? kq.giaDeXuat : null, cost: v.giaVon,
             fee: tomTatMauPhi(mauPhi),
             ...(kq.thamSo.phiAffiliatePct > 0 ? { affiliateProfit: xau.loiNhuan, affiliateMarginRate: xau.bienPct / 100 } : {}),
+            ...(polH.laiRieng ? { marginRule: polH.laiRieng } : {}),
         },
         ...(phiChuaTin ? { feeWarning: phiChuaTin } : {}),
     }, b.idempotencyKey, ctx.nguoi, now))
@@ -938,13 +962,15 @@ async function doiGiaLazada(ctx: NgCanhLazada, ch: any, d: any, pol: ChinhSachLa
     if (!v || !(v.giaVon > 0)) throw new ToolError(`${nhan} thiếu giá vốn — không đổi giá khi không biết lãi/lỗ.`)
     const gia = Math.round(Number(d.price) || 0)
     const mauPhi = await docMauPhiSanPham(ctx.prisma, ch, l.categoryId || s.nganh)
-    const kq = tinhGiaDeXuat(thamSoTinh(pol, v.giaVon, mauPhi))
+    // lãi riêng ĐỌC LẠI lúc ghi: quy tắc vừa thêm / sửa sau khi lập kế hoạch vẫn chặn được giá dưới sàn riêng
+    const polH = polSku(pol, s, v)
+    const kq = tinhGiaDeXuat(thamSoTinh(polH, v.giaVon, mauPhi))
     const chan = chanGiaDuoiSan(gia, kq)
     if (chan) throw new ToolError(`Giá vốn / phí / chính sách đã đổi từ lúc lập kế hoạch: ${chan}`)
     const loiBien = vuotBienDong(s.giaGoc, gia, pol.maxPriceChangeRate, kq.giaSan)
     if (loiBien) throw new ToolError(`Giá trên Lazada đã đổi từ lúc lập kế hoạch. ${loiBien}`)
     // Máy tự chạy + phí chưa đủ tin ⇒ chỉ được TĂNG giá (lãi mỗi đơn tăng theo giá, không bao giờ lỗ thêm)
-    const phiChuaTin = tuDong ? lyDoPhiChuaDuTin(gia, mauPhi, pol.minMarginRate * 100) : null
+    const phiChuaTin = tuDong ? lyDoPhiChuaDuTin(gia, mauPhi, polH.minMarginRate * 100) : null
     if (phiChuaTin && !(gia > s.giaGoc)) throw new ToolError(`Không tự hạ giá: ${phiChuaTin}`)
     // giữ giá cũ TRƯỚC khi ghi: `s` là chính đối tượng trong bản đọc nhớ — suaGiaTrongBanDoc sửa nó sang giá mới
     const giaCu = s.giaGoc
@@ -1109,13 +1135,12 @@ export async function chayChuKyLazada(ctx0: NgCanhLazada): Promise<any> {
                 return null
             })
             if (!daBan) results.push({ action: 'price', status: 'skipped', message: 'Không đọc được số đã bán 14 ngày — lượt này KHÔNG hạ giá hàng "bán chậm"; SKU dưới giá sàn / lãi dưới mục tiêu vẫn xét như thường.' })
-            const polS = chuanHoaChinhSach(pol)
             const daThucThi = await ctx.kho.dsKeHoachTheoTrangThai(['succeeded', 'uncertain'], now - CUA_SO_GIA_PILOT_MS)
             // máy đổi giá cùng SKU cách nhau ≥ 24 giờ tính từ lúc THỰC THI — trừ SKU đang dưới giá sàn
             const vuaDoi = new Set(daThucThi.filter(k => now - k.updatedAt < NGHI_DOI_GIA_MS).map(k => String(k.data?.khoa)))
             const giaPilot = giaPilotDaGhi(daThucThi)
             const deYen = await maDangDeYen(ctx, now)
-            const uv: { l: any; s: SkuSongLazada; mauPhi: MauPhi; giaSan: number; giaCu: number; quyet: { gia: number; lyDo: string }; uu: number }[] = []
+            const uv: { l: any; s: SkuSongLazada; mauPhi: MauPhi; polH: ChinhSachLazada & { laiRieng?: LaiRieng }; giaSan: number; giaCu: number; quyet: { gia: number; lyDo: string }; uu: number }[] = []
             for (const { l, s } of dong) {
                 const v = von.get(s.khoa)
                 if (!v || !(v.giaVon > 0)) continue
@@ -1123,7 +1148,8 @@ export async function chayChuKyLazada(ctx0: NgCanhLazada): Promise<any> {
                 // chưa biết phí (ngành chưa đo trong gian chưa khai phí) ⇒ quyetDinhGia sẽ im lặng "giữ nguyên" — đếm ra để nói
                 if (mauPhi.chuaBiet) { soChuaBietPhi++; continue }
                 const nhan = s.sellerSku || s.skuId
-                const ts = thamSoTinh(pol, v.giaVon, mauPhi)
+                const polH = polSku(pol, s, v)   // lãi riêng theo mã / nhóm hàng của SKU — mục tiêu, sàn, quyết định giá
+                const ts = thamSoTinh(polH, v.giaVon, mauPhi)
                 const kq = tinhGiaDeXuat(ts)
                 /* GIÁ KHUYẾN MÃI (special_price) ⇒ để yên cả hai chiều. Dưới giá sàn (theo giá KHÁCH TRẢ) mà kẹt khuyến mãi ⇒ máy
                  * không nâng được ⇒ chủ shop phải biết (dòng riêng, cần người). */
@@ -1138,7 +1164,7 @@ export async function chayChuKyLazada(ctx0: NgCanhLazada): Promise<any> {
                 const quyet = quyetDinhGia({
                     giaCu, ton: s.ton,
                     daBan14: daBan ? daBanCuaListing(daBan, { sku: s.sellerSku, localProductId: v.productId || (laSkuDaiDien(l, s) ? l.localProductId : null) }) : null,
-                    kq, bienHienTaiPct: danhGiaGia(giaCu, ts).bienPct, pol: polS,
+                    kq, bienHienTaiPct: danhGiaGia(giaCu, ts).bienPct, pol: chuanHoaChinhSach(polH),
                 })
                 /* GIÁ NGƯỜI VỪA SỬA: giá gốc đang bán ≠ giá Pilot ghi lần cuối ⇒ người vừa sửa (Seller Center, nút Đẩy giá…) ⇒ máy để
                  * yên 7 ngày kể từ lúc PHÁT HIỆN — cả khi máy chưa định đổi SKU đó. SKU Pilot chưa ghi (30 ngày) thì xét như cũ. */
@@ -1159,7 +1185,7 @@ export async function chayChuKyLazada(ctx0: NgCanhLazada): Promise<any> {
                 if (!quyet) continue
                 const uu = giaCu < kq.giaSan ? 0 : quyet.gia > giaCu ? 1 : 2
                 if (uu > 0 && vuaDoi.has(s.khoa)) { soVuaDoi++; continue }
-                uv.push({ l, s, mauPhi, giaSan: kq.giaSan, giaCu, quyet, uu })
+                uv.push({ l, s, mauPhi, polH, giaSan: kq.giaSan, giaCu, quyet, uu })
             }
             // đang dưới giá sàn trước, rồi tăng, hạ giá sau cùng
             uv.sort((a, b) => a.uu - b.uu)
@@ -1185,7 +1211,7 @@ export async function chayChuKyLazada(ctx0: NgCanhLazada): Promise<any> {
                     if (loiToken || soGhi >= tranGhi || soHoi >= tranGhi * 3 + TRAN_NHAP_MOI_CHU_KY) break
                     const ha = !(u.quyet.gia > u.giaCu)
                     // Phí chưa đủ tin ⇒ máy KHÔNG tự HẠ giá: để nháp chờ người duyệt. TĂNG giá thì được.
-                    const chuaTin = tuDong ? lyDoPhiChuaDuTin(u.quyet.gia, u.mauPhi, pol.minMarginRate * 100) : null
+                    const chuaTin = tuDong ? lyDoPhiChuaDuTin(u.quyet.gia, u.mauPhi, u.polH.minMarginRate * 100) : null
                     if (chuaTin && ha && soNhap >= TRAN_NHAP_MOI_CHU_KY) continue
                     soHoi++
                     const nhan = u.s.sellerSku || u.s.skuId
@@ -1317,7 +1343,10 @@ export async function luuCauHinhLazada(ctx: NgCanhLazada, b: any): Promise<CauHi
         channelId = b.channelId || null
     }
     const executionMode = b?.executionMode === 'auto' ? 'auto' : b?.executionMode === 'preview' ? 'preview' : cfg.executionMode
-    const policy = chuanHoaChinhSachLazada({ ...cfg.policy, ...(b?.policy || {}), automation: { ...cfg.policy.automation, ...(b?.policy?.automation || {}) } })
+    // lãi riêng theo nhóm / mã CHỈ đổi qua margin-rule-save / margin-rule-delete — form chính sách mở từ trước (giữ bản đọc cũ)
+    // gửi lại cả policy thì không được đè mất quy tắc vừa thêm ở tab khác (cùng luật Shopee Pilot)
+    const { marginRules: _boQua, ...polGui } = (b?.policy && typeof b.policy === 'object' ? b.policy : {}) as any
+    const policy = chuanHoaChinhSachLazada({ ...cfg.policy, ...polGui, automation: { ...cfg.policy.automation, ...(b?.policy?.automation || {}) } })
     const schedule = b?.schedule ? chuanHoaLichLazada({ ...cfg.schedule, ...b.schedule }) : cfg.schedule
     const doiLich = schedule.enabled !== cfg.schedule.enabled || schedule.intervalMinutes !== cfg.schedule.intervalMinutes
     const nextRunAt = !schedule.enabled ? null : (!doiLich && cfg.nextRunAt) ? cfg.nextRunAt : luc(ctx) + schedule.intervalMinutes * 60_000
@@ -1330,6 +1359,84 @@ export async function luuCauHinhLazada(ctx: NgCanhLazada, b: any): Promise<CauHi
         moi: { channelId, executionMode, policy, schedule },
     })
     return moi
+}
+
+// ─── Lãi riêng theo nhóm hàng / mã hàng (08/12/2026) ────────────────────────────
+
+const khoaLai = (scope: unknown, key: unknown) => `${String(scope ?? '')}:${String(key ?? '').trim().toLowerCase()}`
+const pctLai = (r: number) => `${(Math.round(r * 1000) / 10).toLocaleString('vi-VN')}%`
+
+/**
+ * Thêm / sửa MỘT quy tắc lãi riêng (lib/laiRiengPilot — cùng luật Shopee Pilot): mã thắng nhóm, nhóm gần thắng nhóm cha, nhóm thắng
+ * mức chung. Trùng phạm vi + khoá ⇒ thay; đổi cả phạm vi / khoá ⇒ gửi kèm oldScope + oldKey. Form chính sách chung KHÔNG đổi được
+ * danh sách này. Sổ "Đổi cấu hình" ghi đúng MỘT quy tắc trước → sau.
+ */
+export async function luuLaiRiengLazada(ctx: NgCanhLazada, b: any): Promise<{ rule: LaiRieng; rules: LaiRieng[]; warning?: string }> {
+    const { cfg } = await docCauHinhLazada(ctx)
+    const rule = chuanHoaLaiRieng(b?.rule ?? b)
+    const dsCu = cfg.policy.marginRules || []
+    const kMoi = khoaLai(rule.scope, rule.key)
+    const kCu = b?.oldScope && b?.oldKey ? khoaLai(b.oldScope, b.oldKey) : null
+    const truoc = dsCu.find(r => khoaLai(r.scope, r.key) === (kCu || kMoi)) || dsCu.find(r => khoaLai(r.scope, r.key) === kMoi) || null
+    const con = dsCu.filter(r => { const k = khoaLai(r.scope, r.key); return k !== kMoi && k !== kCu })
+    if (con.length >= TRAN_LAI_RIENG) throw new ToolError(`Tối đa ${TRAN_LAI_RIENG} quy tắc lãi riêng — xoá bớt quy tắc cũ.`)
+    const policy = chuanHoaChinhSachLazada({ ...cfg.policy, marginRules: [...con, rule] })
+    await ctx.kho.luuCauHinh({ ...cfg, policy, updatedAt: Date.now() })
+    await ghiDoiCauHinh(ctx.kho, {
+        nguoi: ctx.nguoi, nhan: NHAN_LAZADA,
+        cu: { policy: { marginRules: truoc ? moTaLaiRieng(truoc) : null } }, moi: { policy: { marginRules: moTaLaiRieng(rule) } },
+    })
+    // sàn riêng THẤP hơn sàn chung là cho phép (hàng xả, hàng kéo khách) nhưng phải nói ra — máy sẽ hạ mã đó sâu hơn mã khác
+    const warning = rule.minMarginRate + 1e-9 < cfg.policy.minMarginRate
+        ? `Giá sàn của quy tắc (${pctLai(rule.minMarginRate)}) THẤP hơn biên tối thiểu chung (${pctLai(cfg.policy.minMarginRate)}) — Pilot được hạ giá ${rule.scope === 'sku' ? 'mã' : 'nhóm'} «${rule.key}» sâu hơn các mặt hàng khác.`
+        : undefined
+    return { rule, rules: policy.marginRules || [], ...(warning ? { warning } : {}) }
+}
+
+/** Xoá MỘT quy tắc lãi riêng (theo phạm vi + khoá) — mặt hàng đó về lại lãi mục tiêu / biên tối thiểu chung. */
+export async function xoaLaiRiengLazada(ctx: NgCanhLazada, b: any): Promise<{ daXoa: boolean; rules: LaiRieng[] }> {
+    const { cfg } = await docCauHinhLazada(ctx)
+    const dsCu = cfg.policy.marginRules || []
+    const k = khoaLai(b?.scope, b?.key)
+    const truoc = dsCu.find(r => khoaLai(r.scope, r.key) === k)
+    if (!truoc) return { daXoa: false, rules: dsCu }
+    const policy = chuanHoaChinhSachLazada({ ...cfg.policy, marginRules: dsCu.filter(r => r !== truoc) })
+    await ctx.kho.luuCauHinh({ ...cfg, policy, updatedAt: Date.now() })
+    await ghiDoiCauHinh(ctx.kho, {
+        nguoi: ctx.nguoi, nhan: NHAN_LAZADA,
+        cu: { policy: { marginRules: moTaLaiRieng(truoc) } }, moi: { policy: { marginRules: null } },
+    })
+    return { daXoa: true, rules: policy.marginRules || [] }
+}
+
+/**
+ * Tìm mã hàng trong KHO (tên / SKU / mã vạch) — bộ chọn «Một mã hàng» của lãi riêng. CHỈ ĐỌC, không gọi Lazada. Tồn = tồn bán lên
+ * sàn được (nhiều chi nhánh ⇒ chi nhánh chính, lib/daChiNhanh). `listed` = mã kho đã nối / SKU lưu của một mã trên gian (phân loại
+ * không phải SKU đại diện thì không biết từ bản lưu ⇒ không gắn — thiếu nhãn chứ không nói sai).
+ */
+export async function timHangKhoLazada(ctx: NgCanhLazada, b: { keyword?: string }): Promise<{ products: any[] }> {
+    const tk = String(b?.keyword || '').trim().slice(0, 100)
+    if (!tk) return { products: [] }
+    const { ch } = await docCauHinhLazada(ctx)
+    const ds: any[] = await apTonBanOnline(ctx.prisma, await ctx.prisma.product.findMany({
+        where: {
+            productType: 'goods', mergedIntoId: null, bundleId: null,
+            OR: [{ name: { contains: tk, mode: 'insensitive' } }, { sku: { contains: tk, mode: 'insensitive' } }, { barcode: tk }],
+        },
+        select: { id: true, sku: true, name: true, stock: true, costPrice: true, category: { select: { name: true } }, _count: { select: { images: true } } },
+        orderBy: [{ stock: 'desc' }, { updatedAt: 'desc' }],
+        take: 30,
+    }))
+    const daCo: any[] = ch ? await ctx.prisma.onlineProduct.findMany({ where: { channelId: ch.id }, select: { localProductId: true, sku: true } }).catch(() => []) : []
+    const daCoId = new Set(daCo.map(l => l.localProductId).filter(Boolean))
+    const daCoSku = new Set(daCo.map(l => String(l.sku || '').trim().toLowerCase()).filter(Boolean))
+    return {
+        products: ds.map(p => ({
+            sku: p.sku, name: p.name, category: p.category?.name || null, stock: Number(p.stock) || 0,
+            hasCost: Number(p.costPrice) > 0, hasImage: (p._count?.images || 0) > 0,
+            listed: daCoId.has(p.id) || daCoSku.has(String(p.sku || '').trim().toLowerCase()),
+        })),
+    }
 }
 
 // ─── Chạy theo lịch (gọi từ cron/aiAgentCron) ───────────────────────────────────
@@ -1437,6 +1544,10 @@ Pilot chạy trên máy chủ Kengi, dữ liệu lấy thẳng từ kho của c�
    - Giá đang bán luôn đọc THẲNG từ Lazada (trang: bản đọc ≤ 5 phút; chu kỳ: đọc mới; thực thi: bản đọc ≤ 60 giây). Lazada trả giá
      0 / rỗng hoặc đọc hỏng ⇒ không đổi giá SKU đó; chu kỳ đọc hỏng ⇒ không đổi giá SKU nào, báo một dòng lý do.
    - Máy (chu kỳ Tự động) chỉ tự HẠ giá khi phí đã đo từ ≥ 30 đơn và đủ chắc ở mức giá đó. TĂNG giá thì máy vẫn tự làm.
+   - Lãi riêng theo nhóm hàng / mã hàng: đặt ở Tự động hóa → «Lãi riêng» (hoặc nút «Đặt lãi riêng cho mã này» ở chi tiết SKU).
+     Mã hàng thắng nhóm hàng; nhóm cha phủ cả nhóm con. SKU theo mã kho đã nối của nó — chưa nối thì theo mức chung. Giá đề xuất,
+     giá sàn, kế hoạch và chu kỳ đều tính theo quy tắc của chính SKU; lúc thực thi đọc lại quy tắc HIỆN TẠI (vừa nâng sàn thì sàn
+     mới thắng). Form chính sách không đè quy tắc lãi riêng.
 
 4. Kế hoạch → thực thi
    - Mọi thao tác ghi tạo KẾ HOẠCH trước. Chế độ Xem trước: thực thi không gọi Lazada. Chế độ Tự động: thực thi ghi lên Lazada thật.

@@ -680,7 +680,7 @@ function giaUi(kq: KetQuaGia, ts: ThamSoGia, mauPhi?: MauPhi) {
 /** Nhóm hàng trong kho kèm số mã (hàng hoá, chưa gộp, không combo) và số mã còn tồn — cho bộ chọn hồ sơ. */
 /** Nhóm hàng kho cho bộ chọn (hồ sơ đăng, lãi riêng). `parent` = nhóm cha gần nhất; `totalTree` = số mặt hàng kể cả mọi nhóm con
  *  (tới hai cấp — cây KiotViet 3 cấp): quy tắc lãi riêng đặt ở nhóm cha áp cho cả nhóm con (lib/laiRiengPilot). */
-async function nhomHangKho(prisma: any): Promise<{ name: string; total: number | null; inStock: number | null; parent?: string | null; parents?: string[]; totalTree?: number | null }[]> {
+export async function nhomHangKho(prisma: any): Promise<{ name: string; total: number | null; inStock: number | null; parent?: string | null; parents?: string[]; totalTree?: number | null }[]> {
     const rs: any[] | null = await prisma.$queryRawUnsafe(
         `SELECT c.name, c1.name AS "cha1", c2.name AS "cha2", COUNT(p.id)::int AS total, (COUNT(p.id) FILTER (WHERE p.stock > 0))::int AS "inStock"
            FROM "Category" c

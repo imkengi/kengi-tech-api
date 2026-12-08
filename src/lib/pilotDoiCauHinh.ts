@@ -155,6 +155,8 @@ export const NHAN_LAZADA: NhanCauHinh = {
     'policy.automation.reprice': ['Tự điều chỉnh giá bán', 'bat'],
     'policy.automation.syncStock': ['Tự đẩy tồn kho', 'bat'],
     ...GIA_CHUNG,
+    // lib/lazadaPilot.luuLaiRiengLazada ghi MỘT quy tắc trước → sau dạng câu (08/12/2026, như Shopee)
+    'policy.marginRules': ['Lãi riêng theo nhóm / mã hàng', 'chu'],
     'policy.maxRepricePerCycle': ['Đổi giá tối đa mỗi chu kỳ (SKU)', 'so'],
 }
 
