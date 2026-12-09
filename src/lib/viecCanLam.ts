@@ -17,7 +17,10 @@
 import { phanLoaiVuTra, kienHoanTuDonHuy, kienChuaNhan, hangHuTuDonHuy, chiTietHangHoanChuaNhan, type DongViec, type KienHoan } from './viecVuTra'
 import { tenVideoHoanTu } from '../routes/driveVideos'
 import { TRANG_THAI_TINH } from './tinhLaiTongMuaKhach'
-import { demHangDoiHoaDon, demPhieuXuatHoaDonLoi, coBangCuaHang, NGAY_SOI_LOI_HD, TRAN_LOI_HD } from './demHoaDonDienTu'
+import {
+    demHangDoiHoaDon, demPhieuXuatHoaDonLoi, coBangCuaHang, phieuChoXuatHoaDon, lyDoXuatHoaDonLoi, NGAY_SOI_LOI_HD, TRAN_LOI_HD,
+    type PhieuChoXuat, type PhieuLoiHoaDon, type LyDoLoiHoaDon,
+} from './demHoaDonDienTu'
 import { ngayVN } from './vnTime'
 
 export type MucDo = 'khan' | 'canhBao' | 'nhac'
@@ -61,6 +64,55 @@ async function doAn(ten: string, fn: () => Promise<any>, hong: string[]): Promis
     } catch {
         hong.push(ten)
         return null
+    }
+}
+
+/* ─── Ví dụ cụ thể của hai việc hoá đơn điện tử (09/12/2026) ───────────────────────────────────────────────────────
+ * Bấm dòng mở ĐÚNG phiếu ở trang Giao dịch: `?id=` mở thẳng theo mã, không phụ thuộc bộ lọc ngày đang chọn ở trang đó.
+ * Ngày in ra là NGÀY VIỆT NAM (lib/vnTime) — máy chủ chạy giờ nào cũng ra một chữ. */
+const VD_HOA_DON = 20
+const RUT_LY_DO_HD = 160
+const TEN_SAN_HD: Record<string, string> = { shopee: 'Shopee', tiktok: 'TikTok', lazada: 'Lazada' }
+const lienPhieuBan = (id: string) => `/dashboard-transactions?id=${encodeURIComponent(id)}`
+const tienHD = (v: number) => `${Math.round(v || 0).toLocaleString('vi-VN')}đ`
+/** dd/mm/yyyy (coNam=false ⇒ dd/mm); mốc hỏng ⇒ null — thiếu ngày thì bỏ, không in "Invalid Date" */
+function ngayHD(d: Date | null | undefined, coNam = true): string | null {
+    if (!d || !Number.isFinite(d.getTime())) return null
+    const [y, m, n] = ngayVN(d).split('-')
+    return coNam ? `${n}/${m}/${y}` : `${n}/${m}`
+}
+
+function dongChoXuatHoaDon(p: PhieuChoXuat) {
+    const giao = ngayHD(p.giaoLuc)
+    return {
+        ma: p.receiptNumber,
+        moTa: [
+            giao ? `giao ${giao}` : null,
+            tienHD(p.total),
+            TEN_SAN_HD[p.platform.toLowerCase()] || p.platform || null,
+            p.coTraHang ? 'đang trả hàng — không tự xuất' : null,
+            p.coThongTinNguoiMua ? 'khách đã gửi thông tin xuất HĐ' : null,
+        ].filter(Boolean).join(' · '),
+        duongDan: lienPhieuBan(p.id),
+    }
+}
+
+/** `l` undefined + docDuoc=false ⇒ câu đọc lý do hỏng (đã ghi «không đọc được»): vẫn liệt kê phiếu, nói thẳng là chưa có lý do */
+function dongXuatHoaDonLoi(p: PhieuLoiHoaDon, l: LyDoLoiHoaDon | undefined, docDuoc: boolean) {
+    const lyDo = !docDuoc ? 'chưa đọc được lý do lỗi'
+        : !l ? 'không rõ lý do'
+            : !l.lyDo ? 'nhà cung cấp không ghi lý do'
+                : l.lyDo.length > RUT_LY_DO_HD ? `${l.lyDo.slice(0, RUT_LY_DO_HD - 1).trimEnd()}…` : l.lyDo
+    const ban = ngayHD(p.ngayBan)
+    return {
+        ma: p.receiptNumber,
+        moTa: [
+            lyDo,
+            l ? `lỗi ${l.soLan} lần, lần cuối ${ngayHD(l.lanCuoi, false) ?? '?'}` : null,
+            ban ? `bán ${ban}` : null,
+            tienHD(p.total),
+        ].filter(Boolean).join(' · '),
+        duongDan: lienPhieuBan(p.id),
     }
 }
 
@@ -304,8 +356,12 @@ export async function tinhViecCanLam(prisma: any, opts?: { branchFilter?: any })
      * Bản trước 04/12/2026 đếm Transaction.vatStatus 'pending'/'queued'/'processing'/'error'/'failed': giá trị code chưa
      * từng ghi (chỉ none / issued) ⇒ hai việc này không bao giờ hiện, dù sơ đồ cùng lúc thấy hàng trăm phiếu chờ xuất. */
     // null = cửa hàng chưa cấu hình nhà cung cấp HĐĐT ⇒ không có hàng đợi: không phải việc, cũng không phải đọc hỏng
+    // Ví dụ (≤ 20 phiếu, cũ nhất trước) đọc RIÊNG sau con số: câu danh sách hỏng thì việc vẫn hiện đủ số, chỉ thiếu ví dụ
+    // và tên phép đọc vào «không đọc được» — không để một câu phụ làm mất cả việc.
     const hddChoXuat = await doAn('Hàng đợi hoá đơn điện tử', () => demHangDoiHoaDon(prisma), hong)
     if (hddChoXuat && hddChoXuat.n > 0) {
+        const vdChoXuat: PhieuChoXuat[] | null = await doAn('Danh sách phiếu chờ xuất hoá đơn',
+            () => phieuChoXuatHoaDon(prisma, hddChoXuat, VD_HOA_DON), hong)
         const tuNgay = ngayVN(hddChoXuat.tu).split('-').reverse().join('/')
         items.push({
             ma: 'hddt-cho-xuat', nhom: 'thue', mucDo: 'canhBao',
@@ -317,18 +373,28 @@ export async function tinhViecCanLam(prisma: any, opts?: { branchFilter?: any })
                 + (hddChoXuat.coTraHang > 0 ? ` Trong đó ${hddChoXuat.coTraHang} phiếu đang có trả hàng — không tự xuất.` : ''),
             soLuong: hddChoXuat.n, soTien: hddChoXuat.soTien,
             duongDan: '/dashboard-einvoice', nhanNut: 'Mở hàng đợi',
+            ...(vdChoXuat?.length ? { danhSach: vdChoXuat.map(dongChoXuatHoaDon) } : {}),
         })
     }
     // Chưa có bảng hoá đơn = cửa hàng chưa từng dùng HĐĐT ⇒ không có lần xuất lỗi nào (dò trước: đọc thẳng bảng thiếu thì mỗi lần tải trang Prisma lại in lỗi)
+    const bayGioHD = new Date()
     const hddLoi = await doAn('Hoá đơn điện tử lỗi', async () =>
-        (await coBangCuaHang(prisma, 'EInvoice')) ? demPhieuXuatHoaDonLoi(prisma, new Date(), bo) : null, hong)
+        (await coBangCuaHang(prisma, 'EInvoice')) ? demPhieuXuatHoaDonLoi(prisma, bayGioHD, bo) : null, hong)
     if (hddLoi && hddLoi.so > 0) {
+        // Phiếu nào thì đã có sẵn từ phép đếm; chỉ câu lỗi là đọc thêm — cho đúng những phiếu đem ra làm ví dụ
+        const vdLoi: PhieuLoiHoaDon[] = hddLoi.phieu.slice(0, VD_HOA_DON)
+        const lyDoLoi: Map<string, LyDoLoiHoaDon> | null = await doAn('Lý do xuất hoá đơn lỗi',
+            () => lyDoXuatHoaDonLoi(prisma, vdLoi.map(p => p.id), bayGioHD, bo), hong)
+        /* KHÔNG khuyên chung «bấm Thử lại» (bản 05/12/2026 có câu đó): lỗi «trùng Fkey» là hoá đơn ĐÃ phát hành bên nhà cung
+         * cấp mà phần mềm chưa lấy được số — xuất lại thì hỏng tiếp; phải ghi bù (taxAudit POST /einvoice-fkey-repair, nút
+         * «Ghi bù» ở bảng hoá đơn phát hành hỏng). Trang Hóa Đơn VAT bị ẩn khỏi menu với hộ kinh doanh ⇒ ghi kèm đường. */
         items.push({
             ma: 'hddt-loi', nhom: 'thue', mucDo: 'khan',
             tieuDe: `${hddLoi.so} phiếu xuất hoá đơn LỖI chưa xuất lại được`,
-            chiTiet: `Có lần xuất hoá đơn lỗi trong ${NGAY_SOI_LOI_HD} ngày qua mà tới giờ phiếu vẫn chưa có hoá đơn hợp lệ — đã bán mà chưa có hoá đơn giao khách, để lâu là rơi khỏi kỳ kê khai. Xem lý do ở tab Hàng đợi xuất HĐ › Lịch sử xuất rồi bấm Thử lại.`
+            chiTiet: `Có lần xuất hoá đơn lỗi trong ${NGAY_SOI_LOI_HD} ngày qua mà tới giờ phiếu vẫn chưa có hoá đơn hợp lệ — đã bán mà chưa có hoá đơn giao khách, để lâu là rơi khỏi kỳ kê khai. Lý do lỗi từng phiếu ở danh sách dưới: sửa đúng chỗ đó rồi mới xuất lại ở tab Hàng đợi xuất HĐ. Riêng lỗi «trùng Fkey» là hoá đơn THỰC RA đã phát hành — đừng xuất lại, bấm «Ghi bù» ở trang Hóa Đơn VAT (/dashboard-tax-invoices) để kéo số hoá đơn về.`
                 + (hddLoi.chamTran ? ` Mới soi ${TRAN_LOI_HD.toLocaleString('vi-VN')} lần xuất lỗi gần nhất — số thật có thể nhiều hơn.` : ''),
             soLuong: hddLoi.so, duongDan: '/dashboard-einvoice', nhanNut: 'Xem lỗi',
+            danhSach: vdLoi.map(p => dongXuatHoaDonLoi(p, lyDoLoi?.get(p.id), !!lyDoLoi)),
         })
     }
 

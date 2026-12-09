@@ -19,9 +19,12 @@
 //      Prisma vẫn in "Raw query failed" ra log dù đã bắt lỗi (memory bat-loi-khong-im-log-prisma).
 //    • Đọc hỏng thì NÉM — nơi gọi ghi vào «không đọc được», không bao giờ đổi thành 0.
 //    • Chạy tuần tự, chỉ ĐỌC.
+//    • Danh sách phiếu cụ thể (09/12/2026 — chủ shop muốn THẤY phiếu nào, như các việc khác): đọc bằng hàm RIÊNG
+//      (phieuChoXuatHoaDon, lyDoXuatHoaDonLoi), CÙNG cửa sổ + CÙNG bộ lọc với phép đếm ⇒ danh sách luôn là một phần của
+//      con số. Sơ đồ quy trình chỉ cần con số nên không tốn thêm câu hỏi nào.
 // ─────────────────────────────────────────────────────────────────────────────
 
-import { getActiveConfig, parseConfigExtra, invoiceQueueStats } from '../routes/einvoice'
+import { getActiveConfig, parseConfigExtra, invoiceQueueStats, findInvoiceQueue } from '../routes/einvoice'
 import { mocQuetDem } from './maChanHoaDon'
 import { TRANG_THAI_TINH } from './tinhLaiTongMuaKhach'
 
@@ -58,6 +61,8 @@ export interface HangDoiHoaDon {
     coTraHang: number
     /** đầu cửa sổ: mốc bật tự xuất, không có mốc thì 30 ngày trước */
     tu: Date
+    /** cuối cửa sổ = lúc đếm — danh sách phiếu (phieuChoXuatHoaDon) đọc ĐÚNG cửa sổ này */
+    den: Date
     /** lượt tự xuất 20:30 có xuất phiếu giao từ mốc không — cùng luật với cron (lib/maChanHoaDon mocQuetDem) */
     tuXuatBat: boolean
 }
@@ -79,6 +84,7 @@ async function demTheoCauHinh(prisma: any, cauHinh: any, bayGio: Date): Promise<
         soTien: Number(tk.totals.amount) || 0,
         coTraHang: Number(tk.totals.returns) || 0,
         tu,
+        den: bayGio,
         tuXuatBat: !!autoFrom && !Number.isNaN(autoFrom.getTime()),
     }
 }
@@ -106,6 +112,38 @@ export async function phepDemHangDoiHoaDon(prisma: any): Promise<(() => Promise<
     return async () => (await demTheoCauHinh(prisma, cauHinh, new Date())).n
 }
 
+/** Một phiếu trong hàng đợi HĐĐT — đủ để chủ shop nhận ra phiếu nào và bấm mở đúng phiếu đó */
+export interface PhieuChoXuat {
+    id: string
+    receiptNumber: string
+    total: number
+    /** lúc khách nhận hàng (đơn không ghi thì lúc đặt) — đúng mốc trang Hàng đợi dùng để xếp và lọc */
+    giaoLuc: Date | null
+    platform: string
+    /** đơn đang trả hàng / hoàn tiền / huỷ ⇒ hàng đợi vẫn hiện nhưng KHÔNG tự xuất */
+    coTraHang: boolean
+    /** khách đã gửi thông tin xuất hoá đơn (Transaction.vatBuyerInfo) */
+    coThongTinNguoiMua: boolean
+}
+
+/**
+ * ≤ `toiDa` phiếu CŨ NHẤT của hàng đợi (giao sớm nhất trước) — gọi lại findInvoiceQueue của trang HĐĐT với ĐÚNG cửa sổ
+ * [tu, den] của phép đếm, cùng bộ lọc QUEUE_FROM ⇒ mọi phiếu trong danh sách đều nằm trong con số. Đọc hỏng ⇒ NÉM.
+ */
+export async function phieuChoXuatHoaDon(prisma: any, hd: Pick<HangDoiHoaDon, 'tu' | 'den'>, toiDa = 20): Promise<PhieuChoXuat[]> {
+    const ds: any[] = await findInvoiceQueue(prisma, { from: hd.tu, to: hd.den, limit: toiDa })
+    if (!Array.isArray(ds)) throw new Error('hàng đợi không trả danh sách phiếu')
+    return ds.map(r => ({
+        id: String(r.id),
+        receiptNumber: String(r.receiptNumber || ''),
+        total: Number(r.total) || 0,
+        giaoLuc: r.deliveredAt ? new Date(r.deliveredAt) : null,
+        platform: String(r.platform || ''),
+        coTraHang: r.hasReturn === true,
+        coThongTinNguoiMua: r.hasBuyerInfo === true,
+    }))
+}
+
 /**
  * Số PHIẾU BÁN có lần xuất hoá đơn LỖI trong 30 ngày mà tới giờ vẫn chưa có tờ nào phát hành được.
  *
@@ -113,7 +151,7 @@ export async function phepDemHangDoiHoaDon(prisma: any): Promise<(() => Promise<
  * được thì dòng ERROR cũ vẫn nằm đó — đếm dòng là báo "lỗi" cho những phiếu đã có hoá đơn đàng hoàng. Phiếu đã huỷ / trả
  * hết thì không còn cần hoá đơn nên cũng không tính.
  */
-export async function demPhieuXuatHoaDonLoi(prisma: any, bayGio: Date, bo: any = {}): Promise<{ so: number; chamTran: boolean }> {
+export async function demPhieuXuatHoaDonLoi(prisma: any, bayGio: Date, bo: any = {}): Promise<KetQuaLoiHoaDon> {
     const tu = new Date(bayGio.getTime() - NGAY_SOI_LOI_HD * MOT_NGAY)
     const loi: { transactionId: string | null }[] = await prisma.eInvoice.findMany({
         where: { status: 'ERROR', transactionId: { not: null }, createdAt: { gte: tu }, ...bo },
@@ -122,17 +160,78 @@ export async function demPhieuXuatHoaDonLoi(prisma: any, bayGio: Date, bo: any =
         take: TRAN_LOI_HD,
     })
     const ma = [...new Set(loi.map(e => e.transactionId).filter((x): x is string => !!x))]
-    if (!ma.length) return { so: 0, chamTran: false }
+    if (!ma.length) return { so: 0, chamTran: false, phieu: [] }
     const daCo: { transactionId: string | null }[] = await prisma.eInvoice.findMany({
         where: { transactionId: { in: ma }, status: { in: HD_DA_PHAT_HANH } },
         select: { transactionId: true },
     })
     const coHoaDon = new Set(daCo.map(e => e.transactionId))
     const conLai = ma.filter(id => !coHoaDon.has(id))
-    if (!conLai.length) return { so: 0, chamTran: loi.length >= TRAN_LOI_HD }
-    const conBan: { id: string }[] = await prisma.transaction.findMany({
-        where: { id: { in: conLai }, status: { in: [...TRANG_THAI_TINH] } },
-        select: { id: true },
+    if (!conLai.length) return { so: 0, chamTran: loi.length >= TRAN_LOI_HD, phieu: [] }
+    const conBan: { id: string; receiptNumber: string | null; total: number | null; transactionDate: Date | null; createdAt: Date }[] =
+        await prisma.transaction.findMany({
+            where: { id: { in: conLai }, status: { in: [...TRANG_THAI_TINH] } },
+            select: { id: true, receiptNumber: true, total: true, transactionDate: true, createdAt: true },
+        })
+    const phieu: PhieuLoiHoaDon[] = conBan
+        .map(t => ({
+            id: t.id,
+            receiptNumber: String(t.receiptNumber || ''),
+            total: Number(t.total) || 0,
+            ngayBan: new Date(t.transactionDate ?? t.createdAt),
+        }))
+        .sort((a, b) => a.ngayBan.getTime() - b.ngayBan.getTime() || a.receiptNumber.localeCompare(b.receiptNumber))
+    return { so: phieu.length, chamTran: loi.length >= TRAN_LOI_HD, phieu }
+}
+
+/** Phiếu bán còn kẹt hoá đơn lỗi — dữ liệu của chính phép đếm, không đọc thêm */
+export interface PhieuLoiHoaDon {
+    id: string
+    receiptNumber: string
+    total: number
+    /** ngày chứng từ (transactionDate, không có thì lúc tạo) — gần mất kỳ kê khai nhất thì đứng đầu */
+    ngayBan: Date
+}
+
+export interface KetQuaLoiHoaDon {
+    so: number
+    chamTran: boolean
+    /** đúng `so` phiếu đó, CŨ NHẤT trước (ngày chứng từ) */
+    phieu: PhieuLoiHoaDon[]
+}
+
+export interface LyDoLoiHoaDon {
+    /** số lần xuất lỗi của phiếu trong cửa sổ soi */
+    soLan: number
+    lanCuoi: Date
+    /** câu lỗi của lần GẦN NHẤT có ghi lý do (nhà cung cấp trả về) — '' = không lần nào ghi */
+    lyDo: string
+}
+
+/**
+ * Lý do lần xuất lỗi gần nhất + số lần lỗi của từng phiếu `ma` — CÙNG cửa sổ 30 ngày, CÙNG bộ lọc chi nhánh `bo` với
+ * demPhieuXuatHoaDonLoi. Chỉ gọi cho vài phiếu đem ra làm ví dụ (≤ 20): đọc câu lỗi của cả 2.000 lần thì nặng vô ích.
+ * Đọc hỏng ⇒ NÉM.
+ */
+export async function lyDoXuatHoaDonLoi(prisma: any, ma: string[], bayGio: Date, bo: any = {}): Promise<Map<string, LyDoLoiHoaDon>> {
+    const kq = new Map<string, LyDoLoiHoaDon>()
+    if (!ma.length) return kq
+    const tu = new Date(bayGio.getTime() - NGAY_SOI_LOI_HD * MOT_NGAY)
+    const ds: { transactionId: string | null; errorMessage: string | null; createdAt: Date }[] = await prisma.eInvoice.findMany({
+        where: { status: 'ERROR', transactionId: { in: ma }, createdAt: { gte: tu }, ...bo },
+        select: { transactionId: true, errorMessage: true, createdAt: true },
+        orderBy: { createdAt: 'desc' },
+        take: TRAN_LOI_HD,
     })
-    return { so: conBan.length, chamTran: loi.length >= TRAN_LOI_HD }
+    for (const e of ds) {
+        if (!e.transactionId) continue
+        const lyDo = String(e.errorMessage ?? '').replace(/\s+/g, ' ').trim()
+        const cu = kq.get(e.transactionId)
+        if (!cu) kq.set(e.transactionId, { soLan: 1, lanCuoi: new Date(e.createdAt), lyDo })
+        else {
+            cu.soLan++
+            if (!cu.lyDo && lyDo) cu.lyDo = lyDo
+        }
+    }
+    return kq
 }

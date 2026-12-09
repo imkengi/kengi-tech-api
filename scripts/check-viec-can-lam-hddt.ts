@@ -13,6 +13,9 @@
  *      trống, khi lần lỗi đã xuất lại được / quá 30 ngày / phiếu đã huỷ / hoá đơn không gắn phiếu.
  *   3. ĐỌC HỎNG ≠ 0 — dò bảng, đọc cấu hình, đọc hàng đợi, đọc hoá đơn hỏng ⇒ tên phép đo vào khongDocDuoc.
  *   4. MỘT NGUỒN với sơ đồ /workflow — cùng dữ liệu thì số của việc = số của khâu, và việc không lặp ở «Việc khác đang chờ».
+ *   5. DANH SÁCH PHIẾU (09/12/2026): ≤ 20 phiếu cũ nhất trước, bấm mở đúng phiếu; hàng đợi đọc ĐÚNG cửa sổ của con số; lý
+ *      do lỗi là lần GẦN NHẤT có ghi, cùng bộ lọc chi nhánh; ngày in theo giờ VN; câu danh sách / lý do hỏng thì việc vẫn
+ *      hiện đủ số (chỉ thiếu ví dụ) và nói «không đọc được»; sơ đồ /workflow không tốn thêm câu hỏi nào.
  * Prisma giả, dữ liệu bịa hoàn toàn. Mốc thời gian tính theo đồng hồ thật (tinhViecCanLam tự lấy `new Date()`).
  */
 import { tinhViecCanLam, type ViecCanLam } from '../src/lib/viecCanLam'
@@ -32,6 +35,15 @@ const truoc = (ngay: number) => new Date(BAY_GIO - ngay * MOT_NGAY)
 const MOC_TU_XUAT = '2026-11-01T17:30:00.000Z'
 const TEN_CHO = 'Hàng đợi hoá đơn điện tử'
 const TEN_LOI = 'Hoá đơn điện tử lỗi'
+const TEN_DS_CHO = 'Danh sách phiếu chờ xuất hoá đơn'
+const TEN_LY_DO = 'Lý do xuất hoá đơn lỗi'
+/** Ngày Việt Nam (UTC+7, không đổi giờ mùa) của một mốc — dd/mm/yyyy; viết thẳng ở đây để không mượn hàm đang bị kiểm */
+const ngayVNTest = (d: Date, coNam = true) => {
+    const [y, m, n] = new Date(d.getTime() + 7 * 3600_000).toISOString().slice(0, 10).split('-')
+    return coNam ? `${n}/${m}/${y}` : `${n}/${m}`
+}
+/** 17:30 UTC của ngày `d` = 00:30 sáng HÔM SAU giờ VN — mốc bẫy cho code in ngày theo UTC / giờ máy */
+const luc1730UTC = (d: Date) => { const x = new Date(d); x.setUTCHours(17, 30, 0, 0); return x }
 
 /* ─── Prisma giả ───────────────────────────────────────────────────────────── */
 const soSanh = (a: any) => (a instanceof Date ? a.getTime() : a)
@@ -70,11 +82,16 @@ interface TuyChon {
     coBang?: string[]
     /** dòng tổng của câu hàng đợi (routes/einvoice invoiceQueueStats) */
     hangDoi?: { n?: any; amount?: number; returns?: number }
-    /** tên model ném lỗi; 'do' = câu dò to_regclass hỏng; 'hangDoi' = câu hàng đợi hỏng */
+    /** các phiếu câu DANH SÁCH hàng đợi (routes/einvoice findInvoiceQueue) trả về — prisma giả lọc cửa sổ, xếp, cắt LIMIT như Postgres */
+    dsHangDoi?: any[]
+    /** tên model ném lỗi; 'do' = câu dò to_regclass hỏng; 'hangDoi' = câu tổng hàng đợi hỏng; 'dsHangDoi' = câu danh sách hàng
+     *  đợi hỏng; 'lyDo' = câu đọc lý do lỗi (eInvoice.findMany xin cột errorMessage) hỏng */
     hong?: string[]
 }
 function giaPrisma(o: TuyChon = {}) {
     const goi: string[] = []
+    /** mọi lời findMany kèm tham số — để soi bộ lọc / cột xin của từng câu */
+    const tim: { ten: string; a: any }[] = []
     const raw: { sql: string; params: any[] }[] = []
     const coBang = o.coBang ?? ['EInvoice', 'EInvoiceConfig']
     const ds = (ten: string): any[] => {
@@ -87,6 +104,8 @@ function giaPrisma(o: TuyChon = {}) {
         count: async (a: any = {}) => ds(ten).filter(d => khop(d, a.where)).length,
         findFirst: async (a: any = {}) => { const d = ds(ten).find(x => khop(x, a.where)); return d ? chon(d, a.select) : null },
         findMany: async (a: any = {}) => {
+            tim.push({ ten, a })
+            if (ten === 'eInvoice' && a.select?.errorMessage && o.hong?.includes('lyDo')) throw new Error('canceling statement due to statement timeout')
             let kq = ds(ten).filter(d => khop(d, a.where))
             const xep = Array.isArray(a.orderBy) ? a.orderBy[0] : a.orderBy
             if (xep) {
@@ -111,15 +130,27 @@ function giaPrisma(o: TuyChon = {}) {
                 if (o.hong?.includes('hangDoi')) throw new Error('relation "OnlineOrder" does not exist')
                 return [o.hangDoi ?? { n: 0, amount: 0, returns: 0 }]
             }
+            if (laCauDsHangDoi(sql)) {
+                if (o.hong?.includes('dsHangDoi')) throw new Error('canceling statement due to statement timeout')
+                // như Postgres: lọc COALESCE(deliveredAt, orderDate) trong [$2, $3], xếp cũ trước, cắt LIMIT
+                const moc = (r: any) => new Date(r.deliveredAt ?? r.orderDate).getTime()
+                const tu = soSanh(params[1]), den = soSanh(params[2])
+                const lim = Number(/LIMIT\s+(\d+)/i.exec(sql)?.[1])
+                return (o.dsHangDoi ?? []).filter(r => moc(r) >= tu && moc(r) <= den).sort((x, y) => moc(x) - moc(y)).slice(0, lim)
+            }
             return []
         },
         $queryRaw: async () => [],
     }
     const sp = new Proxy(goc, { get: (t, ten) => (typeof ten !== 'string' ? undefined : ten in t ? t[ten] : ten.startsWith('$') || ten === 'then' ? undefined : model(ten)) })
-    return { sp: sp as any, goi, raw }
+    return { sp: sp as any, goi, raw, tim }
 }
 /** Câu TỔNG của hàng đợi (dòng n / amount / returns) — hai câu còn lại của invoiceQueueStats có GROUP BY */
 const laCauTongHangDoi = (sql: string) => sql.includes('FROM "Transaction" t') && /AS returns/.test(sql) && !/GROUP BY/i.test(sql)
+/** Câu DANH SÁCH của hàng đợi (findInvoiceQueue: từng phiếu, có LIMIT) */
+const laCauDsHangDoi = (sql: string) => sql.includes('FROM "Transaction" t') && /"hasBuyerInfo"/.test(sql) && /LIMIT\s+\d+/i.test(sql)
+/** Câu đọc lý do lỗi = eInvoice.findMany xin cột errorMessage */
+const cauLyDo = (tim: { ten: string; a: any }[]) => tim.filter(x => x.ten === 'eInvoice' && x.a.select?.errorMessage)
 
 const cauHinh = (extra: any = { autoIssueOnDelivery: true, autoIssueSince: MOC_TU_XUAT }, x: any = {}) =>
     ({ id: 'cfg1', active: true, provider: 'gia', extra: JSON.stringify(extra), ...x })
@@ -130,9 +161,11 @@ async function chay(o: TuyChon, opts?: { branchFilter?: any }) {
     const cho: ViecCanLam | undefined = kq.items.find(i => i.ma === 'hddt-cho-xuat')
     const loi: ViecCanLam | undefined = kq.items.find(i => i.ma === 'hddt-loi')
     const cauHangDoi = g.raw.find(r => laCauTongHangDoi(r.sql))
-    return { kq, g, cho, loi, cauHangDoi }
+    const cauDsHangDoi = g.raw.filter(r => laCauDsHangDoi(r.sql))
+    return { kq, g, cho, loi, cauHangDoi, cauDsHangDoi }
 }
-const im = (kq: { khongDocDuoc: string[] }) => !kq.khongDocDuoc.includes(TEN_CHO) && !kq.khongDocDuoc.includes(TEN_LOI)
+/** Không phép đo hoá đơn nào (con số lẫn danh sách) rơi vào «không đọc được» */
+const im = (kq: { khongDocDuoc: string[] }) => ![TEN_CHO, TEN_LOI, TEN_DS_CHO, TEN_LY_DO].some(t => kq.khongDocDuoc.includes(t))
 
 /* Hoá đơn + phiếu bán dùng cho phần xuất lỗi: mỗi dòng một lý do được / không được tính */
 const hd = (x: any = {}) => ({ id: 'e' + Math.random().toString(36).slice(2), status: 'SENT', transactionId: 't1', createdAt: truoc(1), branchId: 'b1', ...x })
@@ -247,6 +280,128 @@ async function main() {
         const sd2 = await tinhSoDoQuyTrinh(g2.sp, { tu: ky.tu, den: ky.den, viec: viec2, hangDoiHoaDon: await phepDemHangDoiHoaDon(g2.sp) })
         ok('5c. Có cấu hình + phiếu chờ xuất nhưng chưa có tờ hoá đơn nào (sơ đồ không vẽ khâu) ⇒ việc nằm ở «Việc khác đang chờ», không mất',
             sd2.viecKhac.some(v => v.ma === 'hddt-cho-xuat'), sd2.viecKhac)
+    }
+
+    /* 6 — DANH SÁCH PHIẾU của việc chờ xuất */
+    {
+        const Q1_GIAO = new Date(MOC_TU_XUAT)      // đúng mốc bật tự xuất (biên, vẫn trong cửa sổ) = 02/11/2026 giờ VN
+        const Q3_GIAO = luc1730UTC(truoc(3))       // in theo UTC / giờ máy là lệch một ngày
+        const DS = [
+            { id: 'q2', receiptNumber: 'ONLINE-Q2', total: 120_000, deliveredAt: new Date('2026-11-15T03:00:00Z'), platform: 'TIKTOK', hasReturn: true, hasBuyerInfo: false },
+            { id: 'q 3/x', receiptNumber: 'ONLINE-Q3', total: 0, deliveredAt: Q3_GIAO, platform: '', hasReturn: false, hasBuyerInfo: false },
+            { id: 'q1', receiptNumber: 'ONLINE-Q1', total: 350_000, deliveredAt: Q1_GIAO, platform: 'shopee', hasReturn: false, hasBuyerInfo: true },
+            { id: 'q0', receiptNumber: 'ONLINE-Q0', total: 1, deliveredAt: new Date('2026-10-01T00:00:00Z'), platform: 'shopee', hasReturn: false, hasBuyerInfo: false }, // giao TRƯỚC mốc
+        ]
+        const a = await chay({ bang: { eInvoiceConfig: [cauHinh()] }, hangDoi: { n: 57, amount: 12_345_000, returns: 4 }, dsHangDoi: DS })
+        const ds = a.cho?.danhSach ?? []
+        ok('6a. Việc chờ xuất kèm danh sách phiếu CŨ NHẤT trước (giao sớm nhất); con số vẫn là của hàng đợi (57)',
+            ds.map(d => d.ma).join(',') === 'ONLINE-Q1,ONLINE-Q2,ONLINE-Q3' && a.cho?.soLuong === 57, ds.map(d => d.ma))
+        ok('6b. Mỗi dòng: ngày giao theo GIỜ VN · tiền · sàn · cờ «đang trả hàng» / «khách đã gửi thông tin xuất HĐ»; thiếu sàn thì bỏ, không in rỗng',
+            ds[0]?.moTa === 'giao 02/11/2026 · 350.000đ · Shopee · khách đã gửi thông tin xuất HĐ'
+            && ds[1]?.moTa === 'giao 15/11/2026 · 120.000đ · TikTok · đang trả hàng — không tự xuất'
+            && ds[2]?.moTa === `giao ${ngayVNTest(Q3_GIAO)} · 0đ`, ds.map(d => d.moTa))
+        ok('6c. Bấm dòng mở ĐÚNG phiếu ở trang Giao dịch (?id=, mã hoá URL)',
+            ds[0]?.duongDan === '/dashboard-transactions?id=q1' && ds[2]?.duongDan === '/dashboard-transactions?id=q%203%2Fx', ds.map(d => d.duongDan))
+        const tong = a.cauHangDoi, cauDs = a.cauDsHangDoi[0]
+        ok('6d. Câu danh sách đọc ĐÚNG cửa sổ của con số (cùng từ / tới), xếp giao sớm trước, LIMIT 20 ⇒ phiếu giao trước mốc không lọt vào',
+            a.cauDsHangDoi.length === 1 && !!tong && soSanh(cauDs.params[1]) === soSanh(tong.params[1]) && soSanh(cauDs.params[2]) === soSanh(tong.params[2])
+            && /ORDER BY COALESCE\(o\."deliveredAt", o\."createdAt"\) ASC/.test(cauDs.sql) && /LIMIT 20\b/.test(cauDs.sql) && !ds.some(d => d.ma === 'ONLINE-Q0'),
+            { tong: tong?.params?.slice(1, 3), ds: cauDs?.params?.slice(1, 3) })
+        ok('6e. …không có gì «không đọc được»', im(a.kq), a.kq.khongDocDuoc)
+        const nhieu = await chay({
+            bang: { eInvoiceConfig: [cauHinh()] }, hangDoi: { n: 25, amount: 0, returns: 0 },
+            dsHangDoi: Array.from({ length: 25 }, (_, i) => ({ id: 'n' + i, receiptNumber: 'ONLINE-N' + String(i).padStart(2, '0'), total: 1000, deliveredAt: new Date(Date.parse('2026-11-10T00:00:00Z') + i * 3600_000), platform: 'shopee', hasReturn: false, hasBuyerInfo: false })),
+        })
+        const dsN = nhieu.cho?.danhSach ?? []
+        ok('6f. 25 phiếu chờ ⇒ chỉ 20 ví dụ (20 phiếu cũ nhất), con số vẫn 25',
+            dsN.length === 20 && dsN[0]?.ma === 'ONLINE-N00' && dsN[19]?.ma === 'ONLINE-N19' && nhieu.cho?.soLuong === 25, dsN.length)
+        const hongDs = await chay({ bang: { eInvoiceConfig: [cauHinh()] }, hangDoi: { n: 5, amount: 10, returns: 0 }, dsHangDoi: DS, hong: ['dsHangDoi'] })
+        ok('6g. Câu danh sách hỏng ⇒ việc VẪN hiện đủ 5 phiếu (chỉ thiếu ví dụ); «không đọc được» ghi tên câu danh sách — không ghi oan con số',
+            hongDs.cho?.soLuong === 5 && !hongDs.cho.danhSach && hongDs.kq.khongDocDuoc.includes(TEN_DS_CHO) && !hongDs.kq.khongDocDuoc.includes(TEN_CHO),
+            { danhSach: hongDs.cho?.danhSach, kdd: hongDs.kq.khongDocDuoc })
+        const trong = await chay({ bang: { eInvoiceConfig: [cauHinh()] }, hangDoi: { n: 0, amount: 0, returns: 0 }, dsHangDoi: DS })
+        ok('6h. …im: hàng đợi 0 ⇒ không việc, không hỏi danh sách', !trong.cho && trong.cauDsHangDoi.length === 0 && im(trong.kq))
+    }
+
+    /* 7 — DANH SÁCH PHIẾU của việc xuất lỗi */
+    {
+        const LAN_CUOI_T2 = luc1730UTC(truoc(2))   // in theo UTC / giờ máy là lệch một ngày
+        const LY_DO_DAI = 'Phát hành HĐ MTT lỗi (HTTP 400): ' + 'x'.repeat(300)
+        const bang = {
+            eInvoiceConfig: [cauHinh()],
+            transaction: [
+                { ...phieu('t2'), receiptNumber: 'ONLINE-T2', total: 350_000, transactionDate: new Date('2026-11-20T18:00:00Z') },        // bán 21/11 giờ VN
+                { ...phieu('t6', 'partial', 'b2'), receiptNumber: 'ONLINE-T6', total: 1_250_000, transactionDate: new Date(MOC_TU_XUAT) }, // bán 02/11 — cũ nhất
+                { ...phieu('t7'), receiptNumber: 'ONLINE-T7', total: 99_000, transactionDate: null, createdAt: truoc(5) },                // không ngày chứng từ ⇒ lúc tạo
+                { ...phieu('t8'), receiptNumber: 'ONLINE-T8', total: 10_000, transactionDate: new Date('2026-11-25T00:00:00Z') },
+                { ...phieu('t1'), receiptNumber: 'ONLINE-T1', total: 5 },
+            ],
+            eInvoice: [
+                hd({ transactionId: 't2', status: 'ERROR', createdAt: truoc(3), errorMessage: 'Lý do CŨ — lần sau đã lỗi khác' }),
+                hd({ transactionId: 't2', status: 'ERROR', createdAt: LAN_CUOI_T2, errorMessage: '  Phát hành HĐ MTT lỗi (HTTP 400):\n Mã số thuế người mua không hợp lệ ' }),
+                hd({ transactionId: 't6', status: 'ERROR', createdAt: truoc(2), branchId: 'b2', errorMessage: '   ' }),               // nhà cung cấp không ghi lý do
+                hd({ transactionId: 't7', status: 'ERROR', createdAt: truoc(4), errorMessage: 'Lý do T7 (lần có ghi gần nhất)' }),
+                hd({ transactionId: 't7', status: 'ERROR', createdAt: truoc(1), errorMessage: null }),                               // lần GẦN NHẤT không ghi
+                hd({ transactionId: 't8', status: 'ERROR', createdAt: truoc(1), errorMessage: LY_DO_DAI }),
+                hd({ transactionId: 't1', status: 'ERROR', createdAt: truoc(1), errorMessage: 'đã xuất lại được' }), hd({ transactionId: 't1', status: 'SENT' }),
+            ],
+        }
+        const a = await chay({ bang })
+        const ds = a.loi?.danhSach ?? []
+        const dong = (ma: string) => ds.find(d => d.ma === ma)
+        ok('7a. Việc xuất lỗi kèm đúng các phiếu còn lỗi, CŨ NHẤT trước theo ngày chứng từ (phiếu đã xuất lại được không vào)',
+            ds.map(d => d.ma).join(',') === 'ONLINE-T6,ONLINE-T2,ONLINE-T8,ONLINE-T7' && a.loi?.soLuong === 4, ds.map(d => d.ma))
+        ok('7b. Lý do = câu của lần lỗi GẦN NHẤT (gọn khoảng trắng) · số lần lỗi · lần cuối theo giờ VN · ngày bán theo giờ VN · tiền',
+            dong('ONLINE-T2')?.moTa === `Phát hành HĐ MTT lỗi (HTTP 400): Mã số thuế người mua không hợp lệ · lỗi 2 lần, lần cuối ${ngayVNTest(LAN_CUOI_T2, false)} · bán 21/11/2026 · 350.000đ`,
+            dong('ONLINE-T2')?.moTa)
+        ok('7c. Lần gần nhất không ghi lý do ⇒ lấy lần gần nhất CÓ ghi; không lần nào ghi ⇒ nói thẳng «nhà cung cấp không ghi lý do»',
+            !!dong('ONLINE-T7')?.moTa.startsWith('Lý do T7 (lần có ghi gần nhất) · lỗi 2 lần, lần cuối ')
+            && dong('ONLINE-T6')?.moTa === `nhà cung cấp không ghi lý do · lỗi 1 lần, lần cuối ${ngayVNTest(truoc(2), false)} · bán 02/11/2026 · 1.250.000đ`,
+            [dong('ONLINE-T6')?.moTa, dong('ONLINE-T7')?.moTa])
+        const t8 = dong('ONLINE-T8')?.moTa || ''
+        ok('7d. Lý do quá dài ⇒ cắt gọn ≤ 160 ký tự kèm «…», phần sau vẫn đủ', /^Phát hành HĐ MTT lỗi \(HTTP 400\): x+… · lỗi 1 lần, lần cuối /.test(t8) && t8.split(' · ')[0].length <= 160, t8)
+        ok('7e. Bấm dòng mở ĐÚNG phiếu ở trang Giao dịch', dong('ONLINE-T2')?.duongDan === '/dashboard-transactions?id=t2' && dong('ONLINE-T6')?.duongDan === '/dashboard-transactions?id=t6', ds.map(d => d.duongDan))
+        const lyDo = cauLyDo(a.g.tim), dem = a.g.tim.find(x => x.ten === 'eInvoice' && x.a.where?.status === 'ERROR' && x.a.where?.transactionId?.not === null)
+        ok('7f. Câu đọc lý do: MỘT câu, chỉ hỏi đúng các phiếu đem ra làm ví dụ, cùng cửa sổ 30 ngày với phép đếm',
+            lyDo.length === 1 && [...lyDo[0].a.where.transactionId.in].sort().join(',') === 't2,t6,t7,t8' && lyDo[0].a.where.status === 'ERROR'
+            && !!dem && soSanh(lyDo[0].a.where.createdAt?.gte) === soSanh(dem.a.where.createdAt?.gte), lyDo.map(x => x.a.where))
+        ok('7g. …không có gì «không đọc được»; lời khuyên KHÔNG bảo chung «bấm Thử lại», nói rõ lỗi trùng Fkey là đã phát hành — đừng xuất lại, ghi bù',
+            im(a.kq) && !/Thử lại/.test(a.loi?.chiTiet || '') && /trùng Fkey».*đừng xuất lại.*«Ghi bù»/.test(a.loi?.chiTiet || ''), { kdd: a.kq.khongDocDuoc, chiTiet: a.loi?.chiTiet })
+        const cn = await chay({ bang }, { branchFilter: { branchId: 'b1' } })
+        const lyDoCn = cauLyDo(cn.g.tim)
+        ok('7h. Nhân viên chi nhánh b1: danh sách không có phiếu chi nhánh khác (T6); câu lý do cũng lọc chi nhánh b1',
+            (cn.loi?.danhSach ?? []).map(d => d.ma).join(',') === 'ONLINE-T2,ONLINE-T8,ONLINE-T7' && lyDoCn.length === 1 && lyDoCn[0].a.where?.branchId === 'b1',
+            { ds: cn.loi?.danhSach?.map(d => d.ma), where: lyDoCn.map(x => x.a.where) })
+        const hongLyDo = await chay({ bang, hong: ['lyDo'] })
+        const dsHong = hongLyDo.loi?.danhSach ?? []
+        ok('7i. Câu lý do hỏng ⇒ việc VẪN hiện đủ 4 phiếu, từng dòng nói «chưa đọc được lý do lỗi»; «không đọc được» ghi tên câu lý do — không ghi oan con số',
+            hongLyDo.loi?.soLuong === 4 && dsHong.length === 4 && dsHong.every(d => d.moTa.startsWith('chưa đọc được lý do lỗi · ') && !/lỗi \d+ lần/.test(d.moTa))
+            && hongLyDo.kq.khongDocDuoc.includes(TEN_LY_DO) && !hongLyDo.kq.khongDocDuoc.includes(TEN_LOI), { ds: dsHong.map(d => d.moTa), kdd: hongLyDo.kq.khongDocDuoc })
+        const nhieu = await chay({ bang: {
+            transaction: Array.from({ length: 25 }, (_, i) => ({ ...phieu('m' + i), receiptNumber: 'ONLINE-M' + String(i).padStart(2, '0'), total: 1, transactionDate: new Date(Date.parse('2026-11-10T00:00:00Z') + i * 3600_000) })),
+            eInvoice: Array.from({ length: 25 }, (_, i) => hd({ transactionId: 'm' + i, status: 'ERROR', errorMessage: 'L' })),
+        } })
+        const dsM = nhieu.loi?.danhSach ?? [], lyDoM = cauLyDo(nhieu.g.tim)
+        ok('7j. 25 phiếu lỗi ⇒ 20 ví dụ cũ nhất, câu lý do hỏi đúng 20 mã đó; con số vẫn 25',
+            nhieu.loi?.soLuong === 25 && dsM.length === 20 && dsM[0]?.ma === 'ONLINE-M00' && dsM[19]?.ma === 'ONLINE-M19'
+            && lyDoM.length === 1 && lyDoM[0].a.where.transactionId.in.length === 20 && !lyDoM[0].a.where.transactionId.in.includes('m20'), { n: dsM.length, hoi: lyDoM[0]?.a?.where?.transactionId?.in?.length })
+        const sach = await chay({ bang: { ...bang, eInvoice: bang.eInvoice.filter(e => e.status !== 'ERROR') } })
+        ok('7k. …im: không có lần xuất lỗi nào ⇒ không việc, không đọc câu lý do', !sach.loi && cauLyDo(sach.g.tim).length === 0 && im(sach.kq))
+    }
+
+    /* 8 — sơ đồ /workflow chỉ cần con số: không tốn thêm câu hỏi nào */
+    {
+        const ky = kySoDo({})
+        const g = giaPrisma({
+            bang: BANG_LOI, hangDoi: { n: 7, amount: 0, returns: 0 },
+            dsHangDoi: [{ id: 'q1', receiptNumber: 'ONLINE-Q1', total: 1, deliveredAt: truoc(1), platform: 'shopee', hasReturn: false, hasBuyerInfo: false }],
+        })
+        const sd = await tinhSoDoQuyTrinh(g.sp, { tu: ky.tu, den: ky.den, hangDoiHoaDon: await phepDemHangDoiHoaDon(g.sp) })
+        const khau = sd.quyTrinh.find(q => q.khoa === 'hoaDon')?.khau ?? []
+        ok('8a. Sơ đồ vẫn ra số (chờ xuất 7, lỗi 2) mà KHÔNG hỏi danh sách hàng đợi, KHÔNG đọc câu lỗi',
+            khau.find(k => k.khoa === 'hd-cho-xuat')?.so === 7 && khau.find(k => k.khoa === 'hd-loi')?.so === 2
+            && g.raw.filter(r => laCauDsHangDoi(r.sql)).length === 0 && cauLyDo(g.tim).length === 0,
+            { khau: khau.map(k => `${k.khoa}:${k.so}`), ds: g.raw.filter(r => laCauDsHangDoi(r.sql)).length, lyDo: cauLyDo(g.tim).length })
     }
 
     console.log(`\n${hong ? '✗' : '✓'} ${dat} đạt, ${hong} hỏng\n`)
