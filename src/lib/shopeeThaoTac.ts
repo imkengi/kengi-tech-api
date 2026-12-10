@@ -16,6 +16,7 @@ import { ToolError } from './mcpTypes'
 import { tinhGiaDeXuat, chanGiaDuoiSan, danhGiaGia, lyDoPhiChuaDuTin, type ThamSoGia } from './giaShopee'
 import { CHON_NHOM_CAY, COT_NHOM_SQL, nhomChaTuDong } from './laiRiengPilot'
 import { tonOChiNhanhPhu } from './daChiNhanh'
+import { anhDangKemBia, type HamAnhBia } from './khungAnh'
 import {
     chonKenhShopee, moDichVuShopee, docMauPhiSanPham, timHangKho, lyDoKhongDangDuoc, tonBanDuoc,
     listingDaCo, taiAnh, thuTuAnh, chonKenhVanChuyen, dungThanAddItem, type ThuocTinhVao,
@@ -77,6 +78,8 @@ export interface TuyChonGhi {
     tuDong: boolean
     /** ShopeeService đã mở trong cùng lượt — dùng lại, khỏi làm mới token hai lần bằng refresh token đã cũ */
     svc?: any
+    /** Ảnh bìa ghép khung theo mùa (lib/khungAnh). Bộ kiểm thay bằng bản giả; trống = anhBiaChoDang thật. */
+    anhBia?: HamAnhBia
 }
 
 /** Giới hạn giá của Shopee cho ngành (nếu đọc được) — không đọc được thì bỏ qua, không chặn. */
@@ -312,8 +315,13 @@ export async function dangSanPhamShopee(prisma: any, a: any, tuyChon: TuyChonGhi
     if (moTa.length < moTaMin) throw new ToolError(`Mô tả ${moTa.length} ký tự, Shopee đòi tối thiểu ${moTaMin} — viết thêm (chỉ thông tin thật).`)
     if (moTa.length > moTaMax) throw new ToolError(`Mô tả ${moTa.length} ký tự, Shopee cho tối đa ${moTaMax} — rút gọn mô tả.`)
 
-    const anh = thuTuAnh(p.images || [])
-    if (!anh.length) throw new ToolError(`${p.sku} chưa có ảnh — tải ảnh ở mục Thông tin sản phẩm trước.`)
+    const anhGoc = thuTuAnh(p.images || [])
+    if (!anhGoc.length) throw new ToolError(`${p.sku} chưa có ảnh — tải ảnh ở mục Thông tin sản phẩm trước.`)
+    // Ảnh bìa ghép KHUNG THEO MÙA (lib/khungAnh, 10/12/2026): gian có khung đang áp dụng ⇒ ảnh bìa đứng đầu, ảnh chụp
+    // thật theo sau. Ghép hỏng ⇒ đăng bằng ảnh gốc như cũ + ghi chú — không vì ảnh bìa mà bỏ lượt đăng.
+    const { anh, ve: veAnhBia } = await anhDangKemBia(prisma, {
+        channelId: ch.id, productId: p.id, sku: p.sku, anhGoc, tran: 9, anhBia: tuyChon.anhBia,
+    })
 
     const vc = chonKenhVanChuyen(await svc.getLogisticsChannels(), canNangKg, Array.isArray(a?.kenh_van_chuyen) ? a.kenh_van_chuyen : undefined)
     if (!vc.ids.length) throw new ToolError(`Không có kênh vận chuyển phù hợp đang bật cho ${Math.round(canNangKg * 1000)}g. ${vc.ghiChu.join('; ')}`)
@@ -340,7 +348,7 @@ export async function dangSanPhamShopee(prisma: any, a: any, tuyChon: TuyChonGhi
             cheDo: 'CHẠY THỬ — chưa nạp ảnh, chưa đăng',
             thanYeuCau: dungThanAddItem({ ...dauVao, imageIds: anh.map((_, i) => `<anh-${i + 1}>`) }),
             anhSeNap: anh, tonKhai: tonDang, nguonTon: ton.nguon,
-            phanTichGia, vanChuyen: vc,
+            phanTichGia, vanChuyen: vc, ...veAnhBia,
         }
     }
 
@@ -385,6 +393,7 @@ export async function dangSanPhamShopee(prisma: any, a: any, tuyChon: TuyChonGhi
         ...(loiAnh.length ? { anhLoi: loiAnh } : {}),
         ...(vc.ghiChu.length ? { ghiChuVanChuyen: vc.ghiChu } : {}),
         ...(kqDang.canhBao ? { canhBaoShopee: kqDang.canhBao } : {}),
+        ...veAnhBia,
         phanTichGia,
     }
 }
