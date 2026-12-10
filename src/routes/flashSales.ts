@@ -1,5 +1,6 @@
 import { Router, Response } from 'express'
 import { authMiddleware, AuthRequest } from '../middleware/auth'
+import { requirePermission } from '../middleware/permissionMiddleware'
 import { errMsg } from '../lib/errorResponse'
 import { ShopeeService } from '../services/platforms/shopee'
 
@@ -30,6 +31,7 @@ router.use(async (req: AuthRequest, res: Response, next) => {
             const store = await registryPrisma.store.findFirst({ where: { code: { equals: code, mode: 'insensitive' } } })
             if (store) {
                 req.storePrisma = getStorePrisma(store.schema)
+                ;(req as any).quaKhoaQuanTri = true
                 next()
                 return
             }
@@ -38,6 +40,18 @@ router.use(async (req: AuthRequest, res: Response, next) => {
         return
     }
     authMiddleware(req, res, next)
+})
+
+/* QUYỀN (10/12/2026, soát vận hành A1): trước đây chỉ cần đăng nhập ⇒ thu ngân / tài xế cũng lên lịch flash sale (đổi giá
+ * THẬT trên Shopee), bật flash sale tự động. Màn hình nằm ở trang Sản phẩm sàn ⇒ xem: online_products.view (hoặc
+ * promotions.view); ghi: cùng bộ với đẩy giá lên sàn (POST /online-orders/channels/:id/push-price). POST /kiem-gia chỉ đọc
+ * giá + điều kiện từ Shopee ⇒ tính là xem. Lối x-admin-key (vận hành nội bộ) không mang người dùng ⇒ bỏ qua. */
+const QUYEN_XEM_FLASH_SALE = requirePermission('online_products.view', 'promotions.view')
+const QUYEN_GHI_FLASH_SALE = requirePermission('online_products.edit_price', 'online_orders.manage', 'orders.edit')
+router.use((req: AuthRequest, res: Response, next) => {
+    if ((req as any).quaKhoaQuanTri) { next(); return }
+    const laXem = req.method === 'GET' || (req.method === 'POST' && req.path === '/kiem-gia')
+    return (laXem ? QUYEN_XEM_FLASH_SALE : QUYEN_GHI_FLASH_SALE)(req, res, next)
 })
 
 // ─── Bảng (lazy, memo theo schema) ───────────────────────────────────────────

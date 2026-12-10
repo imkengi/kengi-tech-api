@@ -1,7 +1,7 @@
 import { Router, Request, Response } from 'express'
 import { authMiddleware, AuthRequest, getBranchId } from '../middleware/auth'
 import { requireRole } from '../middleware/roleMiddleware'
-import { requirePermission } from '../middleware/permissionMiddleware'
+import { requirePermission, coQuyen } from '../middleware/permissionMiddleware'
 import { cacheDel } from '../lib/cache'
 import { docDemTheoTon, ghiDemTheoTon } from '../lib/phienBanTon'
 import { validate } from '../middleware/validate'
@@ -685,7 +685,7 @@ router.put('/:id', authMiddleware, requirePermission('products.edit'), validate(
         const { unitConversions, images, ...rawUpdates } = req.body
         const updates = pickProductFields(rawUpdates)
 
-        /* SKU trùng phải chặn TRƯỚC mọi lần ghi: dưới đây xoá đơn vị quy đổi / ảnh và chỉnh tồn
+        /* SKU trùng phải chặn TRƯỚC mọi lần ghi: dưới đây xoá đơn vị quy đổi / ảnh
          * TRƯỚC product.update — để update nổ P2002 rồi mới báo thì mấy thứ đó đã ghi dở. */
         if (updates.sku !== undefined && String(updates.sku) !== existing.sku) {
             const trung = await prisma.product.findFirst({ where: { sku: String(updates.sku), NOT: { id: existing.id } }, select: { id: true } })
@@ -695,13 +695,32 @@ router.put('/:id', authMiddleware, requirePermission('products.edit'), validate(
             }
         }
 
-        // BẤT BIẾN KHO: Product.stock phải đi qua adjustSellableStock để mirror
-        // WarehouseStock (POS check tồn theo kho). KHÔNG cho product.update ghi thẳng
-        // stock — nếu không kho lệch → POS 409 không bán được. Sửa tồn ở form SP giờ
-        // tính delta rồi áp qua helper (đồng thời phát webhook stock.changed).
-        const stockDelta = (updates.stock !== undefined && Number(updates.stock) !== existing.stock)
-            ? Number(updates.stock) - existing.stock : 0
+        /* TỒN KHÔNG SỬA Ở ĐÂY (10/12/2026). Bản cũ lấy `stock` form gửi lên trừ tồn HIỆN TẠI rồi cộng phần chênh —
+         * mà form gửi lại số tồn LÚC MỞ: mở lúc 50, bán 3 còn 47, bấm Lưu để đổi giá ⇒ tồn quay về 50 và đẩy lên sàn.
+         * Mã đã gộp còn tệ hơn: form hiện tồn QUY ĐỔI của mã đích, Lưu là cộng khống vào mã gộp. Lại không có dòng
+         * thẻ kho nào giải thích. Nay tồn chỉ đổi qua Kho › Điều chỉnh tồn (có thẻ kho, có bút toán chênh lệch).
+         * `stock` gửi lên mà KHÁC tồn hiện tại ⇒ 409 nói rõ — không lặng lẽ bỏ qua (người cố ý sửa tồn bằng form
+         * cũ còn mở trong trình duyệt phải biết là chưa đổi), không ghi đè. Bằng nhau (form cũ, tồn không đổi) ⇒ cho qua. */
+        if (updates.stock !== undefined && updates.stock !== null && Number(updates.stock) !== Number(existing.stock)) {
+            return res.status(409).json({
+                success: false, code: 'TON_KHONG_SUA_O_FORM',
+                error: `Form hàng hoá không còn sửa tồn kho (tồn hiện tại là ${existing.stock}, form gửi ${updates.stock} — có thể đã bán/nhập trong lúc mở form). `
+                    + 'Tải lại trang rồi lưu lại; muốn đổi tồn thì dùng Kho › Điều chỉnh tồn.',
+            })
+        }
         delete updates.stock
+
+        /* QUYỀN THEO Ô (10/12/2026): route chỉ đòi 'products.edit' — mà theo khớp họ, MỌI ô products.edit_*
+         * (sửa thông tin, sửa ảnh…) đều thoả nó ⇒ người chỉ được sửa ảnh vẫn đổi được giá bán / giá vốn. Chỉ xét ô
+         * THỰC SỰ đổi: form gửi lại cả giá cũ, bằng nhau thì không đòi quyền. */
+        const doiGiaBan = updates.sellingPrice !== undefined && Number(updates.sellingPrice) !== Number(existing.sellingPrice)
+        const doiGiaVon = updates.costPrice !== undefined && Number(updates.costPrice) !== Number(existing.costPrice)
+        if (doiGiaBan && !(await coQuyen(req, 'products.edit_price'))) {
+            return res.status(403).json({ success: false, code: 'CAN_QUYEN_SUA_GIA', error: 'Tài khoản chưa được cấp quyền «Sửa giá bán» (Sản phẩm). Nhờ chủ cửa hàng cấp ở Cài đặt › Phân quyền.' })
+        }
+        if (doiGiaVon && !(await coQuyen(req, 'products.edit_cost'))) {
+            return res.status(403).json({ success: false, code: 'CAN_QUYEN_SUA_GIA_VON', error: 'Tài khoản chưa được cấp quyền «Sửa giá vốn» (Sản phẩm). Nhờ chủ cửa hàng cấp ở Cài đặt › Phân quyền.' })
+        }
 
         const cleanConversions = Array.isArray(unitConversions) ? sanitizeUnitConversions(unitConversions) : null
         const cleanImages = Array.isArray(images) ? sanitizeImages(images) : null
@@ -711,10 +730,6 @@ router.put('/:id', authMiddleware, requirePermission('products.edit'), validate(
         }
         if (cleanImages !== null) {
             await prisma.productImage.deleteMany({ where: { productId: String(req.params.id) } })
-        }
-
-        if (stockDelta !== 0) {
-            await adjustSellableStock(prisma, existing.id, getBranchId(req) ?? null, stockDelta, 'manual-edit')
         }
 
         const imagesToCreate = (images || []).filter((img: any) => img.url).map(({ id, ...rest }: any) => rest)

@@ -32,6 +32,12 @@ import { Router, Response, NextFunction } from 'express'
 import { errMsg } from '../lib/errorResponse'
 import { authMiddleware, AuthRequest, getBranchFilter } from '../middleware/auth'
 import { requireRole } from '../middleware/roleMiddleware'
+/* QUYỀN ĐỌC (10/12/2026, soát vận hành A1): 24 tuyến chỉ cần đăng nhập — danh sách / chi tiết / XML / PDF hoá đơn (tên, MST,
+ * địa chỉ người mua), hàng đợi xuất, tồn kho thuế, cấu hình. Nay đọc = einvoice.view (tồn kho thuế, cấu hình: hoặc tax.view —
+ * trang Hoá đơn thuế gọi), tải tệp = einvoice.view|download_pdf, gỡ lỗi VNPT = einvoice.config. Thông tin người mua THEO ĐƠN
+ * SÀN: chi tiết đơn ở trang Đơn online TỰ gọi mỗi lần mở ⇒ đọc thêm online_orders.view, ghi thêm online_orders.update_status
+ * (người xử lý đơn nhập MST khách đòi hoá đơn). Lối x-admin-key: shim đặt role admin ⇒ qua như cũ. */
+import { requirePermission } from '../middleware/permissionMiddleware'
 import { getProvider, PROVIDERS } from '../services/einvoice'
 import type { EInvoiceProviderConfig, EInvoiceData } from '../services/einvoice'
 import { moTaLoi } from '../lib/gomLoi'
@@ -570,7 +576,7 @@ async function getInvoiceWithItems(prisma: any, id: string) {
 // ═════════════════════════════════════════════════════════════════════════════
 
 // GET /api/einvoice/config
-router.get('/config', einvoiceAuth, async (req: AuthRequest, res: Response) => {
+router.get('/config', einvoiceAuth, requirePermission('einvoice.view', 'einvoice.config', 'tax.view'), async (req: AuthRequest, res: Response) => {
     try {
         await ensureTables(req)
         const prisma = req.storePrisma! as any
@@ -693,7 +699,7 @@ router.post('/config/test', einvoiceAuth, requireRole('admin', 'manager', 'super
 // ═════════════════════════════════════════════════════════════════════════════
 
 // GET /api/einvoice/providers
-router.get('/providers', einvoiceAuth, (_req: AuthRequest, res: Response) => {
+router.get('/providers', einvoiceAuth, requirePermission('einvoice.view', 'einvoice.config'), (_req: AuthRequest, res: Response) => {
     res.json({ success: true, data: PROVIDERS })
 })
 
@@ -718,7 +724,7 @@ router.post('/test-connection', einvoiceAuth, requireRole('admin', 'manager'), a
 })
 
 // GET /api/einvoice/history (legacy list — all statuses)
-router.get('/history', einvoiceAuth, async (req: AuthRequest, res: Response) => {
+router.get('/history', einvoiceAuth, requirePermission('einvoice.view'), async (req: AuthRequest, res: Response) => {
     try {
         await ensureTables(req)
         const prisma = req.storePrisma! as any
@@ -1312,7 +1318,7 @@ async function docTonKhoThue(prisma: any, skus: string[]): Promise<TonThue> {
 // GET /einvoice/tax-stock-debug?sku=… — MỔ XẺ tồn kho thuế của MỘT mã: từng
 // thành phần nhập/xuất/trả và LÝ DO một phiếu trả không được cộng lại (thiếu
 // transactionId, sku rỗng, chưa có HĐ điều chỉnh…). Chỉ đọc.
-router.get('/tax-stock-debug', einvoiceAuth, async (req: AuthRequest, res: Response) => {
+router.get('/tax-stock-debug', einvoiceAuth, requirePermission('einvoice.config'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
         const sku = String(req.query.sku || '').trim().toLowerCase()
@@ -1385,7 +1391,7 @@ router.get('/tax-stock-debug', einvoiceAuth, async (req: AuthRequest, res: Respo
 // GET /einvoice/tax-stock?q=&limit= — bảng TỒN KHO THUẾ theo từng SKU, tính Y HỆT
 // công thức chặn xuất HĐ: nhập có hoá đơn VAT (hasVatInvoice) − đã bán (phiếu
 // completed/partial). ton < 0 = đang thiếu, mã đó không xuất được HĐ.
-router.get('/tax-stock', einvoiceAuth, async (req: AuthRequest, res: Response) => {
+router.get('/tax-stock', einvoiceAuth, requirePermission('einvoice.view', 'tax.view'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
         // CHUNG hàm với công cụ AI tax_stock (routes/mcpTaxTools)
@@ -1458,7 +1464,7 @@ export async function tonKhoThue(prisma: any, opts: { q?: string; limit?: number
 // đang chờ xuất (từ MỐC NGÀY người dùng chọn), so với tồn kho thuế khả dụng
 // (nhập có HĐ VAT − đã xuất HĐ) → ra danh sách CẦN NHẬP THÊM bao nhiêu mỗi mã.
 // Đơn đã trả hàng/hoàn tiền bị loại (không xuất HĐ nữa nên không tính nhu cầu).
-router.get('/tax-stock-gap', einvoiceAuth, async (req: AuthRequest, res: Response) => {
+router.get('/tax-stock-gap', einvoiceAuth, requirePermission('einvoice.view', 'tax.view'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
         // Ngày phải PARSE ĐƯỢC — ô ngày để trống ở FE gửi lên "T00:00:00" → Invalid
@@ -1939,7 +1945,7 @@ export async function invoiceQueueStats(prisma: any, from: Date, to: Date, platf
 
 // GET /einvoice/queue — hàng đợi + thống kê (tổng/theo sàn/theo ngày) + phân trang.
 // ?days=30&page=1&pageSize=50&day=YYYY-MM-DD (lọc 1 ngày — chế độ Gom theo ngày)
-router.get('/queue', einvoiceAuth, async (req: AuthRequest, res: Response) => {
+router.get('/queue', einvoiceAuth, requirePermission('einvoice.view'), async (req: AuthRequest, res: Response) => {
     try {
         await ensureTables(req)
         const prisma = req.storePrisma! as any
@@ -1992,7 +1998,7 @@ router.get('/queue', einvoiceAuth, async (req: AuthRequest, res: Response) => {
 // lượt tự xuất 20:30 chặn phiếu, xem được bất cứ lúc nào (maChanHoaDon — cùng luật với cron).
 // CHỈ ĐỌC: không xuất, không ghi, KHÔNG gọi ensureTables (CREATE TABLE/ALTER). Quyền y như
 // GET /queue (einvoiceAuth). Đọc hỏng ⇒ 500, không bao giờ trả "0 mã" giả.
-router.get('/ma-chan-hoa-don', einvoiceAuth, async (req: AuthRequest, res: Response) => {
+router.get('/ma-chan-hoa-don', einvoiceAuth, requirePermission('einvoice.view'), async (req: AuthRequest, res: Response) => {
     try {
         const kq = await maChanHoaDon(req.storePrisma! as any)
         // Kết quả từng phiếu chỉ để bộ soát đối chiếu — không gửi xuống trình duyệt.
@@ -2007,7 +2013,7 @@ router.get('/ma-chan-hoa-don', einvoiceAuth, async (req: AuthRequest, res: Respo
 
 // GET /einvoice/queue/receipt/:txId — chi tiết phiếu trước khi xuất HĐ:
 // dòng hàng + thông tin người mua + CẢNH BÁO thiếu MST/địa chỉ.
-router.get('/queue/receipt/:txId', einvoiceAuth, async (req: AuthRequest, res: Response) => {
+router.get('/queue/receipt/:txId', einvoiceAuth, requirePermission('einvoice.view'), async (req: AuthRequest, res: Response) => {
     try {
         await ensureTables(req)
         const prisma = req.storePrisma! as any
@@ -2069,7 +2075,7 @@ router.get('/queue/receipt/:txId', einvoiceAuth, async (req: AuthRequest, res: R
 // (MST/tên/địa chỉ/email). Có thông tin này thì cron 20:30 TỰ XUẤT khi đơn giao
 // xong (kể cả khi auto toàn cục tắt) + tự gửi email hoá đơn cho khách.
 // Gửi body toàn trường rỗng = gỡ yêu cầu.
-router.put('/queue/receipt/:txId/buyer', einvoiceAuth, async (req: AuthRequest, res: Response) => {
+router.put('/queue/receipt/:txId/buyer', einvoiceAuth, requirePermission('einvoice.create', 'einvoice.issue'), async (req: AuthRequest, res: Response) => {
     try {
         await ensureTables(req)
         const prisma = req.storePrisma! as any
@@ -2097,7 +2103,7 @@ router.put('/queue/receipt/:txId/buyer', einvoiceAuth, async (req: AuthRequest, 
 // Khách nhắn xin hoá đơn thì nhân viên đang đứng ở trang ĐƠN HÀNG ONLINE, tay
 // cầm mã đơn — không phải tab hàng đợi xuất HĐ với txId. Cho đọc/ghi thẳng theo
 // orderNumber; Transaction của đơn sàn có receiptNumber = 'ONLINE-' + orderNumber.
-router.get('/buyer/by-order/:orderNumber', einvoiceAuth, async (req: AuthRequest, res: Response) => {
+router.get('/buyer/by-order/:orderNumber', einvoiceAuth, requirePermission('einvoice.view', 'online_orders.view'), async (req: AuthRequest, res: Response) => {
     try {
         await ensureTables(req)
         const prisma = req.storePrisma! as any
@@ -2126,7 +2132,7 @@ router.get('/buyer/by-order/:orderNumber', einvoiceAuth, async (req: AuthRequest
 
 // Cùng luật ghi với PUT /queue/receipt/:txId/buyer (email hợp lệ, toàn trường
 // rỗng = gỡ yêu cầu) — chỉ khác cách tìm phiếu.
-router.put('/buyer/by-order/:orderNumber', einvoiceAuth, async (req: AuthRequest, res: Response) => {
+router.put('/buyer/by-order/:orderNumber', einvoiceAuth, requirePermission('einvoice.create', 'einvoice.issue', 'online_orders.update_status'), async (req: AuthRequest, res: Response) => {
     try {
         await ensureTables(req)
         const prisma = req.storePrisma! as any
@@ -2346,7 +2352,7 @@ export async function hoaDonCanDieuChinh(prisma: any) {
 // HÀNG / HOÀN TIỀN → phải lập hoá đơn ĐIỀU CHỈNH (trả một phần) hoặc THAY THẾ /
 // huỷ (trả toàn bộ). Chưa xử lý = còn rủi ro kê khai thừa doanh thu với CQT.
 // Bỏ qua hoá đơn đã được thay thế rồi (replacedByInvoiceId) hoặc đã đánh dấu xử lý.
-router.get('/needs-adjust', einvoiceAuth, async (req: AuthRequest, res: Response) => {
+router.get('/needs-adjust', einvoiceAuth, requirePermission('einvoice.view'), async (req: AuthRequest, res: Response) => {
     try {
         await ensureTables(req)
         const prisma = req.storePrisma! as any
@@ -2398,7 +2404,7 @@ export async function demXuatHoaDon(prisma: any, from: Date): Promise<{ sent: nu
 }
 
 // GET /einvoice/queue/history — lịch sử xuất qua hàng đợi: SENT/ERROR + đếm.
-router.get('/queue/history', einvoiceAuth, async (req: AuthRequest, res: Response) => {
+router.get('/queue/history', einvoiceAuth, requirePermission('einvoice.view'), async (req: AuthRequest, res: Response) => {
     try {
         await ensureTables(req)
         const prisma = req.storePrisma! as any
@@ -2602,7 +2608,7 @@ router.post('/cancel/:invoiceId', einvoiceAuth, requireRole('admin', 'manager'),
  * Shopee VN trả `national_id` cho HĐ cá nhân → luồng xuất tự đưa vào <CCCDan>.
  * Chỉ ĐỌC từ sàn + ghi lên phiếu; không xuất HĐ ở đây.
  */
-router.post('/shopee-buyer-info/:transactionId', einvoiceAuth, async (req: AuthRequest, res: Response) => {
+router.post('/shopee-buyer-info/:transactionId', einvoiceAuth, requirePermission('einvoice.create', 'einvoice.issue', 'online_orders.update_status'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
         const txId = String(req.params.transactionId)
@@ -2734,7 +2740,7 @@ router.post('/from-sale/:saleId', einvoiceAuth, requireRole('admin', 'manager', 
 // GET /api/einvoice/vnpt-raw?fkey=… — CHỈ ĐỌC: trả NGUYÊN VĂN phản hồi
 // portal/get-pos-by-fkey của VNPT (số hoá đơn, trạng thái ký, trạng thái CQT).
 // PHẢI khai TRƯỚC router.get('/:id') — nếu không Express nuốt luôn thành id.
-router.get('/vnpt-raw', einvoiceAuth, async (req: AuthRequest, res: Response) => {
+router.get('/vnpt-raw', einvoiceAuth, requirePermission('einvoice.config'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
         const fkey = String(req.query.fkey || '').trim()
@@ -2753,7 +2759,7 @@ router.get('/vnpt-raw', einvoiceAuth, async (req: AuthRequest, res: Response) =>
 // POST /api/einvoice/:id/sync-vnpt — kéo SỐ HOÁ ĐƠN + MÃ CQT thật từ VNPT về
 // cho bản ghi đang thiếu (hoá đơn đã phát hành nhưng lúc lưu bị lỗi/thiếu số).
 // CHỈ ĐỌC bên VNPT rồi cập nhật bản ghi — KHÔNG phát hành gì thêm.
-router.post('/:id/sync-vnpt', einvoiceAuth, async (req: AuthRequest, res: Response) => {
+router.post('/:id/sync-vnpt', einvoiceAuth, requirePermission('einvoice.issue', 'einvoice.config'), async (req: AuthRequest, res: Response) => {
     try {
         await ensureTables(req)
         const prisma = req.storePrisma! as any
@@ -2799,7 +2805,7 @@ router.post('/:id/sync-vnpt', einvoiceAuth, async (req: AuthRequest, res: Respon
 })
 
 // GET /api/einvoice — list with filters + pagination
-router.get('/', einvoiceAuth, async (req: AuthRequest, res: Response) => {
+router.get('/', einvoiceAuth, requirePermission('einvoice.view'), async (req: AuthRequest, res: Response) => {
     try {
         await ensureTables(req)
         const prisma = req.storePrisma! as any
@@ -2895,7 +2901,7 @@ router.post('/', einvoiceAuth, requireRole('admin', 'manager', 'cashier'), async
 })
 
 // GET /api/einvoice/:id — single invoice + items
-router.get('/:id', einvoiceAuth, async (req: AuthRequest, res: Response) => {
+router.get('/:id', einvoiceAuth, requirePermission('einvoice.view'), async (req: AuthRequest, res: Response) => {
     try {
         await ensureTables(req)
         const prisma = req.storePrisma! as any
@@ -3114,7 +3120,7 @@ router.post('/:id/cancel', einvoiceAuth, requireRole('admin', 'manager'), async 
  * vatBuyerInfo: tên/MST/CCCD/địa chỉ/email) để form "Thay thế" điền sẵn. 06/10/2026: màn đơn
  * hàng hứa "thông tin lưu ở đây sẽ được điền sẵn" mà form thay thế lại lấy thông tin của
  * chính hoá đơn cũ ("Bán cho người tiêu dùng…", MST trống) — phải gõ lại tay. */
-router.get('/:id/yeu-cau-khach', einvoiceAuth, async (req: AuthRequest, res: Response) => {
+router.get('/:id/yeu-cau-khach', einvoiceAuth, requirePermission('einvoice.view'), async (req: AuthRequest, res: Response) => {
     try {
         await ensureTables(req)
         const prisma = req.storePrisma! as any
@@ -3472,7 +3478,7 @@ export function dungDongDieuChinhToanBo(original: any) {
 // trạng thái ký, trạng thái CQT) khi bản ghi bên mình thiếu thông tin.
 // GET /api/einvoice/:id/adjust-preview?returnCode=… — xem trước CÁC MỤC sẽ ghi
 // trên hoá đơn điều chỉnh (để người lập kiểm tra/sửa trước khi phát hành thật).
-router.get('/:id/adjust-preview', einvoiceAuth, async (req: AuthRequest, res: Response) => {
+router.get('/:id/adjust-preview', einvoiceAuth, requirePermission('einvoice.view'), async (req: AuthRequest, res: Response) => {
     try {
         await ensureTables(req)
         const prisma = req.storePrisma! as any
@@ -3663,7 +3669,7 @@ router.post('/:id/adjust', einvoiceAuth, requireRole('admin', 'manager'), async 
 
 // GET /api/einvoice/:id/vnpt-file — tải bản hoá đơn THẬT (có QR + chữ ký) từ
 // cổng VNPT theo Fkey. FE mở blob trong tab mới.
-router.get('/:id/vnpt-file', einvoiceAuth, async (req: AuthRequest, res: Response) => {
+router.get('/:id/vnpt-file', einvoiceAuth, requirePermission('einvoice.view', 'einvoice.download_pdf'), async (req: AuthRequest, res: Response) => {
     try {
         await ensureTables(req)
         const prisma = req.storePrisma! as any
@@ -3703,7 +3709,7 @@ router.get('/:id/vnpt-file', einvoiceAuth, async (req: AuthRequest, res: Respons
 })
 
 // GET /api/einvoice/:id/xml — return signed XML
-router.get('/:id/xml', einvoiceAuth, async (req: AuthRequest, res: Response) => {
+router.get('/:id/xml', einvoiceAuth, requirePermission('einvoice.view', 'einvoice.download_pdf'), async (req: AuthRequest, res: Response) => {
     try {
         await ensureTables(req)
         const prisma = req.storePrisma! as any
@@ -3734,7 +3740,7 @@ router.get('/:id/xml', einvoiceAuth, async (req: AuthRequest, res: Response) => 
 })
 
 // GET /api/einvoice/:id/pdf — HTML preview (or stored pdfUrl)
-router.get('/:id/pdf', einvoiceAuth, async (req: AuthRequest, res: Response) => {
+router.get('/:id/pdf', einvoiceAuth, requirePermission('einvoice.view', 'einvoice.download_pdf'), async (req: AuthRequest, res: Response) => {
     try {
         await ensureTables(req)
         const prisma = req.storePrisma! as any
@@ -3821,7 +3827,7 @@ function hashCode(s: string): number {
  * Shopee VN trả `national_id` cho HĐ cá nhân → luồng xuất tự đưa vào <CCCDan>.
  * Chỉ ĐỌC từ sàn + ghi lên phiếu; không xuất HĐ ở đây.
  */
-router.post('/shopee-buyer-info/:transactionId', einvoiceAuth, async (req: AuthRequest, res: Response) => {
+router.post('/shopee-buyer-info/:transactionId', einvoiceAuth, requirePermission('einvoice.create', 'einvoice.issue', 'online_orders.update_status'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
         const txId = String(req.params.transactionId)
@@ -3888,7 +3894,7 @@ async function timTxTheoMaDon(prisma: any, orderNumber: string) {
     })
 }
 
-router.get('/buyer/by-order/:orderNumber', einvoiceAuth, async (req: AuthRequest, res: Response) => {
+router.get('/buyer/by-order/:orderNumber', einvoiceAuth, requirePermission('einvoice.view', 'online_orders.view'), async (req: AuthRequest, res: Response) => {
     try {
         await ensureTables(req)
         const prisma = req.storePrisma! as any
@@ -3917,7 +3923,7 @@ router.get('/buyer/by-order/:orderNumber', einvoiceAuth, async (req: AuthRequest
 
 // Cùng luật ghi với PUT /queue/receipt/:txId/buyer (email hợp lệ, toàn trường
 // rỗng = gỡ yêu cầu) — chỉ khác cách tìm phiếu.
-router.put('/buyer/by-order/:orderNumber', einvoiceAuth, async (req: AuthRequest, res: Response) => {
+router.put('/buyer/by-order/:orderNumber', einvoiceAuth, requirePermission('einvoice.create', 'einvoice.issue', 'online_orders.update_status'), async (req: AuthRequest, res: Response) => {
     try {
         await ensureTables(req)
         const prisma = req.storePrisma! as any

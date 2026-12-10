@@ -15,6 +15,9 @@ import {
 import { ipNguoiGoi } from '../lib/ipNguoiGoi'
 import { sendEmail, buildOtpEmail } from '../services/emailService'
 import { khoaDoiDuocToken, lyDoChanDucPhien, lyDoChanDoiThongTinDangNhap, diBangKhoaApi, lyDoChanQuanLyTaiKhoan, truongCoMat } from '../lib/phamViKhoaApi'
+import {
+    LOI_DANG_NHAP_CHUNG, LOI_MAT_KHAU_MAC_DINH, laMatKhauMacDinhCu, lyDoChanDangNhapTrangThai, lyDoMatKhauYeu,
+} from '../lib/matKhauDangNhap'
 
 const router = Router()
 const JWT_SECRET = process.env.JWT_SECRET || ''
@@ -86,7 +89,15 @@ async function deleteRefreshToken(token: string): Promise<void> {
     await registryPrisma.refreshToken.deleteMany({ where: { token } }).catch(() => {})
 }
 
-async function deleteRefreshTokensForUser(userId: string): Promise<void> {
+/** Bcrypt giả cho ca «không có tài khoản» ở /login — để thời gian trả lời không lộ tên đăng nhập nào có thật. */
+let hashGia: Promise<string> | null = null
+async function soMatKhauGia(pw: unknown): Promise<void> {
+    if (!hashGia) hashGia = bcrypt.hash(`khong-phai-mat-khau-${crypto.randomBytes(8).toString('hex')}`, 10)
+    await bcrypt.compare(String(pw ?? ''), await hashGia).catch(() => false)
+}
+
+/** Thu hồi MỌI phiên (refresh token) của một người — đổi / đặt lại mật khẩu, khoá, cho nghỉ việc. Trang Nhân viên dùng chung. */
+export async function deleteRefreshTokensForUser(userId: string): Promise<void> {
     for (const [t, rec] of refreshTokenCache) {
         if (rec.userId === userId) refreshTokenCache.delete(t)
     }
@@ -306,6 +317,9 @@ async function createTokenPair(payload: any, deviceId?: string | null) {
     })
     return { accessToken, refreshToken, refreshExpiresAt: expiresAt }
 }
+
+/** Vai trò toàn quyền — cùng bộ với routes/employees.ts (TOAN_QUYEN): chỉ người toàn quyền tạo / sửa người toàn quyền. */
+const TOAN_QUYEN_TK = ['admin', 'owner', 'superadmin']
 
 const USER_SELECT = {
     id: true, email: true, name: true, role: true, phone: true, avatar: true,
@@ -602,20 +616,32 @@ router.post('/login', async (req: Request, res: Response) => {
         const user = dinhDanh.includes('@')
             ? await branchPrisma.user.findFirst({ where: { email: dinhDanh } })
             : await branchPrisma.user.findFirst({ where: { username: dinhDanh } as any })
+        /* Không lộ tài khoản nào có thật (10/12/2026, lib/matKhauDangNhap): «không có người này» và «sai mật khẩu» cùng MỘT
+         * câu, cùng thời gian (ca không có người vẫn chạy một lượt bcrypt giả); khoá / nghỉ việc soát SAU mật khẩu — soát
+         * trước thì gõ bừa mật khẩu cũng biết tài khoản có thật và đang bị khoá. Ca Google giữ câu riêng: email đã được
+         * Google xác minh là của chính người gọi. */
         if (!user) {
-            res.status(401).json({
-                success: false,
-                error: quaGoogle
-                    ? `Email ${email} chưa có tài khoản trong cửa hàng này — nhờ quản trị viên tạo tài khoản với đúng email Google`
-                    : 'Tên đăng nhập/email hoặc mật khẩu không đúng',
-            })
+            if (quaGoogle) {
+                res.status(401).json({ success: false, error: `Email ${email} chưa có tài khoản trong cửa hàng này — nhờ quản trị viên tạo tài khoản với đúng email Google` })
+                return
+            }
+            await soMatKhauGia(password)
+            res.status(401).json({ success: false, error: LOI_DANG_NHAP_CHUNG })
             return
         }
-        if (user.isLocked) { res.status(403).json({ success: false, error: 'Tài khoản đã bị khóa. Liên hệ quản trị viên.' }); return }
 
         if (!quaGoogle) {
             const valid = await bcrypt.compare(password, user.password)
-            if (!valid) { res.status(401).json({ success: false, error: 'Email hoặc mật khẩu không đúng' }); return }
+            if (!valid) { res.status(401).json({ success: false, error: LOI_DANG_NHAP_CHUNG }); return }
+        }
+        const lyDoTrangThai = lyDoChanDangNhapTrangThai(user)
+        if (lyDoTrangThai) { res.status(403).json({ success: false, error: lyDoTrangThai }); return }
+        /* Mật khẩu mặc định cũ 123456: CHẶN hẳn, không cho tự đổi (kẻ đoán được cũng tự đổi được rồi chiếm luôn). Chủ cửa
+         * hàng đặt mật khẩu mới ở trang Nhân viên; phiên đang mở không bị đá. Đăng nhập Google không dính (Google đã xác
+         * minh danh tính, không qua mật khẩu). */
+        if (!quaGoogle && laMatKhauMacDinhCu(password)) {
+            res.status(403).json({ success: false, code: 'MAT_KHAU_MAC_DINH', error: LOI_MAT_KHAU_MAC_DINH })
+            return
         }
 
         /* Chi nhánh chọn ở trang đăng nhập phải là chi nhánh người này được vào (06/12/2026 — lib/chiNhanhDangNhap.ts).
@@ -790,11 +816,13 @@ const dataPhien2FA = (q: DaQua2FA, t: { accessToken: string; refreshToken: strin
 
 /** Kiểm lại người dùng lúc nhập mã (khoá tài khoản / đổi cách 2FA giữa chừng). Trả câu lỗi + mã HTTP, hoặc null = ổn. */
 function chanLucXacMinh(
-    user: { isLocked?: boolean | null; twoFactorEnabled?: boolean | null; twoFactorSecret?: string | null } | null,
+    user: { isLocked?: boolean | null; employeeStatus?: string | null; twoFactorEnabled?: boolean | null; twoFactorSecret?: string | null } | null,
     canCach: 'totp' | 'email',
 ): { ma: number; loi: string } | null {
     if (!user) return { ma: 401, loi: 'Tài khoản không còn tồn tại' }
-    if (user.isLocked) return { ma: 403, loi: 'Tài khoản đã bị khóa. Liên hệ quản trị viên.' }
+    // Khoá / nghỉ việc trong lúc đang chờ nhập mã 2 lớp ⇒ chặn y như /login (cùng một luật, cùng câu báo)
+    const lyDoTrangThai = lyDoChanDangNhapTrangThai(user)
+    if (lyDoTrangThai) return { ma: 403, loi: lyDoTrangThai }
     if (cach2FA(user) !== canCach) return { ma: 401, loi: 'Cài đặt xác thực 2 lớp của tài khoản vừa thay đổi — vui lòng đăng nhập lại' }
     return null
 }
@@ -828,7 +856,7 @@ router.post('/verify-2fa', async (req: Request, res: Response) => {
         const branchPrisma = getStorePrisma(pending.branchSchema)
         const user = await branchPrisma.user.findUnique({
             where: { id: pending.userId },
-            select: { isLocked: true, twoFactorEnabled: true, twoFactorSecret: true, trustedDevices: true },
+            select: { isLocked: true, employeeStatus: true, twoFactorEnabled: true, twoFactorSecret: true, trustedDevices: true },
         })
         const chan = chanLucXacMinh(user, 'totp')
         if (chan) {
@@ -1130,6 +1158,15 @@ router.post('/register', authMiddleware, requireRole('admin', 'manager'), async 
             res.status(400).json({ success: false, error: 'Email, tên và mật khẩu là bắt buộc' })
             return
         }
+        /* 10/12/2026 (soát vận hành A1): quản lý gọi thẳng tuyến này tạo được tài khoản ADMIN cho chính mình (trang Nhân
+         * viên đã chặn, tuyến này thì chưa) ⇒ leo quyền. Cùng luật với POST /employees: chỉ người toàn quyền tạo người
+         * toàn quyền. Mật khẩu theo cùng luật đổi / quên mật khẩu, cấm 123456. */
+        if (TOAN_QUYEN_TK.includes(String(role || '').trim().toLowerCase()) && !TOAN_QUYEN_TK.includes(String(req.user?.role || ''))) {
+            res.status(403).json({ success: false, error: 'Chỉ admin mới tạo được tài khoản admin' })
+            return
+        }
+        const loiMatKhau = lyDoMatKhauYeu(password)
+        if (loiMatKhau) { res.status(400).json({ success: false, error: loiMatKhau }); return }
         const hashed = await bcrypt.hash(password, 10)
         const user = await storePrisma.user.create({
             data: {
@@ -1171,9 +1208,18 @@ router.put('/users/:id', authMiddleware, requireRole('admin'), async (req: AuthR
         if (branchId !== undefined) data.branchId = branchId || null
         if (isLocked !== undefined) data.isLocked = Boolean(isLocked)
         if (employeeStatus !== undefined) data.employeeStatus = employeeStatus
-        if (password) data.password = await bcrypt.hash(password, 10)
+        if (password) {
+            const loiMatKhau = lyDoMatKhauYeu(password)
+            if (loiMatKhau) { res.status(400).json({ success: false, error: loiMatKhau }); return }
+            data.password = await bcrypt.hash(password, 10)
+        }
 
         const user = await storePrisma.user.update({ where: { id: String(req.params.id) }, data, select: USER_SELECT })
+        /* Đổi mật khẩu / khoá / cho nghỉ việc ⇒ thu hồi mọi phiên của người đó (10/12/2026) — không thì phiên cũ còn làm
+         * mới được tới 90 ngày (refresh soát khoá, nhưng đổi mật khẩu thì không soát gì). */
+        if (data.password || data.isLocked === true || (data.employeeStatus !== undefined && data.employeeStatus !== 'active')) {
+            await deleteRefreshTokensForUser(user.id)
+        }
         res.json({ success: true, data: user })
     } catch (err) {
         console.error('Update user error:', err)
@@ -1188,7 +1234,10 @@ router.delete('/users/:id', authMiddleware, requireRole('admin'), async (req: Au
         const lyDoKhoa = lyDoChanQuanLyTaiKhoan((req as any).viaApiKey, req.user, 'khoá / xoá được tài khoản')
         if (lyDoKhoa) { res.status(403).json({ success: false, error: lyDoKhoa }); return }
         const storePrisma = req.storePrisma!
-        await storePrisma.user.update({ where: { id: String(req.params.id) }, data: { employeeStatus: 'inactive', isLocked: true } })
+        const id = String(req.params.id)
+        if (id === req.user?.userId) { res.status(400).json({ success: false, error: 'Không tự khoá tài khoản của chính mình được' }); return }
+        await storePrisma.user.update({ where: { id }, data: { employeeStatus: 'inactive', isLocked: true } })
+        await deleteRefreshTokensForUser(id)
         res.json({ success: true })
     } catch (err) {
         console.error('Delete user error:', err)
@@ -1629,15 +1678,17 @@ router.post('/refresh', async (req: Request, res: Response) => {
         const storePrisma = getStorePrisma(stored.branchSchema)
         const currentUser = await storePrisma.user.findUnique({
             where: { id: stored.userId },
-            select: { id: true, email: true, role: true, isLocked: true, permissions: true },
+            select: { id: true, email: true, role: true, isLocked: true, employeeStatus: true, permissions: true },
         }).catch(() => null)
         if (!currentUser) {
             await deleteRefreshToken(refreshToken)
             return res.status(401).json({ success: false, error: 'User no longer exists' })
         }
-        if (currentUser.isLocked) {
+        // Khoá HOẶC đã cho nghỉ việc ⇒ hết phiên (10/12/2026: trước đây chỉ soát isLocked, «Nghỉ việc» vẫn làm mới phiên 90 ngày)
+        const lyDoChanPhien = lyDoChanDangNhapTrangThai(currentUser)
+        if (lyDoChanPhien) {
             await deleteRefreshTokensForUser(currentUser.id)
-            return res.status(403).json({ success: false, error: 'Tài khoản đã bị khóa' })
+            return res.status(403).json({ success: false, error: lyDoChanPhien })
         }
 
         // If role changed in DB, update the cached + persisted record so future
@@ -1699,7 +1750,7 @@ async function guiLaiMaDangNhap(loginToken: unknown, res: Response): Promise<voi
     if (!guiDuocMaEmail()) { res.status(503).json({ success: false, error: LOI_KHONG_GUI_DUOC_EMAIL }); return }
     const user = await getStorePrisma(pending.branchSchema).user.findUnique({
         where: { id: pending.userId },
-        select: { isLocked: true, twoFactorEnabled: true, twoFactorSecret: true },
+        select: { isLocked: true, employeeStatus: true, twoFactorEnabled: true, twoFactorSecret: true },
     })
     const chan = chanLucXacMinh(user, 'email')
     if (chan) {
@@ -1774,7 +1825,7 @@ async function xacMinhMaDangNhap(req: Request, res: Response): Promise<DaQua2FA 
     const branchPrisma = getStorePrisma(pending.branchSchema)
     const user = await branchPrisma.user.findUnique({
         where: { id: pending.userId },
-        select: { isLocked: true, twoFactorEnabled: true, twoFactorSecret: true, trustedDevices: true },
+        select: { isLocked: true, employeeStatus: true, twoFactorEnabled: true, twoFactorSecret: true, trustedDevices: true },
     })
     const chan = chanLucXacMinh(user, 'email')
     if (chan) {

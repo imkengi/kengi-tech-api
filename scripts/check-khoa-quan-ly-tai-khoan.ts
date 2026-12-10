@@ -156,8 +156,10 @@ async function soatTuyen() {
 // ─── 4. Kiểm kê chỗ băm mật khẩu ────────────────────────────────────────────────
 /* Mỗi chỗ đã soát: auth.ts = signup (công khai, chưa có khoá) · register · users/:id · change-password · reset-password
  * qua OTP (công khai); employees.ts = POST / · reset-password; admin.ts = PUT /admin/users/:id (x-admin-key hệ thống, không
- * phải khoá cửa hàng); apiKeys.ts = băm CHÍNH khoá mới, không phải mật khẩu người dùng. */
-const DA_SOAT: Record<string, number> = { 'admin.ts': 1, 'apiKeys.ts': 2, 'auth.ts': 5, 'employees.ts': 2 }
+ * phải khoá cửa hàng); apiKeys.ts = băm CHÍNH khoá mới, không phải mật khẩu người dùng. auth.ts thêm 1 (10/12/2026):
+ * soMatKhauGia() băm một chuỗi ngẫu nhiên để /login so mật khẩu cả khi KHÔNG có tài khoản (đo giờ không dò ra email nào
+ * tồn tại) — không ghi vào đâu, không đổi mật khẩu ai. */
+const DA_SOAT: Record<string, number> = { 'admin.ts': 1, 'apiKeys.ts': 2, 'auth.ts': 6, 'employees.ts': 2 }
 function soatKiemKe() {
     const thuMuc = path.join(__dirname, '..', 'src', 'routes')
     const dem: Record<string, number> = {}

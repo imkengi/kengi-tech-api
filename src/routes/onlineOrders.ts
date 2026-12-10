@@ -8,7 +8,7 @@ import { PLATFORM_AR } from '../lib/autoJournal'
 import { errMsg } from '../lib/errorResponse'
 import { authMiddleware, AuthRequest, getBranchFilter } from '../middleware/auth'
 import { chayTheoDot } from '../lib/poolGuard'
-import { requirePermission } from '../middleware/permissionMiddleware'
+import { requirePermission, coQuyen } from '../middleware/permissionMiddleware'
 import { nextCode } from '../lib/codeGenerator'
 import { reverseOnlineOrderEffects, isReversalStatus } from '../services/onlineOrderReversal'
 import { adjustSellableStock, updateWarehouseStock, khoHuHong } from '../lib/warehouseHelper'
@@ -1579,7 +1579,7 @@ const skuAuth = async (req: AuthRequest, res: Response, next: NextFunction) => {
 }
 
 // GET /sku-mappings — danh sách ánh xạ đã lưu
-router.get('/sku-mappings', skuAuth, async (req: AuthRequest, res: Response) => {
+router.get('/sku-mappings', skuAuth, requirePermission('online_orders.view', 'orders.view'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const rows = await prisma.skuMapping.findMany({
@@ -1637,7 +1637,7 @@ router.delete('/sku-mappings/:id', skuAuth, requirePermission('online_orders.man
 
 // GET /unmatched-skus?days=90 — SKU trên sàn CHƯA khớp hàng kho, gom theo mã +
 // đếm số đơn/dòng để biết cái nào đáng map trước. Chỉ tính đơn CHƯA lên phiếu.
-router.get('/unmatched-skus', skuAuth, async (req: AuthRequest, res: Response) => {
+router.get('/unmatched-skus', skuAuth, requirePermission('online_orders.view', 'orders.view'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const days = Math.min(365, Math.max(1, Number(req.query.days) || 90))
@@ -2350,7 +2350,7 @@ router.delete('/:id', authMiddleware, requirePermission('online_orders.manage', 
 // ═══════════════════════════════════════════════════════════════════════════════
 
 // POST /api/online-orders/bulk-update
-router.post('/bulk-update', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/bulk-update', authMiddleware, requirePermission('online_orders.update_status', 'orders.edit'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const { ids, status, trackingNumber, shippingCarrier } = req.body
@@ -2474,121 +2474,11 @@ router.post('/bulk-update', authMiddleware, async (req: AuthRequest, res: Respon
 
 import { ShopeeService } from '../services/platforms'
 
-// DEBUG: GET /api/online-orders/shipping-label-debug/:id
-router.get('/shipping-label-debug/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
-    try {
-        const prisma = req.storePrisma!
-        const order = await prisma.onlineOrder.findUnique({
-            where: { id: req.params.id as string },
-            include: { channel: true },
-        })
-        if (!order) { res.json({ error: 'not found' }); return }
-        const channel = order.channel
-        if (!channel || channel.platform !== 'shopee') { res.json({ error: 'not shopee' }); return }
-
-        let orderSn = (order.externalOrderId || '').replace(/^(SPE-|TIK-|LAZ-)/i, '')
-        const shopee = new ShopeeService({
-            apiKey: channel.apiKey || '',
-            apiSecret: channel.apiSecret || '',
-            accessToken: (channel as any).accessToken || '',
-            refreshToken: (channel as any).refreshToken || '',
-            shopId: channel.shopId || '',
-        })
-
-        const steps: any = { orderSn }
-
-        // Step 1: get_shipping_document_parameter
-        const paramUrl = (shopee as any).apiUrl('/api/v2/logistics/get_shipping_document_parameter')
-        steps.step1_param = await (shopee as any).httpPost(paramUrl, { order_list: [{ order_sn: orderSn }] })
-
-        const paramResult = steps.step1_param?.response?.result_list?.[0]
-        const selectableTypes = paramResult?.selectable_shipping_document_type || []
-        const suggestedType = paramResult?.suggest_shipping_document_type || 'NORMAL_AIR_WAYBILL'
-        steps.selectableTypes = selectableTypes
-        steps.suggestedType = suggestedType
-
-        // Step 2: Get order detail with package_list to find real package_number
-        const detailUrl = (shopee as any).apiUrl('/api/v2/order/get_order_detail') + `&order_sn_list=${orderSn}&response_optional_fields=package_list`
-        steps.step2_orderDetail = await (shopee as any).httpGet(detailUrl)
-        const orderDetail = steps.step2_orderDetail?.response?.order_list?.[0]
-        const packageList = orderDetail?.package_list || []
-        steps.packageList = packageList
-
-        // Also get tracking number 
-        const trackingUrl = (shopee as any).apiUrl('/api/v2/logistics/get_tracking_number') + `&order_sn=${orderSn}`
-        steps.step2b_tracking = await (shopee as any).httpGet(trackingUrl)
-
-        // Step 3: Try download with EACH doc type (without package_number)
-        const docTypes = [suggestedType, ...selectableTypes.filter((t: string) => t !== suggestedType)]
-        steps.downloadAttempts = []
-
-        for (const docType of docTypes) {
-            const orderItem = { order_sn: orderSn, shipping_document_type: docType }
-            const downloadUrl = (shopee as any).apiUrl('/api/v2/logistics/download_shipping_document')
-            const dlRes = await fetch(downloadUrl, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ order_list: [orderItem] }),
-            })
-            const ct = dlRes.headers.get('content-type') || ''
-            if (ct.includes('application/json')) {
-                steps.downloadAttempts.push({ docType, result: await dlRes.json() })
-            } else {
-                steps.downloadAttempts.push({ docType, result: `SUCCESS PDF ${(await dlRes.arrayBuffer()).byteLength} bytes` })
-            }
-        }
-
-        // Step 4: Try with real package_number from package_list
-        for (const pkg of packageList) {
-            const pkgNum = pkg.package_number
-            if (!pkgNum) continue
-            steps.realPackageNumber = pkgNum
-            for (const docType of docTypes) {
-                const downloadUrl2 = (shopee as any).apiUrl('/api/v2/logistics/download_shipping_document')
-                const dlRes2 = await fetch(downloadUrl2, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ order_list: [{ order_sn: orderSn, package_number: pkgNum, shipping_document_type: docType }] }),
-                })
-                const ct2 = dlRes2.headers.get('content-type') || ''
-                if (ct2.includes('application/json')) {
-                    steps.downloadAttempts.push({ docType: docType + '+pkg:' + pkgNum, result: await dlRes2.json() })
-                } else {
-                    steps.downloadAttempts.push({ docType: docType + '+pkg:' + pkgNum, result: `SUCCESS PDF ${(await dlRes2.arrayBuffer()).byteLength} bytes` })
-                }
-            }
-
-            // Step 4b: Try CREATE with package_number then download
-            const createWithPkg = (shopee as any).apiUrl('/api/v2/logistics/create_shipping_document')
-            const createResult = await (shopee as any).httpPost(createWithPkg, { order_list: [{ order_sn: orderSn, package_number: pkgNum, shipping_document_type: suggestedType }] })
-            steps.createWithPkg = createResult
-
-            if (!createResult.error) {
-                // Wait and download
-                await new Promise(r => setTimeout(r, 3000))
-                const dlUrl3 = (shopee as any).apiUrl('/api/v2/logistics/download_shipping_document')
-                const dlRes3 = await fetch(dlUrl3, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ order_list: [{ order_sn: orderSn, package_number: pkgNum, shipping_document_type: suggestedType }] }),
-                })
-                const ct3 = dlRes3.headers.get('content-type') || ''
-                if (ct3.includes('application/json')) {
-                    steps.downloadAttempts.push({ docType: 'afterCreate+pkg', result: await dlRes3.json() })
-                } else {
-                    steps.downloadAttempts.push({ docType: 'afterCreate+pkg', result: `SUCCESS PDF ${(await dlRes3.arrayBuffer()).byteLength} bytes` })
-                }
-            }
-        }
-
-        res.json({ success: true, debug: steps })
-    } catch (err: any) {
-        res.json({ success: false, error: errMsg(err) })
-    }
-})
+/* GET /shipping-label-debug/:id ĐÃ GỠ (21/10/2026, áp lại 10/12/2026): tuyến gỡ lỗi chỉ cần đăng nhập, gọi THẬT
+ * create_shipping_document của Shopee rồi trả nguyên văn phản hồi sàn cho người gọi. Không client nào dùng. */
 
 // GET /api/online-orders/shipping-label/:id
-router.get('/shipping-label/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/shipping-label/:id', authMiddleware, requirePermission('online_orders.print_label', 'packing.view', 'online_orders.manage', 'orders.edit'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const order = await prisma.onlineOrder.findUnique({
@@ -2714,7 +2604,7 @@ router.get('/shipping-label/:id', authMiddleware, async (req: AuthRequest, res: 
 })
 
 // POST /api/online-orders/shipping-label-batch — Multiple orders → 1 merged PDF
-router.post('/shipping-label-batch', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/shipping-label-batch', authMiddleware, requirePermission('online_orders.print_label', 'packing.view', 'online_orders.manage', 'orders.edit'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const { orderIds } = req.body as { orderIds: string[] }
@@ -2848,7 +2738,7 @@ import { syncChannelReturns } from '../services/returnSync'
 import { luuDanhMucSan } from '../lib/shopeeTuQuan'
 
 // GET /api/online-orders/channels/:id/auth-url
-router.get('/channels/:id/auth-url', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/channels/:id/auth-url', authMiddleware, requirePermission('online_orders.manage', 'orders.edit'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const channel = await prisma.onlineChannel.findUnique({ where: { id: req.params.id as string } })
@@ -2940,7 +2830,7 @@ router.get('/channels/:id/callback', async (req: AuthRequest, res: Response) => 
 })
 
 // POST /api/online-orders/channels/:id/exchange-token  (body: { code, shopId?, syncFromDate? })
-router.post('/channels/:id/exchange-token', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/channels/:id/exchange-token', authMiddleware, requirePermission('online_orders.manage', 'orders.edit'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const channel = await prisma.onlineChannel.findUnique({ where: { id: req.params.id as string } })
@@ -3003,7 +2893,7 @@ router.post('/channels/:id/exchange-token', authMiddleware, async (req: AuthRequ
 // PUT /api/online-orders/channels/:id/video-app  (body: { partnerId, partnerKey })
 // Khai cặp khoá của APP VIDEO (Shopee Video Management) — app riêng trên console.
 // Không trả khoá về; chỉ trả 4 ký tự cuối để chủ shop nhận ra đã lưu đúng.
-router.put('/channels/:id/video-app', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.put('/channels/:id/video-app', authMiddleware, requirePermission('online_orders.manage', 'orders.edit'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const channel = await prisma.onlineChannel.findUnique({ where: { id: req.params.id as string } })
@@ -3053,7 +2943,7 @@ router.put('/channels/:id/video-app', authMiddleware, async (req: AuthRequest, r
 // Khoá RIÊNG của trang Push Mechanism › Set Push ("Live Push Partner Key", nút Generate) —
 // KHÁC Live API Partner Key. Shopee ký mọi push của app Video bằng khoá này; thiếu là push nằm
 // chờ trong hộp thư. Lưu cho mọi gian Shopee dùng CÙNG app Video. Không trả khoá, chỉ 4 ký tự cuối.
-router.put('/channels/:id/video-push-key', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.put('/channels/:id/video-push-key', authMiddleware, requirePermission('online_orders.manage', 'orders.edit'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const channel: any = await prisma.onlineChannel.findUnique({ where: { id: req.params.id as string } })
@@ -3081,7 +2971,7 @@ router.put('/channels/:id/video-push-key', authMiddleware, async (req: AuthReque
 })
 
 // GET /api/online-orders/channels/:id/video-auth-url
-router.get('/channels/:id/video-auth-url', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/channels/:id/video-auth-url', authMiddleware, requirePermission('online_orders.manage', 'orders.edit'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         let channel: any = await prisma.onlineChannel.findUnique({ where: { id: req.params.id as string } })
@@ -3134,7 +3024,7 @@ router.get('/channels/:id/video-callback', async (req: AuthRequest, res: Respons
 })
 
 // POST /api/online-orders/channels/:id/video-exchange-token  (body: { code })
-router.post('/channels/:id/video-exchange-token', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/channels/:id/video-exchange-token', authMiddleware, requirePermission('online_orders.manage', 'orders.edit'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const channel = await prisma.onlineChannel.findUnique({ where: { id: req.params.id as string } })
@@ -3275,8 +3165,15 @@ const canAdvance = (from: string, to: string): boolean => {
     return (LIFECYCLE_RANK[to] ?? -1) >= (LIFECYCLE_RANK[from] ?? -1)
 }
 
-router.post('/channels/:id/sync', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/channels/:id/sync', authMiddleware, requirePermission('online_orders.view', 'orders.view', 'online_products.sync'), async (req: AuthRequest, res: Response) => {
     try {
+        /* Trang Đơn online tự gọi tuyến này (thân rỗng) khi mở ⇒ ai xem được đơn sàn đều đồng bộ được. Kéo theo KHOẢNG NGÀY
+         * tự chọn ({from,to} — hộp «kết nối lại gian hàng») là việc quản lý kênh: kéo lại cả năm đơn, ghi đè trạng thái
+         * hàng loạt ⇒ đòi quyền quản lý kênh như PUT /channels/:id (10/12/2026, áp lại bảng 21/10). */
+        if ((req.body?.from || req.body?.to) && !(await coQuyen(req, 'online_orders.manage', 'orders.edit'))) {
+            res.status(403).json({ success: false, error: 'Kéo đơn theo khoảng ngày cần quyền quản lý kênh bán (chủ cửa hàng / quản lý). Bấm «Đồng bộ» thường thì không cần.' })
+            return
+        }
         const prisma = req.storePrisma!
         const channel = await prisma.onlineChannel.findUnique({ where: { id: req.params.id as string } })
         if (!channel) { res.status(404).json({ success: false, error: 'Kênh không tồn tại' }); return }
@@ -4275,7 +4172,7 @@ router.post('/channels/:id/sync', authMiddleware, async (req: AuthRequest, res: 
 
 // POST /api/online-orders/channels/:id/sync-status — Refresh status của tất cả đơn chưa kết thúc
 // Dùng khi muốn cập nhật ngay mà không cần sync đơn mới
-router.post('/channels/:id/sync-status', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/channels/:id/sync-status', authMiddleware, requirePermission('online_orders.update_status', 'orders.edit'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const channel = await prisma.onlineChannel.findUnique({ where: { id: req.params.id as string } })
@@ -4384,7 +4281,7 @@ router.post('/channels/:id/sync-status', authMiddleware, async (req: AuthRequest
 // Body: { channelId?: string, limit?: number }
 //   - không truyền channelId → chạy cho MỌI kênh Shopee của cửa hàng
 //   - limit là trần đơn quét cho cả lượt gọi (mặc định 1000, tối đa 5000)
-router.post('/backfill-tracking', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/backfill-tracking', authMiddleware, requirePermission('online_orders.update_status', 'orders.edit'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
 
@@ -4566,7 +4463,7 @@ router.post('/backfill-tracking', authMiddleware, async (req: AuthRequest, res: 
 
 
 // GET /api/online-orders/channels/:id/sync-logs
-router.get('/channels/:id/sync-logs', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/channels/:id/sync-logs', authMiddleware, requirePermission('online_orders.view', 'orders.view'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const logs = await prisma.syncLog.findMany({
@@ -4582,7 +4479,7 @@ router.get('/channels/:id/sync-logs', authMiddleware, async (req: AuthRequest, r
 })
 
 // POST /api/online-orders/channels/:id/test-connection
-router.post('/channels/:id/test-connection', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/channels/:id/test-connection', authMiddleware, requirePermission('online_orders.view', 'orders.view'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const channel = await prisma.onlineChannel.findUnique({ where: { id: req.params.id as string } })
@@ -4644,7 +4541,7 @@ router.put('/channels/:id/fee-config', authMiddleware, requirePermission('online
 // ═══════════════════════════════════════════════════════════════════════════════
 
 // POST /api/online-orders/:id/return — Create return request
-router.post('/:id/return', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/:id/return', authMiddleware, requirePermission('online_orders.refund', 'online_orders.manage', 'orders.edit'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const { id } = req.params
@@ -4762,7 +4659,7 @@ router.post('/:id/return', authMiddleware, async (req: AuthRequest, res: Respons
 })
 
 // GET /api/online-orders/returns — List all online returns
-router.get('/returns/list', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/returns/list', authMiddleware, requirePermission('online_orders.view', 'orders.view'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const { status, platform, channelId, search, page = '1', pageSize = '20' } = req.query
@@ -4911,7 +4808,7 @@ router.get('/returns/list', authMiddleware, async (req: AuthRequest, res: Respon
 })
 
 // GET /api/online-orders/returns/stats — Return stats
-router.get('/returns/stats', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/returns/stats', authMiddleware, requirePermission('online_orders.view', 'orders.view'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
 
@@ -4966,7 +4863,7 @@ router.get('/returns/stats', authMiddleware, async (req: AuthRequest, res: Respo
 // cho đơn sàn. Cần vì API phiếu trả của Shopee ngưng báo dữ liệu sau 14/07/2026
 // (xác minh 31/07: token mới vẫn đọc được dữ liệu cũ nhưng dữ liệu mới rỗng).
 // body: { orderNumber, refundAmount, reason?, status?, items?[{productName,sku,quantity,unitPrice}], returnDate? }
-router.post('/returns/manual', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/returns/manual', authMiddleware, requirePermission('online_orders.refund', 'online_orders.manage', 'orders.edit'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const b = req.body || {}
@@ -5163,7 +5060,7 @@ function daNhanHangHoan(text?: string | null): { dong: string } | null {
 }
 
 // GET /online-orders/returns/theo-van-don?ma=<mã vận đơn> — trạm quay hiện lý do trả + có phải lỗi kỹ thuật
-router.get('/returns/theo-van-don', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/returns/theo-van-don', authMiddleware, requirePermission('packing.view', 'online_orders.view', 'orders.view'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const ma = String(req.query.ma || '').trim()
@@ -5209,7 +5106,7 @@ router.get('/returns/theo-van-don', authMiddleware, async (req: AuthRequest, res
 // Nguyên vẹn: không đụng tồn (tồn đã cộng lại lúc sàn hoàn tiền / huỷ đơn) — TRỪ phiếu bán đã đảo theo chế độ
 // "chờ hàng về" (services/daoPhieuDonHoanTien.ts, 01/12/2026): lúc này mới cộng kho + đảo giá vốn. KHÔNG nguyên vẹn: chờ
 // khiếu nại thắng mới vào kho hư hỏng (lib/hangHoanHu.ts) — thắng sẵn thì chuyển ngay.
-router.post('/returns/nhan-hang-hoan', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/returns/nhan-hang-hoan', authMiddleware, requirePermission('packing.view', 'online_orders.view', 'orders.view'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const b = req.body || {}
@@ -5323,7 +5220,7 @@ router.post('/returns/nhan-hang-hoan', authMiddleware, async (req: AuthRequest, 
 // POST /online-orders/returns/xac-nhan-bang-chung-tiktok {ma}
 // Nút OK (09/10/2026): đã bấm "xác nhận đủ bằng chứng" trên TikTok Seller Center → tắt nhắc mỗi giờ
 // (cron nhacBangChungTikTok). Chỉ ghi một dòng vào phiếu — TikTok không có API cho bước này.
-router.post('/returns/xac-nhan-bang-chung-tiktok', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/returns/xac-nhan-bang-chung-tiktok', authMiddleware, requirePermission('online_orders.refund', 'online_orders.manage', 'orders.edit'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const ma = String(req.body?.ma || '').trim()
@@ -5381,7 +5278,7 @@ router.post('/returns/hang-hoan-vao-kho-hu', authMiddleware, requirePermission('
     }
 })
 
-router.get('/returns/find-order', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/returns/find-order', authMiddleware, requirePermission('online_orders.view', 'orders.view'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const raw = String(req.query.code || '').trim()
@@ -5419,7 +5316,7 @@ router.get('/returns/find-order', authMiddleware, async (req: AuthRequest, res: 
     }
 })
 
-router.put('/returns/:returnId/process', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.put('/returns/:returnId/process', authMiddleware, requirePermission('online_orders.refund', 'online_orders.manage', 'orders.edit'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const { returnId } = req.params
@@ -5865,7 +5762,7 @@ function chuanHoaLyDo(raw: any): LyDoKhieuNai[] {
  *   • emailGoiY  — email cửa hàng trong Cài đặt (Shopee bắt buộc email liên hệ)
  * Mỗi phần hỏng riêng thì báo riêng, không làm hỏng cả màn.
  */
-router.get('/returns/:returnId/bang-chung', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/returns/:returnId/bang-chung', authMiddleware, requirePermission('online_orders.view', 'orders.view'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const phieu = await prisma.returnOrder.findUnique({ where: { id: req.params.returnId as string } })
@@ -5989,7 +5886,7 @@ router.get('/returns/:returnId/bang-chung', authMiddleware, async (req: AuthRequ
  * báo được tiến độ "ảnh 3/5" thay vì treo im lặng. Ảnh nạp xong CHƯA gắn vào vụ
  * nào — chỉ khi gọi /khieu-nai mới thành bằng chứng.
  */
-router.post('/returns/:returnId/anh-khieu-nai', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/returns/:returnId/anh-khieu-nai', authMiddleware, requirePermission('online_orders.refund', 'online_orders.manage', 'orders.edit'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const ten = String(req.body?.ten || 'bang-chung.jpg')
@@ -6034,7 +5931,7 @@ router.post('/returns/:returnId/anh-khieu-nai', authMiddleware, async (req: Auth
  * SELLER_DISPUTE/JUDGING, returnSync map cả hai về 'pending' và sẽ ghi đè bất cứ
  * thứ gì mình đặt. Chỉ nối ghi chú + ghi audit.
  */
-router.post('/returns/:returnId/khieu-nai', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/returns/:returnId/khieu-nai', authMiddleware, requirePermission('online_orders.refund', 'online_orders.manage', 'orders.edit'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const ghiChu = String(req.body?.ghiChu || '').trim()
@@ -6160,7 +6057,7 @@ router.post('/returns/:returnId/khieu-nai', authMiddleware, async (req: AuthRequ
  * Ảnh phải được THU NHỎ ở trình duyệt trước khi gửi: thân request bị chặn 10MB mà
  * base64 phình ~33%, còn Shopee chặn 10MB mỗi ảnh.
  */
-router.post('/returns/:returnId/bang-chung', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/returns/:returnId/bang-chung', authMiddleware, requirePermission('online_orders.refund', 'online_orders.manage', 'orders.edit'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const anhVao: any[] = Array.isArray(req.body?.anh) ? req.body.anh : []
@@ -6247,7 +6144,7 @@ router.post('/returns/:returnId/bang-chung', authMiddleware, async (req: AuthReq
 //  SYNC RETURNS FROM SHOPEE / TIKTOK
 // ═══════════════════════════════════════════════════════════════════════════════
 
-router.post('/channels/:id/sync-returns', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/channels/:id/sync-returns', authMiddleware, requirePermission('online_orders.refund', 'online_orders.update_status', 'orders.edit'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const channel = await prisma.onlineChannel.findUnique({ where: { id: req.params.id as string } })
@@ -6312,7 +6209,7 @@ router.post('/channels/:id/sync-returns', authMiddleware, async (req: AuthReques
 // cho các đơn CHƯA GIAO XONG, cập nhật mã (model_sku) + tên [phân loại] để phiếu
 // đóng gói khớp đúng SKU phân loại. Chỉ đổi sku+productName, giữ nguyên SL/giá/
 // productId. KHÔNG đụng đơn đã giao (tránh ảnh hưởng phiếu bán/tồn kho).
-router.post('/channels/:id/refresh-items', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/channels/:id/refresh-items', authMiddleware, requirePermission('online_orders.update_status', 'orders.edit'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const channel = await prisma.onlineChannel.findUnique({ where: { id: req.params.id as string } })
@@ -6367,7 +6264,7 @@ router.post('/channels/:id/refresh-items', authMiddleware, async (req: AuthReque
     }
 })
 
-router.post('/channels/:id/sync-products', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/channels/:id/sync-products', authMiddleware, requirePermission('online_products.sync', 'online_orders.manage', 'orders.edit'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const channel = await prisma.onlineChannel.findUnique({ where: { id: req.params.id as string } })
@@ -6520,7 +6417,7 @@ router.post('/channels/:id/push-price', authMiddleware, requirePermission('onlin
 // Đối soát phí THẬT từ sàn (Shopee escrow / TikTok statement) cho các đơn đã
 // hoàn thành — thay con số ước lượng theo commissionRate bằng phí sàn thực thu
 // và tiền thực nhận. Body: { days?: number } (mặc định 30, tối đa 90).
-router.post('/channels/:id/sync-fees', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/channels/:id/sync-fees', authMiddleware, requirePermission('online_orders.manage', 'orders.edit'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const channel = await prisma.onlineChannel.findUnique({ where: { id: req.params.id as string } })

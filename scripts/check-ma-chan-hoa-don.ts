@@ -13,8 +13,8 @@
  *  D. Biến thể điều kiện: tự xuất tắt, mốc bật trong cửa sổ 7 ngày, chưa cấu hình, NCC lạ,
  *     hàng đợi rỗng, chạm trần 300 phiếu.
  *  E. "THÀ IM CÒN HƠN BÁO SAI": đọc hỏng ở BẤT KỲ bước nào ⇒ lỗi (HTTP 500), không bao giờ "0 mã".
- *  F. HTTP + QUYỀN: y như GET /queue (einvoiceAuth, không khoá quyền thêm), khai trước /:id,
- *     không trả chi tiết từng phiếu, chưa đăng nhập ⇒ 401.
+ *  F. HTTP + QUYỀN: y như GET /queue (einvoiceAuth + einvoice.view — từ 10/12/2026; trước chỉ cần
+ *     đăng nhập), khai trước /:id, không trả chi tiết từng phiếu, chưa đăng nhập ⇒ 401, thiếu quyền ⇒ 403.
  *
  * Dữ liệu toàn bộ là mã giả TEST-… (repo công khai). Không DB, không mạng: máy chủ thử nghe
  * 127.0.0.1 cổng ngẫu nhiên, mọi fetch ra ngoài bị chặn và đếm.
@@ -522,10 +522,15 @@ async function main() {
     // ═══ F. HTTP + QUYỀN ═══
     nhom('F. HTTP thật + quyền')
     let prismaHienTai: any = null
+    /* Từ 10/12/2026 tuyến đòi einvoice.view (requirePermission đọc quyền đã gán của nhân viên qua prisma.user) —
+     * gắn thêm bảng user giả trả đúng bộ quyền muốn thử, mọi bảng khác vẫn đi CSDL giả của kịch bản. */
+    const coQuyen = (p: any, quyen: string[]) => new Proxy(p, {
+        get(t, k) { return k === 'user' ? { findUnique: async () => ({ permissions: JSON.stringify(quyen) }) } : t[k] },
+    })
     const app = express()
     app.use((req: any, _res, next) => {
         req.storePrisma = prismaHienTai
-        req.user = { role: 'staff', storeSchema: 'test', branchSchema: 'test' }
+        req.user = { role: 'staff', userId: 'nv-thu', storeSchema: 'test', branchSchema: 'test' }
         // Đã đăng nhập (đi tắt qua cờ của chính router); header thử ⇒ như khách chưa đăng nhập
         if (!req.headers['x-thu-chua-dang-nhap']) req.__viaAdminKey = true
         next()
@@ -539,19 +544,22 @@ async function main() {
         return { status: r.status, body: await r.json().catch(() => null) }
     }
     try {
-        const p1 = taoPrisma(kichBanChinh()); prismaHienTai = p1.prisma
+        const p1 = taoPrisma(kichBanChinh()); prismaHienTai = coQuyen(p1.prisma, ['einvoice.view'])
         const r1 = await goi()
         const KHOA = ['trangThai', 'nhaCungCap', 'tuXuatBat', 'tuXuatTu', 'quetTu', 'luc', 'tran', 'chamTran', 'soPhieuHangDoi',
             'soPhieuCoTraHang', 'soPhieuChoDuyet', 'soPhieuNgoaiDieuKien', 'soPhieuKiem', 'soPhieuBiChan', 'soPhieuDu', 'soPhieuDaCoHoaDon', 'ma']
         ok('GET 200 {success, data} đúng bộ khoá, KHÔNG kèm chi tiết từng phiếu', r1.status === 200 && r1.body?.success === true && bang(Object.keys(r1.body.data).sort(), [...KHOA].sort()), r1.body && Object.keys(r1.body.data || {}))
         ok('GET trả đúng danh sách mã như gọi hàm', bang(r1.body?.data?.ma, kq.ma))
         ok('GET không ghi gì, không CREATE TABLE', p1.dem.ghi.length === 0 && p1.dem.ddl === 0, p1.dem.ghi)
-        const p2 = taoPrisma(kichBanChinh(), { hong: ['tonNhap'] }); prismaHienTai = p2.prisma
+        const p2 = taoPrisma(kichBanChinh(), { hong: ['tonNhap'] }); prismaHienTai = coQuyen(p2.prisma, ['einvoice.view'])
         const r2 = await goi()
         ok('đọc hỏng ⇒ HTTP 500, success:false, không có data', r2.status === 500 && r2.body?.success === false && r2.body?.data === undefined && !!r2.body?.error, r2)
         prismaHienTai = taoPrisma(kichBanChinh()).prisma
         const r3 = await goi({ 'x-thu-chua-dang-nhap': '1' })
         ok('chưa đăng nhập ⇒ 401', r3.status === 401, r3.status)
+        const p4 = taoPrisma(kichBanChinh()); prismaHienTai = coQuyen(p4.prisma, ['pos.view', 'online_orders.view'])
+        const r4 = await goi()
+        ok('nhân viên KHÔNG có quyền HĐĐT ⇒ 403, không chạy truy vấn nào', r4.status === 403 && p4.dem.sql.length === 0, [r4.status, p4.dem.sql.length])
     } finally { sv.close() }
 
     const lop = (duong: string) => (einvoiceRouter as any).stack.findIndex((l: any) => l.route?.path === duong && l.route.methods?.get)
@@ -559,8 +567,9 @@ async function main() {
     const iMoi = lop('/ma-chan-hoa-don'), iQueue = lop('/queue'), iId = lop('/:id')
     ok('route có mặt và khai TRƯỚC /:id (không bị nuốt thành id)', iMoi >= 0 && iId >= 0 && iMoi < iId, [iMoi, iId])
     const cMoi = chuoi(iMoi), cQueue = chuoi(iQueue)
-    ok('cùng quyền GET /queue: [einvoiceAuth, xử lý], cùng hàm chặn', cMoi.length === 2 && cQueue.length === 2 && cMoi[0] === cQueue[0], [cMoi.length, cQueue.length])
-    ok('không khoá quyền lẻ nào khác GET /queue (không requirePermission)', ![...cMoi, ...cQueue].some((h: any) => h.quyenCan))
+    ok('cùng chuỗi chặn GET /queue: [einvoiceAuth, requirePermission, xử lý], cùng hàm xác thực', cMoi.length === 3 && cQueue.length === 3 && cMoi[0] === cQueue[0], [cMoi.length, cQueue.length])
+    ok('cùng khoá quyền GET /queue (einvoice.view) — ai xem được hàng đợi thì xem được mã chặn',
+        bang(cMoi[1]?.quyenCan, ['einvoice.view']) && bang(cQueue[1]?.quyenCan, ['einvoice.view']), [cMoi[1]?.quyenCan, cQueue[1]?.quyenCan])
 
     console.log(`\n${dat}/${dat + hongCa} ca đạt`)
     /* process.exitCode, KHÔNG process.exit(): thoát cưỡng bức lúc socket fetch tới máy chủ thử còn

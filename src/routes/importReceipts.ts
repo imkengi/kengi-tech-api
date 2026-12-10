@@ -2,6 +2,11 @@ import { Router, Request, Response } from 'express'
 import { errorDetail } from '../lib/errorResponse'
 import { moTaLoi } from '../lib/gomLoi'
 import { authMiddleware, getBranchFilter, AuthRequest, getBranchId, canAccessBranch } from '../middleware/auth'
+/* QUYỀN (10/12/2026, soát vận hành A1): trước đây mọi tuyến phiếu nhập chỉ cần đăng nhập ⇒ thu ngân / tài xế tạo, nhập
+ * kho, huỷ, xoá phiếu, trả tiền NCC. Nay theo danh mục Cài đặt › Phân quyền «Nhập hàng»: tạo = import.create, nhập kho =
+ * import.confirm|edit, huỷ = import.cancel, xoá = import.delete, trả hàng NCC / hoá đơn VAT = import.edit; TRẢ TIỀN NCC (từng
+ * phiếu, theo nhóm) = import.edit hoặc cashflow.create_expense (lập phiếu chi). Đọc: import.view, hoặc inventory.view (tab
+ * Phiếu nhập ở Kho), payment_due.view (Lịch thanh toán NCC); danh sách còn cho suppliers.view (app Android mở chi tiết NCC). */
 import { requirePermission } from '../middleware/permissionMiddleware'
 import { calculateCostPrice, getCostPriceMethod } from '../lib/costPrice'
 import { nextCode } from '../lib/codeGenerator'
@@ -338,7 +343,7 @@ const router = Router()
  * Đặt ở đây thay vì chỉ trong trang Thuế: người nhập hàng làm việc ở màn hình
  * này, và họ mới là người biết phiếu nào là nhầm.
  */
-router.get('/duplicates', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/duplicates', authMiddleware, requirePermission('import.view', 'inventory.view', 'payment_due.view'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const thang = Math.max(1, Math.min(36, Number((req.query as any)?.months) || 12))
@@ -589,7 +594,7 @@ router.get('/payment-due', authMiddleware, requirePermission('payment_due.view',
  *  cùng luật với `bankHieuLuc`). Tiền mặt thì nơi nhận là NHÓM — một người ôm tiền
  *  đi thu hộ cả cụm.
  * ───────────────────────────────────────────────────────────────────────────── */
-router.post('/tra-nhom', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/tra-nhom', authMiddleware, requirePermission('import.edit', 'cashflow.create_expense'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const ids: string[] = Array.isArray(req.body?.receiptIds)
@@ -809,7 +814,7 @@ router.post('/tra-nhom', authMiddleware, async (req: AuthRequest, res: Response)
     }
 })
 
-router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/', authMiddleware, requirePermission('import.view', 'inventory.view', 'payment_due.view', 'suppliers.view'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const branchId = getBranchId(req)
@@ -962,7 +967,7 @@ router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
 })
 
 // GET /api/import-receipts/:id
-router.get('/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/:id', authMiddleware, requirePermission('import.view', 'inventory.view', 'payment_due.view'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const branchId = getBranchId(req)
@@ -997,7 +1002,7 @@ router.get('/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
 })
 
 // POST /api/import-receipts
-router.post('/', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/', authMiddleware, requirePermission('import.create'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const branchId = getBranchId(req)
@@ -1203,7 +1208,7 @@ router.post('/', authMiddleware, async (req: AuthRequest, res: Response) => {
 })
 
 // PUT /api/import-receipts/:id/complete — Confirm receipt (draft → completed)
-router.put('/:id/complete', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.put('/:id/complete', authMiddleware, requirePermission('import.confirm', 'import.edit'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const branchId = getBranchId(req)
@@ -1331,7 +1336,7 @@ router.put('/:id/complete', authMiddleware, async (req: AuthRequest, res: Respon
  * «Only drafts can be cancelled» — trong khi màn «phiếu trùng số hoá đơn» bảo người dùng «huỷ phiếu sau,
  * huỷ sẽ tự trừ lại tồn kho và đảo bút toán». Nay làm đúng lời đó: trừ lại tồn (không kẹp 0), đảo bút
  * toán, phiếu ở lại với trạng thái 'cancelled' để còn đối chiếu (khác Xoá là mất hẳn). */
-router.put('/:id/cancel', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.put('/:id/cancel', authMiddleware, requirePermission('import.cancel'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const receipt = await prisma.importReceipt.findUnique({ where: { id: String(req.params.id) }, include: { items: true } })
@@ -1371,7 +1376,7 @@ router.put('/:id/cancel', authMiddleware, async (req: AuthRequest, res: Response
 // PUT /api/import-receipts/:id/vat-invoice — đánh dấu phiếu CÓ/KHÔNG hoá đơn VAT.
 // Body: { hasVatInvoice: boolean, vatInvoiceNo?: string }. Chỉ phiếu có hoá đơn
 // VAT mới tính vào TỒN KHO THUẾ (gate xuất hoá đơn bán).
-router.put('/:id/vat-invoice', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.put('/:id/vat-invoice', authMiddleware, requirePermission('import.edit'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
         const has = Boolean(req.body?.hasVatInvoice)
@@ -1413,7 +1418,7 @@ router.put('/:id/vat-invoice', authMiddleware, async (req: AuthRequest, res: Res
 
 // PUT /api/import-receipts/:id/pay — Trả tiền NCC cho phiếu nhập (một phần hoặc đủ)
 // Body: { amount?: number } — không gửi amount = trả nốt phần còn lại.
-router.put('/:id/pay', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.put('/:id/pay', authMiddleware, requirePermission('import.edit', 'cashflow.create_expense'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const receipt = await prisma.importReceipt.findUnique({ where: { id: String(req.params.id) } })
@@ -1601,7 +1606,7 @@ router.put('/:id/pay', authMiddleware, async (req: AuthRequest, res: Response) =
 })
 
 // PUT /api/import-receipts/:id/return — Return imported goods to supplier
-router.put('/:id/return', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.put('/:id/return', authMiddleware, requirePermission('import.edit'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const receipt = await prisma.importReceipt.findUnique({
@@ -1723,7 +1728,7 @@ router.put('/:id/return', authMiddleware, async (req: AuthRequest, res: Response
 })
 
 // GET /api/import-receipts/:id/return-history — List all return batches for a receipt
-router.get('/:id/return-history', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/:id/return-history', authMiddleware, requirePermission('import.view', 'inventory.view', 'payment_due.view'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const receipt = await prisma.importReceipt.findUnique({
@@ -1776,7 +1781,7 @@ router.get('/:id/return-history', authMiddleware, async (req: AuthRequest, res: 
 })
 
 // DELETE /api/import-receipts/:id/return/:batchId — Undo a specific return batch
-router.delete('/:id/return/:batchId', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.delete('/:id/return/:batchId', authMiddleware, requirePermission('import.edit'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const batchId = String(req.params.batchId)
@@ -1859,7 +1864,7 @@ router.delete('/:id/return/:batchId', authMiddleware, async (req: AuthRequest, r
 // DELETE /api/import-receipts/:id — nháp/đã huỷ: xoá thẳng; đã nhập kho: đảo tồn + bút toán rồi xoá
 /* Xem daoPhieuDaNhapKho: bản cũ trừ tồn KẸP Ở 0 (mã âm 557 xoá phiếu 10 cái ⇒ +557 cái ma), không đảo
  * bút toán, không xét phiếu đã trả hàng/đã trả tiền NCC, không xét chi nhánh (03/12/2026). */
-router.delete('/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.delete('/:id', authMiddleware, requirePermission('import.delete'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const receipt = await prisma.importReceipt.findUnique({

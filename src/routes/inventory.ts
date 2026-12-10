@@ -620,9 +620,13 @@ router.get('/receipts', authMiddleware, async (req: AuthRequest, res: Response) 
 
 // POST /api/inventory/receipts
 /* Ba tuyến GHI TỒN dưới đây (06/12/2026) trước chỉ cần đăng nhập — thu ngân / nhân viên gọi thẳng API là đổi được tồn
- * kho (kèm bút toán). Nay đòi đúng quyền của trang web gọi chúng: nhập nhanh + trả NCC tự do nằm ở trang Nhập Hàng
- * (import.view), sửa tồn một mã nằm ở trang Tồn Kho (inventory.view). Quản lý có sẵn cả hai module, chủ có '*'. */
-router.post('/receipts', authMiddleware, requirePermission('import.view'), async (req: AuthRequest, res: Response) => {
+ * kho (kèm bút toán). 06/12 mới đòi quyền XEM trang (import.view / inventory.view) ⇒ người chỉ được xem kho vẫn sửa được
+ * tồn (soát 10/12/2026). Nay đòi đúng Ô THAO TÁC trong Cài đặt › Phân quyền: nhập nhanh = import.create, trả NCC tự do =
+ * import.create | import.edit, sửa tồn một mã = inventory.adjust | inventory.stocktake (kiểm kho) | products.edit_stock (ô
+ * «Sửa tồn» của mục Sản phẩm — trước đây cấp ô này là sửa tồn được qua form hàng hoá; form nay không sửa tồn nữa, bỏ ô
+ * này ra là người chủ đã cấp ô «Sửa tồn» mất đường sửa tồn). Quản lý theo vai trò
+ * có sẵn cả module import / inventory, chủ có '*'. */
+router.post('/receipts', authMiddleware, requirePermission('import.create'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         // warehouseId is pulled out separately so it isn't spread into the
@@ -713,7 +717,7 @@ router.post('/receipts', authMiddleware, requirePermission('import.view'), async
 })
 
 // POST /api/inventory/adjustments
-router.post('/adjustments', authMiddleware, requirePermission('inventory.view'), async (req: AuthRequest, res: Response) => {
+router.post('/adjustments', authMiddleware, requirePermission('inventory.adjust', 'inventory.stocktake', 'products.edit_stock'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         // userId lấy từ JWT — không nhận từ body để tránh mạo danh audit log
@@ -831,7 +835,7 @@ router.post('/migrate-references', authMiddleware, requireRole('admin'), async (
 // ─── POST /api/inventory/free-return ─────────────────────────────────────────
 // Trả hàng nhập tự do (không gắn với phiếu nhập cụ thể)
 // Dùng cho: thanh lý, vét kho, trả hàng không rõ nguồn gốc phiếu
-router.post('/free-return', authMiddleware, requirePermission('import.view'), async (req: AuthRequest, res: Response) => {
+router.post('/free-return', authMiddleware, requirePermission('import.create', 'import.edit'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const user = req.user!

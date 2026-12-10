@@ -116,6 +116,15 @@ router.post('/', authMiddleware, requireRole('admin', 'manager'), enforcePeriodL
             receivedVia, bankAccountId, customerId, customerName, reference,
         } = req.body
 
+        /* «Thu nợ» KHÔNG có khách (10/12/2026, soát vận hành A3): hộp Thêm phiếu thu ở Dòng Tiền mặc định loại này mà chỉ
+         * gửi TÊN khách gõ tay ⇒ phiếu thu vào Sổ quỹ nhưng nợ khách KHÔNG giảm (thuNoKhach chỉ chạy khi có customerId) ⇒
+         * thu lại ở trang Đối tác là tiền vào sổ hai lần. Từ chối ngay, nói rõ đường đúng — không lặng lẽ đổi sang «Thu khác». */
+        if (category === 'debt_collection' && !customerId) {
+            return res.status(400).json({
+                success: false, code: 'THU_NO_CAN_KHACH',
+                error: 'Phiếu «Thu nợ» phải chọn khách hàng trong danh sách để trừ nợ của khách. Thu khoản khác thì chọn loại «Thu khác».',
+            })
+        }
         if (!description?.trim()) return res.status(400).json({ success: false, error: 'Mô tả không được để trống' })
         if (!amount || Number(amount) <= 0) return res.status(400).json({ success: false, error: 'Số tiền phải lớn hơn 0' })
         // Ngày sai khuôn: trước đây rơi xuống lỗi 500 lúc ghi — nói thẳng ở đây

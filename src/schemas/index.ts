@@ -9,7 +9,9 @@ export const CreateProductSchema = z.object({
     invoiceUnit: z.string().max(50).optional().nullable(),
     sku: z.string().min(1, 'SKU không được để trống').max(100),
     barcode: z.string().max(100).optional().nullable(),
-    description: z.string().max(2000).optional().nullable(),
+    /* Trần 2.000 cũ chặn (400) Lưu cả form với mã có mô tả dài — mô tả kéo từ sàn / trang Ảnh & mô tả SP
+     * (Lazada tới 25.000) — dù người dùng chỉ sửa giá (10/12/2026). Cột là text, không giới hạn. */
+    description: z.string().max(50_000).optional().nullable(),
     categoryId: z.string().optional().nullable(),
     brandId: z.string().optional().nullable(),
     supplierId: z.string().optional().nullable(),
@@ -44,7 +46,12 @@ export const CreateProductSchema = z.object({
     })).optional(),
 }).passthrough()
 
-export const UpdateProductSchema = CreateProductSchema.partial()
+/* Sửa: `stock` không còn đổi qua PUT /products/:id (routes/products.ts — khác tồn hiện tại ⇒ 409), nên không
+ * đòi số nguyên ≥ 0 nữa: form cũ gửi lại nguyên tồn đang ÂM / tồn quy đổi lẻ của mã gộp ⇒ trước đây 400, không
+ * lưu được cả việc đổi giá (10/12/2026). */
+export const UpdateProductSchema = CreateProductSchema.partial().extend({
+    stock: z.number().optional().nullable(),
+})
 
 // ─── Transactions ─────────────────────────────────────────────────────────────
 export const CreateTransactionSchema = z.object({

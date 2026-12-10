@@ -77,7 +77,12 @@ export function requirePermission(...permissionKeys: string[]) {
             const granted = effectivePermissions(role, stored)
             const ok = permissionKeys.some(k => permissionSatisfied(k, granted))
             if (!ok) {
-                res.status(403).json({ success: false, error: 'Không có quyền truy cập' })
+                /* Nói rõ thiếu quyền gì (10/12/2026): nhiều tuyến vừa được khoá quyền lẻ — người bị chặn cần biết nhờ chủ
+                 * cấp ô nào ở Cài đặt › Phân quyền, thay vì một câu chung chung. Khoá quyền là tên, không phải bí mật. */
+                res.status(403).json({
+                    success: false, code: 'THIEU_QUYEN', canQuyen: permissionKeys,
+                    error: `Không có quyền truy cập — thao tác này cần một trong các quyền: ${permissionKeys.join(', ')}. Nhờ chủ cửa hàng cấp ở Cài đặt › Phân quyền.`,
+                })
                 return
             }
             next()

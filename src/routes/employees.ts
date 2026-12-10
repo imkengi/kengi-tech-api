@@ -10,6 +10,8 @@ import { nextCode } from '../lib/codeGenerator'
 import { CHON_NHAN_VIEN_AN_TOAN } from '../lib/nhanVienAnToan'
 import { lyDoChanQuanLyTaiKhoan, truongCoMat } from '../lib/phamViKhoaApi'
 import { ROLE_PERMISSIONS } from '../lib/rolePermissions'
+import { lyDoMatKhauYeu, sinhMatKhauTam } from '../lib/matKhauDangNhap'
+import { deleteRefreshTokensForUser } from './auth'
 
 /* Mọi tuyến tạo / khoá / xoá / phân quyền / đặt mật khẩu nhân viên = quản lý tài khoản đăng nhập ⇒ khoá API (kể cả
  * "API Secret" vai trò admin) KHÔNG làm được, chỉ người đăng nhập kengi.vn (02/12/2026, lyDoChanQuanLyTaiKhoan). PUT /:id
@@ -160,7 +162,16 @@ router.post('/', authMiddleware, requirePermission('employees.create'), validate
             if (trung) return res.status(400).json({ success: false, error: `Tên đăng nhập "${tdn.giaTri}" đã có người dùng` })
         }
 
-        const hashedPassword = await bcrypt.hash(customPassword || '123456', 10)
+        /* KHÔNG còn mật khẩu mặc định '123456' (10/12/2026, soát vận hành A1): cùng email tự sinh theo mã nhân viên
+         * là ai đoán được mã cũng đăng nhập được; /login nay chặn hẳn 123456. Nhập mật khẩu ⇒ phải đạt luật (≥ 8 ký tự, chữ hoa + số); bỏ trống ⇒ máy chủ sinh mật khẩu
+         * tạm ngẫu nhiên và trả về MỘT lần (matKhauTam) để người tạo đưa cho nhân viên. */
+        const coNhapMatKhau = typeof customPassword === 'string' && customPassword.length > 0
+        if (coNhapMatKhau) {
+            const loiMatKhau = lyDoMatKhauYeu(customPassword)
+            if (loiMatKhau) return res.status(400).json({ success: false, error: loiMatKhau })
+        }
+        const matKhau = coNhapMatKhau ? customPassword : sinhMatKhauTam()
+        const hashedPassword = await bcrypt.hash(matKhau, 10)
 
         const user = await prisma.user.create({
             data: {
@@ -173,7 +184,7 @@ router.post('/', authMiddleware, requirePermission('employees.create'), validate
             },
             select: CHON_NHAN_VIEN_AN_TOAN,
         })
-        res.status(201).json({ success: true, data: user })
+        res.status(201).json({ success: true, data: coNhapMatKhau ? user : { ...user, matKhauTam: matKhau } })
     } catch (err) {
         console.error('Create employee error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })
@@ -239,6 +250,7 @@ router.put('/:id', authMiddleware, requirePermission('employees.edit'), validate
         if (typeof newBranchId === 'string') data.branchId = newBranchId.trim() || null
 
         const user = await prisma.user.update({ where: { id: empId }, data, select: CHON_NHAN_VIEN_AN_TOAN })
+        if (data.employeeStatus !== undefined && data.employeeStatus !== 'active') await deleteRefreshTokensForUser(user.id)
         res.json({ success: true, data: user })
     } catch (err) {
         res.status(500).json({ success: false, error: 'Internal server error' })
@@ -257,13 +269,24 @@ router.put('/:id/reset-password', authMiddleware, requireRole('admin', 'manager'
         const target = await prisma.user.findFirst({ where: { id: empId } })
         if (!target) return res.status(404).json({ success: false, error: 'Not found' })
 
-        if (target.role === 'admin' && (req as any).user.role !== 'admin') {
-            return res.status(403).json({ success: false, error: 'Không thể đặt lại mật khẩu admin' })
+        /* 10/12/2026 (soát vận hành A1): trước chỉ chặn đúng chuỗi 'admin' (owner/superadmin lọt), và một quản lý đặt lại
+         * được mật khẩu của QUẢN LÝ KHÁC — tuyến này trả mật khẩu mới cho người gọi ⇒ quản lý ít quyền chiếm được tài
+         * khoản quản lý nhiều quyền hơn. Nay: tài khoản toàn quyền và quản lý chỉ người toàn quyền đặt lại được. */
+        const nguoiGoi = (req as any).user
+        if (!laToanQuyen(nguoiGoi?.role) && (laToanQuyen(target.role) || target.role === 'manager')) {
+            return res.status(403).json({ success: false, error: 'Chỉ chủ cửa hàng (admin) mới đặt lại được mật khẩu của admin / quản lý' })
         }
 
-        const newPassword = password || Math.random().toString(36).slice(-8) + 'A1'
+        const coNhap = typeof password === 'string' && password.length > 0
+        if (coNhap) {
+            const loiMatKhau = lyDoMatKhauYeu(password)
+            if (loiMatKhau) return res.status(400).json({ success: false, error: loiMatKhau })
+        }
+        const newPassword = coNhap ? password : sinhMatKhauTam()
         const hashed = await bcrypt.hash(newPassword, 10)
         await prisma.user.update({ where: { id: empId }, data: { password: hashed } })
+        // Mật khẩu cũ có thể đã lộ (vd. 123456) ⇒ đá mọi phiên đang mở của người đó, đăng nhập lại bằng mật khẩu mới
+        await deleteRefreshTokensForUser(empId)
 
         res.json({ success: true, data: { password: newPassword, message: `Mật khẩu mới: ${newPassword}` } })
     } catch (err) {
@@ -291,6 +314,9 @@ router.put('/:id/toggle-status', authMiddleware, requireRole('admin', 'manager')
             data: { employeeStatus: user.employeeStatus === 'active' ? 'inactive' : 'active' },
             select: CHON_NHAN_VIEN_AN_TOAN,
         })
+        /* Cho nghỉ việc ⇒ hết phiên ngay (10/12/2026). Trước đây «Nghỉ việc» chỉ đổi cột trạng thái: /login và /refresh
+         * không soát cột này nên người đã nghỉ vẫn đăng nhập và làm mới phiên 90 ngày. */
+        if (updated.employeeStatus !== 'active') await deleteRefreshTokensForUser(updated.id)
         res.json({ success: true, data: updated })
     } catch (err) {
         res.status(500).json({ success: false, error: 'Internal server error' })
@@ -317,6 +343,7 @@ router.delete('/:id', authMiddleware, requireRole('admin'), async (req: AuthRequ
             return res.status(400).json({ success: false, error: `Nhân viên đã lập ${txCount} phiếu — không xoá được. Hãy cho nghỉ việc (khoá) thay vì xoá.` })
         }
         await prisma.user.delete({ where: { id: String(req.params.id) } })
+        await deleteRefreshTokensForUser(String(req.params.id))
         res.json({ success: true })
     } catch (err: any) {
         /* Còn dữ liệu khác trỏ tới người này (khoá API, check-in GPS, phiếu nhập, đơn đặt…) ⇒ khoá ngoại chặn (P2003).

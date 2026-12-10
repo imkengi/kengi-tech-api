@@ -7,6 +7,12 @@ import multer from 'multer'
 import { parseVnEInvoiceXml, khopSanPhamHoaDon, type ParsedInvoiceItem } from '../lib/hoaDonDauVao'
 import * as XLSX from 'xlsx'
 import { authMiddleware, AuthRequest, getBranchFilter, getBranchId } from '../middleware/auth'
+/* QUYỀN (10/12/2026, soát vận hành A1): mọi tuyến đổ Excel trước đây chỉ cần đăng nhập ⇒ thu ngân đổ được phiếu nhập
+ * (cộng tồn + công nợ NCC), phiếu bán cũ (doanh thu + trừ kho), khách / NCC hàng loạt. Nay: hàng hoá = products.import_excel
+ * (khớp nút «Nhập Excel» trang Hàng hoá), khách = customers.import, NCC = suppliers.import, phiếu nhập = import.create;
+ * phiếu bán / trả hàng cũ (chuyển dữ liệu từ phần mềm khác — trang Khởi tạo) = settings.manage_backup (chủ cửa hàng).
+ * GET /branches và mẫu Excel giữ như cũ (không ghi gì). */
+import { requirePermission } from '../middleware/permissionMiddleware'
 import { PrismaClient as StorePrisma } from '../generated/store-client'
 import { adjustSellableStock, getOrCreateDefaultWarehouse, updateWarehouseStock } from '../lib/warehouseHelper'
 import { quyDoiDongMaGop } from '../lib/quyDoiMaGop'
@@ -245,7 +251,7 @@ function parseDateTime(str: string, defaultHour: number, defaultMin: number): Da
 // ═══════════════════════════════════════════════════════════════════
 // POST /api/import-data/products
 // ═══════════════════════════════════════════════════════════════════
-router.post('/products', authMiddleware, upload.single('file'), async (req: AuthRequest, res) => {
+router.post('/products', authMiddleware, requirePermission('products.import_excel', 'products.import'), upload.single('file'), async (req: AuthRequest, res) => {
     try {
         if (!req.file) return res.status(400).json({ success: false, error: 'Vui lòng upload file Excel' })
         let rows = parseExcel(req.file.buffer)
@@ -380,7 +386,7 @@ router.post('/products', authMiddleware, upload.single('file'), async (req: Auth
 // ═══════════════════════════════════════════════════════════════════
 // POST /api/import-data/transactions
 // ═══════════════════════════════════════════════════════════════════
-router.post('/transactions', authMiddleware, upload.single('file'), async (req: AuthRequest, res) => {
+router.post('/transactions', authMiddleware, requirePermission('settings.manage_backup'), upload.single('file'), async (req: AuthRequest, res) => {
     try {
         if (!req.file) return res.status(400).json({ success: false, error: 'Vui lòng upload file Excel' })
         const rows = parseExcel(req.file.buffer)
@@ -548,7 +554,7 @@ router.post('/transactions', authMiddleware, upload.single('file'), async (req: 
 // ═══════════════════════════════════════════════════════════════════
 // POST /api/import-data/import-receipts
 // ═══════════════════════════════════════════════════════════════════
-router.post('/import-receipts', authMiddleware, upload.single('file'), async (req: AuthRequest, res) => {
+router.post('/import-receipts', authMiddleware, requirePermission('import.create'), upload.single('file'), async (req: AuthRequest, res) => {
     try {
         if (!req.file) return res.status(400).json({ success: false, error: 'Vui lòng upload file Excel' })
         const rows = parseExcel(req.file.buffer)
@@ -648,7 +654,7 @@ router.post('/import-receipts', authMiddleware, upload.single('file'), async (re
 // ═══════════════════════════════════════════════════════════════════
 // POST /api/import-data/returns
 // ═══════════════════════════════════════════════════════════════════
-router.post('/returns', authMiddleware, upload.single('file'), async (req: AuthRequest, res) => {
+router.post('/returns', authMiddleware, requirePermission('settings.manage_backup'), upload.single('file'), async (req: AuthRequest, res) => {
     try {
         if (!req.file) return res.status(400).json({ success: false, error: 'Vui lòng upload file Excel' })
         const rows = parseExcel(req.file.buffer)
@@ -763,7 +769,7 @@ router.post('/returns', authMiddleware, upload.single('file'), async (req: AuthR
 // ═══════════════════════════════════════════════════════════════════
 // POST /api/import-data/customers
 // ═══════════════════════════════════════════════════════════════════
-router.post('/customers', authMiddleware, upload.single('file'), async (req: AuthRequest, res) => {
+router.post('/customers', authMiddleware, requirePermission('customers.import'), upload.single('file'), async (req: AuthRequest, res) => {
     try {
         if (!req.file) return res.status(400).json({ success: false, error: 'Vui lòng upload file Excel' })
         const rows = parseExcel(req.file.buffer)
@@ -842,7 +848,7 @@ router.post('/customers', authMiddleware, upload.single('file'), async (req: Aut
 // ═══════════════════════════════════════════════════════════════════
 // POST /api/import-data/suppliers
 // ═══════════════════════════════════════════════════════════════════
-router.post('/suppliers', authMiddleware, upload.single('file'), async (req: AuthRequest, res) => {
+router.post('/suppliers', authMiddleware, requirePermission('suppliers.import'), upload.single('file'), async (req: AuthRequest, res) => {
     try {
         if (!req.file) return res.status(400).json({ success: false, error: 'Vui lòng upload file Excel' })
         const rows = parseExcel(req.file.buffer)
@@ -1037,7 +1043,7 @@ function parseInvoicePdfText(text: string) {
     }
 }
 
-router.post('/parse-invoice', authMiddleware, upload.single('file'), async (req: AuthRequest, res: Response) => {
+router.post('/parse-invoice', authMiddleware, requirePermission('import.create', 'import.edit'), upload.single('file'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = getPrisma(req) as any
         if (!req.file) { res.status(400).json({ success: false, error: 'Chưa chọn file hoá đơn (PDF hoặc XML)' }); return }
@@ -1082,7 +1088,7 @@ router.post('/parse-invoice', authMiddleware, upload.single('file'), async (req:
 
 // Tạo nhanh 1 mã hàng từ dòng hoá đơn (khi người dùng chọn "Tạo mới" thay vì
 // liên kết SKU sẵn có) — SKU tự sinh, vào nhóm "Chưa phân loại".
-router.post('/quick-product', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.post('/quick-product', authMiddleware, requirePermission('import.create', 'products.create_simple'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = getPrisma(req) as any
         const name = String(req.body?.name || '').trim()

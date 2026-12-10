@@ -64,9 +64,9 @@ console.log('\n2. Chốt trong route còn nguyên')
     }
 
     const inv = doc('src/routes/inventory.ts')
-    ok('POST /inventory/adjustments đòi inventory.view', inv.includes("router.post('/adjustments', authMiddleware, requirePermission('inventory.view'),"))
-    ok('POST /inventory/receipts đòi import.view', inv.includes("router.post('/receipts', authMiddleware, requirePermission('import.view'),"))
-    ok('POST /inventory/free-return đòi import.view', inv.includes("router.post('/free-return', authMiddleware, requirePermission('import.view'),"))
+    ok('POST /inventory/adjustments đòi inventory.adjust | inventory.stocktake | products.edit_stock (10/12: quyền XEM không đủ)', inv.includes("router.post('/adjustments', authMiddleware, requirePermission('inventory.adjust', 'inventory.stocktake', 'products.edit_stock'),"))
+    ok('POST /inventory/receipts đòi import.create', inv.includes("router.post('/receipts', authMiddleware, requirePermission('import.create'),"))
+    ok('POST /inventory/free-return đòi import.create | import.edit', inv.includes("router.post('/free-return', authMiddleware, requirePermission('import.create', 'import.edit'),"))
     ok('trang Tồn kho (overview + ton-kho) rơi về chi nhánh phụ trong token', (inv.match(/const branchId = chiNhanhXemTon\(req\)/g) || []).length === 2)
 
     const ad = doc('src/routes/admin.ts')
