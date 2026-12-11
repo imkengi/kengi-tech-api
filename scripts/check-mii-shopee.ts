@@ -349,6 +349,9 @@ function phanE() {
 
 // ─── F. Một lượt đầy đủ trên prisma giả ──────────────────────────────────────────
 const clone = <T>(x: T): T => structuredClone(x)
+/** Cắt bản ghi theo `select` của prisma (cả select lồng trong quan hệ mảng); không có select ⇒ trả nguyên. */
+const theoSelect = (x: any, sel?: Record<string, any>): any => !sel || !x ? x : Object.fromEntries(Object.entries(sel).filter(([k, v]) => v && k in x)
+    .map(([k, v]) => [k, v?.select && Array.isArray(x[k]) ? x[k].map((y: any) => theoSelect(y, v.select)) : v?.select ? theoSelect(x[k], v.select) : x[k]]))
 
 interface KhoGia {
     don: Map<string, any>; phieu: any[]; khach: any[]; no: any[]; the: any[]
@@ -393,7 +396,8 @@ function taoKho(o: { anhXa?: any[]; miiSp?: any[]; p2002?: string[]; coBang?: bo
             },
         },
         onlineOrder: {
-            findMany: a => [...st.don.values()].filter(d => a.where.orderNumber.in.includes(d.orderNumber)).map(clone),
+            // trả ĐÚNG theo select như prisma thật — quên khai một trường trong select là ca kiểm đỏ, không xanh oan
+            findMany: a => [...st.don.values()].filter(d => a.where.orderNumber.in.includes(d.orderNumber)).map(d => theoSelect(clone(d), a.select)),
             create: a => {
                 const { items, ...d } = a.data
                 if ([...st.don.values()].some(x => x.orderNumber === d.orderNumber)) throw Object.assign(new Error('trùng orderNumber'), { code: 'P2002' })
@@ -1052,6 +1056,21 @@ async function phanH() {
     const xK = xem.find(x => x.sn === SN('K')), xJ = xem.find(x => x.sn === SN('J'))
     ca('H10 trang xem: 4 đơn, K chờ chủ shop + không còn trong tệp, J đã trả', xem.length === 4 && xK?.viec === 'cho-chu-shop' && xK.coTrongTep === false
         && xJ?.phieu === 'da-tra' && Array.isArray(xJ.lichSu) && xJ.lichSu.length === 2, J(xem.map(x => [x.sn.slice(-1), x.viec, x.phieu, x.coTrongTep])))
+
+    // H10b — mã vận đơn GIAO để trang xem tìm video đóng hàng: tệp có ⇒ theo tệp; ô trong tệp trống ⇒ theo mã vận đơn của đơn
+    {
+        const rK = st.tra.get(KN('K'))!
+        const dK = [...st.don.values()].find(d => d.orderNumber === M.maDonMii(SN('K')))!
+        const cu = { tra: rK.vanDonGiao, don: dK?.trackingNumber }
+        rK.vanDonGiao = null
+        if (dK) dK.trackingNumber = 'SPXVNGIAO0000K'
+        const xem2 = await docTraHangMii(sp)
+        const vd = (x: string) => xem2.find(d => d.sn === SN(x))?.vanDonGiao
+        ca('H10b mã vận đơn giao: tệp có ⇒ lấy theo tệp; tệp trống ⇒ lấy mã vận đơn của đơn', !!dK && vd('J') === 'VDTHU0001' && vd('K') === 'SPXVNGIAO0000K',
+            J(xem2.map(x => [x.sn.slice(-1), x.vanDonGiao])))
+        rK.vanDonGiao = cu.tra
+        if (dK) dK.trackingNumber = cu.don
+    }
 
     // H11 — phiếu đã huỷ bởi đường KHÁC: gọi thẳng lối trả hàng ⇒ không đụng
     {

@@ -379,6 +379,9 @@ export interface DongTraMii {
     phuongAnGoc: string
     lyDo: string | null
     vanDonTra: string | null
+    /** Mã vận đơn GIAO (chiều đi): lấy «Mã vận đơn giao hàng» ở tab 5; tệp để trống thì lấy mã vận đơn của đơn. Trang xem tìm
+     *  video đóng hàng `DON_<mã>` theo mã này, còn video mở kiện hoàn `HOAN_<mã>` thì tìm theo `vanDonTra`. */
+    vanDonGiao: string | null
     hangVeLuc: string | null
     /** hạn khiếu nại S-Retail (2 ngày kể từ lúc kiện về kho) */
     hanKhieuNai: string | null
@@ -690,7 +693,7 @@ async function xetDonTraMii(sp: SP, ds: M.VuTraMii[]): Promise<XetTraMii[]> {
     // tên `donSo` (không phải `don`): check:cotma tra model theo TÊN biến gần nhất — `g.don.map(d => d.sn)` của lượt đọc phía sau sẽ bị nhận nhầm là OnlineOrder
     const donSo: any[] = await sp.onlineOrder.findMany({
         where: { orderNumber: { in: sns.map(M.maDonMii) } },
-        select: { orderNumber: true, internalNote: true, items: { select: { quantity: true } } },
+        select: { orderNumber: true, internalNote: true, trackingNumber: true, items: { select: { quantity: true } } },
     })
     const phieu: any[] = await sp.transaction.findMany({
         where: { receiptNumber: { in: sns.map(M.maPhieuMii) } },
@@ -716,6 +719,7 @@ async function xetDonTraMii(sp: SP, ds: M.VuTraMii[]): Promise<XetTraMii[]> {
             dong: {
                 sn, maKhieuNai: vu.maKhieuNai, soKhieuNai: cua.length, trangThai: vu.trangThai, trangThaiGoc: vu.trangThaiGoc,
                 phuongAn: vu.phuongAn, phuongAnGoc: vu.phuongAnGoc, lyDo: vu.lyDo, vanDonTra: vu.vanDonTra,
+                vanDonGiao: vu.vanDonGiao || d?.trackingNumber || null,
                 hangVeLuc: vu.hangVeLuc ? vu.hangVeLuc.toISOString() : null,
                 hanKhieuNai: M.hanKhieuNaiMii(vu.hangVeLuc)?.toISOString() ?? null,
                 phieu: bc.phieu, tienPhieu: t ? Number(t.total) || 0 : null, hangVe: bc.hangVe, viec: qd.viec, lyDoViec: qd.lyDo,
