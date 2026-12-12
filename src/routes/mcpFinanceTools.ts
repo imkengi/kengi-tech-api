@@ -5,7 +5,7 @@
 // ═══════════════════════════════════════════════════════════════════════════════
 
 import { Tool, ToolCtx, ToolError, canhBaoCat, canhBaoMau } from '../lib/mcpTypes'
-import { conLaiPhieu, congNoHienThi } from '../lib/congNoNcc'
+import { conLaiPhieu, congNoHienThi, ganNoThat, noCuaPhieu } from '../lib/congNoNcc'
 import { tinhHanTraTheoQuyTac, quyTacTuSupplier, nhanQuyTac, mucHanTra } from '../lib/dieuKhoanThanhToan'
 import { kiemTraThue, type KhoangKy } from '../lib/taxAudit'
 import { truyVetChungTu } from '../lib/auditPack'
@@ -298,43 +298,53 @@ export const FINANCE_TOOLS: Tool[] = [
             /* Chạm trần ⇒ mọi tổng dưới đây THIẾU. AI đọc kết quả này rồi nói lại cho chủ shop, nên
              * phải kèm câu cảnh báo ngay trong dữ liệu — im lặng là để AI khẳng định số sai. */
             const biCatPhieu = (phieuAll as any[]).length >= TRAN_PHIEU_MCP
+            /* NỢ THẬT TỪNG PHIẾU (12/12/2026, chủ shop: «trả tiền ncc đâu nhất thiết phải theo phiếu đâu»): khoản trả
+             * chung không gắn phiếu phủ phiếu cũ trước — cùng luật trang Hạn Thanh Toán (lib/congNoNcc). Quá hạn / sắp
+             * đến / danh sách dùng nợ THẬT; công thức sổ (payable + Σ phiếu) vẫn cộng số TRÊN phiếu. */
+            await ganNoThat(prisma, phieuAll as any[])
             const nccAll = await prisma.supplier.findMany({ select: { id: true, code: true, name: true, payable: true, paymentTerms: true, paymentTermType: true, paymentTermDays: true, paymentTermDom: true, paymentTermMonthOffset: true } as any })
             const nccTheoId = new Map<string, any>((nccAll as any[]).map(n => [n.id, n]))
             const dong = (phieuAll as any[]).map(p => {
                 const ncc = p.supplierId ? nccTheoId.get(p.supplierId) : null
-                const conLai = conLaiPhieu(p)
+                const conLaiTrenPhieu = conLaiPhieu(p)
+                const conLai = Math.min(conLaiTrenPhieu, noCuaPhieu(p))
                 const han = tinhHanTraTheoQuyTac(p.transactionDate || p.createdAt, p.dueDate, quyTacTuSupplier(ncc))
                 const hanSuy = !p.dueDate && !!han
                 const muc = mucHanTra(han, homNay, 7)
                 const treNgay = han ? Math.floor((homNay.getTime() - han.getTime()) / 86400_000) : null
-                return { p, ncc, conLai, han, hanSuy, muc, treNgay }
-            }).filter(x => x.conLai > 0)
-            const chon = (a?.only_overdue ? dong.filter(x => x.muc === 'qua-han') : dong)
+                return { p, ncc, conLai, conLaiTrenPhieu, han, hanSuy, muc, treNgay }
+            }).filter(x => x.conLaiTrenPhieu > 0)
+            const conNoThat = dong.filter(x => x.conLai > 0)   // phiếu đã trả chung trọn ⇒ không còn là khoản phải trả
+            const chon = (a?.only_overdue ? conNoThat.filter(x => x.muc === 'qua-han') : conNoThat)
                 .sort((x, y) => (x.han ? x.han.getTime() : Infinity) - (y.han ? y.han.getTime() : Infinity))
                 .slice(0, Math.min(num(a?.limit, 20), 100))
             // Công nợ theo sổ từng NCC (như danh sách NCC)
             const phieuTheoNcc = new Map<string, number>()
-            for (const x of dong) if (x.p.supplierId) phieuTheoNcc.set(x.p.supplierId, (phieuTheoNcc.get(x.p.supplierId) || 0) + x.conLai)
+            for (const x of dong) if (x.p.supplierId) phieuTheoNcc.set(x.p.supplierId, (phieuTheoNcc.get(x.p.supplierId) || 0) + x.conLaiTrenPhieu)
             const theoNcc = (nccAll as any[]).map(n => {
                 const phieu = phieuTheoNcc.get(n.id) || 0
                 const soDu = Math.round(Number(n.payable) || 0)
                 return { nhaCungCap: n.name, ma: n.code, congNoTheoSo: congNoHienThi(soDu, phieu), soDuDauKy: soDu, phieuChuaTra: Math.round(phieu),
                     daTraChuaGanPhieu: soDu < 0 ? -soDu : 0, dieuKhoan: n.paymentTerms || nhanQuyTac(quyTacTuSupplier(n)) || null }
             }).filter(x => x.congNoTheoSo > 0 || x.phieuChuaTra > 0).sort((x, y) => y.congNoTheoSo - x.congNoTheoSo)
-            const tongTheoPhieu = dong.reduce((s, x) => s + x.conLai, 0)
-            const quaHan = dong.filter(x => x.muc === 'qua-han')
-            const sapDen = dong.filter(x => x.muc === 'sap-den')
+            const tongTheoPhieu = dong.reduce((s, x) => s + x.conLaiTrenPhieu, 0)
+            const quaHan = conNoThat.filter(x => x.muc === 'qua-han')
+            const sapDen = conNoThat.filter(x => x.muc === 'sap-den')
+            const daTraChung = dong.filter(x => x.conLai < x.conLaiTrenPhieu)
             return {
                 ...(biCatPhieu ? { canhBaoCat: `CHƯA ĐỦ: chỉ đọc ${TRAN_PHIEU_MCP} phiếu còn nợ sớm hạn nhất, mọi tổng dưới đây THẤP HƠN thực tế — không được nói đây là con số cuối cùng.` } : {}),
                 tongCongNoTheoSo: theoNcc.reduce((s, x) => s + x.congNoTheoSo, 0),
                 soNccConNo: theoNcc.filter(x => x.congNoTheoSo > 0).length,
                 tongConNoTheoPhieu: Math.round(tongTheoPhieu),
-                soPhieuConNo: dong.length,
+                tongConNoThatTheoPhieu: Math.round(conNoThat.reduce((s, x) => s + x.conLai, 0)),
+                soPhieuConNo: conNoThat.length,
+                soPhieuDaTraChung: daTraChung.length,
+                tienDaTraChungTrenPhieu: Math.round(daTraChung.reduce((s, x) => s + x.conLaiTrenPhieu - x.conLai, 0)),
                 conNoQuaHan: Math.round(quaHan.reduce((s, x) => s + x.conLai, 0)),
                 soPhieuQuaHan: quaHan.length,
                 conNoSapDenHan7Ngay: Math.round(sapDen.reduce((s, x) => s + x.conLai, 0)),
                 soPhieuSapDenHan: sapDen.length,
-                soPhieuChuaCoHan: dong.filter(x => x.muc === 'khong-han').length,
+                soPhieuChuaCoHan: conNoThat.filter(x => x.muc === 'khong-han').length,
                 /* Cắt danh sách thì phải KHAI, cùng lối với `canhBaoCat` ở trên. Tổng và số đếm
                  * phía trên tính trên TOÀN BỘ `theoNcc` nên vẫn đúng — nhưng trợ lý AI nhìn thấy 30
                  * dòng rất dễ nói "đây là các NCC anh đang nợ". (21/08/2026) */
@@ -346,13 +356,14 @@ export const FINANCE_TOOLS: Tool[] = [
                     tongTien: Math.round(Number(p.totalCost) || 0),
                     daTra: Math.round(Number(p.paidAmount) || 0),
                     conNo: Math.round(conLai),
+                    ...(Math.round(conLai) < Math.round(conLaiPhieu(p)) ? { conNoTrenPhieu: Math.round(conLaiPhieu(p)), ghiChuTraChung: 'phần chênh đã được trả chung theo NCC (khoản trả không gắn phiếu)' } : {}),
                     hanTra: han, hanSuyTuDieuKhoan: hanSuy,
                     dieuKhoan: p.paymentTerm || null,
                     muc,
                     tinhTrang: han === null ? 'chưa thoả thuận hạn' : treNgay! > 0 ? `QUÁ HẠN ${treNgay} ngày` : treNgay === 0 ? 'đến hạn hôm nay' : `còn ${-treNgay!} ngày`,
                     ngayNhap: p.transactionDate || p.createdAt,
                 })),
-                ghiChu: 'tongCongNoTheoSo = số cột Công nợ ở danh sách NCC (số dư sổ + phiếu chưa trả), là con số để trả lời "đang nợ ai bao nhiêu". tongConNoTheoPhieu chỉ cộng phiếu; lệch với sổ = đã trả chưa gắn phiếu hoặc phiếu không gắn NCC. Hạn không ghi trên phiếu được suy từ điều khoản NCC (hanSuyTuDieuKhoan=true). Phiếu nhập cũ mặc định ĐÃ TRẢ ĐỦ nên không xuất hiện.',
+                ghiChu: 'tongCongNoTheoSo = số cột Công nợ ở danh sách NCC (số dư sổ + phiếu chưa trả), là con số để trả lời "đang nợ ai bao nhiêu". tongConNoTheoPhieu chỉ cộng số TRÊN phiếu; lệch với sổ = đã trả chưa gắn phiếu hoặc phiếu không gắn NCC. Trả NCC là trả vào nợ chung: khoản trả không gắn phiếu phủ phiếu CŨ trước, nên conNo / quá hạn / sắp đến là nợ THẬT (tongConNoThatTheoPhieu); phiếu đã trả chung trọn không có trong danh sách (soPhieuDaTraChung). Hạn không ghi trên phiếu được suy từ điều khoản NCC (hanSuyTuDieuKhoan=true). Phiếu nhập cũ mặc định ĐÃ TRẢ ĐỦ nên không xuất hiện.',
             }
         },
     },

@@ -14,7 +14,7 @@ import { adjustSellableStock } from '../lib/warehouseHelper'
 import { emitEntityEvent, webhooksActive } from '../lib/webhookDispatch'
 import { postImportReceiptJournal, postExpenseJournal, refsOfImport, reverseJournalRefs } from '../lib/autoJournalPurchase'
 import { tinhHanTraTheoQuyTac, quyTacTuSupplier, nhanQuyTac, mucHanTra } from '../lib/dieuKhoanThanhToan'
-import { tongPhieuChuaTraTheoNcc, congNoHienThi } from '../lib/congNoNcc'
+import { congNoHienThi, conLaiPhieu, docNoThatTheoPhieu, keHoachGachNo, neoNoTheoTongNcc, type PhieuNeo } from '../lib/congNoNcc'
 import { quyDoiDongMaGop, ghiChuQuyDoi, LoiQuyDoiMaGop, type DaQuyDoi } from '../lib/quyDoiMaGop'
 import { ngayVN, mocNgayLoc, ngayButToan } from '../lib/vnTime'
 import { cacheDel } from '../lib/cache'
@@ -498,11 +498,19 @@ router.get('/payment-due', authMiddleware, requirePermission('payment_due.view',
         // Tuần tự (pool prod = 1, quy ước dự án), không Promise.all
         const nccAll: any[] = await (prisma as any).supplier.findMany({ where: nccWhere, take: TRAN_NCC,
             select: { id: true, code: true, name: true, payable: true, paymentTerms: true, paymentTermType: true, paymentTermDays: true, paymentTermDom: true, paymentTermMonthOffset: true } }).catch(() => { loiDocNcc = true; return [] })
-        const phieuTheoNcc: Map<string, { tong: number; so: number }> = await tongPhieuChuaTraTheoNcc(prisma, req.query.supplierId ? [String(req.query.supplierId)] : undefined)
+        /* NỢ THẬT TỪNG PHIẾU (12/12/2026, chủ shop: «trả tiền ncc đâu nhất thiết phải theo phiếu đâu»): KiotViet ghi trả
+         * NCC theo TỔNG, không gắn phiếu ⇒ phiếu đồng bộ về cứ «chưa trả» mãi, trang này tô đỏ cả chục phiếu của NCC
+         * nợ thật 0. Nay nợ từng phiếu = FIFO neo tổng nợ NCC (lib/congNoNcc docNoThatTheoPhieu): phiếu mới giữ nợ,
+         * phiếu cũ hơn mốc là ĐÃ TRẢ CHUNG — không lên danh sách, không vào 4 thẻ, nhưng đếm riêng ở tomTat.daTraChung
+         * để màn hình nói ra chứ không giấu. Cùng một lượt đọc cho ra Σ phiếu từng NCC (thay tongPhieuChuaTraTheoNcc). */
+        const noThat = await docNoThatTheoPhieu(prisma, req.query.supplierId ? [String(req.query.supplierId)] : undefined)
         const nccTheoId = new Map<string, any>(nccAll.map((x: any) => [x.id, x]))
         const homNay = new Date()
-        const items = rows.map(r => {
-            const conLai = Math.max(0, (Number(r.totalCost) || 0) - (Number(r.paidAmount) || 0))
+        let daTraChungSo = 0, daTraChungTien = 0
+        const tatCa = rows.map(r => {
+            const conLaiTrenPhieu = Math.round(Math.max(0, (Number(r.totalCost) || 0) - (Number(r.paidAmount) || 0)))
+            const conLai = r.supplierId && noThat.theoPhieu.has(r.id) ? Math.min(conLaiTrenPhieu, noThat.theoPhieu.get(r.id)!) : conLaiTrenPhieu
+            if (conLai < conLaiTrenPhieu) { daTraChungSo++; daTraChungTien += conLaiTrenPhieu - conLai }
             /* Phiếu không ghi hạn → SUY SỐNG từ điều khoản NCC hiện tại (theo ngày chứng từ). Phiếu tạo trước
              * khi đặt điều khoản (HUTI: 310 phiếu) nhờ vậy vẫn lên mốc đỏ/vàng/xanh ngay khi chủ shop đặt
              * điều khoản; hanSuy=true để FE ghi rõ "hạn suy từ điều khoản NCC", không giả vờ phiếu tự ghi. */
@@ -514,9 +522,13 @@ router.get('/payment-due', authMiddleware, requirePermission('payment_due.view',
             const soNgay = han ? Math.ceil((han.getTime() - homNay.getTime()) / 86_400_000) : null
             return { id: r.id, code: r.code, supplierId: r.supplierId, supplierName: r.supplierName,
                 tong: Math.round(Number(r.totalCost) || 0), daTra: Math.round(Number(r.paidAmount) || 0), conLai: Math.round(conLai),
+                /* conLai = nợ THẬT (đem trả, tô màu, cộng thẻ); daTraChung > 0 ⇒ phần còn lại trên phiếu đã được trả chung */
+                conLaiTrenPhieu, daTraChung: conLaiTrenPhieu - Math.round(conLai),
                 paymentStatus: r.paymentStatus, dueDate: han, hanSuy, paymentTerm: r.paymentTerm || (hanSuy ? nhanQuyTac(quyTacTuSupplier(ncc)) : null), ngayNhap: r.transactionDate || r.createdAt,
                 muc, soNgayConLai: soNgay }   // âm = đã quá hạn bấy nhiêu ngày
         })
+        // Phiếu đã trả chung trọn vẹn ⇒ không còn là khoản phải trả, khỏi tô đỏ
+        const items = tatCa.filter(x => x.conLai > 0)
         // Có hạn trước (gần → xa), không hạn xếp cuối
         items.sort((a, b) => (a.dueDate ? a.dueDate.getTime() : Infinity) - (b.dueDate ? b.dueDate.getTime() : Infinity))
         const gom = (m: string) => items.filter(x => x.muc === m)
@@ -528,11 +540,14 @@ router.get('/payment-due', authMiddleware, requirePermission('payment_due.view',
          * phần dư ÂM = có khoản đã trả chưa gắn vào phiếu (phiếu treo ≠ nợ, như bên khách). Không bịa hạn. */
         const theoNccDay = nccAll.map(sn => {
             const soDuSo = Math.round(Number(sn.payable) || 0)
-            const ph = phieuTheoNcc.get(sn.id) || { tong: 0, so: 0 }
+            const n = noThat.theoNcc.get(sn.id)
+            const ph = { tong: n?.phieuChuaTra || 0, so: n?.soPhieu || 0 }
             return { supplierId: sn.id, code: sn.code, name: sn.name,
                 soDuSo, phieuChuaTra: Math.round(ph.tong), soPhieuChuaTra: ph.so,
                 congNo: congNoHienThi(soDuSo, ph.tong),
                 daTraChuaGanPhieu: soDuSo < 0 ? -soDuSo : 0,   // KV nói nợ ít hơn Σ phiếu ⇒ có khoản trả chưa gắn
+                /* Số phiếu (mọi chi nhánh) bị neo về thấp hơn số trên phiếu — «N phiếu cũ đã trả chung» */
+                soPhieuDaTraChung: n?.daTraChung.so || 0,
                 dieuKhoan: sn.paymentTerms || nhanQuyTac(quyTacTuSupplier(sn)) || null }
         }).filter(x => x.congNo > 0 || x.phieuChuaTra > 0).sort((a, b) => b.congNo - a.congNo)
         const theoNcc = theoNccDay.slice(0, TRAN_HIEN_NCC)
@@ -541,6 +556,9 @@ router.get('/payment-due', authMiddleware, requirePermission('payment_due.view',
             theoNcc,
             tomTat: {
                 soPhieu: items.length, tongConLai: tong(items),
+                /* Phiếu (trong tập đang xem) mà số trên phiếu > nợ thật: so = số phiếu, tien = phần đã trả chung.
+                 * soAnHan = phiếu đã trả chung TRỌN VẸN nên không lên danh sách. Màn hình phải nói ra. */
+                daTraChung: { so: daTraChungSo, tien: daTraChungTien, soAnHan: tatCa.length - items.length },
                 quaHan: { so: gom('qua-han').length, tien: tong(gom('qua-han')) },
                 sapDen: { so: gom('sap-den').length, tien: tong(gom('sap-den')), trongNgay: sapDenNgay },
                 chuaDen: { so: gom('chua-den').length, tien: tong(gom('chua-den')) },
@@ -654,6 +672,22 @@ router.post('/tra-nhom', authMiddleware, requirePermission('import.edit', 'cashf
             canTra.push({ phieu: r, conLai })
         }
 
+        /* NỢ THẬT (12/12/2026): trang Hạn thanh toán nay hiện nợ từng phiếu sau khi neo vào tổng nợ NCC (khoản trả
+         * chung không gắn phiếu phủ phiếu cũ trước). Lệnh gộp phải trả ĐÚNG số đó — trả theo số trên phiếu là trả
+         * lần hai cho phần NCC đã nhận. Phiếu đã trả chung trọn ⇒ từ chối, nói rõ. */
+        const nccCuaPhieu = Array.from(new Set(canTra.map(x => String(x.phieu.supplierId || '')).filter(Boolean)))
+        const neo = await docNoThatTheoPhieu(prisma, nccCuaPhieu)
+        for (const x of canTra) {
+            if (!x.phieu.supplierId) continue
+            const that = neo.theoPhieu.get(x.phieu.id)
+            if (that === undefined) continue
+            if (that <= 0) {
+                res.status(400).json({ success: false, error: `Phiếu ${x.phieu.code} đã được trả chung theo NCC (khoản trả không gắn phiếu) — không còn nợ. Tải lại trang rồi chọn lại.` })
+                return
+            }
+            x.conLai = Math.min(x.conLai, Math.round(that))
+        }
+
         // ─── NƠI NHẬN phải là MỘT ───
         const nccIds = Array.from(new Set(canTra.map(x => String(x.phieu.supplierId || '')).filter(Boolean)))
         const nccDs = nccIds.length
@@ -709,6 +743,15 @@ router.post('/tra-nhom', authMiddleware, requirePermission('import.edit', 'cashf
 
         const tongTien = canTra.reduce((a, x) => a + x.conLai, 0)
         if (tongTien <= 0) { res.status(400).json({ success: false, error: 'Tổng tiền bằng 0 — không có gì để trả' }); return }
+        /* Màn hình gửi kèm tổng nó đã hiện (và in lên mã QR). Máy tính ra số khác ⇒ DỪNG: chuyển theo QR cũ là lệch đúng
+         * phần chênh. Đường gọi cũ không gửi ⇒ bỏ qua bước này. */
+        if (req.body?.tongTien !== undefined && req.body?.tongTien !== null) {
+            const duKien = Math.round(Number(req.body.tongTien))
+            if (!Number.isFinite(duKien) || Math.abs(duKien - tongTien) > 1) {
+                res.status(409).json({ success: false, error: `Số tiền đã đổi: màn hình ${Number.isFinite(duKien) ? duKien.toLocaleString('vi-VN') : '?'}đ, máy tính ra ${tongTien.toLocaleString('vi-VN')}đ — CHƯA ghi gì. Tải lại trang, đừng chuyển theo mã QR cũ.` })
+                return
+            }
+        }
 
         // Tài khoản chuyển ĐI (của mình) — chỉ có nghĩa với chuyển khoản
         let bankAccountId: string | null = null
@@ -727,6 +770,19 @@ router.post('/tra-nhom', authMiddleware, requirePermission('import.edit', 'cashf
         let daGhi: Array<{ code: string; supplierName: string; tra: number }> = []
         try {
             daGhi = await prisma.$transaction(async (tx: any) => {
+                /* Cùng khoá với «Trả tiền NCC» (POST /tra-theo-ncc): hai lệnh trả cùng NCC xếp hàng. Khoá theo thứ tự
+                 * cố định (chống khoá chéo), rồi đọc lại nợ THẬT trong khoá — lệnh khác vừa trả chung làm nợ thật của
+                 * phiếu đã chọn thấp đi ⇒ 409, không trả thừa theo số cũ trên màn hình. */
+                for (const n of [...nccCuaPhieu].sort()) {
+                    await tx.$queryRawUnsafe(`SELECT 1 AS ok FROM pg_advisory_xact_lock(hashtext($1))`, `tra-ncc:${n}`)
+                }
+                if (nccCuaPhieu.length) {
+                    const neoTrong = await docNoThatTheoPhieu(tx, nccCuaPhieu)
+                    for (const x of canTra) {
+                        const t = x.phieu.supplierId ? neoTrong.theoPhieu.get(x.phieu.id) : undefined
+                        if (t !== undefined && Math.round(t) < x.conLai) throw new Error('PAY_CONFLICT')
+                    }
+                }
                 const kq: Array<{ code: string; supplierName: string; tra: number }> = []
                 for (const { phieu, conLai } of canTra) {
                     const fresh = await tx.importReceipt.findUnique({ where: { id: phieu.id } })
@@ -736,7 +792,8 @@ router.post('/tra-nhom', authMiddleware, requirePermission('import.edit', 'cashf
                     // Khoá lạc quan theo paidAmount cũ — lượt thua nhận 409, không ghi đè
                     const w = await tx.importReceipt.updateMany({
                         where: { id: fresh.id, paidAmount: fresh.paidAmount },
-                        data: { paidAmount: daTra + conLai, paymentStatus: 'paid' },
+                        // Trả theo nợ THẬT có thể ít hơn số trên phiếu ⇒ chỉ 'paid' khi thật sự đủ
+                        data: { paidAmount: daTra + conLai, paymentStatus: daTra + conLai >= fresh.totalCost - 1 ? 'paid' : 'partial' },
                     })
                     if (w.count === 0) throw new Error('PAY_CONFLICT')
                     kq.push({ code: fresh.code, supplierName: String(fresh.supplierName || ''), tra: conLai })
@@ -811,6 +868,197 @@ router.post('/tra-nhom', authMiddleware, requirePermission('import.edit', 'cashf
     } catch (err: any) {
         console.error('POST /import-receipts/tra-nhom lỗi:', err)
         res.status(500).json({ success: false, error: errorDetail(err) })
+    }
+})
+
+/* ─────────────────────────────────────────────────────────────────────────────
+ *  TRẢ TIỀN NCC KHÔNG CHỌN PHIẾU — POST /api/import-receipts/tra-theo-ncc (12/12/2026)
+ *
+ *  Chủ shop: «trả tiền ncc đâu nhất thiết phải theo phiếu đâu» — vừa trả một NCC mà màn hình bắt chọn một phiếu
+ *  nhập, đành gắn đại phiếu cũ nhất. Trả NCC là trả vào NỢ CHUNG (KiotViet ghi phiếu chi không gắn đơn nhập, kế
+ *  toán MISA ghi «Trả tiền NCC không theo HĐ»).
+ *
+ *  Body: { supplierId, soTien, ngayTra?, paidBy 'cash'|'bank', bankAccountId?, ghiChu?, maLenh?, choTraVuot?, thu? }
+ *   · thu = true ⇒ CHẠY THỬ: trả kế hoạch gạch nợ, KHÔNG ghi gì (hộp thoại xem trước «máy sẽ gạch phiếu nào»).
+ *   · Gạch vào phiếu còn NỢ THẬT (lib/congNoNcc keHoachGachNo — cùng luật neo với trang Hạn thanh toán), CŨ trước;
+ *     dư thì trừ nợ ngoài phiếu (payable > 0). Còn dư nữa = vượt tổng nợ ⇒ 400 TRA_VUOT_NO, trừ khi choTraVuot
+ *     (người dùng xác nhận trả trước ⇒ payable xuống âm).
+ *   · MỘT phiếu chi supplier_payment (Nợ 331 / Có 111|112) + bút toán, cùng MỘT transaction với phần gạch nợ —
+ *     tất cả hoặc không gì. sourceRef `TRA-NCC-<nccId>-<maLenh>`: bấm hai lần cùng maLenh ⇒ trả lại lần đầu.
+ *   · Khoá tư vấn theo NCC trong transaction: hai máy cùng trả một NCC thì xếp hàng, không gạch chồng.
+ *  ⚠ Cửa hàng đồng bộ KiotViet: lượt đối chiếu nợ hằng ngày vẫn đặt tổng nợ NCC = số KiotViet — khoản trả chỉ
+ *  ghi trong Kengi sẽ bị cộng trả lại vào tổng (chưa đổi, chờ chủ shop chốt ghi trả NCC ở đâu).
+ * ───────────────────────────────────────────────────────────────────────────── */
+router.post('/tra-theo-ncc', authMiddleware, requirePermission('import.edit', 'cashflow.create_expense'), async (req: AuthRequest, res: Response) => {
+    try {
+        const prisma: any = req.storePrisma!
+        const nccId = String(req.body?.supplierId || '').trim()
+        if (!nccId) { res.status(400).json({ success: false, error: 'Chưa chọn nhà cung cấp' }); return }
+        const soTien = Math.round(Number(req.body?.soTien))
+        if (!Number.isFinite(soTien) || soTien <= 0) { res.status(400).json({ success: false, error: 'Số tiền trả không hợp lệ' }); return }
+        if (soTien > 1_000_000_000_000) { res.status(400).json({ success: false, error: 'Số tiền quá lớn — kiểm lại số chữ số 0' }); return }
+        const thu = req.body?.thu === true || req.body?.thu === 'true' || req.body?.thu === 1
+        const choTraVuot = req.body?.choTraVuot === true
+        const payBy = String(req.body?.paidBy || 'cash').toLowerCase()
+        const laChuyenKhoan = payBy === 'bank' || payBy === 'transfer'
+        const ghiChu = String(req.body?.ghiChu || '').trim().slice(0, 200)
+
+        const ncc = await prisma.supplier.findUnique({ where: { id: nccId }, select: { id: true, code: true, name: true } })
+        if (!ncc) { res.status(404).json({ success: false, error: 'Không tìm thấy nhà cung cấp — tải lại trang' }); return }
+
+        // Ngày trả + khoá sổ: CÙNG luật với trả từng phiếu / trả gộp — chặn TRƯỚC khi gạch nợ bất kỳ phiếu nào
+        let ngayTra = new Date()
+        if (req.body?.ngayTra) {
+            const t = new Date(String(req.body.ngayTra))
+            if (isNaN(t.getTime())) { res.status(400).json({ success: false, error: 'Ngày thanh toán không đọc được' }); return }
+            if (t.getTime() > Date.now() + 86_400_000) { res.status(400).json({ success: false, error: 'Không ghi được ngày thanh toán ở tương lai.' }); return }
+            ngayTra = t
+        }
+        try {
+            const { khoaSoChan } = await import('../lib/periodLock')
+            const khoa = await khoaSoChan(prisma, getBranchId(req) || null, ngayButToan(ngayTra))
+            if (khoa) {
+                res.status(400).json({ success: false, error: `Kỳ kế toán đã khoá sổ đến ${(khoa as any).lockDate} — không ghi được khoản chi vào ngày ${ngayButToan(ngayTra)}. Chọn ngày khác hoặc mở khoá sổ.` })
+                return
+            }
+        } catch (e: any) {
+            if (e?.code === 'PERIOD_LOCKED') { res.status(400).json({ success: false, error: e.message }); return }
+            console.error('[tra-theo-ncc] không đọc được khoá sổ:', moTaLoi(e))
+            res.status(500).json({ success: false, error: 'Không kiểm được khoá sổ — chưa ghi gì cả, thử lại.' })
+            return
+        }
+
+        /** Lập kế hoạch gạch nợ trên client đang dùng (prisma khi chạy thử, tx khi ghi thật) */
+        const TRAN_PHIEU_NCC = 5000
+        const lapKeHoach = async (client: any) => {
+            const rows: any[] = await client.importReceipt.findMany({
+                where: { supplierId: nccId, status: { notIn: ['cancelled', 'draft'] }, paymentStatus: { not: 'paid' } },
+                select: { id: true, code: true, totalCost: true, paidAmount: true, paymentStatus: true, status: true, transactionDate: true, createdAt: true },
+                take: TRAN_PHIEU_NCC + 1,
+            })
+            if (rows.length > TRAN_PHIEU_NCC) throw new Error(`NCC có hơn ${TRAN_PHIEU_NCC} phiếu còn nợ — không lập được kế hoạch gạch nợ đầy đủ`)
+            const nccNay = await client.supplier.findUnique({ where: { id: nccId }, select: { payable: true } })
+            const payableGoc = Number(nccNay?.payable) || 0
+            const payable = Math.round(payableGoc)
+            const phieu: PhieuNeo[] = rows.map(r => ({ id: r.id, code: r.code, supplierId: nccId, ngay: r.transactionDate || r.createdAt, createdAt: r.createdAt, conLai: conLaiPhieu(r) }))
+            const neo = neoNoTheoTongNcc(phieu, new Map([[nccId, payable]]))
+            /* Nháp «processing» chưa nhập kho chưa có nợ trên sổ (rào ở PUT /:id/pay) ⇒ vẫn tính vào tổng nợ để neo
+             * đúng như danh sách NCC, nhưng KHÔNG gạch vào nó. */
+            const gachDuoc = phieu.filter(p => rows.find(r => r.id === p.id)?.status !== 'processing')
+            const kh = keHoachGachNo(soTien, gachDuoc, neo, payable)
+            const tongNo = payable + phieu.reduce((s, p) => s + Math.max(0, Math.round(p.conLai)), 0)
+            return { rows, payableGoc, payable, kh, tongNo }
+        }
+        const fmt = (n: number) => Math.round(n).toLocaleString('vi-VN')
+
+        if (thu) {
+            const { kh, tongNo } = await lapKeHoach(prisma)
+            res.json({ success: true, data: { thu: true, ncc: { id: ncc.id, ten: ncc.name }, soTien, tongNo, gach: kh.gach.map(g => ({ code: g.code, tra: g.tra, noThatTruoc: g.noThatTruoc })), truNgoaiPhieu: kh.truNgoaiPhieu, traVuot: kh.traVuot } })
+            return
+        }
+
+        // Tài khoản chuyển ĐI (của mình) — chỉ có nghĩa với chuyển khoản
+        let bankAccountId: string | null = null
+        if (laChuyenKhoan && req.body?.bankAccountId) {
+            const tk = await prisma.bankAccount.findUnique({ where: { id: String(req.body.bankAccountId) }, select: { id: true } }).catch(() => null)
+            if (!tk) { res.status(400).json({ success: false, error: 'Tài khoản ngân hàng không tồn tại — tải lại danh sách rồi chọn lại' }); return }
+            bankAccountId = tk.id
+        }
+
+        const maLenh = String(req.body?.maLenh || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64)
+        const sourceRef = `TRA-NCC-${nccId}-${maLenh || `${Date.now()}`}`
+        const userId = (req as any).user?.userId || null
+
+        let kq: any
+        try {
+            kq = await prisma.$transaction(async (tx: any) => {
+                await tx.$queryRawUnsafe(`SELECT 1 AS ok FROM pg_advisory_xact_lock(hashtext($1))`, `tra-ncc:${nccId}`)
+                if (maLenh) {
+                    const daCo = await tx.expense.findFirst({ where: { sourceRef, category: 'supplier_payment' }, select: { id: true, amount: true } })
+                    if (daCo) return { daGhiTruoc: true, phieuChiId: daCo.id, soTien: Math.round(Number(daCo.amount) || 0) }
+                }
+                const { rows, payableGoc, payable, kh, tongNo } = await lapKeHoach(tx)
+                if (kh.traVuot > 0 && !choTraVuot) throw Object.assign(new Error('TRA_VUOT_NO'), { tongNo, traVuot: kh.traVuot })
+                const theoId = new Map<string, any>(rows.map(r => [r.id, r]))
+                for (const g of kh.gach) {
+                    const r = theoId.get(g.id)
+                    const daTra = Number(r?.paidAmount) || 0
+                    const moi = daTra + g.tra
+                    // Khoá lạc quan theo paidAmount vừa đọc — PUT /:id/pay chen giữa thì lượt này nhận 409, không ghi đè
+                    const w = await tx.importReceipt.updateMany({
+                        where: { id: g.id, paidAmount: r?.paidAmount },
+                        data: { paidAmount: moi, paymentStatus: moi >= (Number(r?.totalCost) || 0) - 1 ? 'paid' : 'partial' },
+                    })
+                    if (w.count === 0) throw new Error('PAY_CONFLICT')
+                }
+                const traTruoc = choTraVuot ? kh.traVuot : 0
+                const giamNgoaiPhieu = kh.truNgoaiPhieu + traTruoc
+                if (giamNgoaiPhieu > 0) {
+                    const w = await tx.supplier.updateMany({ where: { id: nccId, payable: payableGoc }, data: { payable: payable - giamNgoaiPhieu } })
+                    if (w.count === 0) throw new Error('PAY_CONFLICT')
+                }
+                const moTa = `Trả tiền NCC ${ncc.name} (theo NCC, không chọn phiếu)`
+                    + (kh.gach.length ? ` — gạch ${kh.gach.slice(0, 6).map(g => `${g.code} ${fmt(g.tra)}`).join(', ')}${kh.gach.length > 6 ? ` +${kh.gach.length - 6} phiếu` : ''}` : '')
+                    + (kh.truNgoaiPhieu > 0 ? ` · nợ ngoài phiếu ${fmt(kh.truNgoaiPhieu)}` : '')
+                    + (traTruoc > 0 ? ` · trả trước ${fmt(traTruoc)}` : '')
+                    + (ghiChu ? ` · ${ghiChu}` : '')
+                const pc = await tx.expense.create({
+                    data: {
+                        description: moTa.slice(0, 500),
+                        amount: soTien,
+                        category: 'supplier_payment',
+                        paidBy: laChuyenKhoan ? 'bank' : 'cash',
+                        bankAccountId,
+                        date: ngayTra,
+                        supplierName: ncc.name,
+                        sourceRef,
+                        branchId: getBranchId(req) || null,
+                    },
+                })
+                /* Bút toán Nợ 331 / Có 111|112 cùng transaction — hỏng (kể cả khoá sổ) là KHÔNG gạch nợ gì cả.
+                 * ghi() NUỐT lỗi không phải trùng mã (log rồi trả false); trong transaction Postgres lỗi đó đã làm hỏng
+                 * transaction, COMMIT có thể lặng lẽ thành ROLLBACK mà máy vẫn báo thành công. Phiếu chi id MỚI không
+                 * thể trùng EXP- ⇒ không thấy dòng EXP- trong kết quả = ghi sổ hỏng ⇒ NÉM để rollback có tiếng. */
+                const so = await postExpenseJournal(tx, pc as any, { branchId: pc.branchId || null, userId })
+                if (!so.created.some(c => c.ref === `EXP-${pc.id}`)) throw new Error('KHONG_GHI_DUOC_SO')
+                return { daGhiTruoc: false, phieuChiId: pc.id, soTien, gach: kh.gach, truNgoaiPhieu: kh.truNgoaiPhieu, traTruoc, tongNoTruoc: tongNo, tongNoSau: tongNo - soTien }
+            }, { timeout: 30000 })
+        } catch (e: any) {
+            if (e?.message === 'TRA_VUOT_NO') {
+                res.status(400).json({
+                    success: false, code: 'TRA_VUOT_NO', tongNo: e.tongNo, traVuot: e.traVuot,
+                    error: `Số trả ${fmt(soTien)}đ vượt nợ còn lại ${fmt(Math.max(0, e.tongNo))}đ của ${ncc.name} (dư ${fmt(e.traVuot)}đ). Nếu đúng là trả trước, xác nhận «trả trước» rồi ghi lại.`,
+                })
+                return
+            }
+            if (e?.message === 'PAY_CONFLICT') {
+                res.status(409).json({ success: false, error: 'Nợ của NCC này vừa đổi ở thao tác khác — CHƯA ghi gì cả. Tải lại rồi ghi lại.' })
+                return
+            }
+            if (e?.code === 'PERIOD_LOCKED') { res.status(400).json({ success: false, error: e.message }); return }
+            if (e?.message === 'KHONG_GHI_DUOC_SO') {
+                res.status(500).json({ success: false, error: 'Không ghi được bút toán sổ cái cho khoản trả — CHƯA ghi gì cả (không phiếu chi, không gạch nợ). Thử lại; lặp lại thì chụp màn hình gửi hỗ trợ.' })
+                return
+            }
+            throw e
+        }
+        if (!kq.daGhiTruoc) {
+            donDemNcc(req)
+            try {
+                const u = await prisma.user.findUnique({ where: { id: req.user!.userId } })
+                await prisma.auditLog.create({
+                    data: {
+                        userId: req.user!.userId, userName: u?.name || 'Admin',
+                        action: 'pay_supplier_by_ncc', entity: 'Supplier', entityId: nccId,
+                        details: JSON.stringify({ soTien, phieuChiId: kq.phieuChiId, gach: kq.gach.map((g: any) => ({ code: g.code, tra: g.tra })), truNgoaiPhieu: kq.truNgoaiPhieu, traTruoc: kq.traTruoc }),
+                    },
+                })
+            } catch { /* nhật ký hỏng không được chặn việc đã làm xong */ }
+        }
+        res.json({ success: true, data: { ...kq, gach: (kq.gach || []).map((g: any) => ({ code: g.code, tra: g.tra })) } })
+    } catch (err: any) {
+        console.error('POST /import-receipts/tra-theo-ncc lỗi:', moTaLoi(err))
+        res.status(500).json({ success: false, error: 'Không ghi được khoản trả — CHƯA ghi gì cả, thử lại. Nếu lặp lại, chụp màn hình gửi hỗ trợ.' })
     }
 })
 

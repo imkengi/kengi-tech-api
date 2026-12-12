@@ -10,7 +10,9 @@
 //
 //  CÙNG LUẬT với trang Hạn thanh toán (GET /import-receipts/payment-due): chỉ phiếu đã HOÀN THÀNH, còn nợ
 //  (unpaid / partial); hạn = dueDate phiếu tự ghi, không có thì SUY từ điều khoản NCC hiện tại (hanSuy) —
-//  tinhHanTraTheoQuyTac; còn nợ = conLaiPhieu (lib/congNoNcc). So ngày theo NGÀY VN (dueDate lưu hai kiểu).
+//  tinhHanTraTheoQuyTac; còn nợ = nợ THẬT (lib/congNoNcc ganNoThat — neo tổng nợ NCC, 12/12/2026: khoản trả chung
+//  không gắn phiếu phủ phiếu cũ trước, nên NCC không thấy phiếu đã được trả vẫn «còn nợ»), thiếu thì conLaiPhieu.
+//  So ngày theo NGÀY VN (dueDate lưu hai kiểu).
 //
 //  KHÔNG có mục "đã trả trong 30 ngày qua": đo 02/12/2026 không có nguồn đáng tin cho NGÀY trả theo NCC — phiếu chi
 //  trả NCC (Expense supplier_payment) không gắn NCC, trả gộp chỉ ghi mã trong mô tả (cắt sau 8 mã), cửa hàng đồng bộ
@@ -36,7 +38,7 @@
 
 import crypto from 'crypto'
 import { tinhHanTraTheoQuyTac, quyTacTuSupplier, nhanQuyTac } from './dieuKhoanThanhToan'
-import { conLaiPhieu } from './congNoNcc'
+import { conLaiPhieu, ganNoThat, noCuaPhieu } from './congNoNcc'
 import { ngayVN } from './vnTime'
 
 export const SO_NGAY_LICH = 30
@@ -190,7 +192,10 @@ export function soNgayGiua(tu: string, den: string): number {
 }
 
 export interface PhieuNoNcc {
+    id?: string
     code: string
+    /** Nợ thật sau neo tổng nợ NCC (ganNoThat) — có thì dùng thay số trên phiếu */
+    noThat?: number
     supplierId?: string | null   // lịch nhóm: phiếu của NCC nào (hạn suy theo điều khoản NCC đó)
     vatInvoiceNo?: string | null
     totalCost?: number | null
@@ -303,7 +308,7 @@ function dongCuaNcc(phieu: PhieuNoNcc[], ncc: NccDieuKhoan | null, moc: MocLich,
     const nhanNcc = nhanDieuKhoan(ncc)
     const dong: DongLich[] = []
     for (const r of phieu) {
-        const conLai = Math.round(conLaiPhieu(r))
+        const conLai = Math.round(noCuaPhieu(r))
         if (conLai <= 0) { dem.boQuaDaHet++; continue }
         const ngayGoc = r.transactionDate || r.createdAt
         const ngayNhap = ngayCua(ngayGoc) || moc.homNayVN
@@ -423,7 +428,7 @@ export function dungLichNhom(cacNcc: NccTrongNhom[], phieu: PhieuNoNcc[], homNay
 
 /** Cột / điều kiện "phiếu còn nợ" của lịch — xuất cho tin Zalo theo đợt (lib/zaloCongNoNcc) dùng CHUNG một luật */
 export const CHON_PHIEU_NO = {
-    code: true, supplierId: true, vatInvoiceNo: true, totalCost: true, paidAmount: true, paymentStatus: true,
+    id: true, code: true, supplierId: true, vatInvoiceNo: true, totalCost: true, paidAmount: true, paymentStatus: true,
     dueDate: true, paymentTerm: true, transactionDate: true, createdAt: true,
 } as const
 export const PHIEU_CON_NO = { status: 'completed', paymentStatus: { in: ['unpaid', 'partial'] } }
@@ -446,6 +451,7 @@ async function docPhieuNo(prisma: any, locNcc: Record<string, unknown>, homNay: 
         orderBy: [{ createdAt: 'asc' }],
         take: TRAN_PHIEU_LICH + 1,
     })
+    await ganNoThat(prisma, rows)   // nợ thật, không phải số trên phiếu (khoản trả chung phủ phiếu cũ)
     return { rows: rows.slice(0, TRAN_PHIEU_LICH), biCat: rows.length > TRAN_PHIEU_LICH }
 }
 
@@ -455,11 +461,12 @@ async function congNgoaiKy(prisma: any, locNcc: Record<string, unknown>, homNay:
     if (!tuLuc) return
     const rows: any[] = await prisma.importReceipt.findMany({
         where: { ...locNcc, ...PHIEU_CON_NO, ...truocCuaSo(tuLuc) },
-        select: { totalCost: true, paidAmount: true, paymentStatus: true },
+        select: { id: true, code: true, supplierId: true, totalCost: true, paidAmount: true, paymentStatus: true },
         take: TRAN_PHIEU_NGOAI_KY + 1,
     })
+    await ganNoThat(prisma, rows)
     for (const r of rows.slice(0, TRAN_PHIEU_NGOAI_KY)) {
-        const conLai = Math.round(conLaiPhieu(r))
+        const conLai = Math.round(noCuaPhieu(r))
         if (conLai > 0) { lich.ngoaiKy.so++; lich.ngoaiKy.tien += conLai }
     }
     if (rows.length > TRAN_PHIEU_NGOAI_KY) lich.ngoaiKy.biCat = true

@@ -25,7 +25,7 @@
  */
 
 import { TRANG_THAI_MOC_DA_XONG } from './taxCalendar'
-import { conLaiPhieu } from './congNoNcc'
+import { conLaiPhieu, ganNoThat, noCuaPhieu } from './congNoNcc'
 import { tinhHanTraTheoQuyTac, quyTacTuSupplier } from './dieuKhoanThanhToan'
 
 export interface DongTienMuc {
@@ -224,7 +224,7 @@ export async function duBaoDongTien(
         const TRAN_PHIEU = 5000
         const phieu = await prisma.importReceipt.findMany({
             where: { paymentStatus: { in: ['unpaid', 'partial'] }, status: 'completed' } as any,
-            select: { code: true, supplierId: true, supplierName: true, totalCost: true, paidAmount: true, paymentStatus: true, dueDate: true, createdAt: true, transactionDate: true } as any,
+            select: { id: true, code: true, supplierId: true, supplierName: true, totalCost: true, paidAmount: true, paymentStatus: true, dueDate: true, createdAt: true, transactionDate: true } as any,
             take: TRAN_PHIEU,
         })
         /* Chạm trần = lịch tiền THIẾU phiếu, mà thiếu ở đây làm áp lực trả nợ trông nhẹ đi —
@@ -235,10 +235,15 @@ export async function duBaoDongTien(
         // Không đọc được điều khoản NCC (thiếu bảng/mock) thì vẫn chạy phần phiếu — chỉ mất khả năng suy hạn
         const nccs: any[] = await Promise.resolve().then(() => (prisma as any).supplier?.findMany?.({ select: { id: true, paymentTermType: true, paymentTermDays: true, paymentTermDom: true, paymentTermMonthOffset: true } }) ?? []).catch(() => [] as any[])
         const nccTheoId = new Map<string, any>((nccs as any[]).map(n => [n.id, n]))
+        /* NỢ THẬT (12/12/2026): khoản trả NCC chung không gắn phiếu phủ phiếu cũ trước (lib/congNoNcc) — xếp lịch
+         * chi theo số TRÊN phiếu là dự báo trả lại khoản NCC đã nhận. Không neo được ⇒ vẫn chạy bằng số trên phiếu
+         * nhưng NÓI RA (số chi trả NCC có thể THỪA), không im. */
+        try { await ganNoThat(prisma, phieu as any[]) }
+        catch { thieuChinh.push('Không tính được nợ thật từng phiếu theo tổng nợ NCC — khoản trả NCC trên lịch có thể THỪA (gồm phiếu đã trả chung không gắn phiếu)') }
         const denHanCuoi = new Date(Date.now() + soNgay * 86400_000)
         let phieuKhongHan = 0, tienKhongHan = 0
         for (const p of phieu as any[]) {
-            const conNo = conLaiPhieu(p)
+            const conNo = Math.min(conLaiPhieu(p), noCuaPhieu(p))
             if (conNo <= 0) continue
             const hanNgay = tinhHanTraTheoQuyTac(p.transactionDate || p.createdAt, p.dueDate, quyTacTuSupplier(p.supplierId ? nccTheoId.get(p.supplierId) : null))
             if (!hanNgay) { phieuKhongHan++; tienKhongHan += conNo; continue }

@@ -26,6 +26,7 @@ import { errMsg, guiLoi } from '../lib/errorResponse'
 import { postExpenseJournal, TK_CHI_PHI } from '../lib/autoJournalPurchase'
 import { khoaSoChan, loiKhoaSo } from '../lib/periodLock'
 import { ngayButToan } from '../lib/vnTime'
+import { conLaiPhieu, neoNoTheoTongNcc, keHoachGachNo, type PhieuNeo } from '../lib/congNoNcc'
 
 const router = Router()
 
@@ -656,38 +657,42 @@ router.post('/transactions/:id/reconcile', authMiddleware, requireRole('admin', 
                 b.matchedExpenseId = phieuChiTuSinh.id
 
                 if (nccChon) {
-                    // Đối soát sao kê là thao tác một người — cập nhật tuần tự đủ an toàn,
-                    // KHÔNG Promise.all (PROD PRISMA_POOL_SIZE=1).
-                    let conLai = round2(tx.amount)
+                    /* GẠCH NỢ CÙNG LUẬT VỚI «Trả tiền NCC» (12/12/2026, lib/congNoNcc keHoachGachNo): vào phiếu còn NỢ
+                     * THẬT (sau neo tổng nợ NCC — khoản trả chung không gắn phiếu đã phủ phiếu cũ), cũ trước; dư thì
+                     * trừ nợ ngoài phiếu (payable > 0); còn nữa ⇒ traVuotNo (báo, không tự cho payable xuống âm).
+                     * Bản cũ gạch theo số TRÊN phiếu từ phiếu cũ nhất (kể cả nháp), và đọc phiếu hỏng thì im lặng
+                     * không gạch gì. Đối soát là thao tác một người — ghi tuần tự, KHÔNG Promise.all (pool prod = 1). */
                     const phanBo: Array<{ phieu: string; tra: number }> = []
-                    const phieus = await prisma.importReceipt.findMany({
-                        where: { supplierId: nccChon.id, status: { not: 'cancelled' }, paymentStatus: { in: ['unpaid', 'partial'] } },
-                        orderBy: { createdAt: 'asc' },
-                        select: { id: true, code: true, totalCost: true, paidAmount: true },
-                    }).catch(() => [] as any[])
-                    for (const ph of phieus) {
-                        if (conLai <= 0) break
-                        const no = Math.max(0, round2(ph.totalCost) - round2(ph.paidAmount || 0))
-                        if (no <= 0) continue
-                        const tra = Math.min(no, conLai)
-                        await prisma.importReceipt.update({
-                            where: { id: ph.id },
-                            data: {
-                                paidAmount: round2((ph.paidAmount || 0) + tra),
-                                paymentStatus: round2((ph.paidAmount || 0) + tra) >= round2(ph.totalCost) ? 'paid' : 'partial',
-                            },
+                    let traVuotNo = 0
+                    try {
+                        const phieus: any[] = await prisma.importReceipt.findMany({
+                            where: { supplierId: nccChon.id, status: { notIn: ['cancelled', 'draft'] }, paymentStatus: { not: 'paid' } },
+                            select: { id: true, code: true, totalCost: true, paidAmount: true, paymentStatus: true, status: true, transactionDate: true, createdAt: true },
+                            take: 5000,
                         })
-                        phanBo.push({ phieu: ph.code, tra })
-                        conLai = round2(conLai - tra)
-                    }
-                    if (conLai > 0 && round2(nccChon.payable || 0) > 0) {
-                        const truDau = Math.min(conLai, round2(nccChon.payable))
-                        await prisma.supplier.update({ where: { id: nccChon.id }, data: { payable: round2(nccChon.payable - truDau) } }).catch(() => null)
-                        phanBo.push({ phieu: '(số dư đầu kỳ)', tra: truDau })
-                        conLai = round2(conLai - truDau)
+                        const payable = Math.round(Number(nccChon.payable) || 0)
+                        const phieuNeo: PhieuNeo[] = phieus.map(p => ({ id: p.id, code: p.code, supplierId: nccChon.id, ngay: p.transactionDate || p.createdAt, createdAt: p.createdAt, conLai: conLaiPhieu(p) }))
+                        const neo = neoNoTheoTongNcc(phieuNeo, new Map([[String(nccChon.id), payable]]))
+                        // Nháp «processing» chưa có nợ trên sổ ⇒ tính vào tổng để neo đúng, nhưng không gạch vào
+                        const kh = keHoachGachNo(round2(tx.amount), phieuNeo.filter(p => phieus.find(x => x.id === p.id)?.status !== 'processing'), neo, payable)
+                        const theoId = new Map<string, any>(phieus.map(p => [p.id, p]))
+                        for (const g of kh.gach) {
+                            const ph = theoId.get(g.id)
+                            const moi = round2((Number(ph?.paidAmount) || 0) + g.tra)
+                            await prisma.importReceipt.update({ where: { id: g.id }, data: { paidAmount: moi, paymentStatus: moi >= round2(ph?.totalCost) - 1 ? 'paid' : 'partial' } })
+                            phanBo.push({ phieu: g.code, tra: g.tra })
+                        }
+                        if (kh.truNgoaiPhieu > 0) {
+                            await prisma.supplier.update({ where: { id: nccChon.id }, data: { payable: round2((Number(nccChon.payable) || 0) - kh.truNgoaiPhieu) } })
+                            phanBo.push({ phieu: '(số dư đầu kỳ)', tra: kh.truNgoaiPhieu })
+                        }
+                        traVuotNo = kh.traVuot
+                    } catch (e: any) {
+                        console.error(`[ebanking] phiếu chi ${phieuChiTuSinh.id} đã tạo nhưng KHÔNG gạch được nợ NCC ${nccChon.id}:`, e?.message || e)
+                        ;(phieuChiTuSinh as any).loiGachNo = 'Đã tạo phiếu chi nhưng CHƯA trừ được công nợ NCC (đọc/ghi phiếu nhập lỗi) — trừ tay ở trang Hạn thanh toán.'
                     }
                     ;(phieuChiTuSinh as any).phanBoCongNo = phanBo
-                    ;(phieuChiTuSinh as any).traVuotNo = conLai > 0 ? conLai : 0
+                    ;(phieuChiTuSinh as any).traVuotNo = traVuotNo
                 }
             }
         }

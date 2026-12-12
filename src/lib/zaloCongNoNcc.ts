@@ -30,7 +30,7 @@
  * THEO ĐỢT THANH TOÁN (cùng ngày, chiều): thêm {bangDotNcc} {tongDotNcc} {soDotNcc} {quaHanNcc} — xem khối cuối tệp.
  */
 
-import { congNoHienThi, tongPhieuChuaTraTheoNcc } from './congNoNcc'
+import { congNoHienThi, tongPhieuChuaTraTheoNcc, ganNoThat } from './congNoNcc'
 import { dinhTien } from './zaloDoanhSo'
 import { dungLichNhom, SO_NGAY_LICH, CHON_PHIEU_NO, PHIEU_CON_NO, type NccTrongNhom, type PhieuNoNcc } from './lichThanhToanNcc'
 
@@ -294,5 +294,8 @@ export async function docDotThanhToanNcc(sp: any, cfg: CauHinhCongNoNcc, luc: Da
         take: TRAN_PHIEU_DOT + 1,
     })
     if (phieuNo.length > TRAN_PHIEU_DOT) throw new Error(`Có hơn ${TRAN_PHIEU_DOT} phiếu nhập còn nợ — chưa đọc hết được, không gửi đợt thiếu`)
+    /* Nợ THẬT (12/12/2026): khoản trả chung không gắn phiếu phủ phiếu cũ trước — gửi NCC số trên phiếu là đòi lại
+     * khoản họ đã nhận. Đọc hỏng ⇒ ném, không gửi đợt sai (lib/congNoNcc ganNoThat). */
+    await ganNoThat(sp, phieuNo)
     return gopDotThanhToanNcc(cacNcc, phieuNo, luc, thieuNhom)
 }
