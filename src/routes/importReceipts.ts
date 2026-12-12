@@ -952,10 +952,20 @@ router.post('/tra-theo-ncc', authMiddleware, requirePermission('import.edit', 'c
             return { rows, payableGoc, payable, kh, tongNo }
         }
         const fmt = (n: number) => Math.round(n).toLocaleString('vi-VN')
+        /* NCC này có bị lượt đối chiếu đêm (cron doiChieuNoKiotViet → doiChieuNoNcc) đặt lại công nợ theo số KiotViet
+         * không? Có ⇒ khoản trả chỉ ghi ở Kengi sẽ bị cộng trả lại vào tổng nợ — màn hình phải nói TRƯỚC khi ghi.
+         * Cùng điều kiện với cron: cấu hình KV bật + NCC có trong bảng nối. Đọc hỏng / bảng chưa có ⇒ false. */
+        const kvSeDatLai = async (): Promise<boolean> => {
+            try {
+                const cfg = await prisma.kiotVietConfig.findUnique({ where: { id: 'default' }, select: { enabled: true } })
+                if (!cfg || cfg.enabled === false) return false
+                return !!(await prisma.kiotVietMap.findFirst({ where: { entity: 'supplier', localId: nccId }, select: { id: true } }))
+            } catch { return false }
+        }
 
         if (thu) {
             const { kh, tongNo } = await lapKeHoach(prisma)
-            res.json({ success: true, data: { thu: true, ncc: { id: ncc.id, ten: ncc.name }, soTien, tongNo, gach: kh.gach.map(g => ({ code: g.code, tra: g.tra, noThatTruoc: g.noThatTruoc })), truNgoaiPhieu: kh.truNgoaiPhieu, traVuot: kh.traVuot } })
+            res.json({ success: true, data: { thu: true, ncc: { id: ncc.id, ten: ncc.name }, soTien, tongNo, gach: kh.gach.map(g => ({ code: g.code, tra: g.tra, noThatTruoc: g.noThatTruoc })), truNgoaiPhieu: kh.truNgoaiPhieu, traVuot: kh.traVuot, kvDatLai: await kvSeDatLai() } })
             return
         }
 
@@ -1057,7 +1067,7 @@ router.post('/tra-theo-ncc', authMiddleware, requirePermission('import.edit', 'c
                 })
             } catch { /* nhật ký hỏng không được chặn việc đã làm xong */ }
         }
-        res.json({ success: true, data: { ...kq, gach: (kq.gach || []).map((g: any) => ({ code: g.code, tra: g.tra })) } })
+        res.json({ success: true, data: { ...kq, gach: (kq.gach || []).map((g: any) => ({ code: g.code, tra: g.tra })), kvDatLai: await kvSeDatLai() } })
     } catch (err: any) {
         console.error('POST /import-receipts/tra-theo-ncc lỗi:', moTaLoi(err))
         res.status(500).json({ success: false, error: 'Không ghi được khoản trả — CHƯA ghi gì cả, thử lại. Nếu lặp lại, chụp màn hình gửi hỗ trợ.' })

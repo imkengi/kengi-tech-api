@@ -52,7 +52,7 @@ const phieu = (id: string, ncc: string, d: string, tong: number, daTra = 0, them
     transactionDate: ngay(d), createdAt: ngay(d), ...them,
 })
 
-interface TuyChon { tranhGianh?: boolean; loiSo?: boolean; khoaSo?: string }
+interface TuyChon { tranhGianh?: boolean; loiSo?: boolean; khoaSo?: string; kv?: boolean }
 
 /* N1: payable −200tr (đã trả chung 200tr không gắn phiếu). Phiếu: A 75, B 70, C 60, D 70 (đã trả 10), E 40 ⇒ Σ trên
  * phiếu 305, nợ thật 105 ⇒ neo mới→cũ: E 40, D 60, C 5, B 0, A 0.
@@ -106,6 +106,9 @@ function taoTheGioi(tc: TuyChon = {}) {
         bankAccount: { findUnique: (a: any) => (a.where.id === 'B1' ? { id: 'B1' } : null) },
         user: { findUnique: () => ({ id: 'u1', name: 'Kế Toán' }) },
         auditLog: { create: (a: any) => { w.nhatKy.push(a.data); return {} } },
+        // Cửa hàng nối KiotViet: cấu hình bật + chỉ N1 có trong bảng nối NCC
+        kiotVietConfig: { findUnique: () => (tc.kv ? { enabled: true } : null) },
+        kiotVietMap: { findFirst: (a: any) => (tc.kv && a?.where?.entity === 'supplier' && a.where.localId === 'N1' ? { id: 'm1' } : null) },
     }
     const prisma: any = new Proxy({}, {
         get: (_m, model: string) => {
@@ -217,6 +220,17 @@ async function main() {
         const t = taoTheGioi({ loiSo: true }); const truoc = anh(t)
         const r = await goi('post', '/tra-theo-ncc', t, { supplierId: 'N1', soTien: 50 * TR, maLenh: 'ls' })
         dung('T13. ghi sổ cái hỏng (ghi() nuốt lỗi) ⇒ 500 «CHƯA ghi gì», rollback toàn bộ', r.ma === 500 && /CHƯA ghi gì/.test(r.than?.error || '') && anh(t) === truoc, r)
+    }
+
+    {
+        const kv = taoTheGioi({ kv: true })
+        const a = await goi('post', '/tra-theo-ncc', kv, { supplierId: 'N1', soTien: 10 * TR, thu: true })
+        const b = await goi('post', '/tra-theo-ncc', kv, { supplierId: 'N2', soTien: 10 * TR, thu: true })
+        const c = await goi('post', '/tra-theo-ncc', taoTheGioi(), { supplierId: 'N1', soTien: 10 * TR, thu: true })
+        dung('T14. báo TRƯỚC khi ghi: NCC nối KiotViet (cấu hình bật) ⇒ kvDatLai; NCC không nối / cửa hàng không KV ⇒ không',
+            a.than?.data?.kvDatLai === true && b.than?.data?.kvDatLai === false && c.than?.data?.kvDatLai === false, [a.than?.data?.kvDatLai, b.than?.data?.kvDatLai, c.than?.data?.kvDatLai])
+        const d = await goi('post', '/tra-theo-ncc', kv, { supplierId: 'N1', soTien: 10 * TR, maLenh: 'kv1' })
+        dung('T14b. ghi thật cũng trả kvDatLai', d.ma === 200 && d.than?.data?.kvDatLai === true, d.than)
     }
 
     console.log('\n▶ POST /tra-nhom — trả gộp theo NỢ THẬT')
