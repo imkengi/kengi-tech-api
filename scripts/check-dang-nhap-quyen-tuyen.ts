@@ -192,6 +192,7 @@ const CA: Ca[] = [
     ['thu ngân lo đơn sàn (đủ 10 ô Đơn online + Đóng gói)', 'onlineOrders.ts', 'get', '/channels/:id/auth-url', false, 'kết nối kênh bán là việc của chủ'],
     ['thu ngân lo đơn sàn (đủ 10 ô Đơn online + Đóng gói)', 'onlineOrders.ts', 'put', '/channels/:id', false, 'sửa cấu hình kênh'],
     ['thu ngân lo đơn sàn (đủ 10 ô Đơn online + Đóng gói)', 'importReceipts.ts', 'put', '/:id/pay', false, 'trả tiền NCC'],
+    ['thu ngân lo đơn sàn (đủ 10 ô Đơn online + Đóng gói)', 'importReceipts.ts', 'post', '/tra-theo-ncc', false, 'trả tiền NCC theo NCC (12/12)'],
     ['thu ngân lo đơn sàn (đủ 10 ô Đơn online + Đóng gói)', 'inventory.ts', 'post', '/adjustments', false, 'sửa tồn'],
     ['thu ngân lo đơn sàn (đủ 10 ô Đơn online + Đóng gói)', 'einvoice.ts', 'get', '/queue', false, 'hàng đợi HĐĐT'],
     ['nhân viên kho (vai trò staff mặc định — có Đóng gói)', 'onlineOrders.ts', 'get', '/returns/theo-van-don', true, 'trạm quét mã hàng hoàn'],
@@ -207,11 +208,13 @@ const CA: Ca[] = [
     ['thu ngân (vai trò cashier mặc định)', 'onlineOrders.ts', 'post', '/channels/:id/sync', false, 'không có quyền đơn online'],
     ['thu ngân (vai trò cashier mặc định)', 'inventory.ts', 'post', '/adjustments', false, 'sửa tồn'],
     ['thu ngân (vai trò cashier mặc định)', 'importReceipts.ts', 'get', '/', false, 'xem phiếu nhập'],
+    ['thu ngân (vai trò cashier mặc định)', 'importReceipts.ts', 'post', '/tra-theo-ncc', false, 'trả tiền NCC theo NCC'],
     ['thu ngân (vai trò cashier mặc định)', 'importData.ts', 'post', '/products', false, 'đổ hàng hoá từ Excel'],
     ['quản lý (vai trò manager mặc định)', 'onlineOrders.ts', 'get', '/channels/:id/auth-url', true, 'quản lý có cả module đơn online'],
     ['quản lý (vai trò manager mặc định)', 'inventory.ts', 'post', '/adjustments', true, 'module kho'],
     ['quản lý (vai trò manager mặc định)', 'importReceipts.ts', 'post', '/', true, 'module nhập hàng'],
     ['quản lý (vai trò manager mặc định)', 'importReceipts.ts', 'put', '/:id/pay', true, 'module nhập hàng'],
+    ['quản lý (vai trò manager mặc định)', 'importReceipts.ts', 'post', '/tra-theo-ncc', true, 'trả NCC không chọn phiếu — cùng quyền /:id/pay'],
     ['quản lý (vai trò manager mặc định)', 'einvoice.ts', 'get', '/queue', true, 'module HĐĐT'],
     ['quản lý (vai trò manager mặc định)', 'importData.ts', 'post', '/customers', true, 'module khách hàng'],
     ['quản lý (vai trò manager mặc định)', 'importData.ts', 'post', '/transactions', false, 'đổ phiếu bán cũ = khôi phục dữ liệu, cần ô «Sao lưu»'],
@@ -223,6 +226,7 @@ const CA: Ca[] = [
     ['chỉ được XEM kho + XEM nhập hàng', 'importReceipts.ts', 'get', '/', true, 'xem phiếu nhập'],
     ['chỉ được XEM kho + XEM nhập hàng', 'importReceipts.ts', 'post', '/', false, 'tạo phiếu nhập'],
     ['chỉ được XEM kho + XEM nhập hàng', 'importReceipts.ts', 'put', '/:id/pay', false, 'trả tiền NCC'],
+    ['chỉ được XEM kho + XEM nhập hàng', 'importReceipts.ts', 'post', '/tra-theo-ncc', false, 'trả tiền NCC theo NCC'],
 ]
 for (const [hoSo, tep, method, duong, phaiDuoc, viSao] of CA) {
     const h = HO_SO[hoSo]!
