@@ -251,7 +251,7 @@ async function main() {
         dung('P3. tổng còn nợ 105tr = nợ thật NCC; đếm đã trả chung 3 phiếu / 200tr, 2 phiếu ẩn',
             tt.tongConLai === 105 * TR && tt.daTraChung?.so === 3 && tt.daTraChung?.tien === 200 * TR && tt.daTraChung?.soAnHan === 2, { tongConLai: tt.tongConLai, daTraChung: tt.daTraChung })
         const dongNcc = (r.than?.data?.theoNcc || []).find((x: any) => x.supplierId === 'N1')
-        dung('P4. dòng NCC: công nợ 105tr, Σ trên phiếu 305tr, 3 phiếu đã trả chung', dongNcc?.congNo === 105 * TR && dongNcc?.phieuChuaTra === 305 * TR && dongNcc?.soPhieuDaTraChung === 3, dongNcc)
+        dung('P4. dòng NCC: công nợ 105tr, Σ trên phiếu 305tr, 3 phiếu đã trả chung, 3 phiếu còn nợ thật (E, D, C)', dongNcc?.congNo === 105 * TR && dongNcc?.phieuChuaTra === 305 * TR && dongNcc?.soPhieuDaTraChung === 3 && dongNcc?.soPhieuConNoThat === 3, dongNcc)
     }
 
     console.log(`\n${tong - loi}/${tong} ca đạt`)

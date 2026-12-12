@@ -147,6 +147,8 @@ export interface NoThatNcc {
     /** Σ nợ TRÊN PHIẾU (conLaiPhieu) — đúng số tongPhieuChuaTraTheoNcc */
     phieuChuaTra: number
     soPhieu: number
+    /** Số phiếu còn NỢ THẬT > 0 (đúng số dòng trang Hạn thanh toán hiện cho NCC này) */
+    soPhieuNoThat: number
     /** payable + phieuChuaTra, CHƯA kẹp (âm = trả trước) */
     tongNo: number
     /** Phiếu bị neo về thấp hơn số trên phiếu: số phiếu + số tiền đã trả chung (không gắn phiếu) */
@@ -195,9 +197,10 @@ export async function docNoThatTheoPhieu(sp: any, supplierIds?: string[]): Promi
         const that = theoPhieu.get(p.id) ?? 0
         if (p.code) theoMa.set(String(p.code), that)
         const k = String(p.supplierId)
-        const cur = theoNcc.get(k) || { payable: payableTheoNcc.get(k) ?? 0, phieuChuaTra: 0, soPhieu: 0, tongNo: 0, daTraChung: { so: 0, tien: 0 } }
+        const cur = theoNcc.get(k) || { payable: payableTheoNcc.get(k) ?? 0, phieuChuaTra: 0, soPhieu: 0, soPhieuNoThat: 0, tongNo: 0, daTraChung: { so: 0, tien: 0 } }
         const tren = Math.max(0, Math.round(p.conLai))
         if (tren > 0) { cur.phieuChuaTra += tren; cur.soPhieu += 1 }
+        if (that > 0) cur.soPhieuNoThat += 1
         if (that < tren) { cur.daTraChung.so += 1; cur.daTraChung.tien += tren - that }
         theoNcc.set(k, cur)
     }

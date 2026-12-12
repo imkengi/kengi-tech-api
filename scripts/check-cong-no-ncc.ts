@@ -148,7 +148,7 @@ const dongDb = (id: string, ngay: string, tong: number, daTra = 0, extra: any = 
     const kq = await docNoThatTheoPhieu(giaSp(db, ncc), ['N1'])
     ok('D1. bỏ phiếu huỷ / nháp / đã trả; neo như N2', kq.theoPhieu.get('E') === 40 * TR && kq.theoPhieu.get('D') === 60 * TR && kq.theoPhieu.get('C') === 5 * TR && kq.theoPhieu.get('A') === 0 && !kq.theoPhieu.has('F') && !kq.theoPhieu.has('G') && !kq.theoPhieu.has('H'), Object.fromEntries(kq.theoPhieu))
     const n1 = kq.theoNcc.get('N1')!
-    ok('D2. tổng NCC: Σ trên phiếu 305tr (D đã trả 10tr), tổng nợ 105tr, đã trả chung 3 phiếu 200tr', n1.phieuChuaTra === 305 * TR && n1.tongNo === 105 * TR && n1.daTraChung.so === 3 && n1.daTraChung.tien === 200 * TR, n1)
+    ok('D2. tổng NCC: Σ trên phiếu 305tr (D đã trả 10tr), tổng nợ 105tr, đã trả chung 3 phiếu 200tr', n1.phieuChuaTra === 305 * TR && n1.tongNo === 105 * TR && n1.daTraChung.so === 3 && n1.daTraChung.tien === 200 * TR && n1.soPhieuNoThat === 3, n1)
     ok('D3. tra theo mã cũng được (màn hình chỉ chọn code)', kq.theoMa.get('PN-C') === 5 * TR)
     const dong: any[] = [{ code: 'PN-A', supplierId: 'N1', totalCost: 75 * TR, paidAmount: 0, paymentStatus: 'unpaid' }, { code: 'PN-Z', supplierId: null, totalCost: 7 * TR, paidAmount: 0, paymentStatus: 'unpaid' }]
     await ganNoThat(giaSp(db, ncc), dong)

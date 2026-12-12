@@ -548,6 +548,8 @@ router.get('/payment-due', authMiddleware, requirePermission('payment_due.view',
                 daTraChuaGanPhieu: soDuSo < 0 ? -soDuSo : 0,   // KV nói nợ ít hơn Σ phiếu ⇒ có khoản trả chưa gắn
                 /* Số phiếu (mọi chi nhánh) bị neo về thấp hơn số trên phiếu — «N phiếu cũ đã trả chung» */
                 soPhieuDaTraChung: n?.daTraChung.so || 0,
+                /* Phiếu còn nợ THẬT — nút «Xem N phiếu» đếm theo số này (danh sách đã lọc phiếu trả chung trọn) */
+                soPhieuConNoThat: n ? n.soPhieuNoThat : ph.so,
                 dieuKhoan: sn.paymentTerms || nhanQuyTac(quyTacTuSupplier(sn)) || null }
         }).filter(x => x.congNo > 0 || x.phieuChuaTra > 0).sort((a, b) => b.congNo - a.congNo)
         const theoNcc = theoNccDay.slice(0, TRAN_HIEN_NCC)
