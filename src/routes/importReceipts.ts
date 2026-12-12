@@ -949,7 +949,10 @@ router.post('/tra-theo-ncc', authMiddleware, requirePermission('import.edit', 'c
             const gachDuoc = phieu.filter(p => rows.find(r => r.id === p.id)?.status !== 'processing')
             const kh = keHoachGachNo(soTien, gachDuoc, neo, payable)
             const tongNo = payable + phieu.reduce((s, p) => s + Math.max(0, Math.round(p.conLai)), 0)
-            return { rows, payableGoc, payable, kh, tongNo }
+            /* Phần «tổng nợ» nằm trên phiếu chưa nhập kho xong — trả phần này là TRẢ TRƯỚC (chưa có nợ 331). Báo riêng để
+             * màn hình khỏi nói «vượt nợ» khi người dùng trả đúng con số «Đang nợ» trang hiện (12/12/2026). */
+            const noChuaNhapKho = phieu.filter(p => !gachDuoc.includes(p)).reduce((s, p) => s + Math.max(0, Math.round(neo.get(p.id) ?? 0)), 0)
+            return { rows, payableGoc, payable, kh, tongNo, noChuaNhapKho }
         }
         const fmt = (n: number) => Math.round(n).toLocaleString('vi-VN')
         /* NCC này có bị lượt đối chiếu đêm (cron doiChieuNoKiotViet → doiChieuNoNcc) đặt lại công nợ theo số KiotViet
@@ -964,8 +967,8 @@ router.post('/tra-theo-ncc', authMiddleware, requirePermission('import.edit', 'c
         }
 
         if (thu) {
-            const { kh, tongNo } = await lapKeHoach(prisma)
-            res.json({ success: true, data: { thu: true, ncc: { id: ncc.id, ten: ncc.name }, soTien, tongNo, gach: kh.gach.map(g => ({ code: g.code, tra: g.tra, noThatTruoc: g.noThatTruoc })), truNgoaiPhieu: kh.truNgoaiPhieu, traVuot: kh.traVuot, kvDatLai: await kvSeDatLai() } })
+            const { kh, tongNo, noChuaNhapKho } = await lapKeHoach(prisma)
+            res.json({ success: true, data: { thu: true, ncc: { id: ncc.id, ten: ncc.name }, soTien, tongNo, gach: kh.gach.map(g => ({ code: g.code, tra: g.tra, noThatTruoc: g.noThatTruoc })), truNgoaiPhieu: kh.truNgoaiPhieu, traVuot: kh.traVuot, noChuaNhapKho, kvDatLai: await kvSeDatLai() } })
             return
         }
 
@@ -989,8 +992,8 @@ router.post('/tra-theo-ncc', authMiddleware, requirePermission('import.edit', 'c
                     const daCo = await tx.expense.findFirst({ where: { sourceRef, category: 'supplier_payment' }, select: { id: true, amount: true } })
                     if (daCo) return { daGhiTruoc: true, phieuChiId: daCo.id, soTien: Math.round(Number(daCo.amount) || 0) }
                 }
-                const { rows, payableGoc, payable, kh, tongNo } = await lapKeHoach(tx)
-                if (kh.traVuot > 0 && !choTraVuot) throw Object.assign(new Error('TRA_VUOT_NO'), { tongNo, traVuot: kh.traVuot })
+                const { rows, payableGoc, payable, kh, tongNo, noChuaNhapKho } = await lapKeHoach(tx)
+                if (kh.traVuot > 0 && !choTraVuot) throw Object.assign(new Error('TRA_VUOT_NO'), { tongNo, traVuot: kh.traVuot, noChuaNhapKho })
                 const theoId = new Map<string, any>(rows.map(r => [r.id, r]))
                 for (const g of kh.gach) {
                     const r = theoId.get(g.id)
@@ -1038,8 +1041,10 @@ router.post('/tra-theo-ncc', authMiddleware, requirePermission('import.edit', 'c
         } catch (e: any) {
             if (e?.message === 'TRA_VUOT_NO') {
                 res.status(400).json({
-                    success: false, code: 'TRA_VUOT_NO', tongNo: e.tongNo, traVuot: e.traVuot,
-                    error: `Số trả ${fmt(soTien)}đ vượt nợ còn lại ${fmt(Math.max(0, e.tongNo))}đ của ${ncc.name} (dư ${fmt(e.traVuot)}đ). Nếu đúng là trả trước, xác nhận «trả trước» rồi ghi lại.`,
+                    success: false, code: 'TRA_VUOT_NO', tongNo: e.tongNo, traVuot: e.traVuot, noChuaNhapKho: e.noChuaNhapKho || 0,
+                    error: e.noChuaNhapKho > 0
+                        ? `Số trả ${fmt(soTien)}đ lớn hơn phần nợ đã ghi sổ của ${ncc.name} (dư ${fmt(e.traVuot)}đ) — trong đó ${fmt(Math.min(e.traVuot, e.noChuaNhapKho))}đ thuộc phiếu chưa nhập kho xong, chưa có nợ trên sổ. Nếu đúng là trả trước, xác nhận «trả trước» rồi ghi lại.`
+                        : `Số trả ${fmt(soTien)}đ vượt nợ còn lại ${fmt(Math.max(0, e.tongNo))}đ của ${ncc.name} (dư ${fmt(e.traVuot)}đ). Nếu đúng là trả trước, xác nhận «trả trước» rồi ghi lại.`,
                 })
                 return
             }

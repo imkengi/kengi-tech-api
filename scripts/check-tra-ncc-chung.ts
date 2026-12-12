@@ -233,6 +233,18 @@ async function main() {
         dung('T14b. ghi thật cũng trả kvDatLai', d.ma === 200 && d.than?.data?.kvDatLai === true, d.than)
     }
 
+    {
+        // N2: tổng nợ 65 = sổ 30 + X 20 + P 15 (P đang «processing» — chưa nhập kho xong). Trả đúng 65 ⇒ 15 là TRẢ TRƯỚC, báo riêng
+        const t = taoTheGioi()
+        const a = await goi('post', '/tra-theo-ncc', t, { supplierId: 'N2', soTien: 65 * TR, thu: true })
+        const b = await goi('post', '/tra-theo-ncc', t, { supplierId: 'N2', soTien: 65 * TR, maLenh: 'cnk' })
+        const c = await goi('post', '/tra-theo-ncc', t, { supplierId: 'N1', soTien: 200 * TR, thu: true })
+        dung('T15. trả đúng «Đang nợ» khi có phiếu chưa nhập kho xong: chạy thử báo noChuaNhapKho; lỗi vượt nợ nói rõ phần đó; NCC không có phiếu như thế ⇒ 0',
+            a.than?.data?.noChuaNhapKho === 15 * TR && a.than?.data?.traVuot === 15 * TR && b.ma === 400 && b.than?.code === 'TRA_VUOT_NO'
+            && b.than?.noChuaNhapKho === 15 * TR && /chưa nhập kho xong/.test(b.than?.error || '') && c.than?.data?.noChuaNhapKho === 0,
+            [a.than?.data?.noChuaNhapKho, a.than?.data?.traVuot, b.ma, b.than?.noChuaNhapKho, b.than?.error, c.than?.data?.noChuaNhapKho])
+    }
+
     console.log('\n▶ POST /tra-nhom — trả gộp theo NỢ THẬT')
     {
         const t = taoTheGioi(); const truoc = anh(t)
