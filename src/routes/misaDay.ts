@@ -308,7 +308,7 @@ async function locLienKet(req: AuthRequest, kn: KetNoi, docTonTron: boolean) {
     const ids = await idHangTheoPhamVi(kn.sp, phamVi, ngay)
     const hangPhamVi: any[] = await kn.sp.product.findMany({
         where: ids ? { id: { in: ids } } : { mergedIntoId: null },
-        select: { id: true, sku: true, name: true, baseUnit: true, stock: true, categoryId: true },
+        select: { id: true, sku: true, name: true, baseUnit: true, stock: true, categoryId: true, costPrice: true, sellingPrice: true },
         orderBy: { name: 'asc' },
     })
     /* Cây nhóm hàng trả kèm luôn — /categories đòi quyền categories.view, người làm MISA chỉ cần einvoice.view */
@@ -373,6 +373,8 @@ router.get('/lien-ket', XEM, async (req: AuthRequest, res: Response) => {
  * (phạm vi + nhóm hàng + thẻ lọc + ô tìm), kèm nhóm hàng, tồn hai bên và số lệch; trình duyệt dựng file.
  * Luôn đọc trọn tồn MISA (lần đầu 15–40 giây, nhớ 10 phút) — bản xuất thiếu số lệch thì vô nghĩa.
  * lech = tồn MISA − tồn Kengi (cùng chiều dòng "lệch +x so với Kengi" trên trang); null = chưa nối mã MISA.
+ * Chủ shop 14/12/2026 (sau bản đầu): "thiếu xuất đơn giá" ⇒ kèm giá vốn + giá bán của hàng Kengi — đúng cặp Kengi gửi sang MISA khi
+ * tạo vật tư (costPrice → unit_price, sellingPrice → sale_price1, xem misaPush).
  */
 router.get('/lien-ket/xuat', XEM, async (req: AuthRequest, res: Response) => {
     try {
@@ -386,6 +388,7 @@ router.get('/lien-ket/xuat', XEM, async (req: AuthRequest, res: Response) => {
             const soMisa = tonMisa ? (tonMisa.kho ?? tonMisa.tong) : null
             return {
                 sku: h.sku, ten: h.name, nhom: L.tenNhom(h.categoryId), dvt: h.baseUnit,
+                giaVon: Number(h.costPrice) || 0, giaBan: Number(h.sellingPrice) || 0,
                 kieu: l.kieu, misa: vatTuGon(l.vt), maDaNoi: l.maDaNoi ?? null,
                 tonKengi, tonMisa,
                 // làm tròn 6 số lẻ: bỏ nhiễu dấu phẩy động của tồn MISA (0,1 + 0,2), giữ nguyên số lẻ thật (mét, kg)
