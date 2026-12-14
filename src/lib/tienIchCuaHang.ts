@@ -13,7 +13,8 @@
 //    - routes/mcpShopeeTools.ts  tool shopee_* (AI tự đăng hàng / đổi giá) — chặn trong run nên
 //                                mọi đường gọi (/api/mcp, tác vụ AI theo lịch, chạy tay) đều qua
 //    - routes/mcp.ts             tools/list ẩn tool của tiện ích chưa bật
-//    - routes/admin.ts           duyệt yêu cầu nâng cấp KHÔNG làm rơi tiện ích chỉ-quản-trị
+//    - routes/admin.ts           duyệt yêu cầu nâng cấp KHÔNG làm rơi tiện ích chỉ-quản-trị (lõi: lib/duyetNangCap;
+//                                tiện ích thường sắp bị bỏ thì quản trị phải xác nhận — 14/12/2026)
 //  02/11/2026 — Facebook Pilot (`facebook_pilot`) cùng luật: routes/facebookPilot.ts + lượt theo lịch ở aiAgentCron.
 //  02/11/2026 — TikTok Pilot (`tiktok_pilot`) cùng luật: routes/tiktokPilot.ts + lượt theo lịch ở aiAgentCron.
 //  14/11/2026 — Lazada Pilot (`lazada_pilot`) cùng luật: routes/lazadaPilot.ts + lượt theo lịch ở aiAgentCron.
@@ -60,6 +61,20 @@ export function giuTienIchQuanTri(moi: unknown, cu: unknown): string[] {
         if (TIEN_ICH_CHI_QUAN_TRI.includes(id) && !ds.includes(id)) ds.push(id)
     }
     return ds
+}
+
+/** Tiện ích sau khi duyệt yêu cầu nâng cấp + phần THÊM / BỎ so với hiện trạng (14/12/2026, lib/duyetNangCap).
+ *  Duyệt vẫn «thay» theo danh sách cửa hàng xin (form Cài đặt điền sẵn cái đang có, bỏ tick là chủ động bỏ) — `bo`
+ *  là cái cửa hàng sẽ MẤT, để quản trị thấy và xác nhận trước khi duyệt. Tiện ích chỉ-quản-trị không bao giờ nằm
+ *  trong `them` / `bo` (giuTienIchQuanTri giữ nguyên hiện trạng của chúng). */
+export function tienIchSauDuyet(moi: unknown, cu: unknown): { ketQua: string[]; them: string[]; bo: string[] } {
+    const ketQua = Array.from(new Set(giuTienIchQuanTri(moi, cu)))
+    const hienTai = Array.from(new Set(docTienIch(cu)))
+    return {
+        ketQua,
+        them: ketQua.filter(id => !hienTai.includes(id)),
+        bo: hienTai.filter(id => !ketQua.includes(id)),
+    }
 }
 
 /* Đệm theo mã cửa hàng, 30 giây như lib/storeStatusCache. Prod KHÔNG có Redis nên mỗi bản máy đệm riêng:

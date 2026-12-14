@@ -23,7 +23,8 @@ import { SQL_TAO_BANG_FB_PILOT } from '../lib/facebookPilot'
 import { SQL_TAO_BANG_ADS_PILOT } from '../lib/facebookAdsPilot'
 import { SQL_TAO_BANG_TIKTOK_PILOT } from '../lib/tiktokPilot'
 import { SQL_TAO_BANG_LAZADA_PILOT } from '../lib/lazadaPilot'
-import { docTienIch, giuTienIchQuanTri, xoaDemTienIch } from '../lib/tienIchCuaHang'
+import { xoaDemTienIch } from '../lib/tienIchCuaHang'
+import { duyetYeuCauNangCap, xemTruocDuyet } from '../lib/duyetNangCap'
 import adminTinhNangRoutes from './adminTinhNang'
 import { CHON_NHAN_VIEN_AN_TOAN } from '../lib/nhanVienAnToan'
 import { docThongTinPhapLy, luuThongTinPhapLy, chuanHoaThongTin } from '../lib/thongTinPhapLy'
@@ -4715,7 +4716,7 @@ router.post('/migrate', async (_req: Request, res: Response) => {
 router.get('/upgrade-requests', async (req: Request, res: Response) => {
     try {
         const statusFilter = (req.query.status as string) || 'all'
-        const allStores = await prisma.store.findMany({ select: { code: true, name: true, schema: true } }) as any[]
+        const allStores = await prisma.store.findMany({ select: { code: true, name: true, schema: true, addOns: true } }) as any[]
 
         const allRequests: any[] = []
         await Promise.all(allStores.map(async (store) => {
@@ -4727,7 +4728,8 @@ router.get('/upgrade-requests', async (req: Request, res: Response) => {
                         : `SELECT * FROM "UpgradeRequest" WHERE "status" = $1 ORDER BY "createdAt" DESC`,
                     ...(statusFilter === 'all' ? [] : [statusFilter])
                 ).catch(() => [])
-                rows.forEach(r => allRequests.push({ ...r, _storeSchema: store.schema }))
+                // Yêu cầu đang chờ kèm «sẽ thêm / sẽ BỎ» so với tiện ích cửa hàng đang có (14/12/2026, lib/duyetNangCap)
+                rows.forEach(r => allRequests.push({ ...r, _storeSchema: store.schema, ...xemTruocDuyet(r, store.addOns) }))
             } catch { /* table might not exist */ }
         }))
 
@@ -4744,82 +4746,16 @@ router.get('/upgrade-requests', async (req: Request, res: Response) => {
 // ─── PUT /admin/upgrade-requests/:storeCode/:id/approve ─────────────────────
 router.put('/upgrade-requests/:storeCode/:id/approve', async (req: Request, res: Response) => {
     try {
-        const { storeCode, id } = req.params
-        const store = await prisma.store.findUnique({ where: { code: String(storeCode) } })
-        if (!store) return res.status(404).json({ success: false, error: 'Store not found' })
-
-        const sp = getStorePrisma(store.schema)
-
-        /* Chỉ duyệt yêu cầu ĐANG CHỜ (03/12/2026). Trước đây duyệt lần hai (bấm đúp, mở hai tab) vẫn chạy lại toàn bộ —
-         * kể cả tạo chi nhánh — và duyệt được cả yêu cầu đã bị từ chối / đã huỷ. */
-        const soDuyet = await (sp as any).$executeRawUnsafe(
-            `UPDATE "UpgradeRequest" SET "status" = 'approved', "updatedAt" = NOW() WHERE "id" = $1 AND "status" = 'pending'`, id
-        )
-        if (!soDuyet) {
-            return res.status(409).json({ success: false, error: 'Yêu cầu không còn chờ duyệt (đã duyệt / từ chối / huỷ) hoặc không tồn tại' })
-        }
-
-        // Get the request details
-        const rows: any[] = await (sp as any).$queryRawUnsafe(`SELECT * FROM "UpgradeRequest" WHERE "id" = $1`, id)
-        const request = rows[0]
-
-        if (request) {
-            // Update registry with new plan
-            await (prisma as any).store.update({
-                where: { code: String(storeCode) },
-                data: {
-                    plan: request.requestedPlan,
-                    /* Yêu cầu chỉ chứa tiện ích cửa hàng XIN ở Cài đặt; tiện ích chỉ-quản-trị (Shopee Pilot…) không có
-                     * ở đó ⇒ giữ lại cái đang bật, kẻo duyệt nâng cấp là tắt âm thầm (01/11/2026, lib/tienIchCuaHang). */
-                    addOns: JSON.stringify(giuTienIchQuanTri(request.addOns, store.addOns)),
-                    extraBranches: request.extraBranches || 0,
-                },
-            })
-            xoaDemTienIch(String(storeCode))
-
-            /* Tự tạo chi nhánh cho PHẦN TĂNG thêm (03/12/2026). Trước đây mỗi lần duyệt tạo ĐỦ `extraBranches` chi nhánh mới —
-             * cửa hàng đang có 2 chi nhánh thêm, xin đổi gói (vẫn 2) là bị đẻ thêm 2 chi nhánh «Chi nhánh 4/5» trống. Giờ:
-             * chỉ tạo số tăng so với gói cũ, và không vượt hạn mức 1 + extraBranches tính trên chi nhánh đang hoạt động. */
-            const addOns = typeof request.addOns === 'string' ? (() => { try { return JSON.parse(request.addOns) } catch { return [] } })() : (request.addOns || [])
-            const truoc = docTienIch(store.addOns).includes('extra_branch') ? Number((store as any).extraBranches || 0) : 0
-            let soDaTao = 0
-            if (Array.isArray(addOns) && addOns.includes('extra_branch') && request.extraBranches > 0) {
-                const existingBranches = await sp.branch.count({ where: { status: 'active' } })
-                const canTao = Math.max(0, Math.min(Number(request.extraBranches) - truoc, 1 + Number(request.extraBranches) - existingBranches))
-                for (let i = 0; i < canTao; i++) {
-                    const branchNum = existingBranches + i + 1
-                    try {
-                        await sp.branch.create({
-                            data: {
-                                name: `Chi nhánh ${branchNum}`,
-                                code: `${storeCode}-CN${branchNum}`,
-                                status: 'active',
-                            },
-                        })
-                        soDaTao++
-                        console.log(`[Admin] Auto-created branch: ${storeCode}-CN${branchNum}`)
-                    } catch (branchErr) {
-                        console.error(`[Admin] Failed to create branch ${branchNum}:`, branchErr)
-                    }
-                }
-            }
-
-            console.log(`[Admin] Approved upgrade: ${storeCode} → ${request.requestedPlan}`)
-
-            // Create notification for store
-            try {
-                const planNames: Record<string, string> = { retail: 'Bán Lẻ', wholesale: 'Bán Sỉ', full: 'Đầy Đủ' }
-                await sp.notification.create({
-                    data: {
-                        title: '✅ Yêu cầu nâng cấp đã được duyệt',
-                        message: `Gói dịch vụ của bạn đã được nâng cấp lên ${planNames[request.requestedPlan] || request.requestedPlan}${soDaTao > 0 ? `. ${soDaTao} chi nhánh mới đã được tạo.` : ''}`,
-                        type: 'success',
-                    },
-                })
-            } catch { /* notification table might not exist */ }
-        }
-
-        res.json({ success: true, message: 'Đã duyệt yêu cầu nâng cấp' })
+        /* Lõi ở lib/duyetNangCap (14/12/2026): chỉ duyệt yêu cầu ĐANG CHỜ; tiện ích chỉ-quản-trị giữ nguyên; tiện ích
+         * cửa hàng sắp MẤT thì body phải có `xacNhanBo` đúng danh sách đó, thiếu ⇒ 409 se_bo_tien_ich, không đổi gì. */
+        const kq = await duyetYeuCauNangCap({
+            registry: prisma as any,
+            layClient: (schema: string) => getStorePrisma(schema) as any,
+            storeCode: String(req.params.storeCode),
+            id: String(req.params.id),
+            xacNhanBo: req.body?.xacNhanBo,
+        })
+        res.status(kq.ma).json(kq.than)
     } catch (err) {
         console.error('Admin approve upgrade error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })
