@@ -244,3 +244,43 @@ export async function nhapLienKetPrtcode(
     for (const x of ds) dem[x.viec] = (dem[x.viec] || 0) + 1
     return { ds, dem }
 }
+
+// ─── Nhóm hàng (chủ shop 14/12/2026: "xuất ra tên hàng, chọn nhóm hàng, số lượng lệch") ─────────────────────────────────
+
+export interface NhomHang { id: string; name: string; parentId: string | null }
+
+/** Nhóm hàng đang chọn gửi lên dạng id nối dấu phẩy — bộ chọn trên trang tự gồm nhóm con khi chọn cha (cùng kiểu trang Kho) */
+export function docNhomChon(v: any): Set<string> {
+    return new Set(String(v || '').split(',').map(s => s.trim()).filter(s => s && s.length <= 64))
+}
+
+/**
+ * Cây nhóm hàng cho tab Liên kết: số hàng TRONG PHẠM VI của từng nhánh (một hàng cộng cho nhóm của nó VÀ mọi nhóm cha,
+ * để chọn nhóm cha là thấy tổng cả nhánh) + tên đủ đường "Cha › Con" cho cột Nhóm hàng của file xuất.
+ * Trả: nhóm có hàng trong phạm vi (mọi nhóm cha tự có vì đã được cộng) + nhóm đang chọn dù phạm vi không còn hàng của nó
+ * (đổi phạm vi không làm "mất" ô đã tick). Dữ liệu cha–con hỏng thành vòng lặp ⇒ dừng ở nhóm đã đi qua, không treo.
+ */
+export function cayNhomHang(tatCaNhom: NhomHang[], hang: { categoryId: string | null }[], chon: Set<string>) {
+    const theoId = new Map(tatCaNhom.map(c => [c.id, c]))
+    const chuoi = (id: string | null | undefined): NhomHang[] => {
+        const ra: NhomHang[] = []
+        const daQua = new Set<string>()
+        let c = id ? theoId.get(id) : undefined
+        while (c && !daQua.has(c.id)) { daQua.add(c.id); ra.push(c); c = c.parentId ? theoId.get(c.parentId) : undefined }
+        return ra
+    }
+    const soTheoNhom = new Map<string, number>()
+    for (const h of hang) for (const c of chuoi(h.categoryId)) soTheoNhom.set(c.id, (soTheoNhom.get(c.id) || 0) + 1)
+    const duongDaTinh = new Map<string, string>()
+    const tenNhom = (id: string | null | undefined): string => {
+        if (!id) return ''
+        let s = duongDaTinh.get(id)
+        if (s === undefined) { s = chuoi(id).reverse().map(c => c.name).join(' › '); duongDaTinh.set(id, s) }
+        return s
+    }
+    const nhomHang = tatCaNhom
+        .filter(c => soTheoNhom.has(c.id) || chon.has(c.id))
+        .map(c => ({ id: c.id, name: c.name, parentId: c.parentId, so: soTheoNhom.get(c.id) || 0 }))
+        .sort((a, b) => a.name.localeCompare(b.name, 'vi'))
+    return { nhomHang, tenNhom }
+}

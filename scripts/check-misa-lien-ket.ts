@@ -2,7 +2,7 @@
  *   npx tsx scripts/check-misa-lien-ket.ts
  * Trang Vận Hành › "Đẩy HĐ sang MISA": mã HUTI đến từ KiotViet, phần lớn không trùng mã vật tư MISA; MISA lưu khách theo MST.
  * Prisma giả, không DB, không gọi MISA. */
-import { dungChiMuc, goiYVatTu, timVatTu, trangThaiLienKet, noiHang, nhapLienKetPrtcode } from '../src/lib/misaLienKet'
+import { dungChiMuc, goiYVatTu, timVatTu, trangThaiLienKet, noiHang, nhapLienKetPrtcode, docNhomChon, cayNhomHang } from '../src/lib/misaLienKet'
 import { lapKeHoach, docCaiDat, tenKhongDau, NHAN_TIEU_DUNG, cungDvt, capNhatCaiDat, tonCuaMa, type DanhMucMisa, type TonKhoMisa } from '../src/services/misaPush'
 import { denLuot, khoangNgayPhieu, tuDongDayMotCuaHang, TREO_MS } from '../src/lib/misaTuDong'
 import { batLayHoaDonKhachLuonLay } from '../src/lib/zaloNhom'
@@ -440,6 +440,41 @@ async function main() {
     const t1 = tonCuaMa(tonGia, 'dcx125', 'hh'), t2 = tonCuaMa(tonGia, 'KHONG-CO', 'HH'), t3 = tonCuaMa(tonGia, 'DCX125', null)
     dung('tồn MISA: theo mã (không phân biệt hoa thường) + kho đang đẩy; mã MISA không có dòng tồn ⇒ 0, coDong=false; chưa chọn kho ⇒ kho null',
         t1.tong === 12 && t1.kho === 10 && t1.coDong && t2.tong === 0 && t2.kho === 0 && !t2.coDong && t3.kho === null && t3.tong === 12, { t1, t2, t3 })
+
+    // ── Nhóm hàng (14/12/2026: "xuất ra tên hàng, chọn nhóm hàng, số lượng lệch") ──
+    const NHOM = [
+        { id: 'g-dien', name: 'Điện', parentId: null },
+        { id: 'g-pana', name: 'Panasonic', parentId: 'g-dien' },
+        { id: 'g-mat', name: 'Mặt công tắc', parentId: 'g-pana' },
+        { id: 'g-da', name: 'Đá cắt', parentId: null },
+        { id: 'g-trong', name: 'Nhóm chưa bán', parentId: null },
+        { id: 'g-v1', name: 'Vòng A', parentId: 'g-v2' },
+        { id: 'g-v2', name: 'Vòng B', parentId: 'g-v1' },
+    ]
+    const HANG_NHOM = [
+        { categoryId: 'g-mat' }, { categoryId: 'g-mat' }, { categoryId: 'g-pana' }, { categoryId: 'g-da' },
+        { categoryId: 'g-khong-con' }, { categoryId: null }, { categoryId: 'g-v1' },
+    ]
+    const cay = cayNhomHang(NHOM, HANG_NHOM, new Set())
+    const soCua = (id: string) => cay.nhomHang.find(n => n.id === id)?.so
+    dung('nhóm hàng: hàng cộng cho nhóm của nó VÀ mọi nhóm cha (Điện 3 = Panasonic 3 ⊃ Mặt công tắc 2); Đá cắt 1',
+        soCua('g-dien') === 3 && soCua('g-pana') === 3 && soCua('g-mat') === 2 && soCua('g-da') === 1, cay.nhomHang)
+    dung('nhóm không có hàng trong phạm vi ⇒ không hiện; hàng mang nhóm đã xoá / không nhóm ⇒ không đếm vào đâu, không lỗi',
+        soCua('g-trong') === undefined && !cay.nhomHang.some(n => n.id === 'g-khong-con'))
+    dung('tên nhóm đủ đường "Cha › Con" cho cột Nhóm hàng; không nhóm ⇒ chuỗi rỗng',
+        cay.tenNhom('g-mat') === 'Điện › Panasonic › Mặt công tắc' && cay.tenNhom('g-da') === 'Đá cắt' && cay.tenNhom(null) === '' && cay.tenNhom('g-khong-con') === '',
+        cay.tenNhom('g-mat'))
+    dung('cha–con hỏng thành vòng (A→B→A) ⇒ không treo: mỗi nhóm đếm một lần, tên dừng ở nhóm đã đi qua',
+        soCua('g-v1') === 1 && soCua('g-v2') === 1 && cay.tenNhom('g-v1') === 'Vòng B › Vòng A', cay.tenNhom('g-v1'))
+    dung('danh sách nhóm xếp theo tên tiếng Việt (Đá cắt trước Điện, cả hai trước M)',
+        cay.nhomHang.map(n => n.name).join('|') === 'Đá cắt|Điện|Mặt công tắc|Panasonic|Vòng A|Vòng B',
+        cay.nhomHang.map(n => n.name))
+    const cayChon = cayNhomHang(NHOM, HANG_NHOM, new Set(['g-trong', 'g-khong-ton-tai']))
+    dung('nhóm đang tick mà phạm vi mới không còn hàng ⇒ VẪN hiện (số 0) để bỏ tick được; id lạ thì bỏ qua',
+        cayChon.nhomHang.find(n => n.id === 'g-trong')?.so === 0 && !cayChon.nhomHang.some(n => n.id === 'g-khong-ton-tai'))
+    const nc = docNhomChon(' g-a, g-b,,g-a,' + 'x'.repeat(65))
+    dung('đọc nhóm đang chọn: tách dấu phẩy, bỏ trống / trùng / id dài bất thường; không gửi ⇒ rỗng (= mọi nhóm)',
+        nc.size === 2 && nc.has('g-a') && nc.has('g-b') && docNhomChon(undefined).size === 0, Array.from(nc))
 
     console.log(loi ? `\n✗ ${loi} ca SAI` : '\n✓ Tất cả ca đều đúng')
     process.exit(loi ? 1 : 0)

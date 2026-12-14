@@ -22,8 +22,8 @@ import {
     docTonKhoMisa, tonKhoDaNho, tonCuaMa, type DongKeHoach, type TonKhoMisa,
 } from '../services/misaPush'
 import {
-    dungChiMuc, goiYVatTu, timVatTu, trangThaiLienKet, noiHang, boNoiHang, nhapLienKetPrtcode, boDau,
-    type ChiMucMisa, type DongNhap,
+    dungChiMuc, goiYVatTu, timVatTu, trangThaiLienKet, noiHang, boNoiHang, nhapLienKetPrtcode, boDau, docNhomChon, cayNhomHang,
+    type ChiMucMisa, type DongNhap, type NhomHang,
 } from '../lib/misaLienKet'
 
 const router = Router()
@@ -286,60 +286,114 @@ async function idHangTheoPhamVi(sp: any, phamVi: string, ngay: number): Promise<
     return rows.map(r => String(r.id))
 }
 
+/** Trần số dòng MỘT lần xuất Excel — vượt thì trả catBot để trang BÁO, không cắt âm thầm */
+const TRAN_XUAT = 20_000
+
+type KetNoi = NonNullable<Awaited<ReturnType<typeof canKetNoi>>>
+
+/**
+ * Lọc chung cho danh sách (50 dòng/trang) và bản xuất Excel — CÙNG một luật nên file xuất khớp đúng màn hình.
+ * Thứ tự: phạm vi (Lấy HĐ / đã bán / tất cả) → nhóm hàng (chủ shop 14/12/2026: "chọn nhóm hàng") → thẻ lọc + ô tìm.
+ * Thẻ đếm tính SAU nhóm hàng (chọn nhóm là thấy ngay nhóm đó lệch tồn bao nhiêu), TRƯỚC thẻ lọc và ô tìm — như trước.
+ * docTonTron: true = luôn đọc trọn tồn MISA (bản xuất cần số lệch cho MỌI dòng); false = chỉ dùng bản đã nhớ, trừ khi lọc "lệch tồn".
+ */
+async function locLienKet(req: AuthRequest, kn: KetNoi, docTonTron: boolean) {
+    const { dm, cm } = await danhMuc(kn)
+    const phamVi = ['lay-hd', 'da-ban', 'tat-ca'].includes(String(req.query.phamVi)) ? String(req.query.phamVi) : 'da-ban'
+    const ngay = Math.min(365, Math.max(7, Number(req.query.ngay) || 90))
+    const loc = String(req.query.loc || 'chua')
+    const q = boDau(String(req.query.q || '').trim())
+    const chon = docNhomChon(req.query.danhMuc)
+
+    const ids = await idHangTheoPhamVi(kn.sp, phamVi, ngay)
+    const hangPhamVi: any[] = await kn.sp.product.findMany({
+        where: ids ? { id: { in: ids } } : { mergedIntoId: null },
+        select: { id: true, sku: true, name: true, baseUnit: true, stock: true, categoryId: true },
+        orderBy: { name: 'asc' },
+    })
+    /* Cây nhóm hàng trả kèm luôn — /categories đòi quyền categories.view, người làm MISA chỉ cần einvoice.view */
+    const tatCaNhom: NhomHang[] = await kn.sp.category.findMany({ select: { id: true, name: true, parentId: true } })
+    const { nhomHang, tenNhom } = cayNhomHang(tatCaNhom, hangPhamVi, chon)
+    const hang = chon.size ? hangPhamVi.filter(h => chon.has(h.categoryId)) : hangPhamVi
+    const lk = await trangThaiLienKet(kn.sp, dm, hang)
+    /* Tồn MISA (chủ shop 20/10/2026: "hiện tồn bên misa với phần mềm này"): đọc trọn bộ mất 15–40 giây ⇒ danh sách CHỈ dùng bản
+     * đã nhớ của bản máy này; chưa có thì trình duyệt gọi POST /ton-misa cho đúng trang đang xem. Lọc "lệch tồn" cần trọn bộ ⇒ đọc. */
+    const maKho = docCaiDat(kn.cfg.pushConfig).maKho
+    let ton: TonKhoMisa | null = tonKhoDaNho(kn.schema)
+    if (!ton && (docTonTron || loc === 'lech-ton')) ton = await docTonKhoMisa(kn.creds, kn.schema)
+    const tonMisaCua = (h: any) => { const l = lk.get(h.id)!; return ton && l.vt ? tonCuaMa(ton, l.vt.ma, maKho) : null }
+    const lechTon = (h: any) => { const t = tonMisaCua(h); return !!t && Math.abs((t.kho ?? t.tong) - (Number(h.stock) || 0)) > 1e-6 }
+    const dem = { tong: hang.length, noi: 0, trungMa: 0, chua: 0, noiHong: 0, lechTon: ton ? 0 : null as number | null }
+    for (const h of hang) {
+        const k = lk.get(h.id)!.kieu
+        if (k === 'noi') dem.noi++; else if (k === 'trung-ma') dem.trungMa++; else if (k === 'noi-hong') dem.noiHong++; else dem.chua++
+        if (dem.lechTon !== null && lechTon(h)) dem.lechTon++
+    }
+    const daLoc = hang.filter(h => {
+        const k = lk.get(h.id)!.kieu
+        if (loc === 'chua' && !(k === 'chua' || k === 'noi-hong')) return false
+        if (loc === 'noi' && k !== 'noi') return false
+        if (loc === 'trung-ma' && k !== 'trung-ma') return false
+        if (loc === 'lech-ton' && !lechTon(h)) return false
+        if (q && !boDau(`${h.sku} ${h.name}`).includes(q)) return false
+        return true
+    })
+    return { dm, cm, lk, ton, maKho, dem, daLoc, nhomHang, tenNhom, tonMisaCua }
+}
+
+const vatTuGon = (vt: any) => (vt ? { ma: vt.ma, ten: vt.ten, dvt: vt.dvt, ngung: !!vt.ngung } : null)
+const tonMisaTra = (L: { ton: TonKhoMisa | null; maKho: string | null }) =>
+    ({ layLuc: L.ton ? new Date(L.ton.layLuc).toISOString() : null, maKho: L.maKho, catBot: !!L.ton?.catBot })
+
 router.get('/lien-ket', XEM, async (req: AuthRequest, res: Response) => {
     try {
         const kn = await canKetNoi(req, res); if (!kn) return
-        const { dm, cm } = await danhMuc(kn)
-        const phamVi = ['lay-hd', 'da-ban', 'tat-ca'].includes(String(req.query.phamVi)) ? String(req.query.phamVi) : 'da-ban'
-        const ngay = Math.min(365, Math.max(7, Number(req.query.ngay) || 90))
-        const loc = String(req.query.loc || 'chua')
-        const q = boDau(String(req.query.q || '').trim())
         const trang = Math.max(1, Number(req.query.trang) || 1)
-
-        const ids = await idHangTheoPhamVi(kn.sp, phamVi, ngay)
-        const hang: any[] = await kn.sp.product.findMany({
-            where: ids ? { id: { in: ids } } : { mergedIntoId: null },
-            select: { id: true, sku: true, name: true, baseUnit: true, stock: true },
-            orderBy: { name: 'asc' },
-        })
-        const lk = await trangThaiLienKet(kn.sp, dm, hang)
-        /* Tồn MISA (chủ shop 20/10/2026: "hiện tồn bên misa với phần mềm này"): đọc trọn bộ mất 15–40 giây ⇒ danh sách CHỈ dùng bản
-         * đã nhớ của bản máy này; chưa có thì trình duyệt gọi POST /ton-misa cho đúng trang đang xem. Lọc "lệch tồn" cần trọn bộ ⇒ đọc. */
-        const maKho = docCaiDat(kn.cfg.pushConfig).maKho
-        let ton: TonKhoMisa | null = tonKhoDaNho(kn.schema)
-        if (!ton && loc === 'lech-ton') ton = await docTonKhoMisa(kn.creds, kn.schema)
-        const tonMisaCua = (h: any) => { const l = lk.get(h.id)!; return ton && l.vt ? tonCuaMa(ton, l.vt.ma, maKho) : null }
-        const lechTon = (h: any) => { const t = tonMisaCua(h); return !!t && Math.abs((t.kho ?? t.tong) - (Number(h.stock) || 0)) > 1e-6 }
-        const dem = { tong: hang.length, noi: 0, trungMa: 0, chua: 0, noiHong: 0, lechTon: ton ? 0 : null as number | null }
-        for (const h of hang) {
-            const k = lk.get(h.id)!.kieu
-            if (k === 'noi') dem.noi++; else if (k === 'trung-ma') dem.trungMa++; else if (k === 'noi-hong') dem.noiHong++; else dem.chua++
-            if (dem.lechTon !== null && lechTon(h)) dem.lechTon++
-        }
-        const loc_ = hang.filter(h => {
-            const k = lk.get(h.id)!.kieu
-            if (loc === 'chua' && !(k === 'chua' || k === 'noi-hong')) return false
-            if (loc === 'noi' && k !== 'noi') return false
-            if (loc === 'trung-ma' && k !== 'trung-ma') return false
-            if (loc === 'lech-ton' && !lechTon(h)) return false
-            if (q && !boDau(`${h.sku} ${h.name}`).includes(q)) return false
-            return true
-        })
-        const trangDs = loc_.slice((trang - 1) * 50, trang * 50)
-        const dong = trangDs.map(h => {
-            const l = lk.get(h.id)!
+        const L = await locLienKet(req, kn, false)
+        const dong = L.daLoc.slice((trang - 1) * 50, trang * 50).map(h => {
+            const l = L.lk.get(h.id)!
             return {
-                id: h.id, sku: h.sku, ten: h.name, dvt: h.baseUnit,
-                kieu: l.kieu, misa: l.vt ? { ma: l.vt.ma, ten: l.vt.ten, dvt: l.vt.dvt, ngung: !!l.vt.ngung } : null,
+                id: h.id, sku: h.sku, ten: h.name, dvt: h.baseUnit, nhom: L.tenNhom(h.categoryId),
+                kieu: l.kieu, misa: vatTuGon(l.vt),
                 maDaNoi: l.maDaNoi ?? null,
-                goiY: l.kieu === 'chua' || l.kieu === 'noi-hong' ? goiYVatTu(cm, h.name, h.sku) : [],
+                goiY: l.kieu === 'chua' || l.kieu === 'noi-hong' ? goiYVatTu(L.cm, h.name, h.sku) : [],
                 tonKengi: Number(h.stock) || 0,
-                tonMisa: tonMisaCua(h),
+                tonMisa: L.tonMisaCua(h),
             }
         })
         res.json({ success: true, data: {
-            dem, tongLoc: loc_.length, trang, soTrang: Math.max(1, Math.ceil(loc_.length / 50)), dong, soVatTuMisa: dm.vatTuTheoMa.size,
-            tonMisa: { layLuc: ton ? new Date(ton.layLuc).toISOString() : null, maKho, catBot: !!ton?.catBot },
+            dem: L.dem, tongLoc: L.daLoc.length, trang, soTrang: Math.max(1, Math.ceil(L.daLoc.length / 50)), dong,
+            soVatTuMisa: L.dm.vatTuTheoMa.size, tonMisa: tonMisaTra(L), nhomHang: L.nhomHang,
+        } })
+    } catch (e: any) { tra500(res, e) }
+})
+
+/**
+ * Xuất Excel — chủ shop 14/12/2026: "xuất ra tên hàng, chọn nhóm hàng, số lượng lệch". Trả MỌI dòng khớp bộ lọc đang xem
+ * (phạm vi + nhóm hàng + thẻ lọc + ô tìm), kèm nhóm hàng, tồn hai bên và số lệch; trình duyệt dựng file.
+ * Luôn đọc trọn tồn MISA (lần đầu 15–40 giây, nhớ 10 phút) — bản xuất thiếu số lệch thì vô nghĩa.
+ * lech = tồn MISA − tồn Kengi (cùng chiều dòng "lệch +x so với Kengi" trên trang); null = chưa nối mã MISA.
+ */
+router.get('/lien-ket/xuat', XEM, async (req: AuthRequest, res: Response) => {
+    try {
+        const kn = await canKetNoi(req, res); if (!kn) return
+        // thẻ "Chưa nối": không dòng nào có mã MISA ⇒ khỏi đọc tồn MISA (15–40 giây vô ích)
+        const L = await locLienKet(req, kn, String(req.query.loc || 'chua') !== 'chua')
+        const dong = L.daLoc.slice(0, TRAN_XUAT).map(h => {
+            const l = L.lk.get(h.id)!
+            const tonKengi = Number(h.stock) || 0
+            const tonMisa = L.tonMisaCua(h)
+            const soMisa = tonMisa ? (tonMisa.kho ?? tonMisa.tong) : null
+            return {
+                sku: h.sku, ten: h.name, nhom: L.tenNhom(h.categoryId), dvt: h.baseUnit,
+                kieu: l.kieu, misa: vatTuGon(l.vt), maDaNoi: l.maDaNoi ?? null,
+                tonKengi, tonMisa,
+                // làm tròn 6 số lẻ: bỏ nhiễu dấu phẩy động của tồn MISA (0,1 + 0,2), giữ nguyên số lẻ thật (mét, kg)
+                lech: soMisa === null ? null : Math.round((soMisa - tonKengi) * 1e6) / 1e6,
+            }
+        })
+        res.json({ success: true, data: {
+            dong, tongLoc: L.daLoc.length, catBot: L.daLoc.length > TRAN_XUAT, tran: TRAN_XUAT, tonMisa: tonMisaTra(L),
         } })
     } catch (e: any) { tra500(res, e) }
 })
