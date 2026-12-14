@@ -4,6 +4,7 @@ import bcrypt from 'bcryptjs'
 import { getStorePrisma, registryPrisma } from '../lib/prisma'
 import { getStoreStatus } from '../lib/storeStatusCache'
 import { lyDoChanKhoa, lyDoChanGhi, lyDoChanJwtKhoa } from '../lib/phamViKhoaApi'
+import { lyDoChanTinhNang } from '../lib/tinhNangCuaHang'
 import { PrismaClient as StorePrisma } from '../generated/store-client'
 
 const JWT_SECRET = process.env.JWT_SECRET || ''
@@ -184,6 +185,14 @@ export const authMiddleware = async (req: AuthRequest, res: Response, next: Next
                 ;(req as any).apiKeyScopes = String(decoded.apiKeyScopes || 'read')
             }
 
+            /* Tính năng quản trị Kengi đã TẮT cho cửa hàng (14/12/2026, lib/tinhNangCuaHang) — chỉ vài API riêng của
+             * tính năng đó; đường khác trả null ngay, không đọc gì. Hàm không bao giờ ném. */
+            const chanTinhNang = await lyDoChanTinhNang(decoded.storeId, decoded.role, req.originalUrl)
+            if (chanTinhNang) {
+                res.status(403).json({ success: false, error: chanTinhNang.loi, code: 'TINH_NANG_TAT', tinhNang: chanTinhNang.khoa })
+                return
+            }
+
             next()
             return
         } catch {
@@ -199,6 +208,12 @@ export const authMiddleware = async (req: AuthRequest, res: Response, next: Next
         const lyDoChanGhiKhoa = lyDoChanGhi((req as any).apiKeyScopes, req.method, req.originalUrl)
         if (lyDoChanGhiKhoa) {
             res.status(403).json({ success: false, error: lyDoChanGhiKhoa })
+            return
+        }
+        // Cùng luật tắt tính năng như nhánh JWT ở trên (khoá API của app ngoài / n8n cũng chịu)
+        const chanTinhNangKhoa = await lyDoChanTinhNang(req.user?.storeId, req.user?.role, req.originalUrl)
+        if (chanTinhNangKhoa) {
+            res.status(403).json({ success: false, error: chanTinhNangKhoa.loi, code: 'TINH_NANG_TAT', tinhNang: chanTinhNangKhoa.khoa })
             return
         }
         next()

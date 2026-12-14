@@ -24,6 +24,7 @@ import { SQL_TAO_BANG_ADS_PILOT } from '../lib/facebookAdsPilot'
 import { SQL_TAO_BANG_TIKTOK_PILOT } from '../lib/tiktokPilot'
 import { SQL_TAO_BANG_LAZADA_PILOT } from '../lib/lazadaPilot'
 import { docTienIch, giuTienIchQuanTri, xoaDemTienIch } from '../lib/tienIchCuaHang'
+import adminTinhNangRoutes from './adminTinhNang'
 import { CHON_NHAN_VIEN_AN_TOAN } from '../lib/nhanVienAnToan'
 import { docThongTinPhapLy, luuThongTinPhapLy, chuanHoaThongTin } from '../lib/thongTinPhapLy'
 import { laLoiTikTokGioiHan } from '../lib/congTaiChinhTikTok'
@@ -128,6 +129,9 @@ function adminKeyAuth(req: Request, res: Response, next: NextFunction): void {
 }
 
 router.use(adminKeyAuth)
+
+// Công tắc tính năng theo cửa hàng (14/12/2026) — GET /admin/tinh-nang, PUT /admin/stores/:id/tinh-nang. Đứng SAU adminKeyAuth.
+router.use(adminTinhNangRoutes)
 
 // GET /admin/xac-minh-2-buoc — đã bật chưa, bật từ lúc nào (KHÔNG bao giờ trả khoá)
 router.get('/xac-minh-2-buoc', async (_req: Request, res: Response) => {

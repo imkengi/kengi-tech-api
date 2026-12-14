@@ -41,7 +41,7 @@
     "check:video-tu-dong": "npx tsx scripts/check-video-tu-dong.ts",
     "check:tu-cat-video": "npx tsx scripts/check-tu-cat-video.ts",
     "check:chi-nhanh-dang-nhap": "npx tsx scripts/check-chi-nhanh-dang-nhap.ts",
-    "check:dangnhap-quyen": "npx tsx scripts/check-dang-nhap-quyen-tuyen.ts",
+    "check:dangnhap-quyen": "npx tsx scripts/check-dang-nhap-quyen-tuyen.ts && npx tsx scripts/check-tinh-nang-cua-hang.ts",
     "check:chi-nhanh-a": "npx tsx scripts/check-chi-nhanh-a.ts",
     "check:chuyen-chi-nhanh": "npx tsx scripts/check-chuyen-chi-nhanh.ts",
     "check:pham-vi-bao-cao": "npx tsx scripts/check-pham-vi-bao-cao.ts",

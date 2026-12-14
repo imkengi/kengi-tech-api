@@ -3,6 +3,7 @@ import { authMiddleware, AuthRequest } from '../middleware/auth'
 import { requireRole } from '../middleware/roleMiddleware'
 import { registryPrisma } from '../lib/prisma'
 import { cacheGet, cacheSet, cacheDel } from '../lib/cache'
+import { docTinhNang, type TinhNang } from '../lib/tinhNangCuaHang'
 
 const router = Router()
 
@@ -77,17 +78,34 @@ router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
         let plan = 'full'
         let addOns: string[] = []
         let extraBranches = 0
+        let storeIdRegistry: string | undefined
         try {
             const storeCode = req.user?.storeCode
             if (storeCode) {
                 const regStore = await registryPrisma.store.findUnique({ where: { code: storeCode } }) as any
                 if (regStore) {
+                    storeIdRegistry = regStore.id
                     plan = regStore.plan || 'full'
                     try { addOns = JSON.parse(regStore.addOns || '[]') } catch { addOns = [] }
                     extraBranches = regStore.extraBranches || 0
                 }
             }
         } catch { /* ignore */ }
+
+        /* Công tắc tính năng quản trị Kengi đặt riêng cho cửa hàng (14/12/2026 — lib/tinhNangCuaHang): menu web ẩn mục
+         * trong `tat`, hiện mục trong `bat`. Đọc hỏng ⇒ tinhNangLoi và KHÔNG gửi danh sách — gửi rỗng tức là "không tắt
+         * gì", máy người dùng sẽ mở lại đúng những mục quản trị vừa tắt. */
+        let tinhNang: TinhNang | undefined
+        let tinhNangLoi = false
+        const storeIdTinhNang = req.user?.storeId || storeIdRegistry
+        if (storeIdTinhNang) {
+            try {
+                tinhNang = await docTinhNang(storeIdTinhNang)
+            } catch (e: any) {
+                tinhNangLoi = true
+                console.error('[store-settings] không đọc được công tắc tính năng:', e?.message || e)
+            }
+        }
 
         // Count current branches
         let branchCount = 0
@@ -103,6 +121,8 @@ router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
                 addOns,
                 extraBranches,
                 branchCount,
+                ...(tinhNang ? { tinhNang } : {}),
+                ...(tinhNangLoi ? { tinhNangLoi: true } : {}),
             },
         })
     } catch (err) {
