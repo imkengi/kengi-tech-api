@@ -30,6 +30,8 @@ import complianceRouter from '../src/routes/compliance'
 import mcpAgentRouter from '../src/routes/mcpAgent'
 import { TOOLS } from '../src/routes/mcp'
 import { TEN_TOOL_THUE } from '../src/routes/mcpTaxTools'
+import { REPAIR_TOOLS } from '../src/routes/mcpRepairTools'
+import { HR_TOOLS } from '../src/routes/mcpHrTools'
 import { QUYEN_TOOL_AI, toolAiBiChan } from '../src/lib/quyenToolAi'
 import { chonTool } from '../src/services/aiAgentRunner'
 import { authMiddleware } from '../src/middleware/auth'
@@ -552,10 +554,14 @@ async function phanD() {
         dung('mọi công cụ tax_* / accounting_* / hkd_* / einvoice_* của bộ MCP có mục quyền ở lib/quyenToolAi', chuaKhai.length === 0, chuaKhai)
         const tenCu = Object.keys(QUYEN_TOOL_AI).filter((n) => !tenTool.includes(n))
         dung('lib/quyenToolAi không còn tên công cụ đã xoá / đổi tên', tenCu.length === 0, tenCu)
-        const KHOA = Object.keys(QUYEN_TOOL_AI).sort()
+        // Công cụ Sửa chữa / Nhân sự (16/12/2026) khoá theo quyền TRANG của chúng (repairs / attendance / schedule / vehicles /
+        // employees_sales) — check:mcp-sua-chua-nhan-su canh. Ở đây chỉ xét thuế / sổ sách / lương; payroll_status CÙNG khoá
+        // với tax_pit (payroll.view | tax.view) nên vẫn xét.
+        const NGOAI_THUE = new Set([...REPAIR_TOOLS, ...HR_TOOLS].map((t) => t.name).filter((n) => n !== 'payroll_status'))
+        const KHOA = Object.keys(QUYEN_TOOL_AI).filter((n) => !NGOAI_THUE.has(n)).sort()
         // chỉ xét công cụ thuế / sổ sách / lương — toolAiBiChan còn chặn bộ khác theo luật riêng (lazada_* theo quyền xem Lazada
         // Pilot, số cả cửa hàng theo chi nhánh), bộ kiểm riêng của chúng canh
-        const biChan = async (nguoi: string) => [...(await toolAiBiChan({ user: reqUser(nguoi), storePrisma: pD } as any))].filter((n) => QUYEN_TOOL_AI[n]).sort()
+        const biChan = async (nguoi: string) => [...(await toolAiBiChan({ user: reqUser(nguoi), storePrisma: pD } as any))].filter((n) => QUYEN_TOOL_AI[n] && !NGOAI_THUE.has(n)).sort()
         for (const nguoi of ['chu', 'chu2', 'ql', 'xem', 'sua']) {
             const b = await biChan(nguoi)
             dung(`${nguoi} (${nguoiDung(nguoi).role}${nguoiDung(nguoi).permissions ? ' + ' + nguoiDung(nguoi).permissions : ''}): không bị ẩn công cụ nào`, b.length === 0, b)
@@ -567,7 +573,7 @@ async function phanD() {
         const bHd = await biChan('hddt')
         dung('chỉ einvoice.view: chỉ còn einvoice_status + tax_stock', JSON.stringify(bHd) === JSON.stringify(KHOA.filter((n) => n !== 'einvoice_status' && n !== 'tax_stock')), bHd)
         const bL = await biChan('luong')
-        dung('chỉ payroll.view: chỉ còn tax_pit (quyết toán TNCN)', JSON.stringify(bL) === JSON.stringify(KHOA.filter((n) => n !== 'tax_pit')), bL)
+        dung('chỉ payroll.view: chỉ còn tax_pit (quyết toán TNCN) + payroll_status (tình trạng kỳ lương)', JSON.stringify(bL) === JSON.stringify(KHOA.filter((n) => n !== 'tax_pit' && n !== 'payroll_status')), bL)
         const c1 = chonTool(false, ['tax_vat_return', 'get_store_overview'], true, ['tax_vat_return']).dung.map((t) => t.name)
         dung('chonTool: boTool loại cả khi allowedTools có khai tên', !c1.includes('tax_vat_return') && c1.includes('get_store_overview'), c1)
 

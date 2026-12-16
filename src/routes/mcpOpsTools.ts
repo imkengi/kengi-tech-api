@@ -632,14 +632,21 @@ export const OPS_TOOLS: Tool[] = [
         inputSchema: { type: 'object', properties: {}, additionalProperties: false },
         run: async (_a, { prisma }) => {
             const tranKQ = 200
-            const ds = await prisma.user.findMany({
-                where: { isActive: true },
-                orderBy: { name: 'asc' },
-                take: tranKQ,
-                select: { id: true, name: true, email: true, role: true, branchId: true },
-            }).catch(() => [])
+            /* SỬA 16/12/2026: trước đây lọc `isActive` — User KHÔNG có cột đó (đang làm = employeeStatus 'active') ⇒ Prisma ném
+             * lỗi, `.catch(() => [])` nuốt ⇒ tool luôn trả "0 nhân viên" mà không ai biết. Đọc hỏng nay báo lỗi thật. */
+            let ds: any[]
+            try {
+                ds = await prisma.user.findMany({
+                    where: { employeeStatus: 'active' },
+                    orderBy: { name: 'asc' },
+                    take: tranKQ,
+                    select: { id: true, name: true, email: true, role: true, branchId: true, isLocked: true },
+                })
+            } catch (e: any) {
+                throw new ToolError(`Không đọc được danh sách nhân viên (${String(e?.message || e).slice(0, 160)}) — KHÔNG kết luận là không có nhân viên.`)
+            }
             return {
-                ...canhBaoCat(ds.length, tranKQ, 'nhân viên'),NhanVien: ds.length, nhanVien: ds }
+                ...canhBaoCat(ds.length, tranKQ, 'nhân viên'), soNhanVien: ds.length, nhanVien: ds }
         },
     },
 ]

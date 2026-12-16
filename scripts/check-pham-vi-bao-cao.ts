@@ -173,6 +173,10 @@ async function main() {
     const anCua = async (u: { role: string; branchId: string | null; isMainBranch: boolean }) =>
         toolAiBiChan({ user: { userId: 'u', ...u }, storePrisma: { user: { findUnique: async () => ({ permissions: '[]' }) } } } as any)
     const soCaCH = (s: Set<string>) => TOOL_SO_CA_CUA_HANG.filter((n) => s.has(n))
+    // F4 chỉ xét ẩn theo CHI NHÁNH: công cụ có khoá quyền riêng (payroll_status — payroll.view | tax.view) bị ẩn theo QUYỀN
+    // với nhân viên thường dù ở chi nhánh chính; khoá quyền đó do check:quyen-thue / check:mcp-sua-chua-nhan-su canh
+    const { QUYEN_TOOL_AI } = await import('../src/lib/quyenToolAi')
+    const soCaCHTheoChiNhanh = (s: Set<string>) => soCaCH(s).filter((n) => !QUYEN_TOOL_AI[n])
     for (const [ten, u] of [['nhân viên B', nvB], ['thu ngân B', thuNganB]] as const) {
         const g = soCaCH(await anCua(u))
         ca(`F3 ${ten}: ẩn ĐỦ ${TOOL_SO_CA_CUA_HANG.length} công cụ số cả cửa hàng`, g.length === TOOL_SO_CA_CUA_HANG.length, g.length)
@@ -183,7 +187,7 @@ async function main() {
         ['vai trò "Admin" viết hoa ở B', { role: 'Admin', branchId: 'B', isMainBranch: false }],
     ]
     for (const [ten, u] of khongGioiHan) {
-        const g = soCaCH(await anCua(u))
+        const g = soCaCHTheoChiNhanh(await anCua(u))
         ca(`F4 ${ten}: không bị ẩn công cụ số cả cửa hàng nào (như trước)`, g.length === 0, g)
     }
     const traCuu = ['search_products', 'get_product', 'search_customers', 'get_customer', 'get_transaction', 'stock_by_warehouse', 'list_promotions']

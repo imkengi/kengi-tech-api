@@ -15,6 +15,8 @@ import { OPS_TOOLS } from './mcpOpsTools'
 import { TAX_TOOLS } from './mcpTaxTools'
 import { SHOPEE_TOOLS } from './mcpShopeeTools'
 import { LAZADA_TOOLS } from './mcpLazadaTools'
+import { REPAIR_TOOLS } from './mcpRepairTools'
+import { HR_TOOLS } from './mcpHrTools'
 import { tienIchCuaHang } from '../lib/tienIchCuaHang'
 import { toolAiBiChan } from '../lib/quyenToolAi'
 
@@ -982,6 +984,10 @@ export const TOOLS: Tool[] = [
     ...SHOPEE_TOOLS,
     // Trợ lý AI quản giá gian Lazada qua Lazada Pilot (08/12/2026) — soát / tính / đổi giá từng SKU
     ...LAZADA_TOOLS,
+    // Sửa chữa (16/12/2026, CHỈ ĐỌC) — phiếu theo 5 khâu, máy ở NCC, trễ hẹn — cho nhân viên AI «Sửa chữa AI»
+    ...REPAIR_TOOLS,
+    // Nhân sự (16/12/2026, CHỈ ĐỌC) — chấm công, lịch ca, xe, kỳ lương, giám sát sales — cho «Nhân sự AI»
+    ...HR_TOOLS,
 ]
 
 function errContentThrow(message: string): never { throw new ToolError(message) }

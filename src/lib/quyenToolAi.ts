@@ -46,6 +46,14 @@ export const QUYEN_TOOL_AI: Readonly<Record<string, readonly string[]>> = {
     tax_stock: ['einvoice.view', 'tax.view'],
     // Quyết toán TNCN = thu nhập / thuế của TỪNG nhân viên ⇒ như XEM_LUONG_THUE của route (payroll.view hoặc tax.view)
     tax_pit: ['payroll.view', 'tax.view'],
+    // Sửa chữa & Nhân sự (16/12/2026, routes/mcpRepairTools + mcpHrTools) — đúng quyền menu của từng trang
+    repair_overview: ['repairs.view'],
+    list_repairs: ['repairs.view'],
+    attendance_summary: ['attendance.view'],
+    schedule_coverage: ['schedule.view'],
+    vehicle_alerts: ['vehicles.view'],
+    payroll_status: ['payroll.view', 'tax.view'],
+    sales_checkin_summary: ['employees_sales.view'],
 }
 
 /**
@@ -67,6 +75,8 @@ export const TOOL_SO_CA_CUA_HANG: readonly string[] = [
     // việc cần làm của chủ, công nợ, danh sách đơn, sao kê, phiếu chi (mcpOpsTools)
     'viec_can_lam', 'list_suppliers', 'list_payment_due', 'list_customer_debts', 'list_transactions',
     'list_bank_transactions', 'list_expenses',
+    // kỳ lương cả cửa hàng (mcpHrTools) — trang lương lọc theo chi nhánh (getBranchFilter), công cụ thì chưa
+    'payroll_status',
 ]
 
 /**

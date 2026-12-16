@@ -32,7 +32,7 @@ import { moTaLoi } from './gomLoi'
 
 // ─── Kiểu ───────────────────────────────────────────────────────────────────────
 
-export type MaNhanVien = 'ke-toan' | 'thu-kho' | 'ban-hang' | 'cham-soc' | 'thue'
+export type MaNhanVien = 'ke-toan' | 'thu-kho' | 'ban-hang' | 'cham-soc' | 'thue' | 'sua-chua' | 'nhan-su'
 export type Loai = 'yeu_cau' | 'de_xuat'
 export type MucDo = 'khan' | 'cao' | 'vua' | 'thap'
 export type TrangThai = 'moi' | 'dang_lam' | 'xong' | 'bo_qua'
@@ -194,6 +194,15 @@ export const NHAN_CONG_CU: Readonly<Record<string, string>> = {
     tax_audit_check: 'Kiểm tra trước thanh tra',
     tax_reconcile_3way: 'Đối chiếu ba chiều',
     hkd_bo_thue_khoan_2026: 'Bỏ thuế khoán 2026',
+    // Sửa chữa & Nhân sự (16/12/2026)
+    repair_overview: 'Tổng quan sửa chữa',
+    list_repairs: 'Danh sách phiếu sửa',
+    list_employees: 'Danh sách nhân viên',
+    attendance_summary: 'Chấm công',
+    schedule_coverage: 'Lịch ca',
+    vehicle_alerts: 'Cảnh báo xe',
+    payroll_status: 'Tình trạng kỳ lương',
+    sales_checkin_summary: 'Giám sát sales',
 }
 
 export const NHAN_VIEN_AI: readonly NhanVienAi[] = [
@@ -331,6 +340,60 @@ export const NHAN_VIEN_AI: readonly NhanVienAi[] = [
             { href: '/dashboard-tax-hkd?tab=s3a', nhan: 'Theo dõi thuế (hộ kinh doanh)' },
         ],
     },
+    /* 16/12/2026 — chủ shop: «thêm nhân viên AI cho sửa chữa và nhân sự luôn đi». Công cụ đọc ở routes/mcpRepairTools.ts và
+     * routes/mcpHrTools.ts (trước đó MCP không có công cụ đọc hai mảng này). */
+    {
+        ma: 'sua-chua',
+        ten: 'Sửa chữa AI',
+        vaiTro: 'Sửa chữa · bảo hành · gửi NCC',
+        moTa: 'Soát phiếu nằm lâu ở từng khâu, máy gửi NCC lâu chưa về, phiếu trễ hẹn, máy sửa xong khách chưa lấy và phiếu đã trả chưa gắn hoá đơn.',
+        congCu: ['repair_overview', 'list_repairs', 'list_suppliers', 'get_customer', 'search_customers'],
+        trongTam:
+            '• Gọi repair_overview trước: số phiếu mỗi khâu, nhóm nằm lâu, trễ hẹn, máy ở NCC gom theo NCC.\n' +
+            '• Máy ở NCC lâu (guiNcc.theoNcc, quá nguongNgay) ⇒ yêu cầu gọi NCC hỏi — MỘT mục cho MỘT NCC: nêu tên NCC, số máy, máy lâu nhất bao nhiêu ngày, mã lô nếu có.\n' +
+            '• Rổ chờ gửi NCC lâu (choGomLoNcc) ⇒ yêu cầu gom lô gửi đi.\n' +
+            '• Trễ hẹn (treHen) ⇒ yêu cầu báo khách / đẩy sửa — nêu mã phiếu, khách, trễ mấy ngày. Phiếu KHÔNG có ngày hẹn thì không gọi là trễ.\n' +
+            '• Sửa xong mà khách chưa lấy lâu (namLauChoTraKhach) ⇒ yêu cầu gọi khách tới lấy.\n' +
+            '• Mới nhận / đang xử lý lâu (namLauMoiNhan, namLauDangXuLy) ⇒ yêu cầu xem lại; số ngày theo "lần cập nhật cuối" là XẤP XỈ — nói rõ.\n' +
+            '• Đã trả có phí mà chưa gắn hoá đơn (daTra30Ngay.coPhiChuaGanHoaDon) ⇒ yêu cầu kiểm và gắn hoá đơn — nói "chưa gắn hoá đơn", KHÔNG nói "chưa thu tiền".\n' +
+            '• Trạng thái lạ (trangThaiLa) ⇒ yêu cầu chuyển phiếu về đúng khâu.\n' +
+            '• list_repairs để lấy đích danh phiếu; get_customer / search_customers / list_suppliers khi cần tên liên hệ. Cửa hàng chưa có phiếu nào ⇒ ghi «chưa dùng Sửa chữa» trong tomTat, không đưa mục.\n' +
+            '• doiTuong: PHIEU:<mã phiếu> cho mục về một phiếu, NCC:<tên NCC> cho mục gom theo NCC, CHUNG cho mục gộp nhiều phiếu.',
+        lienKet: [
+            { href: '/dashboard-repairs', nhan: 'Sửa chữa' },
+            { href: '/dashboard-warranty', nhan: 'Bảo hành' },
+            { href: '/dashboard-warranty-warehouse', nhan: 'Kho bảo hành' },
+            { href: '/dashboard-damaged-warehouse', nhan: 'Kho hư hỏng' },
+            { href: '/dashboard-suppliers', nhan: 'Nhà cung cấp' },
+            { href: '/dashboard-customers', nhan: 'Đối tác' },
+        ],
+    },
+    {
+        ma: 'nhan-su',
+        ten: 'Nhân sự AI',
+        vaiTro: 'Chấm công · lịch ca · xe · lương',
+        moTa: 'Soát quên chấm giờ ra, có lịch mà không chấm công, ngày chưa xếp ca, xe sắp hết hạn đăng kiểm / bảo hiểm hoặc tới kỳ thay dầu, kỳ lương chưa chốt và quên check-out ở giám sát sales.',
+        congCu: ['list_employees', 'attendance_summary', 'schedule_coverage', 'vehicle_alerts', 'payroll_status', 'sales_checkin_summary'],
+        trongTam:
+            '• Chấm công (attendance_summary, 7 ngày): quên chấm giờ ra, có lịch ca mà không chấm công, đi trễ / vắng nhiều ⇒ yêu cầu quản lý xác nhận lại công — nêu tên, số lần, ngày. ' +
+            'Chỉ nêu SỰ VIỆC, KHÔNG phán xét hay quy lỗi nhân viên. coDungChamCong = false ⇒ cửa hàng chưa dùng Chấm công, không đưa mục về chấm công.\n' +
+            '• Lịch ca (schedule_coverage, 7 ngày tới): ngày chưa xếp ai ⇒ yêu cầu xếp lịch (có thể là ngày cửa hàng nghỉ — nói rõ). coDungLichCa = false ⇒ tối đa MỘT đề xuất bắt đầu dùng Lịch ca.\n' +
+            '• Xe (vehicle_alerts): đăng kiểm / bảo hiểm / giấy tờ QUÁ HẠN ⇒ khẩn; còn ≤ 30 ngày ⇒ cao; tới kỳ thay dầu ⇒ vừa; xe chưa ghi hạn đăng kiểm / bảo hiểm ⇒ đề xuất ghi để được nhắc.\n' +
+            '• Lương (payroll_status): kỳ tháng trước chưa tạo / chưa xác nhận / chưa ghi chi trả ⇒ yêu cầu; nhân viên đã nghỉ mà còn tính lương ⇒ yêu cầu cập nhật. ' +
+            'chuaCoNhanVienTrongBangLuong = true ⇒ chưa dùng phần lương, tối đa MỘT đề xuất. Không nêu lương từng người.\n' +
+            '• Giám sát sales (sales_checkin_summary): quên check-out nhiều lần ⇒ đề xuất nhắc. Không nêu vị trí. coDungGiamSat = false ⇒ không đưa mục.\n' +
+            '• list_employees để biết ai đang làm, tài khoản nào bị khoá.\n' +
+            '• doiTuong: NV:<tên nhân viên> cho mục về một người, XE:<mã xe> cho mục về một xe, CHUNG cho lịch ca / kỳ lương / mục gộp nhiều người.',
+        lienKet: [
+            { href: '/dashboard-employees', nhan: 'Nhân viên' },
+            { href: '/dashboard-attendance', nhan: 'Chấm công' },
+            { href: '/dashboard-schedule', nhan: 'Lịch ca' },
+            { href: '/dashboard-vehicles', nhan: 'Xe' },
+            { href: '/dashboard-payroll', nhan: 'Bảng lương & BHXH' },
+            { href: '/dashboard-payroll-acc', nhan: 'Bảng lương kế toán' },
+            { href: '/dashboard-employees-sales', nhan: 'Giám sát sales' },
+        ],
+    },
 ]
 
 export function timNhanVien(ma: string): NhanVienAi | undefined {
@@ -386,7 +449,7 @@ const MAU_JSON =
     '{"tomTat":"1–3 câu: tình hình mảng của bạn hôm nay",' +
     '"khongDocDuoc":[{"congCu":"tên công cụ","lyDo":"vì sao không đọc được"}],' +
     '"deXuat":[{"loai":"yeu_cau | de_xuat","mucDo":"khan | cao | vua | thap","chuDe":"chu_de_khong_dau",' +
-    '"doiTuong":"SP:<mã hàng> | KH:<mã khách> | NCC:<mã NCC> | DON:<mã đơn> | PHIEU:<mã phiếu> | CHUNG",' +
+    '"doiTuong":"SP:<mã hàng> | KH:<mã khách> | NCC:<mã NCC> | DON:<mã đơn> | PHIEU:<mã phiếu> | NV:<tên nhân viên> | XE:<mã xe> | CHUNG",' +
     '"tieuDe":"≤ 100 ký tự","noiDung":"vì sao — kèm con số","hanhDong":"ai làm gì, ở trang nào, khi nào",' +
     '"lienKet":"một đường dẫn trong danh sách TRANG hoặc chuỗi rỗng",' +
     '"bangChung":[{"congCu":"tên công cụ đã gọi","trich":"con số / dòng dữ liệu làm căn cứ"}]}]}'
