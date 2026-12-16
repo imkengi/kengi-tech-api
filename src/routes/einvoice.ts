@@ -46,6 +46,7 @@ import { traMst } from '../lib/traMst'
 import { docDauHuy } from '../lib/nguonPhieu'
 import { nguonPhieuTra } from '../lib/traHangPhieu'
 import { DAU_DAO_HOAN_TIEN } from '../lib/donHoanTienSan'
+import { laPhieuMii, NEN_TANG_MII } from '../lib/miiShopee'
 import {
     CO_CHO_DUYET, TRAN_PHIEU_MOI_DEM, mocQuetDem, boPhieuCoTraHang, locPhieuXuatDem,
     khoaMaCuaDong, thieuTonThue, moPhongXuatDem, gomMaChan, demKetQua,
@@ -765,6 +766,23 @@ router.get('/history', einvoiceAuth, requirePermission('einvoice.view'), async (
  *  (chốt chống trùng của issueInvoiceForTransaction; màn «Mã đang chặn hoá đơn» đọc cùng danh sách). */
 const TRANG_THAI_HD_DA_CO_SO = ['ISSUING', 'issued', 'SIGNED', 'SENT']
 
+/** SHOPEE MII — CHƯA ĐƯỢC XUẤT HĐĐT (chủ shop 11/12/2026: «đừng có cho xuất nhe, chưa biết xuất sao»).
+ *  Phiếu MII ghi theo GIÁ S-RETAIL MUA, khách SRETAIL; hoá đơn người mua cuối xin (qua tệp đối soát của Shopee) phải theo
+ *  GIÁ KHÁCH TRẢ, đứng tên CÔNG TY CỦA KHÁCH ⇒ xuất từ phiếu Kengi là sai cả số tiền lẫn người mua.
+ *  Hàng đợi (QUEUE_FROM) đã loại platform 'mii'; đây là chốt cho đường xuất THEO TỪNG PHIẾU: POST /issue/:id, /queue/run
+ *  theo tick chọn, nháp /from-sale/:id. Nhận theo HAI dấu: số phiếu ONLINE-MII- (lib/miiShopee) HOẶC đơn online nối được
+ *  (receiptNumber = 'ONLINE-' + orderNumber, như QUEUE_FROM) có platform 'mii'.
+ *  Đọc đơn HỎNG ⇒ NÉM, không coi là «không phải MII» rồi xuất hoá đơn thật — hoá đơn đã lên cơ quan thuế không rút lại được.
+ *  Bộ soát: check:ma-chan-hoa-don (nhóm G). */
+export const LOI_CHAN_HD_MII = 'Đơn Shopee MII: chủ shop chưa cho xuất hoá đơn'
+export async function phieuThuocDonMii(prisma: any, receiptNumber: unknown): Promise<boolean> {
+    const so = String(receiptNumber ?? '').trim()
+    if (laPhieuMii(so)) return true
+    if (!so.startsWith('ONLINE-') || so.length <= 'ONLINE-'.length) return false   // phiếu quầy: không có đơn online để nối
+    const don = await prisma.onlineOrder.findUnique({ where: { orderNumber: so.slice('ONLINE-'.length) }, select: { platform: true } })
+    return String(don?.platform ?? '').trim().toLowerCase() === NEN_TANG_MII
+}
+
 export async function issueInvoiceForTransaction(
     prisma: any,
     txId: string,
@@ -776,7 +794,7 @@ export async function issueInvoiceForTransaction(
     // LÔ / cron đêm tự tạo MỘT tin tổng kết (06/10/2026: một đêm hàng chục–trăm tin lẻ
     // chôn mất tin quan trọng trên web lẫn app Android).
     opts: { thongBaoLe?: boolean } = {},
-): Promise<{ success: boolean; skipped?: boolean; stockShort?: boolean; error?: string; invoiceNumber?: string; record?: any }> {
+): Promise<{ success: boolean; skipped?: boolean; stockShort?: boolean; chanMii?: boolean; error?: string; invoiceNumber?: string; record?: any }> {
     const config = await getActiveConfig(prisma)
     if (!config) return { success: false, error: 'Chưa cấu hình NCC hóa đơn' }
     const provider = getProvider((config.provider || '').toLowerCase())
@@ -810,6 +828,11 @@ export async function issueInvoiceForTransaction(
         include: { items: { include: { product: { include: { unitConversions: true } } } }, customer: true },
     })
     if (!tx) return { success: false, error: 'Không tìm thấy giao dịch' }
+
+    // SHOPEE MII: chủ shop chưa cho xuất (xem phieuThuocDonMii). Trả TRƯỚC mọi bước gọi NCC / ghi ⇒ KHÔNG tạo bản ghi
+    // EInvoice ERROR (không thành «xuất lỗi» ở Việc Cần Làm — lib/demHoaDonDienTu), không tra MST, không gửi VNPT.
+    // chanMii: lô xuất CHỪA phiếu này lại (như stockShort), không đếm là lỗi.
+    if (await phieuThuocDonMii(prisma, tx.receiptNumber)) return { success: false, chanMii: true, error: LOI_CHAN_HD_MII }
 
     // BUNG COMBO TRƯỚC MỌI THỨ: hoá đơn phải ghi từng THÀNH PHẦN (mã combo là mã
     // ảo, không có chứng từ đầu vào) và chốt tồn kho thuế cũng phải kiểm theo
@@ -1038,6 +1061,8 @@ router.post('/issue/:transactionId', einvoiceAuth, requireRole('admin', 'manager
             (req as any).storeId || req.user?.branchSchema || req.user?.storeSchema)
         if (!r.success || r.skipped) {
             if (r.skipped) return res.status(400).json({ success: false, error: r.error })
+            // Đơn Shopee MII: chủ shop chưa cho xuất — cờ riêng để web nói đúng lý do (không phải lỗi NCC)
+            if (r.chanMii) return res.status(400).json({ success: false, chanMii: true, error: r.error })
             if (!r.record) return res.status(400).json({ success: false, error: r.error })
         }
         res.json({ success: r.success, data: r.record })
@@ -2519,6 +2544,8 @@ router.post('/queue/run', einvoiceAuth, requireRole('admin', 'manager'), async (
         const buyerBody = (Array.isArray(b.transactionIds) && b.transactionIds.length === 1 && b.buyer)
             ? b.buyer : {}
         let issued = 0, failed = 0, stockSkipped = 0
+        // Phiếu Shopee MII bị chừa lại (chủ shop chưa cho xuất HĐ) — số phiếu, không phải lỗi
+        const miiBoQua: string[] = []
         const errors: string[] = []
         if (choDuyetBoQua.length) {
             errors.push(`Để lại ${choDuyetBoQua.length} phiếu CHỜ DUYỆT thông tin MST khách gửi qua kengi.vn/hoadon (xác minh rồi bấm Lưu từng phiếu): `
@@ -2532,11 +2559,14 @@ router.post('/queue/run', einvoiceAuth, requireRole('admin', 'manager'), async (
                     { thongBaoLe: rows.length === 1 })
                 if (rs.success && !rs.skipped) issued++
                 else if (!rs.success) {
+                    // ĐƠN SHOPEE MII → CHỪA lại, chạy tiếp (không bản ghi lỗi, không đếm failed) — xem phieuThuocDonMii.
                     // THIẾU TỒN KHO THUẾ → CHỪA phiếu đó lại (vẫn nằm trong hàng
                     // đợi, không tạo bản ghi lỗi) và CHẠY TIẾP các phiếu sau —
                     // trước đây dừng cả lô làm 1 phiếu thiếu chặn hàng trăm phiếu
                     // đủ điều kiện (yêu cầu chủ shop 2026-07-30).
-                    if (rs.stockShort) {
+                    if (rs.chanMii) {
+                        miiBoQua.push(String(r.receiptNumber || r.id))
+                    } else if (rs.stockShort) {
                         stockSkipped++
                         if (stockDetails.length < 5) stockDetails.push(`${r.receiptNumber}: ${rs.error}`)
                     } else {
@@ -2547,7 +2577,12 @@ router.post('/queue/run', einvoiceAuth, requireRole('admin', 'manager'), async (
                 failed++; if (errors.length < 5) errors.push(`${r.receiptNumber}: ${e?.message || e}`)
             }
         }
-        res.json({ success: true, data: { candidates: rows.length, issued, failed, stockSkipped, stockDetails, errors, choDuyetBoQua } })
+        // Một dòng giải thích trong errors (như dòng chờ duyệt) để web bản cũ — chỉ đọc errors[0] — vẫn nói lý do
+        if (miiBoQua.length) {
+            errors.push(`Để lại ${miiBoQua.length} phiếu Shopee MII — chủ shop chưa cho xuất hoá đơn: `
+                + `${miiBoQua.slice(0, 5).join(', ')}${miiBoQua.length > 5 ? '…' : ''}`)
+        }
+        res.json({ success: true, data: { candidates: rows.length, issued, failed, stockSkipped, stockDetails, miiSkipped: miiBoQua.length, miiBoQua, errors, choDuyetBoQua } })
     } catch (err: any) {
         console.error('[EInvoiceQueue route]', err?.message || err)
         res.status(500).json({ success: false, error: errMsg(err) })
@@ -2670,6 +2705,11 @@ router.post('/from-sale/:saleId', einvoiceAuth, requireRole('admin', 'manager', 
             include: { items: { include: { product: true } }, customer: true },
         })
         if (!tx) return res.status(404).json({ success: false, error: 'Không tìm thấy giao dịch' })
+
+        // SHOPEE MII: không lập cả hoá đơn NHÁP gắn phiếu MII (nháp này dẫn tới nút xuất ở danh sách HĐ) — phieuThuocDonMii
+        if (await phieuThuocDonMii(prisma, tx.receiptNumber)) {
+            return res.status(400).json({ success: false, chanMii: true, error: LOI_CHAN_HD_MII })
+        }
 
         /* CHỐT CHỐNG TRÙNG HOÁ ĐƠN. Nuốt lỗi thành null ⇒ tưởng phiếu chưa có hoá đơn ⇒ lập
          * hoá đơn THỨ HAI cho cùng một lần bán. Hoá đơn trùng là việc phải xin huỷ với cơ quan
