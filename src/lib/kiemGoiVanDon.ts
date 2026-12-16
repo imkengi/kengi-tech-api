@@ -118,10 +118,15 @@ export function tachUngVien(noiDung: string, toiDa = TOI_DA_MA): { ds: UngVien[]
 
 // ─── Có nên trả lời tin này không ────────────────────────────────────────────
 
-/** Câu trả lời của chính máy, tin nhắc hạn giao, hoặc của bot Drive cũ ("Đã đóng gói DON_…" / "Chưa thấy đóng gói") */
+/**
+ * Câu trả lời của chính máy, tin nhắc hạn giao, câu trả lời lệnh /tonkho (lib/tonKhoZalo DAU_TON_KHO — chép chữ ở đây
+ * thay vì import để lõi này không kéo theo lõi tồn kho; check-ton-kho-zalo soát hai chỗ còn khớp), hoặc của bot Drive cũ
+ * ("Đã đóng gói DON_…" / "Chưa thấy đóng gói")
+ */
 export function laTinCuaMay(noiDung: string): boolean {
     const t = String(noiDung || '').trim()
-    return t.startsWith(DAU_TRA_LOI) || t.startsWith(DAU_NHAC_HAN_GIAO) || /^(đã đóng gói|chưa thấy đóng gói)/i.test(t.normalize('NFC'))
+    return t.startsWith(DAU_TRA_LOI) || t.startsWith(DAU_NHAC_HAN_GIAO) || t.normalize('NFC').startsWith('📦 Tồn kho'.normalize('NFC'))
+        || /^(đã đóng gói|chưa thấy đóng gói)/i.test(t.normalize('NFC'))
 }
 
 /** Lệnh của nhánh khác trong workflow nhóm đóng gói (khiếu nại / link video / unbox / lệnh "/") — để nhánh đó lo */

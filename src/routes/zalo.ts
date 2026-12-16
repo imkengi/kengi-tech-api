@@ -35,6 +35,9 @@
  * NHÓM NỐI NHIỀU MÃ KHÁCH (29/10/2026, lib/zaloNhomKhach.ts): POST/PUT /nhom nhận `customerIds[]` (mã đầu = mã chính, còn lại
  * là mã thêm ở bảng lười ZaloNhomKhach); GET /nhom và GET /nhom/:groupId trả thêm `khachThem`. Mọi số trong tin (nợ, mua
  * hôm nay, doanh số, món nhắc) và lệnh "/hoadon" gộp đủ các mã của nhóm.
+ *
+ * LỆNH /tonkho (16/12/2026, lib/tonKhoZalo.ts): POST|GET /api/zalo/ton-kho — n8n lọc tin bắt đầu bằng /tonkho, gọi đây, gửi
+ * `data.traLoi` lại nhóm. CHỈ ĐỌC (khoá chỉ-đọc được POST — phamViKhoaApi). Không lưu ZaloTin, không tự gửi Zalo.
  */
 
 import { Router, Request, Response, NextFunction } from 'express'
@@ -64,6 +67,7 @@ import { dungBienCongNoNcc, KHOA_BIEN_NCC } from '../lib/zaloCongNoNcc'
 import { dungBienHomNay, canNoDauNgay, soNgayCuaKhach, bienHomNay } from '../lib/zaloGiaoDichNgay'
 import { nhanDangAnh, luuAnhSanPham } from '../lib/anhSanPham'
 import { dungBienDoanhSo, docCauHinhDoanhSo, tinhDoanhSo, bienDoanhSo, CauHinhDoanhSo } from '../lib/zaloDoanhSo'
+import { traLenhTonKho } from '../lib/tonKhoZalo'
 
 const router = Router()
 
@@ -390,6 +394,26 @@ router.post('/tin', authMiddleware, canGhi, async (req: AuthRequest, res: Respon
         res.status(500).json({ success: false, error: errMsg(e) })
     }
 })
+
+// ─── POST|GET /api/zalo/ton-kho — lệnh /tonkho trong nhóm (16/12/2026, lõi lib/tonKhoZalo.ts) ─────────────
+// n8n lọc tin bắt đầu bằng /tonkho ⇒ gọi đây ⇒ gửi `data.traLoi` lại nhóm khi `data.tra`.
+//   POST thân: {groupId, noiDung} hoặc nguyên item node Zalo ({threadId, type, data:{content}}). GET ?noiDung=&groupId= như nhau.
+// CHỈ ĐỌC — khoá API chỉ-đọc được POST tuyến này (phamViKhoaApi.lyDoChanGhi) ⇒ handler KHÔNG ĐƯỢC ghi gì (check-ton-kho-zalo soát).
+// Log chỉ in số đếm: không in chữ của tin, không in groupId.
+async function tonKho(req: AuthRequest, res: Response): Promise<void> {
+    try {
+        const than = req.method === 'GET' ? { noiDung: req.query?.noiDung, groupId: req.query?.groupId } : req.body
+        const t0 = Date.now()
+        const kq = await traLenhTonKho(req.storePrisma as any, than)
+        console.log(`[ton-kho] ${kq.tra ? `${kq.loai}: ${kq.soHang} hàng (${kq.soHet} hết), ${kq.traLoi.length} ký tự` : `bỏ qua — ${kq.lyDo}`} · ${Date.now() - t0}ms`)
+        res.json({ success: true, data: kq })
+    } catch (e: any) {
+        console.error('[zalo] ton-kho:', e?.message || e)
+        res.status(500).json({ success: false, error: errMsg(e) })
+    }
+}
+router.post('/ton-kho', authMiddleware, requirePermission('products.view', 'inventory.view'), tonKho)
+router.get('/ton-kho', authMiddleware, requirePermission('products.view', 'inventory.view'), tonKho)
 
 // ─── GET /api/zalo/tin?customerId=&groupId=&yeuCauHoaDon=1|0&take= ──────────
 router.get('/tin', authMiddleware, async (req: AuthRequest, res: Response) => {
