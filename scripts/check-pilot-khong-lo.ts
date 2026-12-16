@@ -125,6 +125,7 @@ function taoCuaHang(o: { don: Don[]; loaiHinh?: string; donNganh?: (Don & { ngan
         if (typeof w.platformProductId === 'string' && l.platformProductId !== w.platformProductId) return false
         if (w.platformProductId?.in && !w.platformProductId.in.includes(l.platformProductId)) return false
         if (w.sku?.equals !== undefined && thuong(l.sku) !== thuong(w.sku.equals)) return false
+        if (w.categoryId?.not === null && l.categoryId == null) return false
         if (w.OR && !w.OR.some((x: any) => (x.localProductId && x.localProductId === l.localProductId) || (x.sku?.equals !== undefined && thuong(l.sku) === thuong(x.sku.equals)))) return false
         return true
     }
@@ -138,7 +139,13 @@ function taoCuaHang(o: { don: Don[]; loaiHinh?: string; donNganh?: (Don & { ngan
             findMany: async ({ where, take }: any) => Object.values(hang).filter(h => khopSP(h, where)).sort((a, b) => b.stock - a.stock).slice(0, take || 1000).map(raSP),
         },
         onlineProduct: {
-            findMany: async ({ where }: any) => listing.filter(l => khopLT(l, where || {})),
+            // xếp theo updatedAt + cắt take như Postgres — ca E14 (16/12/2026): danh sách đối chiếu của shopee_suggest_price lấy 20 dòng mới nhất
+            findMany: async ({ where, orderBy, take }: any) => {
+                const ds = listing.filter(l => khopLT(l, where || {}))
+                const luc = (l: any) => +new Date(l.updatedAt || 0)
+                if (orderBy?.updatedAt) ds.sort((x, y) => (orderBy.updatedAt === 'desc' ? luc(y) - luc(x) : luc(x) - luc(y)))
+                return take ? ds.slice(0, take) : ds
+            },
             findFirst: async ({ where }: any) => listing.find(l => khopLT(l, where || {})) || null,
             update: async ({ where, data }: any) => { const l = listing.find(x => x.id === where.id); Object.assign(l, data); return l },
             updateMany: async ({ where, data }: any) => { for (const l of listing.filter(x => khopLT(x, where))) Object.assign(l, data); return { count: 1 } },
@@ -949,6 +956,19 @@ async function main() {
             dung('E14. tool AI gợi ý giá: hàng đang bán ở ngành 303 ⇒ giá theo phí ngành của listing', !goiY.loi && goiY.kq?.giaDeXuat === kq303.giaDeXuat && goiY.kq?.mauPhi?.phamVi === 'ngành 303', goiY.loi?.message || JSON.stringify({ g: goiY.kq?.giaDeXuat, p: goiY.kq?.mauPhi?.phamVi }))
             const hienN3 = await chay('shopee_toggle_listing', { item_id: '1403', an: false })
             dung('E14. hiện lại hàng ẩn: giá 88.000đ dưới sàn NGÀNH (92.400) ⇒ từ chối, không gọi Shopee', hienN3.loi instanceof ToolError && /GIÁ SÀN/.test(hienN3.loi.message) && !goi.some(g => g.startsWith('unlist:1403')), hienN3.loi?.message)
+            // 16/12/2026: mặt hàng đăng ở 26 nơi (25 listing mới hơn ở gian / sàn khác) ⇒ listing của CHÍNH gian rơi ra ngoài 20 dòng mới
+            // nhất của danh sách đối chiếu. Ngành vẫn phải đọc đúng (đọc riêng, không từ danh sách đã cắt) và AI phải được báo danh sách chưa đủ.
+            dung('E14. hàng ít listing (dưới trần 20) ⇒ không kèm câu báo danh sách đối chiếu chưa đủ', !goiY.loi && goiY.kq?.ghiChuDanhSach === undefined, goiY.kq?.ghiChuDanhSach)
+            const moiHon = new Date(Date.now() + 60_000)
+            for (let i = 0; i < 25; i++) {
+                H.listing.push({ id: `op-k${i}`, channelId: 'ch-khac', platform: i % 2 ? 'tiktok' : 'shopee', platformProductId: `k${i}`, name: 'N3', sku: 'N3', price: 99000, stock: 1, status: 'NORMAL', localProductId: H.hang['N3'].id, imageUrl: null, updatedAt: moiHon, categoryId: null })
+            }
+            const nhieu = await chay('shopee_suggest_price', { sku: 'N3' })
+            const dsKhac: any[] = nhieu.kq?.giaDangBanNoiKhac || []
+            dung('E14. hàng có 26 listing, listing của gian nằm NGOÀI 20 dòng đối chiếu ⇒ giá vẫn theo phí ngành 303 (không "chưa rõ ngành"); câu báo danh sách chưa đủ nằm ĐẦU kết quả',
+                !nhieu.loi && nhieu.kq?.giaDeXuat === kq303.giaDeXuat && nhieu.kq?.mauPhi?.phamVi === 'ngành 303'
+                && dsKhac.length === 20 && !dsKhac.some(x => x.laGianNay) && /còn nữa/.test(nhieu.kq?.ghiChuDanhSach || '') && Object.keys(nhieu.kq || {})[0] === 'ghiChuDanhSach',
+                nhieu.loi?.message || JSON.stringify({ g: nhieu.kq?.giaDeXuat, p: nhieu.kq?.mauPhi?.phamVi, n: dsKhac.length, c: nhieu.kq?.ghiChuDanhSach }))
         }
 
         // ─── E15. Hoa hồng affiliate là chuyện CẢ SHOP (02/11/2026, phiên soát chéo chỉ ra lỗ hở của E14) ───────────

@@ -29,7 +29,7 @@
 //     gọi add_item; danh mục cũ quá thì cảnh báo đồng bộ lại.
 // ═══════════════════════════════════════════════════════════════════════════════
 
-import { Tool, ToolCtx, ToolError, canhBaoCat } from '../lib/mcpTypes'
+import { Tool, ToolCtx, ToolError, canhBaoCat, canhBaoMau } from '../lib/mcpTypes'
 import { lyDoChanPilot, TIEN_ICH_SHOPEE_PILOT } from '../lib/tienIchCuaHang'
 import { tinhGiaDeXuat, chanGiaDuoiSan, danhGiaGia, lyDoPhiChuaDuTin, lyDoChuaBietPhi, type ThamSoGia, type MauPhi } from '../lib/giaShopee'
 import {
@@ -225,13 +225,25 @@ const CAC_TOOL: Tool[] = [
             const p = await timHangKho(prisma, a.sku)
             const polH = polCua(await docChinhSachPilot(prisma), khoaHangKho(p, a.sku))
             const cs = chinhSachGia(a, nenGia(polH))
+            // listing CÙNG mặt hàng ở mọi gian / sàn: nối mã kho, hoặc trùng SKU — SKU kho trống thì không khớp theo SKU
+            // (sku '' khớp mọi listing không khai SKU trên sàn, tức hàng khác hẳn)
+            const cungHang = { OR: [{ localProductId: p.id }, ...(String(p.sku || '').trim() ? [{ sku: { equals: p.sku, mode: 'insensitive' } }] : [])] }
+            // CHỈ để đối chiếu giá (giaDangBanNoiKhac): 20 listing cập nhật gần nhất cho kết quả gọn — chạm trần thì canhBaoMau nói ra
+            const TRAN_NOI_KHAC = 20
             const khac: any[] = await prisma.onlineProduct.findMany({
-                where: { OR: [{ localProductId: p.id }, { sku: { equals: p.sku, mode: 'insensitive' } }] },
-                select: { platform: true, price: true, status: true, channel: { select: { name: true } }, channelId: true, categoryId: true },
-                take: 20,
+                where: cungHang,
+                select: { platform: true, price: true, status: true, channel: { select: { name: true } }, channelId: true },
+                orderBy: { updatedAt: 'desc' },
+                take: TRAN_NOI_KHAC,
             })
-            // phí ĐÚNG ngành: ngành truyền vào, không có thì ngành của listing đang bán trên chính gian này
-            const nganh = a?.category_id || khac.find(k => k.channelId === ch.id && k.categoryId)?.categoryId || null
+            // phí ĐÚNG ngành: ngành truyền vào, không có thì ngành của listing trên CHÍNH gian này — đọc RIÊNG, không lấy từ danh sách
+            // đối chiếu ở trên (16/12/2026): danh sách cắt 20 dòng, trước đó không xếp thứ tự ⇒ mặt hàng đăng ở trên 20 nơi thì listing
+            // của gian có thể rơi ra ngoài, tool báo "chưa rõ ngành" và tính giá theo phí trung bình các ngành thay vì phí ngành thật
+            const nganh = a?.category_id || (await prisma.onlineProduct.findFirst({
+                where: { channelId: ch.id, categoryId: { not: null }, ...cungHang },
+                select: { categoryId: true },
+                orderBy: { updatedAt: 'desc' },
+            }))?.categoryId || null
             const mauPhi = (await docMauPhiTheoNganh(prisma, ch)).chon(nganh)
             let gh: { min?: number; max?: number } = {}
             if (a?.category_id) gh = await gioiHanGia(await moDichVuShopee(prisma, ch), num(a.category_id, 0))
@@ -239,6 +251,9 @@ const CAC_TOOL: Tool[] = [
             const kq = tinhGiaDeXuat(ts)
             const tuDong = kq.hopLe ? lyDoPhiChuaDuTin(kq.giaDeXuat, mauPhi, cs.bienToiThieuPct) : null
             return {
+                // giá / phí / lãi KHÔNG tính từ danh sách đối chiếu ⇒ dùng câu của canhBaoMau: danh sách chưa đủ, số tính ra vẫn dùng
+                // được. Câu của canhBaoCat nói "mọi tổng thấp hơn thực tế, không được kết luận" — sẽ đẩy AI nghi ngờ giá đề xuất đang đúng
+                ...canhBaoMau(khac.length, TRAN_NOI_KHAC, 'listing cùng mặt hàng (mọi gian / sàn) cập nhật'),
                 sanPham: { sku: p.sku, ten: p.name, giaVon: p.costPrice, giaBanLe: p.sellingPrice },
                 ...kq,
                 ...(tuDong ? { canhBaoTuDong: tuDong } : {}),
