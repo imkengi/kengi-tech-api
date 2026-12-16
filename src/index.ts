@@ -431,6 +431,8 @@ import thongTinSanPhamRoutes from './routes/thongTinSanPham'
 app.use('/api/thong-tin-san-pham', thongTinSanPhamRoutes)   // anh + mo ta san pham (nhan vien) — anh luu bucket cong khai
 import khungAnhRoutes from './routes/khungAnh'
 app.use('/api/khung-anh', khungAnhRoutes)   // khung anh theo mua + anh khong nen (may tach nen tren trinh duyet) — anh bia dang hang Pilot
+import nhanVienAiRoutes from './routes/nhanVienAi'
+app.use('/api/nhan-vien-ai', nhanVienAiRoutes)   // nhan vien AI doc MCP cua hang (chi doc) -> yeu cau / de xuat van hanh — lib/nhanVienAi.ts
 
 // Dang video len TikTok qua Content Posting API (developers.tiktok.com) — KHONG
 // phai TikTok Shop: app rieng, token gan voi mot TAI KHOAN TikTok. Xem

@@ -23,6 +23,8 @@ import { chayTheoLichAds } from '../lib/facebookAdsPilot'
 import { chayTheoLichTikTok } from '../lib/tiktokPilot'
 import { chayTheoLichLazada } from '../lib/lazadaPilot'
 import { docTienIch, TIEN_ICH_SHOPEE_PILOT, TIEN_ICH_FACEBOOK_PILOT, TIEN_ICH_TIKTOK_PILOT, TIEN_ICH_LAZADA_PILOT } from '../lib/tienIchCuaHang'
+import { chayNhanVienAiTheoLich } from '../lib/nhanVienAi'
+import { moTaLoi } from '../lib/gomLoi'
 
 const CHU_KY = 5 * 60 * 1000            // quét mỗi 5 phút
 const TRAN_JOB_MOI_LUOT = 5             // tối đa 5 job/store mỗi lượt, tránh nghẽn
@@ -328,6 +330,20 @@ async function quet(): Promise<void> {
                     if (kq === 'da-chay' || kq === 'loi') console.log(`[LazadaPilot] lịch ${store.code}: ${kq}`)
                 } catch (e: any) {
                     console.error(`[LazadaPilot] lịch ${store.code}:`, e?.message || e)
+                } finally {
+                    nha()
+                }
+            }
+            /* NHÂN VIÊN AI theo lịch (16/12/2026) — trang /dashboard-nhan-vien-ai, lib/nhanVienAi.ts. Lịch TẮT mặc định; bật lịch thì
+             * bật cờ hasAiJobs. MỘT nhân viên tới hạn mỗi lượt mỗi cửa hàng (một lượt AI 30–120 giây, nhịp 5 phút đủ cho cả phòng trong
+             * buổi sáng). Cửa hàng chưa từng mở trang ⇒ một truy vấn to_regclass, không tạo bảng hộ. Giữ client suốt lượt (lý do xem giuClient). */
+            {
+                const nha = giuClient(store.schema)
+                try {
+                    const kq = await chayNhanVienAiTheoLich(getStorePrisma(store.schema), store.code, { tienIch: docTienIch(store.addOns) })
+                    if (kq !== 'chua-dung' && kq !== 'chua-toi') console.log(`[NhanVienAi] lịch ${store.code}: ${kq}`)
+                } catch (e: any) {
+                    console.error(`[NhanVienAi] lịch ${store.code}: ${moTaLoi(e)}`)
                 } finally {
                     nha()
                 }
