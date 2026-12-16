@@ -119,8 +119,8 @@ export function tachUngVien(noiDung: string, toiDa = TOI_DA_MA): { ds: UngVien[]
 // ─── Có nên trả lời tin này không ────────────────────────────────────────────
 
 /**
- * Câu trả lời của chính máy, tin nhắc hạn giao, câu trả lời lệnh /tonkho (lib/tonKhoZalo DAU_TON_KHO — chép chữ ở đây
- * thay vì import để lõi này không kéo theo lõi tồn kho; check-ton-kho-zalo soát hai chỗ còn khớp), hoặc của bot Drive cũ
+ * Câu trả lời của chính máy, tin nhắc hạn giao, câu trả lời lệnh /tonkho (lib/tonKhoMii DAU_TON_KHO_MII — chép chữ ở đây
+ * thay vì import để lõi này không kéo theo lõi tồn kho; check-ton-kho-mii soát hai chỗ còn khớp), hoặc của bot Drive cũ
  * ("Đã đóng gói DON_…" / "Chưa thấy đóng gói")
  */
 export function laTinCuaMay(noiDung: string): boolean {

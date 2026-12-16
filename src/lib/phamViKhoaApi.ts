@@ -21,8 +21,10 @@ export function lyDoChanKhoa(scopes: unknown, url: unknown): string | null {
  * Trừ POST /api/packing-logs/kiem-goi (01/12/2026): n8n chuyển nguyên tin nhóm Zalo để hỏi mã vận đơn đã gói chưa. Handler
  * CHỈ ĐỌC (check-kiem-goi-van-don soát cả lõi lẫn handler không ghi). Đi POST để chữ của tin không nằm trong URL, vì log
  * Cloud Run ghi cả URL. Có lối này thì khoá chỉ-đọc là đủ cho n8n, không phải đưa khoá admin vào.
- * Trừ POST /api/zalo/ton-kho (16/12/2026): lệnh /tonkho trong nhóm Zalo — cùng lý do như kiem-goi. Handler CHỈ ĐỌC
- * (check-ton-kho-zalo soát lõi + handler không ghi). Mọi tuyến /api/zalo khác vẫn chặn khoá chỉ-đọc như cũ.
+ * Trừ POST /api/shopee-mii/dien-ton-kho (16/12/2026): lệnh /tonkho trong nhóm Zalo — n8n điền «NCC đề xuất số lượng» tệp
+ * Shopee MII bằng tồn kho. KHÔNG ghi gì vào CSDL Kengi (check-ton-kho-mii soát: prisma giả, ghi là nổ); việc duy nhất là chép
+ * số tồn (thứ khoá đọc vốn đọc được) sang tệp của Shopee bằng quyền Drive của cửa hàng. Khoá ghi/admin còn ĐÚC được khoá
+ * khác ⇒ không đưa vào n8n. Mọi tuyến /api/shopee-mii khác vẫn chặn khoá chỉ-đọc như cũ.
  * Trả lý do chặn hoặc null = cho qua.
  */
 export function lyDoChanGhi(scopes: unknown, method: unknown, url: unknown): string | null {
@@ -31,7 +33,7 @@ export function lyDoChanGhi(scopes: unknown, method: unknown, url: unknown): str
     const duong = String(url ?? '').split('?')[0]
     if (/^\/api\/mcp\/?$/.test(duong)) return null
     if (method === 'POST' && /^\/api\/packing-logs\/kiem-goi\/?$/.test(duong)) return null
-    if (method === 'POST' && /^\/api\/zalo\/ton-kho\/?$/.test(duong)) return null
+    if (method === 'POST' && /^\/api\/shopee-mii\/dien-ton-kho\/?$/.test(duong)) return null
     if (String(scopes ?? '').trim().toLowerCase() === 'chatbot' && method === 'POST' && /^\/api\/chatbot\/webhook\/?$/.test(duong)) return null
     return 'API key chỉ có quyền đọc — không thể ghi/sửa/xóa (scope=read)'
 }

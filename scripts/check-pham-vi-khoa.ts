@@ -53,15 +53,16 @@ dung('lối kiem-goi KHÔNG mở đường ghi nhật ký đóng gói hay đư�
         .every(u => !!lyDoChanGhi('read', 'POST', u))
     && ['PUT', 'PATCH', 'DELETE', 'post'].every(m => !!lyDoChanGhi('read', m, '/api/packing-logs/kiem-goi')))
 dung('khoá chatbot vẫn KHÔNG gọi được kiem-goi (phạm vi đường chặn trước)', !!lyDoChanKhoa('chatbot', '/api/packing-logs/kiem-goi'))
-// 16/12/2026: lệnh /tonkho trong nhóm Zalo — n8n gọi bằng khoá CHỈ ĐỌC, handler chỉ đọc (check-ton-kho-zalo soát)
-dung('khoá read POST /api/zalo/ton-kho được (chỉ đúng đường này, chỉ POST)',
-    ['/api/zalo/ton-kho', '/api/zalo/ton-kho/', '/api/zalo/ton-kho?x=1'].every(u => lyDoChanGhi('read', 'POST', u) === null)
-    && lyDoChanGhi('', 'POST', '/api/zalo/ton-kho') === null)
-dung('lối ton-kho KHÔNG mở đường ghi Zalo nào khác (lưu tin /hoadon, nối nhóm, gửi tin, lịch gửi) hay đường na ná',
-    ['/api/zalo/tin', '/api/zalo/nhom', '/api/zalo/dot-gui', '/api/zalo/gui-thu', '/api/zalo/lich-gui', '/api/zalo/ton-kho-x', '/api/zalo/ton-kho/1', '/api/x/api/zalo/ton-kho']
+// 16/12/2026: lệnh /tonkho trong nhóm Zalo — n8n gọi bằng khoá CHỈ ĐỌC; tuyến không ghi CSDL (check-ton-kho-mii soát)
+dung('khoá read POST /api/shopee-mii/dien-ton-kho được (chỉ đúng đường này, chỉ POST)',
+    ['/api/shopee-mii/dien-ton-kho', '/api/shopee-mii/dien-ton-kho/', '/api/shopee-mii/dien-ton-kho?x=1'].every(u => lyDoChanGhi('read', 'POST', u) === null)
+    && lyDoChanGhi('', 'POST', '/api/shopee-mii/dien-ton-kho') === null)
+dung('lối dien-ton-kho KHÔNG mở đường ghi MII nào khác (nối tệp, nối mã, giá tay, kéo ngay) hay đường na ná; tuyến tra tồn cũ đã gỡ',
+    ['/api/shopee-mii/kenh', '/api/shopee-mii/keo-ngay', '/api/shopee-mii/san-pham/1/anh-xa', '/api/shopee-mii/san-pham/1/gia', '/api/shopee-mii/dien-ton-kho-x',
+        '/api/shopee-mii/dien-ton-kho/1', '/api/x/api/shopee-mii/dien-ton-kho', '/api/zalo/ton-kho', '/api/zalo/tin']
         .every(u => !!lyDoChanGhi('read', 'POST', u))
-    && ['PUT', 'PATCH', 'DELETE', 'post'].every(m => !!lyDoChanGhi('read', m, '/api/zalo/ton-kho')))
-dung('khoá chatbot vẫn KHÔNG gọi được ton-kho (phạm vi đường chặn trước)', !!lyDoChanKhoa('chatbot', '/api/zalo/ton-kho'))
+    && ['PUT', 'PATCH', 'DELETE', 'post'].every(m => !!lyDoChanGhi('read', m, '/api/shopee-mii/dien-ton-kho')))
+dung('khoá chatbot vẫn KHÔNG gọi được dien-ton-kho (phạm vi đường chặn trước)', !!lyDoChanKhoa('chatbot', '/api/shopee-mii/dien-ton-kho'))
 dung('khoá chatbot qua cả hai lớp ở /webhook (phạm vi đường + luật ghi); /shops (kho kiến thức) bị chặn cả đọc lẫn ghi',
     (lyDoChanKhoa('chatbot', '/api/chatbot/webhook') ?? lyDoChanGhi('chatbot', 'POST', '/api/chatbot/webhook')) === null
     && !!lyDoChanKhoa('chatbot', '/api/chatbot/shops') && !!(lyDoChanKhoa('chatbot', '/api/chatbot/shops/a') ?? lyDoChanGhi('chatbot', 'PUT', '/api/chatbot/shops/a')))
@@ -244,9 +245,9 @@ dung('jsonwebtoken chỉ import mặc định (import jwt from …) — import t
     const e3 = await chay({ apiKeyScopes: 'read' }, 'POST', '/api/packing-logs')
     dung('chạy thật: khoá read POST /api/packing-logs/kiem-goi ⇒ qua; POST /api/packing-logs (ghi nhật ký) ⇒ 403',
         e2.qua && e2.scope === 'read' && !e3.qua && e3.ma === 403, { e2, e3 })
-    const e4 = await chay({ apiKeyScopes: 'read' }, 'POST', '/api/zalo/ton-kho')
-    const e5 = await chay({ apiKeyScopes: 'read' }, 'POST', '/api/zalo/tin')
-    dung('chạy thật: khoá read POST /api/zalo/ton-kho ⇒ qua; POST /api/zalo/tin (lưu tin) ⇒ 403',
+    const e4 = await chay({ apiKeyScopes: 'read' }, 'POST', '/api/shopee-mii/dien-ton-kho')
+    const e5 = await chay({ apiKeyScopes: 'read' }, 'POST', '/api/shopee-mii/keo-ngay')
+    dung('chạy thật: khoá read POST /api/shopee-mii/dien-ton-kho ⇒ qua; POST /api/shopee-mii/keo-ngay (ghi sổ đơn) ⇒ 403',
         e4.qua && e4.scope === 'read' && !e5.qua && e5.ma === 403, { e4, e5 })
     const f = await chay({ apiKeyScopes: 'admin' }, 'DELETE', '/api/products/x')
     dung('chạy thật: JWT khoá admin (khoá "API Secret") DELETE ⇒ qua như cũ', f.qua && f.scope === 'admin', f)

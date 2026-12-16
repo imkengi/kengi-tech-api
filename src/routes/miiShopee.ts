@@ -4,6 +4,7 @@
  *
  * Quyền: đọc = online_orders.view; nối tệp / nối mã / giá tay = cặp của POST /sku-mappings (online_orders.manage, orders.edit);
  * «Kéo ngay» = quyền xem, như POST /channels/:id/sync mà trang Đơn online tự gọi khi mở.
+ * «/tonkho» (POST /dien-ton-kho, 16/12/2026) = quyền sửa: ghi số đề xuất vào tệp của Shopee.
  */
 import { Router, Response } from 'express'
 import { authMiddleware, AuthRequest } from '../middleware/auth'
@@ -12,6 +13,8 @@ import { registryPrisma } from '../lib/prisma'
 import { moTaLoi } from '../lib/gomLoi'
 import * as M from '../lib/miiShopee'
 import { chayLuotMii, coBangMii, damBaoBangMii, docMiiSanPham, docNhatKyMii, docTraHangMii, emailMayChu, gianhLuotMii, PHU_THUOC_THAT } from '../services/miiShopee'
+import { laChayThu, ketQuaLoi } from '../lib/tonKhoMii'
+import { dienTonKhoMii } from '../services/tonKhoMii'
 
 const router = Router()
 const XEM = requirePermission('online_orders.view', 'orders.view')
@@ -250,6 +253,36 @@ router.get('/luot/:id', authMiddleware, XEM, async (req: AuthRequest, res: Respo
         if (!r.length) { res.status(404).json({ success: false, error: 'Không thấy lượt đọc' }); return }
         res.json({ success: true, data: r[0] })
     } catch (e) { loi500(res, 'Đọc lượt Shopee MII', e) }
+})
+
+// POST /api/shopee-mii/dien-ton-kho — lệnh /tonkho trong nhóm Zalo (16/12/2026; lõi lib/tonKhoMii.ts, services/tonKhoMii.ts)
+// n8n lọc tin mở đầu /tonkho, gọi đây, gửi `data.traLoi` vào nhóm. Thân {noiDung?, chayThu?}: «/tonkho thử» hoặc
+// chayThu:true ⇒ chỉ tính và báo. Điền «NCC đề xuất số lượng» khối mới nhất của tab tồn kho dự kiến bằng tồn kho giữ tồn
+// (KENGISTORE ⇒ HUTI). KHÔNG ghi CSDL Kengi ⇒ khoá API chỉ-đọc được POST (phamViKhoaApi). Log chỉ in số đếm.
+const DANG_DIEN = new Set<string>()
+const GHI_LUC = new Map<string, number>()
+const GIAN_MS = 30_000
+router.post('/dien-ton-kho', authMiddleware, SUA, async (req: AuthRequest, res: Response) => {
+    const ma = String(req.user?.storeCode || '').trim().toUpperCase()
+    const chayThu = req.body?.chayThu === true || laChayThu(req.body?.noiDung)
+    if (DANG_DIEN.has(ma)) { res.json({ success: true, data: ketQuaLoi('lệnh trước đang điền — đợi chút rồi xem tệp', 'dang-chay') }); return }
+    const truoc = GHI_LUC.get(ma)
+    if (!chayThu && truoc && Date.now() - truoc < GIAN_MS) {
+        res.json({ success: true, data: ketQuaLoi('vừa điền xong chưa tới 30 giây — xem tệp, hoặc gõ lại sau ít phút', 'vua-dien') })
+        return
+    }
+    DANG_DIEN.add(ma)
+    const t0 = Date.now()
+    try {
+        const kq = await dienTonKhoMii(req.storePrisma!, ma, { chayThu })
+        if (!chayThu && !kq.loi) GHI_LUC.set(ma, Date.now())
+        console.log(`[MII] /tonkho ${ma} ${chayThu ? 'chạy thử' : 'ghi'}: ${kq.loi ? `CHƯA điền (${kq.loi})${kq.chiTiet ? ` — ${kq.chiTiet}` : ''}` : `${kq.coSo}/${kq.tong} mã có số, đổi ${kq.doi} ô, ${kq.chuaNoi?.length || 0} chưa nối, ${kq.nghi?.length || 0} cần xem`} · ${Date.now() - t0}ms`)
+        res.json({ success: true, data: kq })
+    } catch (e) {
+        loi500(res, 'Điền tồn kho tệp Shopee MII', e)
+    } finally {
+        DANG_DIEN.delete(ma)
+    }
 })
 
 export default router
