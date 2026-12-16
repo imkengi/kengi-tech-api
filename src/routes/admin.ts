@@ -14630,8 +14630,13 @@ router.get('/store-staff', async (req: Request, res: Response) => {
             select: { id: true, code: true, name: true, position: true, status: true, branchId: true },
             orderBy: { name: 'asc' }, take: 200,
         }).catch(() => null)
+        /* SỬA 16/12/2026: trước đây select `isActive` — User KHÔNG có cột đó (đang làm =
+         * employeeStatus 'active', bị khoá = isLocked) ⇒ Prisma ném "Unknown field", .catch
+         * nuốt ⇒ taiKhoan LUÔN null, tức LUÔN báo "không đọc được" dù bảng đọc được. Cùng lỗi
+         * list_employees (mcpOpsTools) đã sửa ở 4c97c66. Đừng thêm cột bí mật vào select —
+         * xem lib/nhanVienAnToan.ts. */
         const taiKhoan = await sp.user.findMany({
-            select: { id: true, name: true, role: true, isActive: true },
+            select: { id: true, name: true, role: true, employeeStatus: true, isLocked: true },
             orderBy: { name: 'asc' }, take: 200,
         }).catch(() => null)
 
