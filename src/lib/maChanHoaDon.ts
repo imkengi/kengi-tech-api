@@ -9,14 +9,31 @@
  * kiện, cùng chốt tồn kho thuế, cùng thứ tự trừ tồn. Nên mọi mẩu luật nằm ở đây, và cả
  * ba nơi gọi cùng một hàm; không chép lại luật ở chỗ khác.
  *
- * Toàn bộ là HÀM THUẦN (không đọc CSDL, không ghi gì) — phần đọc CSDL nằm ở routes/einvoice.ts.
+ * Tệp này KHÔNG tự đọc CSDL, không ghi gì: luật là hàm thuần; riêng `chayLuotDem` (trình tự cả lượt)
+ * nhận phần đọc/xuất qua tham số — đêm thật (cron) đưa đường xuất thật, màn hình đưa bản chỉ đọc.
+ * Phần đọc CSDL nằm ở routes/einvoice.ts.
  */
 
 /** Cửa sổ quét khi chưa bật tự xuất (nhánh phiếu khách yêu cầu HĐ). */
 export const SO_NGAY_NHIN_LAI_DEM = 7
-/** Trần số phiếu MỘT cửa hàng mỗi đêm — hàng đợi xếp phiếu giao sớm trước, phần vượt trần chờ
- *  các đêm sau (phiếu bị chặn vẫn nằm lại hàng đợi và vẫn chiếm chỗ trong trần). */
-export const TRAN_PHIEU_MOI_DEM = 300
+/**
+ * TRẦN SỐ LẦN GỌI NHÀ CUNG CẤP HĐĐT (VNPT) một cửa hàng mỗi đêm — phần tốn kém của lượt (mỗi lần gọi
+ * còn nghỉ 300ms). Phiếu KHÔNG tới nhà cung cấp — thiếu tồn kho thuế, có trả hàng, chờ duyệt, đã có số —
+ * KHÔNG tính vào trần.
+ *
+ * Vì sao (17/12/2026): trần cũ đếm 300 PHIẾU ĐẦU HÀNG ĐỢI. Phiếu bị chặn và phiếu có trả hàng nằm lại
+ * hàng đợi mãi nên cứ chiếm chỗ; khi chúng gần 300 thì phiếu mới xuất được không bao giờ tới lượt — giữa
+ * 12/2026 mỗi đêm chỉ xuất được một phần nhỏ trong khi hàng đợi phình ra.
+ */
+export const TRAN_GOI_NCC_MOI_DEM = 300
+/** Trần số phiếu hàng đợi lượt đêm ĐỌC — chống đọc vô hạn khi phiếu bị chặn dồn đống. Cắt ở đây thì
+ *  PHẢI báo (chamTranQuet), không được im như thể đã xét hết. */
+export const TRAN_QUET_MOI_DEM = 2000
+/** Cỡ một trang khi ĐỌC hàng đợi — findInvoiceQueue nhận tối đa 1000 phiếu một lần. */
+export const CO_TRANG_DOC_DEM = 1000
+/** Cỡ một đoạn khi XÉT: hỏi Shopee thông tin HĐ khách khai + đọc cờ chờ duyệt theo từng đoạn, nên lượt
+ *  dừng vì đủ trần gọi thì các đoạn sau không tốn lượt hỏi Shopee. Bằng cửa sổ của trần cũ. */
+export const CO_DOAN_XET_DEM = 300
 /** Cờ trên vatBuyerInfo: thông tin HĐ có MST gửi qua trang công khai, chờ nhân viên duyệt. */
 export const CO_CHO_DUYET = '"choDuyet":true'
 
@@ -153,29 +170,236 @@ export interface KetQuaPhieu {
 }
 
 /**
+ * BỘ XÉT TỒN KHO THUẾ THEO THỨ TỰ LƯỢT ĐÊM — một bộ cho cả đêm thật (cron) lẫn mô phỏng (màn hình).
+ *  - `xet(p)`: phiếu này xuất NGAY LÚC NÀY thì chốt tồn nói gì. Không đổi tồn.
+ *  - `daXuat(p)`: phiếu đã phát hành được ⇒ trừ tồn cho các phiếu sau (đêm thật trừ vì bản ghi HĐ SENT
+ *    vừa tạo lọt vào truy vấn "đã bán"). Phiếu bị chặn, hay gọi NCC mà hỏng, KHÔNG trừ gì — phiếu sau
+ *    cần cùng mã vẫn còn tồn.
+ * Tồn đầu lượt đọc MỘT lần trước khi xuất phiếu nào, rồi trừ dần ở đây: đọc lại giữa lượt thì tồn đã
+ * gồm các phiếu vừa xuất ⇒ trừ hai lần.
+ */
+export interface BoXetTonThue {
+    xet(p: PhieuMoPhong): KetQuaPhieu
+    daXuat(p: PhieuMoPhong): void
+    /** Tồn hiện tại (sau các phiếu đã ghi nhận xuất). */
+    readonly ton: TonThue
+}
+
+export function taoBoXetTonThue(tonBanDau: TonThue): BoXetTonThue {
+    const ton: TonThue = { imp: { ...tonBanDau.imp }, out: { ...tonBanDau.out }, back: { ...tonBanDau.back } }
+    const daXuatId = new Set<string>()
+    return {
+        ton,
+        xet(p) {
+            const goc = { id: p.id, receiptNumber: p.receiptNumber ?? null }
+            if (p.daCoSo || daXuatId.has(p.id)) return { ...goc, ketQua: 'da-co-so', thieu: [] }
+            const thieu = thieuTonThue(p.itemsXuat, ton)
+            return thieu.length ? { ...goc, ketQua: 'chan', thieu } : { ...goc, ketQua: 'qua', thieu: [] }
+        },
+        daXuat(p) {
+            if (daXuatId.has(p.id)) return
+            for (const [k, q] of Object.entries(luongTruKhiXuat(p.itemsGoc))) ton.out[k] = (ton.out[k] || 0) + q
+            daXuatId.add(p.id)
+        },
+    }
+}
+
+/**
  * Chạy lại lượt đêm TRÊN GIẤY, đúng thứ tự hàng đợi (cũ trước): phiếu qua chốt thì coi như
- * đã xuất ⇒ trừ tồn cho các phiếu sau (đêm thật trừ vì bản ghi HĐ SENT vừa tạo lọt vào truy
- * vấn "đã bán"); phiếu bị chặn không trừ gì. Không mô phỏng thì màn hình báo THIẾU HỤT:
- * hai phiếu cùng cần 2 cái mà tồn có 3 thì từng phiếu "đủ", nhưng đêm thật phiếu thứ hai bị chặn.
+ * đã xuất ⇒ trừ tồn cho các phiếu sau; phiếu bị chặn không trừ gì. Không mô phỏng thì màn hình
+ * báo THIẾU HỤT: hai phiếu cùng cần 2 cái mà tồn có 3 thì từng phiếu "đủ", nhưng đêm thật phiếu
+ * thứ hai bị chặn.
  *
  * Giả định duy nhất: phiếu qua chốt tồn thì NCC phát hành thành công. Lỗi phía NCC/mạng
  * không đoán trước được — lỗi đó chỉ làm tồn còn NHIỀU hơn, tức màn hình nghiêng về báo dư
  * một phiếu chứ không bỏ sót mã đang thiếu thật.
  */
 export function moPhongXuatDem(phieu: PhieuMoPhong[], tonBanDau: TonThue): { ketQua: KetQuaPhieu[]; tonSau: TonThue } {
-    const ton: TonThue = { imp: { ...tonBanDau.imp }, out: { ...tonBanDau.out }, back: { ...tonBanDau.back } }
-    const daXuat = new Set<string>()
+    const bo = taoBoXetTonThue(tonBanDau)
     const ketQua: KetQuaPhieu[] = []
     for (const p of phieu) {
-        const goc = { id: p.id, receiptNumber: p.receiptNumber ?? null }
-        if (p.daCoSo || daXuat.has(p.id)) { ketQua.push({ ...goc, ketQua: 'da-co-so', thieu: [] }); continue }
-        const thieu = thieuTonThue(p.itemsXuat, ton)
-        if (thieu.length) { ketQua.push({ ...goc, ketQua: 'chan', thieu }); continue }
-        for (const [k, q] of Object.entries(luongTruKhiXuat(p.itemsGoc))) ton.out[k] = (ton.out[k] || 0) + q
-        daXuat.add(p.id)
-        ketQua.push({ ...goc, ketQua: 'qua', thieu: [] })
+        const kq = bo.xet(p)
+        if (kq.ketQua === 'qua') bo.daXuat(p)
+        ketQua.push(kq)
     }
-    return { ketQua, tonSau: ton }
+    return { ketQua, tonSau: bo.ton }
+}
+
+// ─── Trình tự cả lượt đêm ────────────────────────────────────────────────────
+
+/** Các trường của một dòng hàng đợi (findInvoiceQueue) mà luật đọc. */
+export interface DongHangDoiDem {
+    id: string
+    receiptNumber?: string | null
+    hasReturn?: boolean | null
+    hasBuyerInfo?: boolean | null
+    deliveredAt?: Date | string | null
+    orderDate?: Date | string | null
+}
+
+/** Kết quả xuất THẬT một phiếu (đêm thật). Màn hình không xuất — nó giả định NCC phát hành thành công. */
+export interface KetQuaXuatThat {
+    /** Đã gọi nhà cung cấp HĐĐT ⇒ tính vào trần — thành công hay hỏng đều tính. Không chắc ⇒ true. */
+    goiNcc: boolean
+    /** Phát hành được ⇒ trừ tồn kho thuế cho các phiếu sau. */
+    daPhatHanh: boolean
+    /** Chốt tồn của CHÍNH đường xuất chặn (tồn đổi giữa lượt) — kèm danh sách thiếu có cấu trúc. */
+    chan?: boolean
+    thieu?: ThieuMotMa[]
+    /** Đường xuất thấy phiếu đã có số (vừa có người xuất tay) — không gọi nhà cung cấp. */
+    daCoSo?: boolean
+}
+
+/** Phần đọc / xuất của một lượt — đêm thật và màn hình đưa vào khác nhau, LUẬT thì chung (chayLuotDem). */
+export interface NguonLuotDem<R extends DongHangDoiDem> {
+    /** Một trang hàng đợi, xếp CŨ TRƯỚC, thứ tự xác định (để phân trang không lặp / sót). */
+    docTrang(offset: number, limit: number): Promise<R[]>
+    /** Phiếu đã có số, dòng hàng gốc + đã bung combo của từng phiếu, và TỒN KHO THUẾ ĐẦU LƯỢT cho mọi mã liên quan. */
+    docChotTon(phieu: R[]): Promise<{ phieu: Map<string, PhieuMoPhong>; ton: TonThue }>
+    /** Phiếu (trong danh sách id) mang cờ thông tin HĐ chờ duyệt. Hỏng thì NÉM. */
+    docChoDuyet(ids: string[]): Promise<Set<string>>
+    /** Đọc cờ chờ duyệt hỏng: 'nem' (màn hình — thà báo lỗi), 'de-lai' (đêm — để lại mọi phiếu có thông tin người mua). */
+    khiChoDuyetHong: 'nem' | 'de-lai'
+    /** Đêm thật: hỏi thêm (thông tin HĐ khách khai trên Shopee) trước khi lọc một đoạn — được đổi `hasBuyerInfo`. */
+    truocKhiLoc?(doan: R[]): Promise<void>
+    /** Đêm thật: xuất một phiếu đã qua chốt tồn. Không có ⇒ mô phỏng. */
+    xuat?(r: R, p: PhieuMoPhong): Promise<KetQuaXuatThat>
+}
+
+export interface KetQuaLuotDem {
+    /** Số phiếu đã đọc (không trùng, ≤ tranQuet). */
+    soQuet: number
+    /** Hàng đợi dài hơn trần quét — phần giao sau chưa được đọc. */
+    chamTranQuet: boolean
+    soCoTraHang: number
+    /** Để lại vì thông tin HĐ chờ duyệt (gồm cả phiếu để lại vì đọc cờ hỏng — đêm). */
+    soChoDuyet: number
+    /** Trong đó: để lại vì ĐỌC CỜ chờ duyệt hỏng (chỉ đêm). */
+    soDeLaiDocCoHong: number
+    soNgoaiDieuKien: number
+    /** Phiếu chưa được xét vì lượt đã đủ trần gọi NCC (kể cả mọi phiếu ở các đoạn sau). */
+    soChuaToiLuot: number
+    /** Lượt dừng vì đủ trần gọi NCC mà vẫn còn phiếu chưa xét. */
+    chamTranGoiNcc: boolean
+    soLanGoiNcc: number
+    /** Kết quả từng phiếu ĐÃ XÉT, đúng thứ tự; `phieu` cùng thứ tự. */
+    ketQua: KetQuaPhieu[]
+    phieu: PhieuMoPhong[]
+    tonSau: TonThue
+}
+
+/**
+ * MỘT LƯỢT TỰ XUẤT HĐĐT ĐÊM — trình tự dùng chung cho cron 20:30 (xuất thật) và màn «Mã đang chặn
+ * hoá đơn» (mô phỏng). Đổi trình tự ở đây thì cả hai đổi cùng lúc.
+ *  1. Đọc hàng đợi theo trang, cũ trước, tới hết hoặc chạm trần quét (đọc dư 1 phiếu để BIẾT có bị cắt).
+ *  2. Bỏ phiếu có trả hàng.
+ *  3. Đọc dữ liệu chốt tồn MỘT lần cho mọi phiếu, trước khi xuất phiếu nào.
+ *  4. Xét từng đoạn: (đêm: hỏi Shopee) → cờ chờ duyệt → lọc phiếu đủ điều kiện → từng phiếu: đã có số /
+ *     thiếu tồn ⇒ bỏ qua, KHÔNG tính vào trần; qua chốt ⇒ xuất (đêm) hoặc coi như xuất được (màn hình).
+ *     Đủ trần gọi NCC thì dừng; phần còn lại là "chưa tới lượt".
+ */
+export async function chayLuotDem<R extends DongHangDoiDem>(
+    nguon: NguonLuotDem<R>,
+    o: { autoFrom: Date | null; tranGoiNcc?: number; tranQuet?: number; coTrangDoc?: number; coDoanXet?: number },
+): Promise<KetQuaLuotDem> {
+    const tranGoi = o.tranGoiNcc ?? TRAN_GOI_NCC_MOI_DEM
+    const tranQuet = o.tranQuet ?? TRAN_QUET_MOI_DEM
+    const coTrang = Math.max(1, o.coTrangDoc ?? CO_TRANG_DOC_DEM)
+    const coDoan = Math.max(1, o.coDoanXet ?? CO_DOAN_XET_DEM)
+
+    // 1. Đọc theo trang. offset = số dòng đã đọc (trước khi bỏ trùng) — khớp OFFSET của SQL.
+    const doc: R[] = []
+    let chamTranQuet = false
+    for (;;) {
+        const conCho = tranQuet - doc.length
+        const xin = Math.min(coTrang, conCho + 1)
+        const trang = await nguon.docTrang(doc.length, xin)
+        if (trang.length > conCho) { doc.push(...trang.slice(0, conCho)); chamTranQuet = true; break }
+        doc.push(...trang)
+        if (trang.length < xin) break
+    }
+    const daGap = new Set<string>()
+    const hangDoi = doc.filter(r => { const id = String(r.id); if (daGap.has(id)) return false; daGap.add(id); return true })
+
+    // 2. Đơn có trả hàng/hoàn tiền KHÔNG tự xuất.
+    const clean = boPhieuCoTraHang(hangDoi)
+    const kq: KetQuaLuotDem = {
+        soQuet: hangDoi.length, chamTranQuet, soCoTraHang: hangDoi.length - clean.length,
+        soChoDuyet: 0, soDeLaiDocCoHong: 0, soNgoaiDieuKien: 0, soChuaToiLuot: 0,
+        chamTranGoiNcc: false, soLanGoiNcc: 0, ketQua: [], phieu: [], tonSau: { imp: {}, out: {}, back: {} },
+    }
+    if (!clean.length) return kq
+
+    // 3. Dữ liệu chốt tồn — một lần, trước khi xuất phiếu nào.
+    const { phieu: theoId, ton } = await nguon.docChotTon(clean)
+    const bo = taoBoXetTonThue(ton)
+
+    // 4. Xét từng đoạn, cũ trước.
+    xet: for (let i = 0; i < clean.length; i += coDoan) {
+        if (kq.soLanGoiNcc >= tranGoi) { kq.chamTranGoiNcc = true; kq.soChuaToiLuot += clean.length - i; break }
+        const doan = clean.slice(i, i + coDoan)
+        if (nguon.truocKhiLoc) await nguon.truocKhiLoc(doan)
+        const idsCoTt = doan.filter(r => r.hasBuyerInfo).map(r => String(r.id))
+        let choDuyet = new Set<string>()
+        let docCoHong = false
+        if (idsCoTt.length) {
+            try {
+                choDuyet = await nguon.docChoDuyet(idsCoTt)
+            } catch (e) {
+                if (nguon.khiChoDuyetHong === 'nem') throw e
+                docCoHong = true
+                kq.soDeLaiDocCoHong += idsCoTt.length
+            }
+        }
+        const du = locPhieuXuatDem(doan, { autoFrom: o.autoFrom, choDuyet, docCoHong })
+        const deLai = doan.filter(r => r.hasBuyerInfo && (docCoHong || choDuyet.has(String(r.id)))).length
+        kq.soChoDuyet += deLai
+        kq.soNgoaiDieuKien += doan.length - du.length - deLai
+        for (let j = 0; j < du.length; j++) {
+            if (kq.soLanGoiNcc >= tranGoi) {
+                kq.chamTranGoiNcc = true
+                kq.soChuaToiLuot += (du.length - j) + (clean.length - i - doan.length)
+                break xet
+            }
+            const r = du[j]
+            const p = theoId.get(String(r.id))
+            if (!p) throw new Error(`Thiếu dữ liệu chốt tồn của phiếu ${r.receiptNumber || r.id}`)
+            let k = bo.xet(p)
+            if (k.ketQua === 'qua') {
+                if (!nguon.xuat) {
+                    kq.soLanGoiNcc++
+                    bo.daXuat(p)
+                } else {
+                    const that = await nguon.xuat(r, p)
+                    if (that.goiNcc) kq.soLanGoiNcc++
+                    if (that.daPhatHanh) bo.daXuat(p)
+                    else if (that.chan) k = { ...k, ketQua: 'chan', thieu: that.thieu || [] }
+                    else if (that.daCoSo) k = { ...k, ketQua: 'da-co-so', thieu: [] }
+                }
+            }
+            kq.ketQua.push(k)
+            kq.phieu.push(p)
+        }
+    }
+    kq.tonSau = bo.ton
+    return kq
+}
+
+/** Câu nói rõ lượt đêm KHÔNG xét hết hàng đợi vì trần nào — chung cho tin tổng kết đêm và màn «Mã đang
+ *  chặn hoá đơn». '' = không chạm trần nào. */
+export function moTaChamTran(o: { chamTranGoiNcc: boolean; chamTranQuet: boolean; soChuaToiLuot: number; tranGoiNcc?: number; tranQuet?: number }): string {
+    const so = (n: number) => n.toLocaleString('vi-VN')
+    const phan: string[] = []
+    if (o.chamTranGoiNcc) {
+        const tran = so(o.tranGoiNcc ?? TRAN_GOI_NCC_MOI_DEM)
+        phan.push(`Lượt 20:30 dừng khi đủ ${tran} lần gọi nhà cung cấp hoá đơn — ${so(o.soChuaToiLuot)} phiếu giao sau chưa tới lượt `
+            + `(phiếu bị chặn vì thiếu tồn kho thuế không tính vào ${tran} lần này).`)
+    }
+    if (o.chamTranQuet) {
+        const tran = so(o.tranQuet ?? TRAN_QUET_MOI_DEM)
+        phan.push(`Hàng đợi dài hơn ${tran} phiếu: lượt 20:30 chỉ đọc ${tran} phiếu giao sớm nhất — phiếu giao sau chưa được xét.`)
+    }
+    return phan.join(' ')
 }
 
 export interface MaChan {

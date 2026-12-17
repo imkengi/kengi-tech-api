@@ -9,6 +9,9 @@
  * Rủi ro của cách này là đọc thông báo dạng chữ: đổi câu chữ ở chỗ sinh lỗi là
  * bộ gộp mù mà không ai biết. Nên có ca canh riêng cho `soKhongDoc` — nó phải
  * ĐẾM được phần không đọc nổi thay vì im lặng bỏ qua.
+ *
+ * Từ 17/12/2026 nguồn chính là danh sách CÓ CẤU TRÚC (ca 12); tách chữ chỉ còn là
+ * đường dự phòng — và phải đọc được mã có dấu cách (ca 11, «AB12 Pro» từng còn «Pro»).
  */
 
 import { gomThieuTonThue, moTaThieuTonThue } from '../src/lib/gomThieuTonThue'
@@ -100,6 +103,47 @@ function main() {
     ok('10b. đếm đúng phần còn lại khi cắt bớt', /…và 7 mã nữa/.test(cat), cat.slice(-40))
     ok('10c. không cắt thì KHÔNG có đuôi "và N mã nữa"',
         !/mã nữa/.test(moTaThieuTonThue(nhieu, 20)), moTaThieuTonThue(nhieu, 20).slice(-40))
+
+    /* 11 — MÃ CÓ DẤU CÁCH (17/12/2026). Bản cũ bắt mã bằng `([^\s,]+)` ⇒ «AB12 Pro» chỉ còn «Pro», và mọi mã
+     * cùng chữ cuối dồn thành MỘT dòng trong tin tổng kết đêm. Mã bịa (repo công khai). */
+    const sp1 = gomThieuTonThue([L('TEST-AB12 Pro thiếu 2, TEST-CD34 Pro thiếu 1')])
+    ok('11. mã có dấu cách trong CÙNG một lỗi: hai mã riêng, giữ nguyên tên',
+        JSON.stringify(sp1.theoSku.map(x => [x.sku, x.thieu, x.soPhieu])) === JSON.stringify([['TEST-AB12 Pro', 2, 1], ['TEST-CD34 Pro', 1, 1]]), sp1.theoSku)
+    const sp2 = gomThieuTonThue([L('TEST-AB12 Pro thiếu 2'), L('TEST-CD34 Pro thiếu 1')])
+    ok('11b. hai phiếu, hai mã cùng chữ cuối «Pro»: KHÔNG dồn thành một dòng «Pro» (thiếu 3, chặn 2)',
+        sp2.theoSku.length === 2 && !sp2.theoSku.some(x => x.sku === 'Pro'), sp2.theoSku)
+    // Đúng mẫu câu issueInvoiceForTransaction sinh: 3 mã đầu + "+N mã khác", đuôi hướng dẫn sau "—"
+    const cau = (ds: [string, number][]) => `Thiếu TỒN KHO THUẾ (${ds.slice(0, 3).map(([s, n]) => `${s} thiếu ${n}`).join(', ')}`
+        + `${ds.length > 3 ? ` +${ds.length - 3} mã khác` : ''}) — nhập phiếu nhập/chứng từ đầu vào đủ số lượng rồi xuất lại`
+    const sp3 = gomThieuTonThue([cau([['TEST-AB12 Pro', 1], ['TEST-CD34 Pro Max', 2], ['TEST-EF56', 3], ['TEST-GH78', 4], ['TEST-IJ90', 5]])])
+    ok('11c. mẫu câu thật của đường xuất (5 mã, nêu 3 + "+2 mã khác"): tách đủ 3 mã có dấu cách',
+        JSON.stringify(sp3.theoSku.map(x => x.sku).sort()) === JSON.stringify(['TEST-AB12 Pro', 'TEST-CD34 Pro Max', 'TEST-EF56']) && sp3.soKhongDoc === 0, sp3)
+    ok('11d. "+2 mã khác" KHÔNG im lặng bỏ: soMaKhongTen = 2, tóm tắt có nhắc',
+        sp3.soMaKhongTen === 2 && /thêm 2 lượt mã thiếu mà câu lỗi không nêu tên/.test(moTaThieuTonThue(sp3)), { soMaKhongTen: sp3.soMaKhongTen, mo: moTaThieuTonThue(sp3) })
+    const sp4 = gomThieuTonThue([L('TEST-AB12 (Pro) thiếu 1, TEST-X thiếu 2')])
+    ok('11e. mã có dấu ngoặc không bị cắt giữa chừng',
+        JSON.stringify(sp4.theoSku.map(x => x.sku).sort()) === JSON.stringify(['TEST-AB12 (Pro)', 'TEST-X']), sp4.theoSku)
+    const sp5 = gomThieuTonThue(['THIẾU TỒN KHO THUẾ: TEST-AB12 Pro thiếu 1 — nhập chứng từ đầu vào trước, nếu không sẽ KHÔNG xuất được HĐ'])
+    ok('11f. dạng dấu hai chấm (drawer) với mã có dấu cách', sp5.theoSku.length === 1 && sp5.theoSku[0].sku === 'TEST-AB12 Pro', sp5.theoSku)
+
+    /* 12 — NGUỒN CHÍNH: danh sách CÓ CẤU TRÚC của chốt tồn ({ thieu: [{ sku, thieu }] } mỗi phiếu). Không đoán gì
+     * từ câu chữ ⇒ mã có dấu cách, dấu phẩy, ngoặc… đều nguyên vẹn. */
+    const ct = gomThieuTonThue([
+        { thieu: [{ sku: 'TEST-AB12 Pro', thieu: 2 }, { sku: 'TEST-CD34 Pro', thieu: 1 }] },
+        { thieu: [{ sku: ' test-ab12 pro ', thieu: 1 }] },
+    ])
+    ok('12. có cấu trúc: cộng dồn theo mã, khác hoa/thường + dấu cách hai đầu là CÙNG mã (như LOWER(TRIM()) của chốt tồn)',
+        JSON.stringify(ct.theoSku.map(x => [x.sku, x.thieu, x.soPhieu])) === JSON.stringify([['TEST-AB12 Pro', 3, 2], ['TEST-CD34 Pro', 1, 1]]), ct.theoSku)
+    const ct2 = gomThieuTonThue([{ thieu: [{ sku: 'TEST-A', thieu: 1 }, { sku: 'test-a', thieu: 2 }] }])
+    ok('12b. cùng mã lặp trong MỘT phiếu: cộng thiếu, nhưng chỉ tính một phiếu', ct2.theoSku[0]?.thieu === 3 && ct2.theoSku[0]?.soPhieu === 1, ct2.theoSku)
+    const ct3 = gomThieuTonThue([{ thieu: [{ sku: 'TEST-AB12 Pro', thieu: 1 }] }, 'Timeout khi gọi VNPT', L('TEST-AB12 Pro thiếu 2')])
+    ok('12c. trộn có cấu trúc + dự phòng chữ: cùng mã gộp một dòng, lỗi khác vẫn đếm riêng',
+        ct3.theoSku.length === 1 && ct3.theoSku[0].thieu === 3 && ct3.theoSku[0].soPhieu === 2 && ct3.loiKhac === 1 && ct3.soKhongDoc === 0, ct3)
+    const ct4 = gomThieuTonThue([{ thieu: [] }, { thieu: [{ sku: '   ', thieu: 1 }] }])
+    ok('12d. có cấu trúc mà danh sách rỗng / mã trống ⇒ soKhongDoc (không phải "lỗi khác", không im lặng)',
+        ct4.soKhongDoc === 2 && ct4.loiKhac === 0 && ct4.theoSku.length === 0, ct4)
+    const mo2 = moTaThieuTonThue(ct)
+    ok('12e. tóm tắt hiện nguyên mã có dấu cách', mo2.includes('TEST-AB12 Pro (thiếu 3, chặn 2 phiếu)') && mo2.includes('TEST-CD34 Pro (thiếu 1, chặn 1 phiếu)'), mo2)
 
     console.log(`\n${dat}/${dat + hong} ca đạt`)
     if (hong) process.exit(1)

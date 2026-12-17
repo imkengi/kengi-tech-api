@@ -11,7 +11,7 @@
  *     giả, NCC hoá đơn giả ⇒ cùng phiếu được thử, cùng phiếu xuất được, cùng mã + số phiếu bị chặn
  *     như tin tổng kết đêm. Lệch một phiếu là đỏ.
  *  D. Biến thể điều kiện: tự xuất tắt, mốc bật trong cửa sổ 7 ngày, chưa cấu hình, NCC lạ,
- *     hàng đợi rỗng, chạm trần 300 phiếu.
+ *     hàng đợi rỗng.
  *  E. "THÀ IM CÒN HƠN BÁO SAI": đọc hỏng ở BẤT KỲ bước nào ⇒ lỗi (HTTP 500), không bao giờ "0 mã".
  *  F. HTTP + QUYỀN: y như GET /queue (einvoiceAuth + einvoice.view — từ 10/12/2026; trước chỉ cần
  *     đăng nhập), khai trước /:id, không trả chi tiết từng phiếu, chưa đăng nhập ⇒ 401, thiếu quyền ⇒ 403.
@@ -19,6 +19,10 @@
  *     (issueInvoiceForTransaction, POST /issue, /queue/run theo tick, nháp /from-sale) PHẢI CHẶN phiếu ONLINE-MII- và phiếu
  *     có đơn platform 'mii' — không bản ghi EInvoice (kể cả ERROR), không gọi NCC, lô chừa lại rồi chạy tiếp; PHẢI CHO QUA
  *     phiếu ONLINE-SPE- thường và phiếu quầy; đọc đơn online hỏng ⇒ không xuất.
+ *  H. TRẦN = SỐ LẦN GỌI NHÀ CUNG CẤP, không phải số phiếu đầu hàng đợi (17/12/2026): phiếu bị chặn ở đầu
+ *     hàng ≥ trần vẫn để phiếu mới xuất được; đủ 300 lần gọi thì dừng và BÁO; hàng đợi dài hơn trần quét thì
+ *     BÁO; VNPT hỏng không ăn tồn; chốt tồn của đường xuất chặn giữa lượt ⇒ danh sách thiếu có cấu trúc;
+ *     mã có dấu cách («AB12 Pro») không dồn thành một dòng trong tin đêm. Trình tự chayLuotDem thử riêng.
  *
  * Dữ liệu toàn bộ là mã giả TEST-… (repo công khai). Không DB, không mạng: máy chủ thử nghe
  * 127.0.0.1 cổng ngẫu nhiên, mọi fetch ra ngoài bị chặn và đếm.
@@ -30,8 +34,9 @@ import { runQueueForStore } from '../src/cron/einvoiceQueue'
 import { getProvider } from '../src/services/einvoice'
 import {
     thieuTonThue, luongTruKhiXuat, moPhongXuatDem, gomMaChan, demKetQua, mocQuetDem, locPhieuXuatDem,
-    boPhieuCoTraHang, TRAN_PHIEU_MOI_DEM,
+    boPhieuCoTraHang, chayLuotDem, moTaChamTran, TRAN_GOI_NCC_MOI_DEM, TRAN_QUET_MOI_DEM,
 } from '../src/lib/maChanHoaDon'
+import type { NguonLuotDem, PhieuMoPhong, TonThue, KetQuaXuatThat } from '../src/lib/maChanHoaDon'
 
 let dat = 0, hongCa = 0
 const ok = (ten: string, dk: boolean, thucTe?: unknown) => {
@@ -147,11 +152,13 @@ type Dem = { ghi: string[]; ddl: number; sql: string[]; thuPhieu: string[]; taoH
 
 /**
  * prisma giả. choGhi=false (màn hình): MỌI lệnh ghi / DDL bị đếm và NÉM. choGhi=true (đêm thật):
- * ghi được ghi lại vào db. hong: các bước đọc giả vờ hỏng.
+ * ghi được ghi lại vào db. hong: các bước đọc giả vờ hỏng. sauDocNhap: gọi SAU mỗi lần đọc tồn nhập
+ * (lần thứ `lan`) — để đổi tồn giữa lượt (đêm đọc chốt tồn đầu lượt ở lần 1, đường xuất từng phiếu đọc lại).
  */
-function taoPrisma(db: Db, o: { choGhi?: boolean; hong?: string[] } = {}) {
+function taoPrisma(db: Db, o: { choGhi?: boolean; hong?: string[]; sauDocNhap?: (lan: number) => void } = {}) {
     const dem: Dem = { ghi: [], ddl: 0, sql: [], thuPhieu: [], taoHd: [], docDon: [] }
     const hong = new Set(o.hong || [])
+    let lanDocNhap = 0
     const vo = (buoc: string) => { if (hong.has(buoc)) throw new Error(`đọc hỏng (giả): ${buoc}`) }
     const ghi = (ten: string) => {
         dem.ghi.push(ten)
@@ -181,7 +188,8 @@ function taoPrisma(db: Db, o: { choGhi?: boolean; hong?: string[] } = {}) {
             .filter(t => TRANG_THAI_BAN.includes(t.status))
             .filter(t => ngayDon(t) >= from.getTime() && ngayDon(t) <= to.getTime())
             .filter(t => !daXuatHd(db, t.id))
-            .sort((a, b) => ngayDon(a) - ngayDon(b))
+            // như SQL: ORDER BY ngày giao, rồi t.id phá hoà (phân trang OFFSET cần thứ tự xác định)
+            .sort((a, b) => ngayDon(a) - ngayDon(b) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
             .slice(off, off + lim)
             .map(t => ({
                 id: t.id, receiptNumber: t.receiptNumber, customerName: t.customerName, customerPhone: null, total: t.total,
@@ -208,7 +216,12 @@ function taoPrisma(db: Db, o: { choGhi?: boolean; hong?: string[] } = {}) {
             dem.sql.push(sql.replace(/\s+/g, ' ').slice(0, 60))
             if (/^\s*(INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|TRUNCATE)\b/i.test(sql)) { ghi(`$queryRawUnsafe ${sql.trim().slice(0, 30)}`); return [] }
             if (sql.includes('JOIN "OnlineOrder" o') && sql.includes('AS "hasBuyerInfo"')) { vo('hangDoi'); return hangDoi(sql, params) }
-            if (sql.includes('"ImportReceiptItem"')) { vo('tonNhap'); return theoKhoa(db.nhap, params[0]) }
+            if (sql.includes('"ImportReceiptItem"')) {
+                vo('tonNhap')
+                const kq = theoKhoa(db.nhap, params[0])
+                o.sauDocNhap?.(++lanDocNhap)
+                return kq
+            }
             if (sql.includes('FROM "TransactionItem" i JOIN "Transaction" t')) { vo('daBan'); return daBan(params[0]) }
             if (sql.includes(`adj."invoiceType" = 'ADJUSTMENT'`)) { vo('traLai'); return theoKhoa(db.traLai, params[0]) }
             if (sql.includes(`LIKE 'ONLINE-SPE-%'`)) return []
@@ -387,6 +400,109 @@ function kichBanMii(): Db {
     return db
 }
 
+const tuXuatBat30Ngay = () => dbMoi({ provider: 'vnpt', extra: { autoIssueOnDelivery: true, autoIssueSince: ngayTruoc(30).toISOString() } })
+
+/** «PHIẾU CHẶN Ở ĐẦU HÀNG ≥ TRẦN» (17/12/2026): `soChan` phiếu CŨ NHẤT thiếu tồn kho thuế + 9 phiếu có trả hàng,
+ *  rồi 5 phiếu mới đủ tồn. Trần cũ (300 phiếu đầu hàng đợi) ⇒ cả 300 chỗ là phiếu bị chặn, đêm xuất 0 hoá đơn
+ *  và 5 phiếu mới không bao giờ tới lượt. */
+function kichBanChanDauHang(soChan: number): () => Db {
+    return () => {
+        const db = tuXuatBat30Ngay()
+        sp(db, 'p-chan', 'TEST-CHAN'); sp(db, 'p-du', 'TEST-DU'); sp(db, 'p-tra', 'TEST-TRA')
+        db.nhap.push({ sku: 'TEST-DU', q: 5 })
+        for (let i = 0; i < soChan; i++) phieu(db, 2000 + i, [['p-chan', 1]], { ngay: 20, gio: i / 100 })
+        for (let i = 0; i < 9; i++) phieu(db, 2500 + i, [['p-tra', 1]], { ngay: 15, gio: i / 100, traHang: true })
+        for (let i = 0; i < 5; i++) phieu(db, 2600 + i, [['p-du', 1]], { ngay: 2, gio: i / 100 })
+        return db
+    }
+}
+
+/** Đủ trần GỌI NCC: `soDu` phiếu đủ tồn (cũ trước) + 3 phiếu bị chặn chen giữa (không được tính vào trần). */
+function kichBanDuTranGoi(soDu: number): () => Db {
+    return () => {
+        const db = tuXuatBat30Ngay()
+        sp(db, 'p-du', 'TEST-DU'); sp(db, 'p-chan', 'TEST-CHAN')
+        db.nhap.push({ sku: 'TEST-DU', q: 100_000 })
+        for (let i = 0; i < soDu; i++) phieu(db, 3000 + i, [['p-du', 1]], { ngay: 20, gio: i / 100 })
+        for (let i = 0; i < 3; i++) phieu(db, 3900 + i, [['p-chan', 1]], { ngay: 20, gio: (25 + 50 * i) / 100 + 0.001 })
+        return db
+    }
+}
+
+/** Hàng đợi DÀI HƠN trần quét: TRAN_QUET_MOI_DEM + 1 phiếu, tất cả bị chặn (không gọi NCC ⇒ chỉ chạm trần quét). */
+function kichBanHangDoiDai(): Db {
+    const db = tuXuatBat30Ngay()
+    sp(db, 'p-chan', 'TEST-CHAN')
+    for (let i = 0; i <= TRAN_QUET_MOI_DEM; i++) phieu(db, 10000 + i, [['p-chan', 1]], { ngay: 25, gio: i / 1000 })
+    return db
+}
+
+/** Mã CÓ DẤU CÁCH, cùng chữ cuối («… Pro») — tin đêm phải tách riêng từng mã. Mã bịa (repo công khai). */
+function kichBanMaCoDauCach(): Db {
+    const db = tuXuatBat30Ngay()
+    sp(db, 'p-ab', 'TEST-AB12 Pro'); sp(db, 'p-cd', 'TEST-CD34 Pro'); sp(db, 'p-ef', 'TEST-EF56 Pro Max')
+    db.nhap.push({ sku: 'TEST-AB12 Pro', q: 1 })
+    phieu(db, 61, [['p-ab', 3]], { ngay: 3 })                          // chặn: TEST-AB12 Pro thiếu 2
+    phieu(db, 62, [['p-cd', 1]], { ngay: 3, gio: 1 })                  // chặn: TEST-CD34 Pro thiếu 1
+    phieu(db, 63, [['p-cd', 2], ['p-ef', 1]], { ngay: 3, gio: 2 })     // chặn hai mã
+    phieu(db, 64, [['p-ab', 1]], { ngay: 3, gio: 3 })                  // qua (phiếu 61 bị chặn không ăn tồn)
+    return db
+}
+
+/** Tồn ĐỔI GIỮA LƯỢT: chốt đầu lượt thấy đủ, đường xuất từng phiếu đọc lại thấy thiếu (vd vừa huỷ phiếu nhập). */
+function kichBanTonDoiGiuaLuot(): Db {
+    const db = tuXuatBat30Ngay()
+    sp(db, 'p-ab', 'TEST-AB12 Pro'); sp(db, 'p-cd', 'TEST-CD34 Pro'); sp(db, 'p-du', 'TEST-DU')
+    db.nhap.push({ sku: 'TEST-AB12 Pro', q: 5 }, { sku: 'TEST-CD34 Pro', q: 5 }, { sku: 'TEST-DU', q: 5 })
+    phieu(db, 51, [['p-ab', 2]], { ngay: 3 })
+    phieu(db, 52, [['p-cd', 3]], { ngay: 3, gio: 1 })
+    phieu(db, 53, [['p-du', 1]], { ngay: 3, gio: 2 })
+    return db
+}
+
+/** NCC từ chối phiếu đầu: hai phiếu cùng mã, tồn đủ cho MỘT. */
+function kichBanNccHong(): Db {
+    const db = tuXuatBat30Ngay()
+    sp(db, 'p-x', 'TEST-X')
+    db.nhap.push({ sku: 'TEST-X', q: 1 })
+    phieu(db, 71, [['p-x', 1]], { ngay: 3 })
+    phieu(db, 72, [['p-x', 1]], { ngay: 3, gio: 1 })
+    return db
+}
+
+/** Nguồn giả cho chayLuotDem (thuần, không prisma): `n` phiếu hàng đợi, phiếu ở `canY` cần 1 TEST-Y (tồn `tonY`,
+ *  mặc định 0 ⇒ bị chặn), phiếu khác không dòng hàng (luôn qua). Ghi lại mọi lần đọc trang / hỏi trước khi lọc. */
+function nguonGia(n: number, o: { canY?: number[]; tonY?: number; trungTrang?: boolean; choDuyetHong?: boolean; coTt?: number[] } = {}) {
+    const ds = Array.from({ length: n }, (_, i) => ({
+        id: `g${String(i).padStart(3, '0')}`, receiptNumber: `G-${i}`, hasReturn: false,
+        hasBuyerInfo: (o.coTt || []).includes(i), deliveredAt: new Date('2026-12-01T00:00:00Z'),
+    }))
+    const trang: [number, number][] = []
+    const truocLoc: number[] = []
+    const nguon: NguonLuotDem<typeof ds[number]> = {
+        async docTrang(offset, limit) {
+            trang.push([offset, limit])
+            // trungTrang: trang sau lặp lại phiếu cuối của trang trước (như có phiếu mới chen vào khi đang đọc)
+            const tu = o.trungTrang && offset > 0 ? offset - 1 : offset
+            return ds.slice(tu, tu + limit)
+        },
+        async docChotTon(phieu) {
+            const m = new Map<string, PhieuMoPhong>()
+            for (const r of phieu) {
+                const i = Number(r.id.slice(1))
+                const items = (o.canY || []).includes(i) ? [{ sku: 'TEST-Y', quantity: 1 }] : []
+                m.set(r.id, { id: r.id, receiptNumber: r.receiptNumber, daCoSo: false, itemsGoc: items, itemsXuat: items })
+            }
+            const ton: TonThue = { imp: { 'test-y': o.tonY ?? 0 }, out: {}, back: {} }
+            return { phieu: m, ton }
+        },
+        async docChoDuyet() { if (o.choDuyetHong) throw new Error('đọc cờ hỏng (giả)'); return new Set<string>() },
+        khiChoDuyetHong: 'nem',
+        async truocKhiLoc(doan) { truocLoc.push(doan.length) },
+    }
+    return { nguon, trang, truocLoc }
+}
+
 /** Tắt console.* trong lúc chạy fn — route in lỗi ra console.error ở ca CỐ Ý làm hỏng, không cần in ra bộ soát. */
 async function imLog<T>(fn: () => Promise<T>): Promise<T> {
     const [l, w, e] = [console.log, console.warn, console.error]
@@ -394,42 +510,57 @@ async function imLog<T>(fn: () => Promise<T>): Promise<T> {
     try { return await fn() } finally { console.log = l; console.warn = w; console.error = e }
 }
 
-// NCC hoá đơn giả — đêm thật gọi provider.issueInvoice; ở đây luôn thành công, không chạm mạng
-let soHd = 0
+/* NCC hoá đơn giả — đêm thật gọi provider.issueInvoice; ở đây không chạm mạng. soGoiNcc đếm MỌI lần gọi (trần đêm
+ * đếm theo nó), soHd chỉ lần phát hành được. nccHongLanToi = N ⇒ N lần gọi tới trả lỗi như VNPT từ chối. */
+let soHd = 0, soGoiNcc = 0, nccHongLanToi = 0
 const vnpt: any = getProvider('vnpt')
-vnpt.issueInvoice = async () => ({ success: true, invoiceNumber: String(++soHd).padStart(8, '0'), lookupCode: 'TEST' })
+vnpt.issueInvoice = async () => {
+    soGoiNcc++
+    if (nccHongLanToi > 0) { nccHongLanToi--; return { success: false, errorMessage: 'NCC giả từ chối (ca thử)' } }
+    return { success: true, invoiceNumber: String(++soHd).padStart(8, '0'), lookupCode: 'TEST' }
+}
 vnpt.sendInvoiceEmail = async () => { throw new Error('bộ soát: không được gửi email') }
 
-/** Chạy CHÍNH lượt đêm (cron/einvoiceQueue.ts) trên CSDL giả cho phép ghi; log cron gom lại, không in. */
-async function chayDem(db: Db, hong: string[] = []) {
-    const { prisma, dem } = taoPrisma(db, { choGhi: true, hong })
+/** Chạy CHÍNH lượt đêm (cron/einvoiceQueue.ts) trên CSDL giả cho phép ghi; log cron gom lại, không in.
+ *  nghiMs: bỏ khoảng nghỉ 300ms sau mỗi lần gọi NCC cho các ca hàng trăm phiếu (mặc định = như cron). */
+async function chayDem(db: Db, hong: string[] = [], o: { nghiMs?: number; sauDocNhap?: (lan: number) => void } = {}) {
+    const { prisma, dem } = taoPrisma(db, { choGhi: true, hong, sauDocNhap: o.sauDocNhap })
     const log: string[] = []
+    const goiTruoc = soGoiNcc
     const [l, w, e] = [console.log, console.warn, console.error]
     console.log = (...a: any[]) => { log.push(a.join(' ')) }
     console.warn = console.log
     console.error = console.log
-    try { await runQueueForStore(`test_dem_${Math.random().toString(36).slice(2, 8)}`, 'TEST', prisma) }
+    try { await runQueueForStore(`test_dem_${Math.random().toString(36).slice(2, 8)}`, 'TEST', prisma, { nghiMs: o.nghiMs }) }
     finally { console.log = l; console.warn = w; console.error = e }
-    return { dem, log, thongBao: db.thongBao }
+    const tin = db.thongBao.find((t: any) => String(t.title || '').includes('Tự động xuất hoá đơn'))
+    return { dem, log, thongBao: db.thongBao, tin, goiNcc: soGoiNcc - goiTruoc }
 }
 
-/** Đọc "MÃ (thiếu X, chặn Y phiếu)" trong tin tổng kết đêm (moTaThieuTonThue). */
+/** Đọc "MÃ (thiếu X, chặn Y phiếu)" trong tin tổng kết đêm (moTaThieuTonThue). Mã ĐƯỢC chứa dấu cách
+ *  («TEST-AB12 Pro»): đọc từ sau "Thiếu chứng từ đầu vào N mã: ", tách mục theo ", " — bản cũ bắt
+ *  `[^\s,:]+` nên chính bộ soát cũng mù đúng lỗi nó phải canh. */
 function docTinDem(tin: string): Record<string, { thieu: number; soPhieu: number }> {
     const out: Record<string, { thieu: number; soPhieu: number }> = {}
-    for (const m of tin.matchAll(/([^\s,:]+) \(thiếu ([\d.]+), chặn (\d+) phiếu\)/g)) out[m[1]] = { thieu: Number(m[2]), soPhieu: Number(m[3]) }
+    const ds = tin.match(/Thiếu chứng từ đầu vào \d+ mã: ([\s\S]*)$/)
+    if (!ds) return out
+    for (const m of ds[1].matchAll(/(?:^|, )(.+?) \(thiếu ([\d.]+), chặn (\d+) phiếu\)/g)) out[m[1]] = { thieu: Number(m[2]), soPhieu: Number(m[3]) }
     return out
 }
+/** Tiêu đề tin đêm có đúng "<n> thành công" (không lẫn "300 thành công" với "0 thành công"). */
+const coThanhCong = (title: string, n: number) => title.includes(`: ${n} thành công`)
 
-async function doiChieuVoiDem(ten: string, taoDb: () => Db) {
+async function doiChieuVoiDem(ten: string, taoDb: () => Db, o: { nghiMs?: number } = {}) {
     const man = await maChanHoaDon(taoPrisma(taoDb()).prisma)
-    const { dem, thongBao } = await chayDem(taoDb())
+    const ketQuaDem = await chayDem(taoDb(), [], o)
+    const { dem, tin, goiNcc } = ketQuaDem
     const dauTien = new Map<string, any>()
     for (const p of man.phieu) if (!dauTien.has(p.id)) dauTien.set(p.id, p)
-    const thu = [...dauTien.values()].filter(p => p.ketQua !== 'da-co-so').map(p => p.id)
+    // Từ 17/12/2026 đêm chỉ ĐƯA VÀO ĐƯỜNG XUẤT phiếu qua chốt tồn: phiếu bị chặn / đã có số bỏ qua trước đó.
     const qua = [...dauTien.values()].filter(p => p.ketQua === 'qua').map(p => p.id)
-    ok(`${ten}: đêm thử ĐÚNG các phiếu màn hình xét, đúng thứ tự`, bang(dem.thuPhieu, thu), { dem: dem.thuPhieu, man: thu })
+    ok(`${ten}: đêm chỉ đưa vào đường xuất ĐÚNG các phiếu màn hình báo qua, đúng thứ tự (phiếu bị chặn không vào)`, bang(dem.thuPhieu, qua), { dem: dem.thuPhieu, man: qua })
     ok(`${ten}: đêm xuất được ĐÚNG các phiếu màn hình báo qua`, bang(dem.taoHd, qua), { dem: dem.taoHd, man: qua })
-    const tin = thongBao.find((t: any) => String(t.title || '').includes('Tự động xuất hoá đơn'))
+    ok(`${ten}: số lần gọi NCC đêm = số phiếu màn hình báo qua`, goiNcc === man.soPhieuDu, { goiNcc, du: man.soPhieuDu })
     const theoDem = docTinDem(String(tin?.message || ''))
     const soPhieuMan = Object.fromEntries(man.ma.map(m => [m.sku, m.soPhieu]))
     ok(`${ten}: cùng danh sách mã + số phiếu bị chặn như tin tổng kết đêm`,
@@ -441,12 +572,19 @@ async function doiChieuVoiDem(ten: string, taoDb: () => Db) {
     ok(`${ten}: từng phiếu thiếu đúng bằng số đêm báo (cộng dồn)`,
         Object.keys(theoDem).every(k => theoDem[k].thieu === congDon[k]) && Object.keys(congDon).length === Object.keys(theoDem).length,
         { dem: theoDem, man: congDon })
-    const coLoi = dem.thuPhieu.length - dem.taoHd.length
+    // Phiếu bị chặn KHÔNG còn là "lỗi" (17/12/2026): tiêu đề nói "<N> chờ chứng từ đầu vào"; NCC giả không hỏng ⇒ không chữ "lỗi"
+    const tieuDe = String(tin?.title || '')
     ok(`${ten}: tiêu đề tin đêm khớp số qua/chặn của màn hình`,
         !tin ? man.soPhieuDu + man.soPhieuBiChan === 0
-            : String(tin.title).includes(`${man.soPhieuDu} thành công`) && (coLoi === 0 || String(tin.title).includes(`${man.soPhieuBiChan} lỗi`)),
+            : coThanhCong(tieuDe, man.soPhieuDu) && !/lỗi/.test(tieuDe)
+            && (man.soPhieuBiChan ? tieuDe.includes(`, ${man.soPhieuBiChan} chờ chứng từ đầu vào`) : !tieuDe.includes('chờ chứng từ')),
         tin?.title)
-    return man
+    // Câu trần (nếu có) — đêm và màn hình nói CÙNG một câu
+    const cau = moTaChamTran({ chamTranGoiNcc: man.chamTranGoiNcc, chamTranQuet: man.chamTranQuet, soChuaToiLuot: man.soPhieuChuaToiLuot })
+    ok(`${ten}: câu chạm trần đêm = màn hình (${cau ? 'có' : 'không chạm trần'})`,
+        cau ? String(tin?.message || '').includes(cau) && String(man.moTaTran || '').startsWith(cau) : man.moTaTran === null && !man.chamTran,
+        { tin: tin?.message, man: man.moTaTran })
+    return { man, dem: ketQuaDem }
 }
 
 async function main() {
@@ -546,15 +684,22 @@ async function main() {
         ok('hàng đợi rỗng ⇒ ok, 0 phiếu kiểm (màn hình nói "không có phiếu", không nói "không thiếu")', k.trangThai === 'ok' && k.soPhieuKiem === 0 && k.ma.length === 0, k)
     }
     {
-        const db = dbMoi({ provider: 'vnpt', extra: { autoIssueOnDelivery: true, autoIssueSince: ngayTruoc(30).toISOString() } })
-        sp(db, 'p-a', 'TEST-A')
-        for (let i = 0; i <= TRAN_PHIEU_MOI_DEM; i++) phieu(db, 1000 + i, [], { ngay: 20, gio: i / 100 })
+        // Trần là SỐ LẦN GỌI NCC (17/12/2026): TRAN+1 phiếu qua chốt (không dòng hàng) ⇒ đọc hết, xét TRAN, 1 phiếu chưa tới lượt
+        const db = tuXuatBat30Ngay()
+        for (let i = 0; i <= TRAN_GOI_NCC_MOI_DEM; i++) phieu(db, 1000 + i, [], { ngay: 20, gio: i / 100 })
         const k = await maChanHoaDon(taoPrisma(db).prisma)
-        const moiNhat = `tx-test-${1000 + TRAN_PHIEU_MOI_DEM}`
-        ok(`chạm trần ${TRAN_PHIEU_MOI_DEM}: báo chamTran, chỉ xét ${TRAN_PHIEU_MOI_DEM} phiếu cũ nhất như đêm`,
-            k.chamTran && k.soPhieuHangDoi === TRAN_PHIEU_MOI_DEM && k.soPhieuKiem === TRAN_PHIEU_MOI_DEM && !k.phieu.some(p => p.id === moiNhat),
-            [k.chamTran, k.soPhieuHangDoi, k.soPhieuKiem])
-        ok('chưa chạm trần thì không báo chamTran', kq.chamTran === false)
+        const moiNhat = `tx-test-${1000 + TRAN_GOI_NCC_MOI_DEM}`
+        ok(`đủ ${TRAN_GOI_NCC_MOI_DEM} lần gọi NCC: chamTran + chamTranGoiNcc (không phải trần quét), đọc cả ${TRAN_GOI_NCC_MOI_DEM + 1} phiếu, xét ${TRAN_GOI_NCC_MOI_DEM}, phiếu mới nhất chưa tới lượt`,
+            k.chamTran && k.chamTranGoiNcc && !k.chamTranQuet && k.soPhieuHangDoi === TRAN_GOI_NCC_MOI_DEM + 1 && k.soPhieuKiem === TRAN_GOI_NCC_MOI_DEM
+            && k.soPhieuChuaToiLuot === 1 && !k.phieu.some(p => p.id === moiNhat),
+            [k.chamTran, k.chamTranGoiNcc, k.chamTranQuet, k.soPhieuHangDoi, k.soPhieuKiem, k.soPhieuChuaToiLuot])
+        ok('chạm trần gọi ⇒ moTaTran nói đúng trần nào + số phiếu chưa tới lượt + danh sách chỉ tính phiếu đã xét',
+            String(k.moTaTran).includes(`đủ ${TRAN_GOI_NCC_MOI_DEM.toLocaleString('vi-VN')} lần gọi nhà cung cấp`)
+            && String(k.moTaTran).includes('1 phiếu giao sau chưa tới lượt') && String(k.moTaTran).includes('chỉ tính các phiếu đã xét'), k.moTaTran)
+        ok('chưa chạm trần thì không báo chamTran, không câu trần, không phiếu chưa tới lượt',
+            kq.chamTran === false && !kq.chamTranGoiNcc && !kq.chamTranQuet && kq.moTaTran === null && kq.soPhieuChuaToiLuot === 0,
+            [kq.chamTran, kq.moTaTran, kq.soPhieuChuaToiLuot])
+        ok('màn hình báo đúng hai trần đang áp', kq.tran === TRAN_GOI_NCC_MOI_DEM && kq.tranQuet === TRAN_QUET_MOI_DEM, [kq.tran, kq.tranQuet])
     }
 
     // ═══ E. THÀ IM CÒN HƠN BÁO SAI ═══
@@ -592,8 +737,9 @@ async function main() {
     try {
         const p1 = taoPrisma(kichBanChinh()); prismaHienTai = coQuyen(p1.prisma, ['einvoice.view'])
         const r1 = await goi()
-        const KHOA = ['trangThai', 'nhaCungCap', 'tuXuatBat', 'tuXuatTu', 'quetTu', 'luc', 'tran', 'chamTran', 'soPhieuHangDoi',
-            'soPhieuCoTraHang', 'soPhieuChoDuyet', 'soPhieuNgoaiDieuKien', 'soPhieuKiem', 'soPhieuBiChan', 'soPhieuDu', 'soPhieuDaCoHoaDon', 'ma']
+        const KHOA = ['trangThai', 'nhaCungCap', 'tuXuatBat', 'tuXuatTu', 'quetTu', 'luc', 'tran', 'tranQuet', 'chamTran',
+            'chamTranGoiNcc', 'chamTranQuet', 'moTaTran', 'soPhieuHangDoi', 'soPhieuCoTraHang', 'soPhieuChoDuyet', 'soPhieuNgoaiDieuKien',
+            'soPhieuChuaToiLuot', 'soPhieuKiem', 'soPhieuBiChan', 'soPhieuDu', 'soPhieuDaCoHoaDon', 'ma']
         ok('GET 200 {success, data} đúng bộ khoá, KHÔNG kèm chi tiết từng phiếu', r1.status === 200 && r1.body?.success === true && bang(Object.keys(r1.body.data).sort(), [...KHOA].sort()), r1.body && Object.keys(r1.body.data || {}))
         ok('GET trả đúng danh sách mã như gọi hàm', bang(r1.body?.data?.ma, kq.ma))
         ok('GET không ghi gì, không CREATE TABLE', p1.dem.ghi.length === 0 && p1.dem.ddl === 0, p1.dem.ghi)
@@ -742,6 +888,174 @@ async function main() {
         } finally { svG.close() }
         ok('nhóm G không chạm mạng (NCC giả, không MST, không email)', soLanGoiMang === 0, soLanGoiMang)
     }
+
+    // ═══ H. TRẦN = SỐ LẦN GỌI NCC ═══
+    nhom('H. Trần đêm = số lần gọi nhà cung cấp; phiếu bị chặn không chiếm chỗ (17/12/2026)')
+    {
+        // H1. «Phiếu chặn ở đầu hàng ≥ trần» — đúng bằng trần, và vượt trần
+        for (const soChan of [TRAN_GOI_NCC_MOI_DEM, TRAN_GOI_NCC_MOI_DEM + 10]) {
+            const ten = `${soChan} phiếu bị chặn ở đầu hàng + 9 có trả hàng`
+            const { man, dem: r } = await doiChieuVoiDem(ten, kichBanChanDauHang(soChan), { nghiMs: 0 })
+            const moi = Array.from({ length: 5 }, (_, i) => `tx-test-${2600 + i}`)
+            ok(`${ten}: màn hình — 5 phiếu mới vẫn qua, ${soChan} bị chặn, không chạm trần nào`,
+                bang([man.soPhieuHangDoi, man.soPhieuCoTraHang, man.soPhieuKiem, man.soPhieuBiChan, man.soPhieuDu, man.chamTran, man.soPhieuChuaToiLuot],
+                    [soChan + 14, 9, soChan + 5, soChan, 5, false, 0]),
+                [man.soPhieuHangDoi, man.soPhieuCoTraHang, man.soPhieuKiem, man.soPhieuBiChan, man.soPhieuDu, man.chamTran, man.soPhieuChuaToiLuot])
+            ok(`${ten}: màn hình — một mã TEST-CHAN chặn ${soChan} phiếu`, bang(man.ma.map(m => [m.sku, m.soPhieu]), [['TEST-CHAN', soChan]]), man.ma)
+            ok(`${ten}: đêm XUẤT ĐÚNG 5 phiếu mới, gọi NCC đúng 5 lần (trần cũ 300 phiếu đầu hàng: 0 hoá đơn)`,
+                bang(r.dem.taoHd, moi) && r.goiNcc === 5, { taoHd: r.dem.taoHd, goiNcc: r.goiNcc })
+            ok(`${ten}: tiêu đề «5 thành công, ${soChan} chờ chứng từ đầu vào» — phiếu chặn không còn là «lỗi»`,
+                String(r.tin?.title).includes(`: 5 thành công, ${soChan} chờ chứng từ đầu vào`) && !/lỗi/.test(String(r.tin?.title)), r.tin?.title)
+            const dong = r.log.find(l => l.includes('gọi NCC')) || ''
+            ok(`${ten}: log đêm giữ mẫu «xuất N, lỗi M» (bộ lọc đo) + nói phiếu chặn không tính vào trần`,
+                /xu.t [0-9]+, l.i [0-9]+/.test(dong) && dong.includes(`gọi NCC 5 lần: xuất 5, lỗi 0, chặn ${soChan} phiếu thiếu tồn kho thuế (không tính vào trần)`), dong)
+        }
+    }
+    {
+        // H2. Đủ trần GỌI NCC: dừng đúng 300 lần, phiếu bị chặn chen giữa không tính, BÁO số phiếu chưa tới lượt
+        const soDu = TRAN_GOI_NCC_MOI_DEM + 5
+        const { man, dem: r } = await doiChieuVoiDem(`${soDu} phiếu đủ tồn + 3 bị chặn chen giữa`, kichBanDuTranGoi(soDu), { nghiMs: 0 })
+        ok(`màn hình: dừng ở ${TRAN_GOI_NCC_MOI_DEM} lần gọi — xét ${TRAN_GOI_NCC_MOI_DEM + 3} (gồm 3 chặn), 5 phiếu chưa tới lượt, chamTranGoiNcc`,
+            bang([man.soPhieuHangDoi, man.soPhieuKiem, man.soPhieuDu, man.soPhieuBiChan, man.soPhieuChuaToiLuot, man.chamTran, man.chamTranGoiNcc, man.chamTranQuet],
+                [soDu + 3, TRAN_GOI_NCC_MOI_DEM + 3, TRAN_GOI_NCC_MOI_DEM, 3, 5, true, true, false]),
+            [man.soPhieuHangDoi, man.soPhieuKiem, man.soPhieuDu, man.soPhieuBiChan, man.soPhieuChuaToiLuot, man.chamTran, man.chamTranGoiNcc, man.chamTranQuet])
+        const moiNhat = Array.from({ length: 5 }, (_, i) => `tx-test-${3000 + soDu - 5 + i}`)
+        ok(`đêm: gọi NCC ĐÚNG ${TRAN_GOI_NCC_MOI_DEM} lần, 5 phiếu mới nhất chưa xuất`,
+            r.goiNcc === TRAN_GOI_NCC_MOI_DEM && r.dem.taoHd.length === TRAN_GOI_NCC_MOI_DEM && !moiNhat.some(id => r.dem.taoHd.includes(id)),
+            { goiNcc: r.goiNcc, taoHd: r.dem.taoHd.length })
+        ok('đêm: tin tổng kết BÁO lượt dừng vì đủ trần gọi + 5 phiếu chưa tới lượt (không im như đã xét hết)',
+            String(r.tin?.message).includes('5 phiếu giao sau chưa tới lượt'), r.tin?.message)
+    }
+    {
+        // H3. Hàng đợi dài hơn trần QUÉT: đọc 2000, BÁO cắt — không lẫn với trần gọi
+        const { man, dem: r } = await doiChieuVoiDem(`hàng đợi ${TRAN_QUET_MOI_DEM + 1} phiếu bị chặn`, kichBanHangDoiDai, { nghiMs: 0 })
+        const tranQ = TRAN_QUET_MOI_DEM.toLocaleString('vi-VN')
+        ok(`màn hình: đọc ${tranQ} phiếu cũ nhất, chamTranQuet (không phải trần gọi), phiếu mới nhất không xét`,
+            man.chamTran && man.chamTranQuet && !man.chamTranGoiNcc && man.soPhieuHangDoi === TRAN_QUET_MOI_DEM && man.soPhieuBiChan === TRAN_QUET_MOI_DEM
+            && !man.phieu.some(p => p.id === `tx-test-${10000 + TRAN_QUET_MOI_DEM}`),
+            [man.chamTran, man.chamTranQuet, man.chamTranGoiNcc, man.soPhieuHangDoi, man.soPhieuBiChan])
+        ok(`màn hình + đêm: câu trần nói «Hàng đợi dài hơn ${tranQ} phiếu»`,
+            String(man.moTaTran).includes(`Hàng đợi dài hơn ${tranQ} phiếu`) && String(r.tin?.message).includes(`Hàng đợi dài hơn ${tranQ} phiếu`),
+            { man: man.moTaTran, dem: r.tin?.message })
+        ok('đêm: phiếu bị chặn không gọi NCC lần nào', r.goiNcc === 0, r.goiNcc)
+    }
+    {
+        // H4. Mã có dấu cách cùng chữ cuối — màn hình và tin đêm tách riêng từng mã
+        const { man, dem: r } = await doiChieuVoiDem('mã có dấu cách cùng chữ cuối', kichBanMaCoDauCach)
+        ok('màn hình: ba mã riêng, đúng số phiếu bị chặn',
+            bang(man.ma.map(m => [m.sku, m.soPhieu]).sort(), [['TEST-AB12 Pro', 1], ['TEST-CD34 Pro', 2], ['TEST-EF56 Pro Max', 1]]), man.ma)
+        const theoDem = docTinDem(String(r.tin?.message || ''))
+        ok('tin đêm: ba mã riêng, KHÔNG dồn thành «Pro» như bản tách chữ cũ',
+            bang(Object.keys(theoDem).sort(), ['TEST-AB12 Pro', 'TEST-CD34 Pro', 'TEST-EF56 Pro Max']) && !('Pro' in theoDem), theoDem)
+    }
+    {
+        // H5. Tồn đổi giữa lượt: chốt của CHÍNH đường xuất chặn ⇒ danh sách thiếu có cấu trúc, không gọi NCC, không tính trần
+        const db = kichBanTonDoiGiuaLuot()
+        const r = await chayDem(db, [], {
+            nghiMs: 0,
+            sauDocNhap: lan => { if (lan === 1) db.nhap = db.nhap.map(x => x.sku === 'TEST-DU' ? x : { ...x, q: 1 }) },
+        })
+        const theoDem = docTinDem(String(r.tin?.message || ''))
+        ok('tồn đổi giữa lượt: 2 phiếu bị đường xuất chặn KHÔNG gọi NCC, phiếu đủ tồn vẫn xuất',
+            r.goiNcc === 1 && bang(r.dem.taoHd, ['tx-test-53']) && bang(db.hoaDon.map(h => h.transactionId), ['tx-test-53']),
+            { goiNcc: r.goiNcc, taoHd: r.dem.taoHd, hd: db.hoaDon })
+        // Thứ tự trong tin: chặn nhiều phiếu trước, rồi thiếu nhiều trước ⇒ TEST-CD34 Pro (thiếu 2) đứng đầu
+        ok('… tin đêm đúng từng mã từ danh sách CÓ CẤU TRÚC (mã có dấu cách không dồn, không «không đọc được»)',
+            bang(theoDem, { 'TEST-CD34 Pro': { thieu: 2, soPhieu: 1 }, 'TEST-AB12 Pro': { thieu: 1, soPhieu: 1 } })
+            && !String(r.tin?.message).includes('không đọc được') && !String(r.tin?.message).includes('lỗi khác'), r.tin?.message)
+        ok('… tiêu đề «1 thành công, 2 chờ chứng từ đầu vào»',
+            String(r.tin?.title).includes(': 1 thành công, 2 chờ chứng từ đầu vào') && !/lỗi/.test(String(r.tin?.title)), r.tin?.title)
+    }
+    {
+        // H6. NCC từ chối: vẫn tính vào trần, KHÔNG trừ tồn ⇒ phiếu sau cùng mã xuất được; lỗi thật vẫn là «lỗi»
+        const db = kichBanNccHong()
+        const man = await maChanHoaDon(taoPrisma(kichBanNccHong()).prisma)
+        ok('màn hình (giả định NCC phát hành được): phiếu 71 qua, 72 chặn — lệch đêm CÓ CHỦ Ý, nghiêng về báo dư',
+            bang(man.phieu.map(p => p.ketQua), ['qua', 'chan']), man.phieu)
+        nccHongLanToi = 1
+        const r = await chayDem(db, [], { nghiMs: 0 })
+        nccHongLanToi = 0
+        ok('đêm: NCC từ chối phiếu 71 ⇒ 2 lần gọi, phiếu 72 cùng mã xuất được (tồn không bị trừ oan)',
+            r.goiNcc === 2 && bang(r.dem.taoHd, ['tx-test-72']), { goiNcc: r.goiNcc, taoHd: r.dem.taoHd })
+        ok('đêm: tiêu đề «1 thành công, 1 lỗi», không «chờ chứng từ»; tin nêu ví dụ lỗi',
+            String(r.tin?.title).includes(': 1 thành công, 1 lỗi') && !String(r.tin?.title).includes('chờ chứng từ')
+            && String(r.tin?.message).includes('NCC giả từ chối (ca thử)'), r.tin)
+    }
+    {
+        // H7. Trình tự chayLuotDem — thuần, tham số nhỏ
+        const auto = { autoFrom: new Date(0) }
+        const a = nguonGia(7)
+        const ka = await chayLuotDem(a.nguon, { ...auto, coTrangDoc: 3, tranQuet: 100 })
+        ok('đọc theo trang (0,3)(3,3)(6,3): trang ngắn thì dừng, đủ 7 phiếu', bang(a.trang, [[0, 3], [3, 3], [6, 3]]) && ka.soQuet === 7 && !ka.chamTranQuet, { trang: a.trang, soQuet: ka.soQuet })
+        const b = nguonGia(6)
+        const kb = await chayLuotDem(b.nguon, { ...auto, coTrangDoc: 3, tranQuet: 100 })
+        ok('số phiếu chia hết cỡ trang ⇒ đọc thêm một trang rỗng rồi dừng', bang(b.trang, [[0, 3], [3, 3], [6, 3]]) && kb.soQuet === 6, b.trang)
+        const c = nguonGia(7)
+        const kc = await chayLuotDem(c.nguon, { ...auto, coTrangDoc: 3, tranQuet: 5 })
+        ok('trần quét 5, hàng đợi 7: đọc dư MỘT phiếu để biết bị cắt ⇒ chamTranQuet, giữ 5', bang(c.trang, [[0, 3], [3, 3]]) && kc.soQuet === 5 && kc.chamTranQuet, { trang: c.trang, kc })
+        const d = nguonGia(5)
+        const kd = await chayLuotDem(d.nguon, { ...auto, coTrangDoc: 3, tranQuet: 5 })
+        ok('trần quét 5, hàng đợi ĐÚNG 5: không báo cắt', kd.soQuet === 5 && !kd.chamTranQuet, kd)
+        const e = nguonGia(7, { trungTrang: true })
+        const ke = await chayLuotDem(e.nguon, { ...auto, coTrangDoc: 3, tranQuet: 100 })
+        ok('trang sau lặp phiếu của trang trước ⇒ bỏ trùng, mỗi phiếu xét đúng một lần',
+            ke.soQuet === 7 && ke.ketQua.length === 7 && new Set(ke.ketQua.map(k => k.id)).size === 7, { soQuet: ke.soQuet, ids: ke.ketQua.map(k => k.id) })
+        const f = nguonGia(7)
+        const kf = await chayLuotDem(f.nguon, { ...auto, tranGoiNcc: 2, coDoanXet: 3 })
+        ok('trần gọi 2 giữa đoạn: xét 2, 5 chưa tới lượt (1 cùng đoạn + 4 đoạn sau), đoạn sau KHÔNG hỏi trước khi lọc',
+            kf.soLanGoiNcc === 2 && kf.ketQua.length === 2 && kf.soChuaToiLuot === 5 && kf.chamTranGoiNcc && bang(f.truocLoc, [3]), { kf, truocLoc: f.truocLoc })
+        const g = nguonGia(7, { canY: [0, 1, 2, 3] })
+        const kg = await chayLuotDem(g.nguon, { ...auto, tranGoiNcc: 2, coDoanXet: 3 })
+        ok('4 phiếu bị chặn đầu hàng KHÔNG tính vào trần 2: vẫn qua 2 phiếu sau, 1 chưa tới lượt',
+            bang(kg.ketQua.map(k => k.ketQua), ['chan', 'chan', 'chan', 'chan', 'qua', 'qua']) && kg.soLanGoiNcc === 2 && kg.soChuaToiLuot === 1 && kg.chamTranGoiNcc,
+            kg.ketQua.map(k => k.ketQua))
+        const g2 = nguonGia(2)
+        const kg2 = await chayLuotDem(g2.nguon, { ...auto, tranGoiNcc: 2 })
+        ok('đủ trần ĐÚNG ở phiếu cuối ⇒ không còn gì chưa tới lượt ⇒ KHÔNG báo chạm trần', kg2.soLanGoiNcc === 2 && !kg2.chamTranGoiNcc && kg2.soChuaToiLuot === 0, kg2)
+        for (const [ten, k] of [['phân trang', ka], ['trần quét', kc], ['trùng trang', ke], ['trần gọi', kf], ['chặn đầu hàng', kg]] as const)
+            ok(`đẳng thức đếm (${ten}): quét = trả hàng + chờ duyệt + ngoài điều kiện + đã xét + chưa tới lượt`,
+                k.soQuet === k.soCoTraHang + k.soChoDuyet + k.soNgoaiDieuKien + k.ketQua.length + k.soChuaToiLuot, k)
+
+        // Đêm thật (có xuat): NCC từ chối ⇒ tính trần, không trừ tồn
+        const h = nguonGia(3, { canY: [0, 1, 2], tonY: 1 })
+        const goi: string[] = []
+        h.nguon.xuat = async (r): Promise<KetQuaXuatThat> => {
+            goi.push(r.id)
+            return r.id === 'g000' ? { goiNcc: true, daPhatHanh: false } : { goiNcc: true, daPhatHanh: true }
+        }
+        const kh = await chayLuotDem(h.nguon, auto)
+        ok('đêm thật: NCC từ chối phiếu đầu ⇒ 1 lần gọi, KHÔNG trừ tồn ⇒ phiếu 2 qua + xuất, phiếu 3 mới bị chặn (không gọi)',
+            bang(goi, ['g000', 'g001']) && kh.soLanGoiNcc === 2 && bang(kh.ketQua.map(k => k.ketQua), ['qua', 'qua', 'chan']), { goi, kq: kh.ketQua.map(k => k.ketQua) })
+        const i2 = nguonGia(2)
+        i2.nguon.xuat = async (r): Promise<KetQuaXuatThat> => r.id === 'g000'
+            ? { goiNcc: false, daPhatHanh: false, chan: true, thieu: [{ sku: 'TEST-AB12 Pro', name: '', thieu: 2 }] }
+            : { goiNcc: false, daPhatHanh: false, daCoSo: true }
+        const ki = await chayLuotDem(i2.nguon, { ...auto, tranGoiNcc: 1 })
+        ok('đêm thật: đường xuất tự chặn (tồn đổi) / thấy đã có số ⇒ ghi đúng kết quả + danh sách thiếu, KHÔNG tính vào trần',
+            bang(ki.ketQua.map(k => [k.ketQua, k.thieu.map(s => s.sku)]), [['chan', ['TEST-AB12 Pro']], ['da-co-so', []]]) && ki.soLanGoiNcc === 0 && !ki.chamTranGoiNcc,
+            ki.ketQua)
+
+        // Đọc hỏng
+        let nem = false
+        try { await chayLuotDem(nguonGia(3, { coTt: [1], choDuyetHong: true }).nguon, auto) } catch { nem = true }
+        ok('màn hình (khiChoDuyetHong nem): đọc cờ chờ duyệt hỏng ⇒ NÉM', nem)
+        const j = nguonGia(3, { coTt: [1], choDuyetHong: true }); j.nguon.khiChoDuyetHong = 'de-lai'
+        const kj = await chayLuotDem(j.nguon, auto)
+        ok('đêm (de-lai): đọc cờ hỏng ⇒ để lại phiếu có thông tin người mua, đếm soDeLaiDocCoHong',
+            kj.soDeLaiDocCoHong === 1 && kj.soChoDuyet === 1 && kj.ketQua.length === 2, kj)
+        const k2 = nguonGia(2)
+        const docGoc = k2.nguon.docChotTon
+        k2.nguon.docChotTon = async ds => { const x = await docGoc(ds); x.phieu.delete('g001'); return x }
+        let nem2 = false
+        try { await chayLuotDem(k2.nguon, auto) } catch { nem2 = true }
+        ok('thiếu dữ liệu chốt tồn của một phiếu ⇒ NÉM (không coi là qua)', nem2)
+
+        ok('moTaChamTran: không chạm trần ⇒ chuỗi rỗng', moTaChamTran({ chamTranGoiNcc: false, chamTranQuet: false, soChuaToiLuot: 0 }) === '')
+        const hai = moTaChamTran({ chamTranGoiNcc: true, chamTranQuet: true, soChuaToiLuot: 1234 })
+        ok('moTaChamTran: chạm cả hai ⇒ nói cả hai, số viết kiểu VN',
+            hai.includes(`${(1234).toLocaleString('vi-VN')} phiếu giao sau chưa tới lượt`) && hai.includes(`Hàng đợi dài hơn ${TRAN_QUET_MOI_DEM.toLocaleString('vi-VN')} phiếu`), hai)
+    }
+    ok('nhóm H không chạm mạng', soLanGoiMang === 0, soLanGoiMang)
 
     console.log(`\n${dat}/${dat + hongCa} ca đạt`)
     /* process.exitCode, KHÔNG process.exit(): thoát cưỡng bức lúc socket fetch tới máy chủ thử còn
