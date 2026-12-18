@@ -264,6 +264,8 @@ export interface NguonLuotDem<R extends DongHangDoiDem> {
     truocKhiLoc?(doan: R[]): Promise<void>
     /** Đêm thật: xuất một phiếu đã qua chốt tồn. Không có ⇒ mô phỏng. */
     xuat?(r: R, p: PhieuMoPhong): Promise<KetQuaXuatThat>
+    /** Đêm thật: hỏi TRƯỚC mỗi đoạn và mỗi phiếu — trả lý do ⇒ dừng lượt tại đây (hỏng liên tiếp, lượt đã bị gỡ vì kẹt). */
+    dungSom?(): string | null
 }
 
 export interface KetQuaLuotDem {
@@ -277,11 +279,13 @@ export interface KetQuaLuotDem {
     /** Trong đó: để lại vì ĐỌC CỜ chờ duyệt hỏng (chỉ đêm). */
     soDeLaiDocCoHong: number
     soNgoaiDieuKien: number
-    /** Phiếu chưa được xét vì lượt đã đủ trần gọi NCC (kể cả mọi phiếu ở các đoạn sau). */
+    /** Phiếu chưa được xét vì lượt đã đủ trần gọi NCC hoặc dừng sớm (kể cả mọi phiếu ở các đoạn sau). */
     soChuaToiLuot: number
     /** Lượt dừng vì đủ trần gọi NCC mà vẫn còn phiếu chưa xét. */
     chamTranGoiNcc: boolean
     soLanGoiNcc: number
+    /** Lý do lượt dừng giữa chừng theo `dungSom` của nguồn (chỉ đêm thật); null = chạy hết hoặc chạm trần. */
+    dungSom: string | null
     /** Kết quả từng phiếu ĐÃ XÉT, đúng thứ tự; `phieu` cùng thứ tự. */
     ketQua: KetQuaPhieu[]
     phieu: PhieuMoPhong[]
@@ -326,7 +330,7 @@ export async function chayLuotDem<R extends DongHangDoiDem>(
     const kq: KetQuaLuotDem = {
         soQuet: hangDoi.length, chamTranQuet, soCoTraHang: hangDoi.length - clean.length,
         soChoDuyet: 0, soDeLaiDocCoHong: 0, soNgoaiDieuKien: 0, soChuaToiLuot: 0,
-        chamTranGoiNcc: false, soLanGoiNcc: 0, ketQua: [], phieu: [], tonSau: { imp: {}, out: {}, back: {} },
+        chamTranGoiNcc: false, soLanGoiNcc: 0, dungSom: null, ketQua: [], phieu: [], tonSau: { imp: {}, out: {}, back: {} },
     }
     if (!clean.length) return kq
 
@@ -336,6 +340,8 @@ export async function chayLuotDem<R extends DongHangDoiDem>(
 
     // 4. Xét từng đoạn, cũ trước.
     xet: for (let i = 0; i < clean.length; i += coDoan) {
+        kq.dungSom = nguon.dungSom?.() ?? null
+        if (kq.dungSom) { kq.soChuaToiLuot += clean.length - i; break }
         if (kq.soLanGoiNcc >= tranGoi) { kq.chamTranGoiNcc = true; kq.soChuaToiLuot += clean.length - i; break }
         const doan = clean.slice(i, i + coDoan)
         if (nguon.truocKhiLoc) await nguon.truocKhiLoc(doan)
@@ -356,6 +362,11 @@ export async function chayLuotDem<R extends DongHangDoiDem>(
         kq.soChoDuyet += deLai
         kq.soNgoaiDieuKien += doan.length - du.length - deLai
         for (let j = 0; j < du.length; j++) {
+            kq.dungSom = nguon.dungSom?.() ?? null
+            if (kq.dungSom) {
+                kq.soChuaToiLuot += (du.length - j) + (clean.length - i - doan.length)
+                break xet
+            }
             if (kq.soLanGoiNcc >= tranGoi) {
                 kq.chamTranGoiNcc = true
                 kq.soChuaToiLuot += (du.length - j) + (clean.length - i - doan.length)

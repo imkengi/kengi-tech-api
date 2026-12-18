@@ -58,6 +58,8 @@ export interface IssueResult {
     pdfUrl?: string
     xmlData?: string
     errorMessage?: string
+    /** Hỏng vì nhà cung cấp KHÔNG TRẢ LỜI trong hạn (không phải họ từ chối) — lượt tự xuất đêm đếm để dừng sớm. */
+    quaHan?: boolean
 }
 
 export interface CancelResult {

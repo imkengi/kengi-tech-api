@@ -9,6 +9,9 @@ import {
 } from '../routes/einvoice'
 import { mocQuetDem, chayLuotDem, demKetQua, moTaChamTran } from '../lib/maChanHoaDon'
 import type { KetQuaXuatThat } from '../lib/maChanHoaDon'
+import { coHan, laLoiQuaHan } from '../lib/coHan'
+import { TheoDoiLuot, taoLichDem } from '../lib/lichLuotDem'
+import type { CuaHangDem, KetQuaCuaHang } from '../lib/lichLuotDem'
 
 /**
  * HÀNG ĐỢI XUẤT HOÁ ĐƠN THEO NGÀY — yêu cầu cơ quan thuế: chỉ xuất hoá đơn khi
@@ -19,6 +22,9 @@ import type { KetQuaXuatThat } from '../lib/maChanHoaDon'
  * gom các phiếu bán online mà đơn gốc đã giao xong trong 7 ngày gần nhất và
  * chưa có hoá đơn → xuất lần lượt qua NCC. Idempotent (đơn đã có HĐ bị bỏ qua),
  * lỗi hôm nay tự thử lại tối hôm sau.
+ *
+ * LƯỢT KẸT (18/12/2026): mọi bước chờ đều có hạn (lib/coHan) và lịch tự gỡ lượt đứng yên, chạy lại trong đêm, lần nào bỏ nhịp
+ * cũng ghi log (lib/lichLuotDem — vì sao và luật ở đó). Thêm bước `await` mới vào lượt thì bọc `lam(...)`, đừng để trần.
  *
  * Đơn POS bán trực tiếp (khách nhận tại quầy) KHÔNG vào hàng đợi này — xuất
  * theo luồng thủ công/POS như cũ.
@@ -32,22 +38,46 @@ const RUN_MINUTE = 30
 /** Nghỉ sau MỖI lần gọi nhà cung cấp — nhẹ tay với API NCC hoá đơn. Phiếu không tới NCC thì không nghỉ. */
 const NGHI_SAU_MOI_LAN_GOI_MS = 300
 
-let timer: NodeJS.Timeout | null = null
-let lastRunDate = ''       // YYYY-MM-DD UTC — chống chạy lặp trong ngày
-let running = false
+export interface HanLuotDem {
+    /** Mỗi bước chờ ngoài phần xuất từng phiếu. Phải NGẮN hơn ngưỡng gỡ lượt kẹt của lịch (lichLuotDem › KET_MS). */
+    buocMs: number
+    /** Trọn một phiếu. Phải DÀI hơn tổng các hạn của đường VNPT bên trong (HAN_VNPT: đăng nhập, chứng thư, phát hành, tra Fkey,
+     *  gửi email ≈ 11 phút) — đó mới là chỗ xử đúng lỗi VNPT; hạn này là chốt cuối cho bước không tự có hạn (CSDL…). */
+    phieuMs: number
+    /** Tạo tin báo trong app — việc phụ, không đáng giữ lượt lâu. */
+    guiTinMs: number
+    anHanMs?: number
+}
+export const HAN_LUOT_DEM: HanLuotDem = { buocMs: 15 * 60_000, phieuMs: 12 * 60_000, guiTinMs: 2 * 60_000 }
 
-/** `prisma` (và `o.nghiMs`) truyền vào được chỉ để bộ soát (scripts/check-ma-chan-hoa-don.ts) chạy CHÍNH
- *  lượt đêm trên CSDL giả và đối chiếu với màn «Mã đang chặn hoá đơn»; cron luôn để mặc định. */
+/* CẦU DAO: có hạn rồi thì mỗi phiếu treo vẫn tốn vài phút — VNPT chết hay CSDL đứt mà cứ đi tiếp là đốt cả đêm và ghi hàng trăm
+ * bản ghi lỗi. Hỏng LIÊN TIẾP chừng này phiếu thì dừng cửa hàng đó, lịch chạy lại sau — lượt chạy lại bỏ qua các phiếu vừa hỏng
+ * (`hongDemNay`), kẻo vài phiếu hỏng riêng ở đầu hàng đợi chặn mọi phiếu phía sau. */
+const QUA_HAN_LIEN_TIEP_TOI_DA = 3
+const HONG_LIEN_TIEP_TOI_DA = 10
+/** Phiếu lâu hơn chừng này thì ghi log từng bước (tối đa SO_DONG_PHIEU_CHAM dòng mỗi lượt). */
+const PHIEU_CHAM_MS = 120_000
+const SO_DONG_PHIEU_CHAM = 10
+
+/** `prisma`, `o.nghiMs`, `o.han` truyền vào được chỉ để bộ soát (scripts/check-ma-chan-hoa-don.ts, check-luot-dem-ket.ts) chạy
+ *  CHÍNH lượt đêm trên CSDL giả; cron luôn để mặc định. `o.luot`, `o.hongDemNay` = sổ của lịch (lib/lichLuotDem). */
 export async function runQueueForStore(schema: string, storeName: string, prisma: any = getStorePrisma(schema),
-    o: { nghiMs?: number } = {}): Promise<void> {
-    await ensureEInvoiceTablesFor(prisma, schema)
+    o: { nghiMs?: number; luot?: TheoDoiLuot; han?: HanLuotDem; hongDemNay?: Set<string> } = {}): Promise<KetQuaCuaHang> {
+    const han = o.han ?? HAN_LUOT_DEM
+    const anHan = { anHanMs: han.anHanMs }
+    const theo = o.luot ?? new TheoDoiLuot(0, '')
+    if (!o.luot) theo.moCuaHang(storeName)
+    const lam = <T>(buoc: string, viec: (nhipTho: () => void) => Promise<T>) => theo.lam(buoc, han.buocMs, viec, anHan)
 
-    const config = await getActiveConfig(prisma)
-    if (!config) return
+    await lam('kiểm bảng HĐĐT', () => ensureEInvoiceTablesFor(prisma, schema))
+
+    // nemLoi: đọc cấu hình HỎNG không được hiểu là «chưa cấu hình» — bản cũ nuốt lỗi thành null rồi thoát im, mất cả đêm
+    const config = await lam('đọc cấu hình HĐĐT', () => getActiveConfig(prisma, { nemLoi: true }))
+    if (!config) return { ghiChu: 'chưa cấu hình HĐĐT' }
     const extra = parseConfigExtra(config)
 
     // HĐ đã xuất mà khách có khai HĐ công ty/hộ KD trên Shopee ⇒ điền sẵn + báo xuất thay thế (không tự xuất)
-    try { await soatHoaDonDaXuat(prisma, storeName) } catch (e: any) { console.warn(`[EInvoiceQueue] ${storeName}: soát HĐ đã xuất hỏng —`, e?.message || e) }
+    try { await lam('soát HĐ đã xuất', () => soatHoaDonDaXuat(prisma, storeName)) } catch (e: any) { console.warn(`[EInvoiceQueue] ${storeName}: soát HĐ đã xuất hỏng —`, e?.message || e) }
 
     // Hai chế độ chạy song song:
     // 1) auto TOÀN CỤC (autoIssueOnDelivery): xuất mọi đơn giao xong từ mốc bật.
@@ -61,10 +91,15 @@ export async function runQueueForStore(schema: string, storeName: string, prisma
     const batDau = Date.now()
     const bayGio = new Date()
     const nghiMs = o.nghiMs ?? NGHI_SAU_MOI_LAN_GOI_MS
-    const nghi = () => (nghiMs > 0 ? new Promise(r2 => setTimeout(r2, nghiMs)) : Promise.resolve())
+    const nghi = () => {
+        theo.sang('nghỉ sau khi gọi nhà cung cấp')
+        return nghiMs > 0 ? new Promise(r2 => setTimeout(r2, nghiMs)) : Promise.resolve()
+    }
     const { autoFrom, sweepFrom } = mocQuetDem(extra, bayGio)
 
     let issued = 0, failed = 0, mii = 0
+    let quaHanLienTiep = 0, hongLienTiep = 0, soDongPhieuCham = 0, deLaiVuaHong = 0
+    const hongDemNay = o.hongDemNay ?? new Set<string>()
     const errors: string[] = []
     /* Lỗi KHÔNG phải thiếu tồn (VNPT, mạng…) — dạng chữ, để bản gộp đếm "N lỗi khác". Thiếu tồn kho thuế thì
      * gom từ danh sách CÓ CẤU TRÚC của chốt tồn (dưới) — đo tối 16/08/2026: gần nửa số phiếu một đêm bị chặn mà chủ
@@ -73,15 +108,19 @@ export async function runQueueForStore(schema: string, storeName: string, prisma
     const hoiShopee = { daHoi: 0, coKhai: 0, dungDuoc: 0, daGhi: 0, caNhanBiChe: 0, loi: [] as string[] }
 
     const luot = await chayLuotDem<any>({
-        docTrang: (offset, limit) => findInvoiceQueue(prisma, { from: sweepFrom, to: bayGio, limit, offset }),
-        docChotTon: ds => docChotTonDem(prisma, ds),
+        docTrang: (offset, limit) => lam('đọc hàng đợi', () => findInvoiceQueue(prisma, { from: sweepFrom, to: bayGio, limit, offset })),
+        docChotTon: ds => lam('đọc chốt tồn kho thuế', nhipTho => docChotTonDem(prisma, ds, nhipTho)),
         /* 12/11/2026 — thông tin HĐ CÓ MST gửi qua trang công khai kengi.vn/hoadon mang cờ choDuyet (routes/yeuCauHoaDon):
          * ai cầm mã đơn (in trên tem kiện) cũng gửi được form ⇒ KHÔNG tự xuất HĐĐT thật theo MST người lạ khai, kể cả khi
          * bật tự xuất toàn cục. Nhân viên xác minh rồi bấm Lưu ở hàng chờ HĐ (PUT …/buyer ghi lại vatBuyerInfo ⇒ mất cờ)
          * thì đêm sau mới xuất. Đọc cờ hỏng ⇒ để lại MỌI phiếu có vatBuyerInfo của đoạn đó — thà xuất muộn một đêm còn
          * hơn xuất HĐ thật cho người lạ. */
-        docChoDuyet: ids => docPhieuChoDuyet(prisma, ids),
+        docChoDuyet: ids => lam('đọc cờ chờ duyệt', () => docPhieuChoDuyet(prisma, ids)),
         khiChoDuyetHong: 'de-lai',
+        dungSom: () => theo.daGo ? `lượt đã bị gỡ: ${theo.lyDoGo}`
+            : quaHanLienTiep >= QUA_HAN_LIEN_TIEP_TOI_DA ? `${quaHanLienTiep} phiếu liền không xong trong hạn (VNPT hoặc cơ sở dữ liệu không trả lời)`
+            : hongLienTiep >= HONG_LIEN_TIEP_TOI_DA ? `${hongLienTiep} phiếu liền bị lỗi`
+            : null,
         /* THÔNG TIN HĐ KHÁCH KHAI TRÊN SHOPEE (15/10/2026) — hỏi NGAY TRƯỚC khi xuất (Shopee không có push cho yêu cầu
          * hoá đơn): HĐ công ty/hộ KD có MST rõ ⇒ ghi lên phiếu ⇒ xuất đúng tên đơn vị/MST/email ngay lần đầu. Trước đây
          * phải bấm "Lấy từ Shopee" tay — quên là xuất thiếu MST, khách nhắn đòi, lại xuất thay thế (lib/hoaDonKhachShopee.ts).
@@ -90,7 +129,7 @@ export async function runQueueForStore(schema: string, storeName: string, prisma
             const canHoi = doan.filter((r: any) => !r.hasBuyerInfo && /^ONLINE-SPE-/i.test(String(r.receiptNumber || '')))
             if (!canHoi.length) return
             try {
-                const kq = await layHoaDonKhachShopee(prisma, canHoi, { ghi: true })
+                const kq = await lam('hỏi Shopee thông tin HĐ', () => layHoaDonKhachShopee(prisma, canHoi, { ghi: true }))
                 const da = new Set(kq.daGhiPhieu)
                 for (const r of doan) if (da.has(r.id)) r.hasBuyerInfo = true
                 hoiShopee.daHoi += kq.daHoi; hoiShopee.coKhai += kq.coKhai; hoiShopee.dungDuoc += kq.dungDuoc
@@ -99,12 +138,23 @@ export async function runQueueForStore(schema: string, storeName: string, prisma
             } catch (e: any) { console.warn(`[EInvoiceQueue] ${storeName}: hỏi thông tin HĐ Shopee hỏng —`, e?.message || e) }
         },
         xuat: async (r): Promise<KetQuaXuatThat> => {
+            if (hongDemNay.has(String(r.id))) { deLaiVuaHong++; return { goiNcc: false, daPhatHanh: false } }
+            const ma = String(r.receiptNumber || r.id)
+            const phieu = theo.moPhieu(ma)
+            const tuLuc = Date.now()
             try {
-                const rs = await issueInvoiceForTransaction(prisma, r.id, {}, schema, { thongBaoLe: false })
+                const rs = await coHan(`phiếu ${ma}`, han.phieuMs, () => issueInvoiceForTransaction(prisma, r.id, {}, schema,
+                    { thongBaoLe: false, buoc: phieu.buoc, conCan: phieu.conCan }), anHan)
+                const lau = Date.now() - tuLuc
+                if (lau >= PHIEU_CHAM_MS && soDongPhieuCham++ < SO_DONG_PHIEU_CHAM) {
+                    console.warn(`[EInvoiceQueue] ${storeName}: phiếu ${ma} mất ${Math.round(lau / 1000)}s — ${theo.moTaPhieu()}`)
+                }
+                // Nhà cung cấp có trả lời (kể cả từ chối) là đường còn sống ⇒ đếm lại từ đầu
+                if (rs.quaHan) { quaHanLienTiep++; hongLienTiep++; hongDemNay.add(String(r.id)) } else { quaHanLienTiep = 0; hongLienTiep = 0 }
                 // Đã có số (vừa có người xuất tay) ⇒ không gọi NCC
                 if (rs.success && rs.skipped) return { goiNcc: false, daPhatHanh: false, daCoSo: true }
                 if (rs.success) {
-                    issued++
+                    theo.daXuat = ++issued
                     await nghi()
                     return { goiNcc: true, daPhatHanh: true }
                 }
@@ -115,18 +165,29 @@ export async function runQueueForStore(schema: string, storeName: string, prisma
                 }
                 // Shopee MII: chủ shop chưa cho xuất HĐĐT — chừa lại, không phải lỗi
                 if (rs.chanMii) { mii++; return { goiNcc: false, daPhatHanh: false } }
-                failed++
+                theo.daHong = ++failed
                 tatCaLoi.push(moTaLoi(rs.error))
                 if (errors.length < 3) errors.push(`${r.receiptNumber}: ${rs.error}`)
                 if (rs.goiNcc) await nghi()
                 return { goiNcc: !!rs.goiNcc, daPhatHanh: false }
             } catch (e: any) {
-                failed++
-                tatCaLoi.push(moTaLoi(e))
-                if (errors.length < 3) errors.push(`${r.receiptNumber}: ${moTaLoi(e)}`)
+                theo.daHong = ++failed
+                hongLienTiep++
+                hongDemNay.add(String(r.id))
+                let loi = moTaLoi(e)
+                if (laLoiQuaHan(e)) {
+                    quaHanLienTiep++
+                    phieu.bo()      // phiếu còn chạy ngầm: thôi ghi bước, và chưa tới NCC thì không được tới nữa (conCan)
+                    loi = `quá ${e.giay} giây, kẹt ở bước «${theo.buoc}»`
+                    console.warn(`[EInvoiceQueue] ${storeName}: BỎ phiếu ${ma} — ${loi} (${theo.moTaPhieu()}) — làm tiếp phiếu sau, phiếu này đêm sau thử lại`)
+                }
+                tatCaLoi.push(loi)
+                if (errors.length < 3) errors.push(`${r.receiptNumber}: ${loi}`)
                 await nghi()
                 // Không biết lỗi nổ trước hay sau khi tới NCC ⇒ tính là ĐÃ GỌI (trần an toàn), không trừ tồn
                 return { goiNcc: true, daPhatHanh: false }
+            } finally {
+                phieu.dong()
             }
         },
     }, { autoFrom })
@@ -134,6 +195,14 @@ export async function runQueueForStore(schema: string, storeName: string, prisma
     const giay = Math.round((Date.now() - batDau) / 1000)
     const dem = demKetQua(luot.ketQua)
     const soChan = dem.chan
+    theo.sang('tổng kết')
+    if (theo.daGo) {
+        // Lượt mới đã (hoặc sắp) chạy lại cửa hàng này và tự báo tổng kết — lượt cũ chỉ để lại dấu vết trong log
+        console.warn(`[EInvoiceQueue] ${storeName}: lượt này đã bị gỡ (${theo.lyDoGo}) — dừng ở đây, đã xuất ${issued}, lỗi ${failed}`)
+        return {}
+    }
+    const theoBuoc = theo.tongTheoBuoc()
+    if (theoBuoc) console.log(`[EInvoiceQueue] ${storeName}: thời gian theo bước — ${theoBuoc}`)
     if (luot.soCoTraHang) console.log(`[EInvoiceQueue] ${storeName}: bỏ qua ${luot.soCoTraHang} đơn có trả hàng/hoàn tiền`)
     if (hoiShopee.daHoi || hoiShopee.loi.length) {
         console.log(`[EInvoiceQueue] ${storeName}: hỏi Shopee thông tin HĐ ${hoiShopee.daHoi} đơn → ${hoiShopee.coKhai} có khai, ` +
@@ -147,9 +216,12 @@ export async function runQueueForStore(schema: string, storeName: string, prisma
     const soChoDuyetThat = luot.soChoDuyet - luot.soDeLaiDocCoHong
     if (soChoDuyetThat > 0) console.log(`[EInvoiceQueue] ${storeName}: để lại ${soChoDuyetThat} phiếu thông tin HĐ có MST gửi qua kengi.vn/hoadon — chờ nhân viên duyệt`)
     const cauTran = moTaChamTran(luot)
+    const chayLai = luot.dungSom
     if (dem.kiem === 0) {
+        // Đêm không có gì để xuất cũng phải có dòng này — im lặng thì không phân biệt được với «lượt không chạy»
+        console.log(`[EInvoiceQueue] ${storeName}: quét ${luot.soQuet} phiếu, không phiếu nào đủ điều kiện xuất · ${giay}s`)
         if (cauTran) console.warn(`[EInvoiceQueue] ${storeName}: ${cauTran}`)
-        return
+        return { chayLai }
     }
 
     /* Gộp theo MÃ HÀNG: hàng chục phiếu bị chặn co về vài mã cần mua chứng từ đầu vào — đó mới là việc chủ shop
@@ -165,14 +237,16 @@ export async function runQueueForStore(schema: string, storeName: string, prisma
         `gọi NCC ${luot.soLanGoiNcc} lần: xuất ${issued}, lỗi ${failed}` +
         (soChan ? `, chặn ${soChan} phiếu thiếu tồn kho thuế (không tính vào trần)` : '') +
         (mii ? `, chừa ${mii} phiếu Shopee MII` : '') +
+        (deLaiVuaHong ? `, để lại ${deLaiVuaHong} phiếu đã hỏng ở lượt trước trong đêm` : '') +
         ` · ${giay}s` +
+        (chayLai ? ` | DỪNG SỚM: ${chayLai}, còn ${luot.soChuaToiLuot} phiếu chưa tới lượt` : '') +
         (tomTat ? ` | ${tomTat}` : '') +
         (errors.length ? ` | vd: ${errors.join('; ')}` : ''))
     if (cauTran) console.warn(`[EInvoiceQueue] ${storeName}: ${cauTran}`)
     // Thông báo tổng kết đêm (web + app Android đọc chung GET /notifications)
     if (issued > 0 || failed > 0 || soChan > 0) {
         // MỘT tin + MỘT push cho cả đêm (06/10/2026) — thay cho push từng hoá đơn.
-        const tin = await (prisma as any).notification.create({
+        const tin = await theo.lam('tạo tin tổng kết', han.guiTinMs, () => (prisma as any).notification.create({
             data: {
                 type: 'einvoice',
                 /* Phiếu bị chặn KHÔNG còn đếm là "lỗi" (17/12/2026): chúng không tới nhà cung cấp; việc cần làm là
@@ -182,16 +256,18 @@ export async function runQueueForStore(schema: string, storeName: string, prisma
                 /* Câu trần đặt TRƯỚC danh sách mã: tin bị cắt ở 500 ký tự thì mất đuôi danh sách ("…và N mã nữa"),
                  * không mất lời báo lượt đã dừng giữa chừng. Ví dụ lỗi chỉ còn là lỗi thật nên luôn kèm. */
                 message: (`Lượt 20:30 xét ${dem.kiem} phiếu đủ điều kiện.`
+                    + (chayLai ? ` Lượt dừng giữa chừng: ${chayLai} — còn ${luot.soChuaToiLuot} phiếu chưa tới lượt, hệ thống tự chạy lại.` : '')
                     + (cauTran ? ` ${cauTran}` : '')
                     + (tomTat ? ` ${tomTat}` : '')
                     + (errors.length ? ` · Lỗi: ${errors.join('; ')}` : '')).slice(0, 500),
             },
-        }).catch(() => null)
+        }), anHan).catch(() => null) as any
         if (tin) {
             const { sendPushToStore } = await import('../routes/notifications')
             sendPushToStore(prisma, tin.title, tin.message, { id: tin.id, type: 'einvoice' }).catch(() => { })
         }
     }
+    return { chayLai }
 }
 
 /* HĐ ĐÃ XUẤT (30 ngày) không MST mà khách có khai HĐ công ty/hộ KD trên Shopee — khai sau khi xuất, hoặc xuất trước khi có bước
@@ -224,57 +300,51 @@ async function soatHoaDonDaXuat(prisma: any, storeName: string): Promise<void> {
     }
 }
 
-async function runQueue(): Promise<void> {
-    if (running) return
-    running = true
-    try {
-        const stores = await registryPrisma.store.findMany({
-            where: { status: 'active', hasOnlineChannels: true } as any,
-        }) as any[]
-        for (const store of stores) {
-            // Giữ client suốt lượt (119 phiếu × 300ms + gọi VNPT có thể vượt 10 phút) — xem giuClient().
-            const nhaClient = giuClient(store.schema)
-            try {
-                await runQueueForStore(store.schema, store.name)
-            } catch (e: any) {
-                if (!String(e?.message || '').includes('does not exist')) {
-                    console.error(`[EInvoiceQueue] Lỗi store ${store.name}:`, e?.message || e)
-                }
-            } finally {
-                nhaClient()
-            }
-        }
-    } catch (e: any) {
-        /* 27/08/2026 20:39: P1001 (khong voi toi Cloud SQL — gio nay nhieu cron
-         * don cung luc) lam findMany nem loi → ca dem khong xuat mot hoa don nao,
-         * vi lastRunDate da bi danh dau TRUOC khi chay. Tra lai co de tick 10'
-         * sau THU LAI — issueInvoiceForTransaction idempotent nen chay bu an toan. */
-        console.error('[EInvoiceQueue] Fatal:', e?.message || e)
-        lastRunDate = ''
-    } finally {
-        running = false
-    }
+/** Hết số lần chạy lại trong đêm mà vẫn chưa xong: báo chủ shop — log thì không ai mở ra xem. */
+async function baoLuotChuaXong(ch: CuaHangDem, lyDo: string, soLan: number): Promise<void> {
+    const prisma = getStorePrisma(ch.schema) as any
+    const tin = await coHan('tạo tin lượt chưa xong', HAN_LUOT_DEM.guiTinMs, () => prisma.notification.create({
+        data: {
+            type: 'einvoice',
+            title: '⚠️ Tự động xuất hoá đơn đêm nay chưa xong',
+            message: (`Lượt 20:30 đã chạy lại ${soLan} lần mà vẫn dừng giữa chừng: ${lyDo}. `
+                + 'Phiếu chưa xuất vẫn nằm trong hàng đợi, tối mai hệ thống tự chạy tiếp.').slice(0, 500),
+        },
+    })) as any
+    const { sendPushToStore } = await import('../routes/notifications')
+    sendPushToStore(prisma, tin.title, tin.message, { id: tin.id, type: 'einvoice' }).catch(() => { })
 }
+
+/* "Từ 13:30 UTC trở đi trong ngày" chứ không phải "đúng khung 13:3x": trước đây so sánh === giờ nên Fatal lúc 13:39 là hết
+ * cửa thử lại. Mọi nhịp 10' còn chưa-chạy-đêm-nay đều chạy bù được, kể cả máy khởi động lại giữa tối. */
+export const denGioXuatDem = (nay: Date): boolean => nay.getUTCHours() > RUN_HOUR_UTC
+    || (nay.getUTCHours() === RUN_HOUR_UTC && nay.getUTCMinutes() >= RUN_MINUTE)
+
+const lich = taoLichDem({
+    ten: '[EInvoiceQueue]',
+    docCuaHang: () => registryPrisma.store.findMany({
+        where: { status: 'active', hasOnlineChannels: true } as any,
+    }) as Promise<any[]>,
+    async chay(ch, luot, hongDemNay) {
+        // Giữ client suốt lượt (119 phiếu × 300ms + gọi VNPT có thể vượt 10 phút) — xem giuClient().
+        const nhaClient = giuClient(ch.schema)
+        try { return await runQueueForStore(ch.schema, ch.name, undefined, { luot, hongDemNay }) } finally { nhaClient() }
+    },
+    denGio: denGioXuatDem,
+    // Schema cửa hàng thiếu bảng/cột HĐĐT ⇒ cửa hàng không dùng tính năng này
+    loiBoQua: (e: any) => String(e?.message || '').includes('does not exist'),
+    khiHetLan: baoLuotChuaXong,
+})
+
+let timer: NodeJS.Timeout | null = null
 
 export function startEInvoiceQueueCron(): void {
     if (timer) return
     console.log(`🧾 E-invoice queue cron started (daily ${RUN_HOUR_UTC}:${RUN_MINUTE} UTC = 20:30 VN)`)
-    // Tick 10 phút: tới giờ + chưa chạy hôm nay → chạy. Instance restart giữa
+    // Nhịp 10 phút: tới giờ + chưa chạy đêm nay → chạy; đang chạy → ghi log bước đang làm, gỡ nếu kẹt. Máy khởi động lại giữa
     // ngày không sao — issueInvoiceForTransaction idempotent.
     timer = setInterval(() => {
-        const now = new Date()
-        const today = now.toISOString().slice(0, 10)
-        if (lastRunDate === today) return
-        /* "Tu 13:30 UTC tro di trong ngay" chu khong phai "dung khung 13:3x":
-         * truoc day so sanh === gio nen Fatal luc 13:39 la het cua thu lai (tick
-         * sau roi sang 14h). Gio moi tick 10' con chua-chay-hom-nay deu chay bu
-         * duoc — ke ca instance restart giua toi. */
-        const denGio = now.getUTCHours() > RUN_HOUR_UTC
-            || (now.getUTCHours() === RUN_HOUR_UTC && now.getUTCMinutes() >= RUN_MINUTE)
-        if (denGio) {
-            lastRunDate = today
-            runQueue()
-        }
+        try { lich.nhip() } catch (e) { console.error('[EInvoiceQueue] nhịp lịch lỗi:', moTaLoi(e)) }
     }, 10 * 60_000)
 }
 

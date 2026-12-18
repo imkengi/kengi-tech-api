@@ -27,6 +27,8 @@
 // provider tự thử lần lượt các ứng viên gốc và nhớ gốc nào đăng nhập được.
 
 import { IEInvoiceProvider, EInvoiceProviderConfig, EInvoiceData, IssueResult, CancelResult, ConnectionTestResult } from './types'
+import { AN_HAN_MS, coHan, laLoiQuaHan } from '../../lib/coHan'
+import { moTaLoi } from '../../lib/gomLoi'
 
 // dd/MM/yyyy theo giờ VN (NLap của MTT nhận chuỗi ngày kiểu này, vd "25/3/2025")
 function ddMMyyyy(d = new Date()): string {
@@ -42,6 +44,23 @@ function parseExtra(extra?: string): Record<string, any> {
 
 interface SaasSession { root: string; token: string; clientId: string }
 
+/**
+ * HẠN GIỜ MỌI LỜI GỌI VNPT (18/12/2026). Trước đây không lời gọi nào có hạn: VNPT không trả lời thì lượt tự xuất 20:30 đứng im
+ * ở đúng phiếu đó — hạn mặc định của fetch (300 giây) đếm bằng nhịp của tiến trình, mà Cloud Run cắt CPU ban đêm nên thực tế
+ * kéo thành nhiều giờ. Rộng tay hơn hẳn lúc thường (1–3 giây) vì máy ban đêm chỉ tỉnh chừng một giây mỗi phút.
+ * Đối tượng (không phải hằng rời) để bộ soát scripts/check-luot-dem-ket.ts thu nhỏ được.
+ */
+export const HAN_VNPT = {
+    dangNhapMs: 45_000,
+    goiMs: 60_000,
+    /** Phát hành / điều chỉnh / thay thế: VNPT còn ký HSM. Quá hạn ≠ chưa phát hành — xem phatHanh(). */
+    phatHanhMs: 120_000,
+    anHanMs: AN_HAN_MS,
+}
+
+/** Lỗi do VNPT KHÔNG TRẢ LỜI trong hạn (khác VNPT từ chối) — lượt đêm đếm để dừng sớm khi VNPT chết. */
+const laQuaHan = (e: any): boolean => laLoiQuaHan(e) || e?.quaHan === true
+
 /** Fkey gửi VNPT: chỉ chữ+số, tối đa 36 ký tự — PHẢI cùng công thức ở mọi chỗ
  * (phát hành đặt Fkey theo transactionId; thay thế/tải file phải tính ra đúng
  * Fkey đó để trỏ về hoá đơn gốc). */
@@ -56,6 +75,14 @@ const certCache = new Map<string, { type: string; serial: string }>()
 
 export class VnptProvider implements IEInvoiceProvider {
     name = 'vnpt'
+
+    /** MỌI lời gọi VNPT đi qua đây: có hạn cả lúc chờ phản hồi lẫn lúc đọc thân, và hết hạn thì cắt luôn ổ cắm. */
+    private goi(viec: string, url: string, init: RequestInit, hanMs: number): Promise<{ status: number; ok: boolean; raw: string }> {
+        return coHan(`VNPT ${viec}`, hanMs, async tinHieu => {
+            const res = await fetch(url, { ...init, signal: tinHieu })
+            return { status: res.status, ok: res.ok, raw: await res.text() }
+        }, { anHanMs: HAN_VNPT.anHanMs })
+    }
 
     /** Danh sách ứng viên gốc API SAAS, ưu tiên extra.saasBase. */
     private candidateRoots(config: EInvoiceProviderConfig): string[] {
@@ -82,15 +109,16 @@ export class VnptProvider implements IEInvoiceProvider {
             String(config.apiKey || ''),
             String(config.apiKey || '').replace(/_admin$/i, ''),
         ])].filter(Boolean)
+        let quaHan = false
         for (const root of this.candidateRoots(config)) {
             for (const username of usernames) {
             try {
-                const res = await fetch(`${root}/admin-api/api/v1/saas/auth`, {
+                const res = await this.goi('đăng nhập', `${root}/admin-api/api/v1/saas/auth`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ username, password: config.apiSecret }),
-                })
-                const text = await res.text()
+                }, HAN_VNPT.dangNhapMs)
+                const text = res.raw
                 let data: any = {}
                 try { data = JSON.parse(text) } catch { }
                 const token = data?.data?.access_token || data?.access_token || ''
@@ -102,10 +130,12 @@ export class VnptProvider implements IEInvoiceProvider {
                 errors.push(`${root} (${username}): HTTP ${res.status} ${String(data?.message || text).slice(0, 120)}`)
             } catch (e: any) {
                 errors.push(`${root} (${username}): ${e?.message}`)
+                // Gốc này không trả lời thì tên đăng nhập khác cũng vậy — sang gốc sau, đừng chờ thêm một hạn nữa
+                if (laLoiQuaHan(e)) { quaHan = true; break }
             }
             }
         }
-        throw new Error(`Đăng nhập VNPT SAAS thất bại. ${errors.join(' | ')}`.slice(0, 600))
+        throw Object.assign(new Error(`Đăng nhập VNPT SAAS thất bại. ${errors.join(' | ')}`.slice(0, 600)), { quaHan })
     }
 
     private authHeaders(s: SaasSession) {
@@ -113,16 +143,37 @@ export class VnptProvider implements IEInvoiceProvider {
     }
 
     /** Gọi POST tới pos-api, trả {status, json, raw}. */
-    private async posApi(s: SaasSession, path: string, body: any): Promise<{ status: number; json: any; raw: string }> {
-        const res = await fetch(`${s.root}/pos-api/api/v1/saas/${path}`, {
+    private async posApi(s: SaasSession, path: string, body: any, hanMs = HAN_VNPT.goiMs): Promise<{ status: number; json: any; raw: string }> {
+        const res = await this.goi(path, `${s.root}/pos-api/api/v1/saas/${path}`, {
             method: 'POST',
             headers: this.authHeaders(s),
             body: JSON.stringify(body),
-        })
-        const raw = await res.text()
+        }, hanMs)
         let json: any = null
-        try { json = JSON.parse(raw) } catch { }
-        return { status: res.status, json, raw }
+        try { json = JSON.parse(res.raw) } catch { }
+        return { status: res.status, json, raw: res.raw }
+    }
+
+    /**
+     * Lời gọi PHÁT HÀNH hoá đơn BÁN. Hỏng giữa chừng — quá hạn, đứt mạng — thì KHÔNG biết VNPT đã phát hành hay chưa, nên tra
+     * lại theo Fkey (chỉ đọc) trước khi báo hỏng: đã có số thì đó là thành công, đừng để hoá đơn thật nằm ngoài sổ tới lượt sau.
+     * Tra chưa thấy thì ném lỗi gốc; chạy lại vẫn an toàn vì VNPT chống trùng theo Fkey.
+     * CHỈ dùng cho hoá đơn bán: Fkey của nó là CHÍNH phiếu bán nên tra ra là đúng tờ đó. Điều chỉnh/thay thế mang Fkey của hoá
+     * đơn gốc + 'A'/'R' — tra ra có thể là bản điều chỉnh LẦN TRƯỚC, ghi nhận nhầm là cộng tồn kho thuế hai lần.
+     */
+    private async phatHanh(s: SaasSession, body: any, fkey: string): Promise<
+        { r: { status: number; json: any; raw: string }; daCo?: undefined } | { daCo: IssueResult; r?: undefined }> {
+        try {
+            return { r: await this.posApi(s, 'posinvoice/create-and-publish', body, HAN_VNPT.phatHanhMs) }
+        } catch (e: any) {
+            const tra = await this.traFkey(s, fkey).catch(() => null)
+            console.warn(`[VNPT] phát hành hỏng giữa chừng (${moTaLoi(e)}) — tra theo Fkey: ${tra?.found && tra.invoiceNumber ? 'đã phát hành, ghi nhận' : 'chưa thấy hoá đơn'}`)
+            if (tra?.found && tra.invoiceNumber) {
+                return { daCo: { success: true, invoiceNumber: tra.invoiceNumber, lookupCode: tra.lookupCode || '', pdfUrl: '' } }
+            }
+            throw Object.assign(new Error(`${e?.message || e} — chưa rõ VNPT đã phát hành hay chưa (tra theo Fkey chưa thấy); xuất lại là an toàn, VNPT chống trùng theo Fkey`),
+                { quaHan: laQuaHan(e) })
+        }
     }
 
     async testConnection(config: EInvoiceProviderConfig): Promise<ConnectionTestResult> {
@@ -266,12 +317,11 @@ export class VnptProvider implements IEInvoiceProvider {
     private async fetchCert(s: SaasSession): Promise<{ type: string; serial: string } | null> {
         const cached = certCache.get(s.root)
         if (cached) return cached
-        const res = await fetch(`${s.root}/admin-api/api/v1/saas/ca-config/findAll?page=0&size=10`, {
+        const res = await this.goi('đọc chứng thư số', `${s.root}/admin-api/api/v1/saas/ca-config/findAll?page=0&size=10`, {
             method: 'POST', headers: this.authHeaders(s), body: JSON.stringify({}),
-        })
-        const raw = await res.text()
+        }, HAN_VNPT.dangNhapMs)
         let json: any = null
-        try { json = JSON.parse(raw) } catch { }
+        try { json = JSON.parse(res.raw) } catch { }
         const rows: any[] = json?.data?.datas || []
         const now = Date.now()
         const pick = rows.find((r) => r.actived === 1 && r.flag_valid === 1
@@ -304,7 +354,8 @@ export class VnptProvider implements IEInvoiceProvider {
             }
             body.type_cert = typeCert
             body.serial_number = serialNumber
-            const r = await this.posApi(s, 'posinvoice/create-and-publish', body)
+            const { r, daCo: daPhatHanh } = await this.phatHanh(s, body, vnptFkey(data.transactionId))
+            if (daPhatHanh) return daPhatHanh
             const ok = r.status < 300 && String(r.json?.err_code ?? '1') === '0'
             if (!ok) {
                 const msg = r.json?.message || r.json?.data?.message || r.raw.slice(0, 250)
@@ -351,7 +402,7 @@ export class VnptProvider implements IEInvoiceProvider {
             const lookupCode = String(first?.MCCQT ?? first?.mccqt ?? first?.Fkey ?? first?.fkey ?? first?.MTCuu ?? '')
             return { success: true, invoiceNumber, lookupCode, pdfUrl: first?.pdfUrl || '' }
         } catch (err: any) {
-            return { success: false, errorMessage: `VNPT SAAS lỗi: ${err.message}` }
+            return { success: false, quaHan: laQuaHan(err), errorMessage: `VNPT SAAS lỗi: ${err.message}` }
         }
     }
 
@@ -424,7 +475,7 @@ export class VnptProvider implements IEInvoiceProvider {
                 // Thay thế (TCHDon=1) là hoá đơn mới thay hẳn HĐ cũ nên vẫn dương.
                 HDon: this.buildHDon(config, data, tchd === 2),
             }
-            const r = await this.posApi(s, 'invoice-adjustment/save-and-publish', body)
+            const r = await this.posApi(s, 'invoice-adjustment/save-and-publish', body, HAN_VNPT.phatHanhMs)
             const ok = r.status < 300 && String(r.json?.err_code ?? '1') === '0'
             if (!ok) {
                 const msg = r.json?.message || r.json?.data?.message || r.raw.slice(0, 250)
@@ -438,7 +489,11 @@ export class VnptProvider implements IEInvoiceProvider {
                 lookupCode: String(first?.MCCQT ?? first?.mccqt ?? first?.Fkey ?? first?.fkey ?? ''),
             }
         } catch (err: any) {
-            return { success: false, errorMessage: `VNPT ${nhan.toLowerCase()} lỗi: ${err.message}` }
+            return {
+                success: false, quaHan: laQuaHan(err),
+                errorMessage: `VNPT ${nhan.toLowerCase()} lỗi: ${err.message}`
+                    + (laLoiQuaHan(err) ? ' — chưa rõ VNPT đã phát hành hay chưa, xem trên cổng VNPT trước khi làm lại' : ''),
+            }
         }
     }
 
@@ -453,37 +508,41 @@ export class VnptProvider implements IEInvoiceProvider {
      */
     async findByFkey(config: EInvoiceProviderConfig, fkey: string): Promise<{ found: boolean; invoiceNumber?: string; lookupCode?: string; messageCode?: string; sent?: boolean; raw?: any }> {
         try {
-            const s = await this.login(config)
-            const det = await this.posApi(s, 'portal/get-pos-by-fkey', { fkey })
-            const d = det.json?.data
-            if (!d || (!d.id && !d.shdon && !d.SHDon)) return { found: false }
-            // Tên trường số hoá đơn/mã CQT khác nhau tuỳ endpoint của VNPT —
-            // quét mọi biến thể đã gặp thay vì đoán một cái (bản ghi bù từng
-            // lưu số RỖNG vì chỉ dò SHDon/shdon/no).
-            const lay = (...keys: string[]) => {
-                for (const k of keys) {
-                    const v = (d as any)[k]
-                    if (v !== undefined && v !== null && String(v).trim() !== '') return String(v).trim()
-                }
-                return ''
-            }
-            // Tên trường THẬT của portal/get-pos-by-fkey (soi từ prod 06/08/2026):
-            //   sHDon = "00002162"  ← chữ s thường, dò 'SHDon' hoa là trượt
-            //   mCCQT = "M2-26-HA3TS-00100002162" (mã cơ quan thuế đã cấp)
-            //   mTDiep = mã thông điệp gửi thuế · statusSend = 1 khi đã gửi
-            const soRaw = lay('sHDon', 'SHDon', 'shdon', 'no', 'invoiceNo', 'invoice_no', 'soHoaDon', 'number')
-            return {
-                found: true,
-                // Bỏ số 0 đệm đầu ("00002162" → "2162") cho khớp cách lưu của hệ thống
-                invoiceNumber: soRaw.replace(/^0+/, '') || soRaw,
-                lookupCode: lay('mCCQT', 'MCCQT', 'mccqt', 'maCQT', 'ma_cqt', 'lookupCode'),
-                messageCode: lay('mTDiep', 'MTDiep', 'mtdiep'),
-                // 1 = đã gửi cơ quan thuế
-                sent: String((d as any).statusSend ?? '') === '1' || !!lay('mCCQT', 'MCCQT', 'mccqt'),
-                raw: d,
-            } as any
+            return await this.traFkey(await this.login(config), fkey)
         } catch {
             return { found: false }
+        }
+    }
+
+    /** Phần tra của findByFkey trên phiên ĐÃ đăng nhập (phatHanh dùng lại phiên đang có). Gọi hỏng thì NÉM. */
+    private async traFkey(s: SaasSession, fkey: string): Promise<{ found: boolean; invoiceNumber?: string; lookupCode?: string; messageCode?: string; sent?: boolean; raw?: any }> {
+        const det = await this.posApi(s, 'portal/get-pos-by-fkey', { fkey })
+        const d = det.json?.data
+        if (!d || (!d.id && !d.shdon && !d.SHDon)) return { found: false }
+        // Tên trường số hoá đơn/mã CQT khác nhau tuỳ endpoint của VNPT —
+        // quét mọi biến thể đã gặp thay vì đoán một cái (bản ghi bù từng
+        // lưu số RỖNG vì chỉ dò SHDon/shdon/no).
+        const lay = (...keys: string[]) => {
+            for (const k of keys) {
+                const v = (d as any)[k]
+                if (v !== undefined && v !== null && String(v).trim() !== '') return String(v).trim()
+            }
+            return ''
+        }
+        // Tên trường THẬT của portal/get-pos-by-fkey (soi từ prod 06/08/2026):
+        //   sHDon = "0000NNNN"  ← chữ s thường, dò 'SHDon' hoa là trượt
+        //   mCCQT = "M2-26-…-001000NNNN" (mã cơ quan thuế đã cấp)
+        //   mTDiep = mã thông điệp gửi thuế · statusSend = 1 khi đã gửi
+        const soRaw = lay('sHDon', 'SHDon', 'shdon', 'no', 'invoiceNo', 'invoice_no', 'soHoaDon', 'number')
+        return {
+            found: true,
+            // Bỏ số 0 đệm đầu ("0000NNNN" → "NNNN") cho khớp cách lưu của hệ thống
+            invoiceNumber: soRaw.replace(/^0+/, '') || soRaw,
+            lookupCode: lay('mCCQT', 'MCCQT', 'mccqt', 'maCQT', 'ma_cqt', 'lookupCode'),
+            messageCode: lay('mTDiep', 'MTDiep', 'mtdiep'),
+            // 1 = đã gửi cơ quan thuế
+            sent: String((d as any).statusSend ?? '') === '1' || !!lay('mCCQT', 'MCCQT', 'mccqt'),
+            raw: d,
         }
     }
 

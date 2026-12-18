@@ -793,14 +793,20 @@ export async function issueInvoiceForTransaction(
     // thongBaoLe=false: KHÔNG tạo tin "Đã xuất hoá đơn số …" cho từng phiếu — xuất theo
     // LÔ / cron đêm tự tạo MỘT tin tổng kết (06/10/2026: một đêm hàng chục–trăm tin lẻ
     // chôn mất tin quan trọng trên web lẫn app Android).
-    opts: { thongBaoLe?: boolean } = {},
+    // buoc/conCan: lượt đêm theo dõi (18/12/2026) — `buoc` được gọi TRƯỚC mỗi bước chờ để khi treo còn biết treo ở đâu;
+    // `conCan` hỏi ngay trước khi gọi nhà cung cấp: phiếu đã bị lượt đêm bỏ vì quá hạn mà tỉnh lại thì dừng, không xuất nữa.
+    opts: { thongBaoLe?: boolean; buoc?: (ten: string) => void; conCan?: () => boolean } = {},
 ): Promise<{
     success: boolean; skipped?: boolean; stockShort?: boolean; chanMii?: boolean; error?: string; invoiceNumber?: string; record?: any
     /** stockShort: ĐỦ danh sách mã thiếu (câu `error` chỉ nêu 3 mã đầu) — cron gom theo mã từ đây, không tách chữ. */
     thieu?: ThieuMotMa[]
     /** Đã gọi nhà cung cấp HĐĐT (thành công hay hỏng) — lượt đêm tính trần theo cờ này. */
     goiNcc?: boolean
+    /** Hỏng vì nhà cung cấp không trả lời trong hạn (IssueResult.quaHan). */
+    quaHan?: boolean
 }> {
+    const buoc = opts.buoc || (() => { })
+    buoc('đọc cấu hình')
     const config = await getActiveConfig(prisma)
     if (!config) return { success: false, error: 'Chưa cấu hình NCC hóa đơn' }
     const provider = getProvider((config.provider || '').toLowerCase())
@@ -819,6 +825,7 @@ export async function issueInvoiceForTransaction(
     /* CHỐT CHỐNG TRÙNG của đường CRON (hàng đợi xuất HĐ chạy mỗi tối). Nuốt lỗi thành null ⇒
      * tưởng chưa có ⇒ xuất thêm một hoá đơn nữa cho cùng phiếu bán. Cron bọc try/catch từng phiếu
      * nên ném ở đây chỉ hoãn 1 phiếu sang lượt sau — rẻ hơn nhiều so với hoá đơn trùng (20/08/2026). */
+    buoc('chốt chống trùng')
     const existing = await prisma.eInvoice.findFirst({
         where: {
             transactionId: txId,
@@ -828,6 +835,7 @@ export async function issueInvoiceForTransaction(
     })
     if (existing) return { success: true, skipped: true, invoiceNumber: existing.invoiceNumber, error: `Đã xuất HĐ số ${existing.invoiceNumber}` }
 
+    buoc('đọc phiếu')
     const tx = await prisma.transaction.findUnique({
         where: { id: txId },
         // unitConversions: cần để quy đổi ĐVT khi hoá đơn ghi theo vỉ/thùng
@@ -838,12 +846,14 @@ export async function issueInvoiceForTransaction(
     // SHOPEE MII: chủ shop chưa cho xuất (xem phieuThuocDonMii). Trả TRƯỚC mọi bước gọi NCC / ghi ⇒ KHÔNG tạo bản ghi
     // EInvoice ERROR (không thành «xuất lỗi» ở Việc Cần Làm — lib/demHoaDonDienTu), không tra MST, không gửi VNPT.
     // chanMii: lô xuất CHỪA phiếu này lại (như stockShort), không đếm là lỗi.
+    buoc('soát đơn MII')
     if (await phieuThuocDonMii(prisma, tx.receiptNumber)) return { success: false, chanMii: true, error: LOI_CHAN_HD_MII }
 
     // BUNG COMBO TRƯỚC MỌI THỨ: hoá đơn phải ghi từng THÀNH PHẦN (mã combo là mã
     // ảo, không có chứng từ đầu vào) và chốt tồn kho thuế cũng phải kiểm theo
     // thành phần. Phiếu đồng bộ mới đã bung sẵn ở orderSync; đây là đường cứu
     // cho phiếu CŨ tạo trước khi có tính năng combo.
+    buoc('bung combo')
     const txItems = await expandComboItems(prisma, tx.items || [])
 
     // ĐỦ TỒN KHO THUẾ mới được xuất hoá đơn (yêu cầu chủ shop 2026-07-23): hàng
@@ -851,6 +861,7 @@ export async function issueInvoiceForTransaction(
     // rủi ro CQT. Thiếu → KHÔNG tạo bản ghi lỗi, phiếu nằm lại hàng đợi; nhập
     // chứng từ đầu vào xong xuất lại là qua. Bỏ qua chốt bằng body.ignoreTaxStock.
     if (!body.ignoreTaxStock) {
+        buoc('chốt tồn kho thuế')
         const shortages = await taxStockShortages(prisma, txItems)
         if (shortages.length > 0) {
             const detail = shortages.slice(0, 3).map(s => `${s.sku} thiếu ${s.thieu}`).join(', ')
@@ -927,6 +938,7 @@ export async function issueInvoiceForTransaction(
     let _theoMst: { ten: string; diaChi: string } | null = null
     const _mstSach = _clean(_rawBuyerTax).replace(/\s+/g, '')
     if (mstHopLe(_mstSach) && (!_tenDonVi || !_diaChiCo)) {
+        buoc('tra MST')
         try { const k = await traMst(_mstSach, { timeoutMs: 4000 }); _theoMst = { ten: k.ten, diaChi: k.diaChi } } catch { /* xuất như cũ */ }
     }
     const invoiceData: EInvoiceData = {
@@ -978,6 +990,10 @@ export async function issueInvoiceForTransaction(
             receiptNumber: tx.receiptNumber || '',
         }
 
+    // Chốt cuối của lượt đêm: phiếu này đã bị bỏ vì quá hạn (lượt đi tiếp từ lâu) ⇒ dừng TRƯỚC khi xuất. Qua chỗ này rồi thì
+    // chạy cho hết — hoá đơn đã phát hành phải được ghi vào sổ, dù lượt không còn chờ.
+    if (opts.conCan && !opts.conCan()) throw new Error('Lượt đêm đã bỏ phiếu này vì quá hạn — dừng trước khi gọi nhà cung cấp')
+    buoc('gọi nhà cung cấp')
     const result = await provider.issueInvoice(config as EInvoiceProviderConfig, invoiceData)
     // Dòng hàng lưu kèm bản ghi HĐ — trước đây KHÔNG tạo EInvoiceItem nên màn chi
     // tiết hiện "Không có dòng hàng". Thuế phân bổ theo tx.tax thật (đơn online
@@ -995,6 +1011,7 @@ export async function issueInvoiceForTransaction(
             amount,
         }
     })
+    buoc('lưu hoá đơn')
     const record = await prisma.eInvoice.create({
         data: {
             transactionId: txId,
@@ -1024,6 +1041,7 @@ export async function issueInvoiceForTransaction(
         },
     })
     if (result.success) {
+        buoc('ghi số lên phiếu')
         await prisma.transaction.update({
             where: { id: txId },
             data: { vatStatus: 'issued', vatInvoiceNumber: result.invoiceNumber, vatIssuedAt: new Date() },
@@ -1048,6 +1066,7 @@ export async function issueInvoiceForTransaction(
         // hành — chỉ ghi log + đánh dấu vào notes của bản ghi.
         const emailTo = invoiceData.buyerEmail
         if (emailTo && String(config.provider || '').toLowerCase() === 'vnpt') {
+            buoc('gửi email')
             try {
                 const { VnptProvider, vnptFkey } = await import('../services/einvoice/vnpt')
                 const mail = await new VnptProvider().sendInvoiceEmail(config, vnptFkey(txId), emailTo)
@@ -1061,7 +1080,7 @@ export async function issueInvoiceForTransaction(
             }
         }
     }
-    return { success: result.success, error: result.errorMessage || undefined, invoiceNumber: result.invoiceNumber, record, goiNcc: true }
+    return { success: result.success, error: result.errorMessage || undefined, invoiceNumber: result.invoiceNumber, record, goiNcc: true, quaHan: result.quaHan }
 }
 
 router.post('/issue/:transactionId', einvoiceAuth, requireRole('admin', 'manager'), async (req: AuthRequest, res: Response) => {
@@ -1831,6 +1850,8 @@ const CHON_DONG_HANG_CHOT_TON = {
  */
 export async function docChotTonDem(
     prisma: any, rows: { id: string; receiptNumber?: string | null }[],
+    // Lượt đêm: gọi mỗi phiếu để báo «vẫn đang tiến» — bung combo hàng nghìn phiếu trên máy bị cắt CPU có thể rất lâu
+    nhipTho: () => void = () => { },
 ): Promise<{ phieu: Map<string, PhieuMoPhong>; ton: TonThue }> {
     const ids = [...new Set(rows.map(r => String(r.id)))]
     const daCoSo = new Set<string>()
@@ -1856,6 +1877,7 @@ export async function docChotTonDem(
     }
     const phieu = new Map<string, PhieuMoPhong>()
     for (const r of rows) {
+        nhipTho()
         const id = String(r.id)
         if (phieu.has(id)) continue
         const coSo = daCoSo.has(id)
