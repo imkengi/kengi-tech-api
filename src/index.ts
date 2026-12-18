@@ -345,7 +345,7 @@ app.use('/api/admin', adminRoutes)
 // CÔNG KHAI (KiotViet không gửi được admin key) — bảo vệ bằng token trong URL;
 // phần quản trị còn lại nằm sau adminAuth ngay trong file route.
 app.use('/api/kiotviet', kiotvietRoutes)
-// Cổng đồng bộ MISA AMIS Kế toán — toàn bộ sau adminAuth, không có webhook công khai
+// Cổng đồng bộ MISA AMIS Kế toán — toàn bộ sau adminAuth (MISA gọi ngược báo kết quả vào /api/webhooks/misa)
 app.use('/api/misa', misaRoutes)
 // Trang Vận Hành › "Đẩy HĐ sang MISA" — đăng nhập CỬA HÀNG (routes/misa.ts là khoá quản trị) — 19/10/2026
 app.use('/api/misa-day', misaDayRoutes)

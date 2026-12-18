@@ -10,8 +10,8 @@
  * Lượt đang chạy mà treo quá 20 phút (bản máy chết giữa chừng) thì nhịp sau được giành lại. Phiếu đã gửi đã vào sổ MisaPushItem nên
  * chạy lại không gửi trùng.
  * MISA hỏng TẠM THỜI (MisaError.tamThoi: ngắt kết nối, báo bận) thì lượt đó là LƯỢT DỞ, 10 phút sau chạy lại, kể cả đã qua nửa đêm; tới giờ của
- * hôm sau mà vẫn dở thì lượt mới gánh luôn phiếu các ngày đó. 17/12/2026: máy chủ MISA ngắt kết nối từ giờ chạy tới sáng hôm sau, lượt bị
- * đóng ngay lần hỏng đầu nên phiếu cả ngày không lên. MISA trả lời rồi từ chối (sai tài khoản…) thì đóng như cũ: chạy lại cũng vậy.
+ * hôm sau mà vẫn dở thì lượt mới gánh luôn phiếu các ngày đó. Đóng lượt ngay lần hỏng đầu thì máy chủ MISA ngắt kết nối đúng giờ chạy là phiếu
+ * cả ngày không lên. MISA trả lời rồi từ chối (sai tài khoản…) thì đóng luôn: chạy lại cũng vậy.
  *
  * org_refid băm từ CHUỖI SCHEMA: nhịp dùng Store.schema (registry), nút bấm tay dùng schema của phiên đăng nhập. Đo 20/10/2026 trên
  * HUTI: 23/23 phiếu đã đẩy khớp GUID băm bằng Store.schema (đối chứng sai một ký tự: 0/23) ⇒ hai đường ra cùng mã chứng từ.

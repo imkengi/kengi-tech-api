@@ -1355,10 +1355,68 @@ function cauLoi(row: any): string {
 const laThanhCong = (row: any) =>
     row?.Success === true || row?.success === true || row?.is_success === true || row?.IsSuccess === true
 
+/** «Đã sinh chứng từ kế toán»: MISA không nhận bản gửi lại vì phiếu ĐÃ nằm trong sổ — không phải phiếu hỏng */
+const daSinhChungTu = (row: any) => /^IsCreatedVoucher$/i.test(String(row?.error_code ?? row?.ErrorCode ?? row?.errorCode ?? '').trim())
+
+/** Loại kết quả MISA báo (`data_type` của callback): hàm cất · hàm xoá · hàm sinh danh mục */
+export const KET_QUA_MISA = { cat: 1, xoa: 2, danhMuc: 7 } as const
+
 /**
- * Hỏi MISA kết quả xử lý trong khoảng ngày rồi khớp về sổ MisaPushItem bằng
- * org_refid (dò mọi GUID trong dòng — không đoán tên trường). Dòng không khớp
- * vẫn trả về nguyên văn để người vận hành đọc.
+ * Trạng thái sổ của một phiếu sau một dòng kết quả MISA — HÀM THUẦN, null = giữ nguyên.
+ *   • `misa_bao_loi` được lượt tự đẩy GỬI LẠI, `misa_ok` thì không ⇒ phiếu đã có chứng từ mà ghi là lỗi thì bị gửi lại mãi.
+ *   • Đã `misa_ok` thì lỗi tới sau (của một bản gửi trùng) không hạ xuống: phiếu vẫn nằm trong sổ MISA.
+ *   • `da_xoa` là quyết định của người bấm: kết quả muộn của lần gửi cũ không lật lại; gửi lại thì sổ tự về `da_gui`.
+ *   • Kết quả của lệnh XOÁ chỉ dùng một việc: MISA nói phiếu đã thành chứng từ ⇒ nó còn trong sổ, trả về `misa_ok`.
+ */
+export function trangThaiTheoKetQua(cu: string, row: any, loaiKetQua: number = KET_QUA_MISA.cat): { trangThai: string; loi: string | null } | null {
+    const daCo = daSinhChungTu(row)
+    if (loaiKetQua === KET_QUA_MISA.xoa) {
+        return !laThanhCong(row) && daCo ? { trangThai: 'misa_ok', loi: 'MISA không xoá được: kế toán đã lập chứng từ cho phiếu này' } : null
+    }
+    if (cu === 'da_xoa') return null
+    if (laThanhCong(row)) return { trangThai: 'misa_ok', loi: null }
+    if (daCo) return { trangThai: 'misa_ok', loi: 'Kế toán đã lập chứng từ từ trước — MISA không cập nhật nội dung gửi lại' }
+    if (cu === 'misa_ok') return null
+    return { trangThai: 'misa_bao_loi', loi: cauLoi(row).slice(0, 2000) }
+}
+
+/**
+ * Khớp từng dòng kết quả MISA về sổ MisaPushItem bằng org_refid (dò mọi GUID trong dòng — không đoán tên trường). Chung cho
+ * hai đường: hỏi theo ngày (`hoiKetQua`) và MISA tự gọi về (lib/misaCallback). `dong` giữ đúng thứ tự `tatCa`; dòng không
+ * khớp phiếu nào vẫn có mặt, `khop` = null.
+ */
+export async function ghiKetQua(sp: any, tatCa: any[], loaiKetQua: number = KET_QUA_MISA.cat) {
+    const ids = new Set<string>()
+    const theoDong = tatCa.map(row => {
+        const s = JSON.stringify(row)
+        const g = [...new Set((s.match(GUID_RE) || []).map(x => x.toLowerCase()))]
+        g.forEach(x => ids.add(x))
+        return { row, guid: g }
+    })
+    const so = ids.size
+        ? await sp.misaPushItem.findMany({ where: { orgRefid: { in: [...ids] } }, select: { id: true, orgRefid: true, refNo: true, loai: true, trangThai: true } })
+        : []
+    const theoGuid = new Map<string, any>(so.map((x: any) => [x.orgRefid.toLowerCase(), x]))
+    let baoLoi = 0, thanhCong = 0
+    const dong: Array<{ khop: string | null; thanhCong: boolean; loi: string | null; tho: any }> = []
+    for (const { row, guid } of theoDong) {
+        const khop = guid.map(g => theoGuid.get(g)).find(Boolean)
+        const ok = laThanhCong(row) || (loaiKetQua !== KET_QUA_MISA.xoa && daSinhChungTu(row))
+        if (khop) {
+            const moi = trangThaiTheoKetQua(khop.trangThai, row, loaiKetQua)
+            if (moi) {
+                await sp.misaPushItem.update({ where: { id: khop.id }, data: { ...moi, ketQuaLuc: new Date() } })
+                khop.trangThai = moi.trangThai   // một lần báo có thể mang hai dòng của cùng một phiếu
+            }
+            ok ? thanhCong++ : baoLoi++
+        }
+        dong.push({ khop: khop ? `${NHAN_LOAI_DAY[khop.loai as LoaiDay] || khop.loai} ${khop.refNo || ''}` : null, thanhCong: ok, loi: ok ? null : cauLoi(row), tho: row })
+    }
+    return { khop: baoLoi + thanhCong, baoLoi, thanhCong, dong }
+}
+
+/**
+ * Hỏi MISA kết quả xử lý trong khoảng ngày rồi khớp về sổ. Dòng không khớp vẫn trả về nguyên văn để người vận hành đọc.
  */
 export async function hoiKetQua(sp: any, creds: MisaCreds, tuNgay: string, denNgay: string) {
     const tatCa: any[] = []
@@ -1369,32 +1427,6 @@ export async function hoiKetQua(sp: any, creds: MisaCreds, tuNgay: string, denNg
         tatCa.push(...r.items)
         if (r.items.length < 100) break
     }
-    const ids = new Set<string>()
-    const theoDong = tatCa.map(row => {
-        const s = JSON.stringify(row)
-        const g = [...new Set((s.match(GUID_RE) || []).map(x => x.toLowerCase()))]
-        g.forEach(x => ids.add(x))
-        return { row, guid: g }
-    })
-    const so = ids.size
-        ? await sp.misaPushItem.findMany({ where: { orgRefid: { in: [...ids] } }, select: { id: true, orgRefid: true, refNo: true, loai: true } })
-        : []
-    const theoGuid = new Map<string, any>(so.map((x: any) => [x.orgRefid.toLowerCase(), x]))
-    let baoLoi = 0, thanhCong = 0
-    const dong: any[] = []
-    for (const { row, guid } of theoDong) {
-        const khop = guid.map(g => theoGuid.get(g)).find(Boolean)
-        const ok = laThanhCong(row)
-        if (khop) {
-            await sp.misaPushItem.update({
-                where: { id: khop.id },
-                data: ok
-                    ? { trangThai: 'misa_ok', loi: null, ketQuaLuc: new Date() }
-                    : { trangThai: 'misa_bao_loi', loi: cauLoi(row).slice(0, 2000), ketQuaLuc: new Date() },
-            })
-            ok ? thanhCong++ : baoLoi++
-        }
-        dong.push({ khop: khop ? `${NHAN_LOAI_DAY[khop.loai as LoaiDay] || khop.loai} ${khop.refNo || ''}` : null, thanhCong: ok, loi: ok ? null : cauLoi(row), tho: row })
-    }
-    return { tongDong: tatCa.length, khop: baoLoi + thanhCong, baoLoi, thanhCong, custom, dong: dong.slice(0, 200) }
+    const kq = await ghiKetQua(sp, tatCa)
+    return { tongDong: tatCa.length, khop: kq.khop, baoLoi: kq.baoLoi, thanhCong: kq.thanhCong, custom, dong: kq.dong.slice(0, 200) }
 }

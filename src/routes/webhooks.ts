@@ -1,4 +1,4 @@
-import { Router, Request, Response } from 'express'
+import { Router, Request, Response, text } from 'express'
 import crypto from 'crypto'
 import registryPrisma, { getStorePrisma } from '../lib/prisma'
 import { ShopeeService } from '../services/platforms/shopee'
@@ -19,6 +19,7 @@ import { nhanPush, dangKyBoXuLyPush, xongPush, boPush, hoanPush } from '../servi
 import type { TinPush, KetQuaPush } from '../services/hopThuWebhook'
 import { giuKhoa, traKhoa } from '../lib/leaderLock'
 import { xuLyPushShopeeVideo } from '../lib/pushShopeeVideo'
+import { nhanCallbackMisa, xuLyCallbackMisa } from '../lib/misaCallback'
 import { kichSomTheoBinhLuan } from '../lib/facebookPilot'
 import { docTienIch, TIEN_ICH_FACEBOOK_PILOT } from '../lib/tienIchCuaHang'
 import { timKenhVaBanGhi } from '../lib/timKenhWebhook'
@@ -519,6 +520,19 @@ router.post('/shopee-video', async (req: Request, res: Response) => {
     )
 })
 dangKyBoXuLyPush('shopee-video', xuLyPushShopeeVideo)
+
+/* ═══ MISA AMIS KẾ TOÁN BÁO KẾT QUẢ PHIẾU ĐÃ ĐẨY (18/12/2026) ═══════════════════
+ * Khai ở developer.misa.vn › AMIS Kế toán DN › "Cấu hình Webhook". Kiểm chữ ký + xử lý: lib/misaCallback.ts.
+ * GET chỉ để kiểm địa chỉ còn sống. Bộ đọc JSON chung (index.ts) bỏ qua thân không khai application/json ⇒ đọc nốt ở đây dạng
+ * chữ, kẻo trả "đã nhận" cho một tin chưa hề đọc. Thân đã đọc rồi thì bộ này tự đứng ngoài. */
+router.get('/misa', (_req: Request, res: Response) => { res.json({ Success: true, ErrorMessage: '' }) })
+router.post('/misa', text({ type: () => true, limit: '10mb' }), async (req: Request, res: Response) => {
+    await nhanCallbackMisa(
+        { body: req.body, rawBody: (req as any).rawBody, kieu: req.header('content-type') },
+        (ma, than) => { res.status(ma).json(than) },
+    )
+})
+dangKyBoXuLyPush('misa', tin => xuLyCallbackMisa(tin))
 
 // ═══════════════════════════════════════════════════════════════════════════════
 //  TIKTOK SHOP WEBHOOK (PUSH NOTIFICATION)

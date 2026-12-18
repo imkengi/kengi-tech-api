@@ -1,8 +1,8 @@
 /**
  * CỔNG ĐỒNG BỘ MISA AMIS KẾ TOÁN ↔ KENGI (2026-08-09)
  *
- * Gắn tại /api/misa, toàn bộ sau adminAuth (không có webhook công khai — MISA
- * đẩy dữ liệu qua callback đăng ký riêng, chưa dùng tới).
+ * Gắn tại /api/misa, toàn bộ sau adminAuth. Chỗ MISA gọi ngược về báo kết quả
+ * phiếu đã đẩy nằm riêng ở /api/webhooks/misa (lib/misaCallback.ts).
  *
  * PHẠM VI: chỉ KÉO DANH MỤC + TỒN KHO. MISA Open API không có hàm lấy chứng từ
  * (hoá đơn, phiếu thu/chi, nhập kho) — chỉ có `save` để đẩy lên. Xem đầu

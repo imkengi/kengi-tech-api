@@ -34,8 +34,9 @@ import registryPrisma, { laLoiMatKetNoi } from '../lib/prisma'
 import { moTaLoi } from '../lib/gomLoi'
 import { laLoiNgatMachProxy, proxyCircuitOpen, proxyDangQuaTai } from '../lib/proxyBreaker'
 
-/** 'shopee-video' = push của APP Shopee Video (Set Push riêng, khoá riêng — lib/pushShopeeVideo.ts, 11/10/2026) */
-export type NenTangPush = 'shopee' | 'tiktok' | 'shopee-video'
+/** 'shopee-video' = push của APP Shopee Video (Set Push riêng, khoá riêng — lib/pushShopeeVideo.ts, 11/10/2026)
+ *  'misa' = MISA AMIS Kế toán báo kết quả phiếu đã đẩy (lib/misaCallback.ts, 18/12/2026) */
+export type NenTangPush = 'shopee' | 'tiktok' | 'shopee-video' | 'misa'
 
 export interface TinPush {
     id: string
@@ -148,7 +149,7 @@ async function ghiVaoHopThu(p: {
      * nhau → giữ CẢ HAI; gộp theo thân thôi thì lỡ bản của app kia tới trước là giữ
      * nhầm bản không kiểm được chữ ký và vứt bản thật. */
     const khoaTrung = crypto.createHash('sha256').update(`${p.platform}|${p.signature}|${than}`).digest('hex')
-    const loai = Number(p.platform.startsWith('shopee') ? p.body?.code : p.body?.type)
+    const loai = Number(p.platform === 'misa' ? p.body?.data_type : p.platform.startsWith('shopee') ? p.body?.code : p.body?.type)
     const shopId = p.body?.shop_id == null ? null : String(p.body.shop_id)
     const rows: any[] = await registryPrisma.$queryRawUnsafe(
         `INSERT INTO ${BANG} ("platform","loaiPush","shopId","khoaTrung","than","coThanTho","chuKy","pushUrl","trangThai","soLanThu","batDauLuc")

@@ -174,8 +174,8 @@ export function clearMisaToken(creds?: MisaCreds): void {
 }
 
 /**
- * Rớt mạng thì nghỉ bấy nhiêu ms rồi gọi lại (4 lần nghỉ = 5 lần gọi). 17/12/2026: máy chủ cổng cũ ngắt kết nối lúc được lúc không,
- * mỗi lần rớt báo ngay; bước xin token khi đó KHÔNG gọi lại nên rớt đúng một lần là hỏng cả lượt đẩy.
+ * Rớt mạng thì nghỉ bấy nhiêu ms rồi gọi lại (4 lần nghỉ = 5 lần gọi). Máy chủ cổng cũ có lúc ngắt kết nối lúc được lúc không, mỗi lần
+ * rớt báo ngay; bước xin token mà không gọi lại thì rớt đúng một lần là hỏng cả lượt đẩy.
  */
 export const NGHI_ROT_MANG_MS = [400, 800, 1600, 3200]
 const nghi = (ms: number) => new Promise<void>(r => setTimeout(r, ms))
@@ -455,8 +455,8 @@ export const MISA = {
 
     // ── CHIỀU ĐẨY LÊN (services/misaPush.ts dựng thân) ──────────────────────
     // Cả ba hàm ghi đều BẤT ĐỒNG BỘ: Success=true chỉ nghĩa là MISA đã XẾP
-    // HÀNG yêu cầu, chưa phải đã thành chứng từ. Kết quả thật tra bằng
-    // `ketQuaXuLy` (hoặc callback — chưa đăng ký).
+    // HÀNG yêu cầu, chưa phải đã thành chứng từ. Kết quả thật do MISA tự gọi
+    // về (lib/misaCallback); `ketQuaXuLy` chỉ là đường vớt.
 
     /** Đề nghị sinh chứng từ — `voucher` là mảng, mỗi phần tử một chứng từ.
      *  `reference` (liên kết phiếu bán ↔ phiếu xuất kho ↔ hoá đơn, mẫu chủ shop 19/10/2026) CHỈ gửi ở cổng cũ: tài liệu cổng mới
@@ -473,9 +473,10 @@ export const MISA = {
         misaPost(creds, '/apir/sync/actopen/delete', { voucher }, 0, diCongMoi(creds) ? 'DELETE' : 'POST'),
 
     /**
-     * Kết quả xử lý các yêu cầu bất đồng bộ trong khoảng ngày — dùng thay
-     * callback. Tài liệu không nêu cấu trúc từng dòng nên trả THÔ, nơi gọi
-     * tự dò org_refid trong từng dòng.
+     * ĐƯỜNG VỚT: những kết quả MISA KHÔNG gọi được về địa chỉ đã khai (lib/misaCallback)
+     * trong khoảng ngày. Không thay được callback — chưa khai địa chỉ thì luôn rỗng, kể cả
+     * phiếu đã vào sổ (đo 18/12/2026, cả hai cổng). Tài liệu không nêu cấu trúc từng dòng
+     * nên trả THÔ, nơi gọi tự dò org_refid trong từng dòng.
      */
     ketQuaXuLy: async (creds: MisaCreds, tuNgay: string, denNgay: string, skip = 0, take = 100) => {
         const raw = await misaPost(creds, '/apir/sync/actopen/get_call_back_detail_error',

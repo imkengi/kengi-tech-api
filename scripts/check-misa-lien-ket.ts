@@ -438,7 +438,7 @@ async function main() {
     dung('MISA trả lời rồi từ chối ⇒ KHÔNG hẹn thử lại, nhịp sau không chạy nữa',
         lanLoi?.thuLaiLuc === undefined && denLuot(docCaiDat(c5.raw), luc('12:00')).lyDo === 'da-chay')
 
-    /* ── KHÔNG GỌI ĐƯỢC MÁY CHỦ MISA (17/12/2026: máy chủ cổng cũ ngắt kết nối đúng giờ chạy ⇒ lượt đóng luôn, phiếu cả ngày không lên) ── */
+    /* ── KHÔNG GỌI ĐƯỢC MÁY CHỦ MISA (ngắt kết nối đúng giờ chạy: đóng lượt luôn thì phiếu cả ngày không lên) ── */
     const matMang = () => { const e = new MisaError('Không gọi được máy chủ MISA (đã thử 5 lần): MISA ngắt kết nối (ECONNRESET)'); e.matMang = true; return e }
     let soLanDoc = 0
     const ptRot: any = { ...ptGia, docDanhMuc: async () => { soLanDoc++; if (soLanDoc === 1) throw matMang(); return dm } }
@@ -461,7 +461,7 @@ async function main() {
     dung('nhịp tới sớm hơn giờ hẹn chưa đầy một giây ⇒ vẫn chạy, không trễ thêm một nhịp',
         denLuot(docCaiDat(JSON.stringify({ tuDong: batTd, tuDongLan: lanHen })), new Date(luc('08:10').getTime() - 700)).duoc)
 
-    /* MISA ngắt từ 20:04 tối tới sáng hôm sau (17→18/12/2026) ⇒ chỉ thử lại trong ngày thì vẫn mất phiếu: phải làm nốt qua nửa đêm */
+    /* MISA ngắt từ tối tới sáng hôm sau ⇒ chỉ thử lại trong ngày thì vẫn mất phiếu: phải làm nốt qua nửa đêm */
     let misaHong = true
     const kyDay: string[] = []
     const ptDem: any = {
@@ -516,12 +516,12 @@ async function main() {
         denLuot(cdTd(batToi, treoCu), luc('00:05')).lyDo === 'dang-chay' && denLuot(cdTd(batToi, treoCu), luc('00:15')).duoc
         && kpTreo.luotCua === '2026-10-19' && kpTreo.ngay === '2026-10-19' && kpTreo.phieuTu === '2026-10-19', kpTreo)
 
-    // 26 phiếu gửi theo mẻ 10, đứt ở mẻ thứ hai rồi 10 phút sau gửi nốt
+    // 25 phiếu gửi theo mẻ 10, đứt ở mẻ thứ hai rồi 10 phút sau gửi nốt
     let dut = true
     const dsPhieu = (n: number, tu = 0, trangThai = 'san_sang') => Array.from({ length: n }, (_, i) => ({ localId: `p${tu + i}`, refNo: `HD${tu + i}`, trangThai, payload: {} }))
     const ptDut: any = {
         docDanhMuc: async () => dm,
-        lapKeHoach: async () => ({ dong: dut ? dsPhieu(26) : [...dsPhieu(10, 0, 'da_day'), ...dsPhieu(16, 10)], dem: { thieu: 0 }, canhBaoChung: [] }),
+        lapKeHoach: async () => ({ dong: dut ? dsPhieu(25) : [...dsPhieu(10, 0, 'da_day'), ...dsPhieu(15, 10)], dem: { thieu: 0 }, canhBaoChung: [] }),
         guiDi: async (_sp: any, _c: any, _l: string, d: any[], kq: any) => { if (dut) { kq.daGui = 10; throw matMang() } return { daGui: d.length, loi: [], xuLy: [] } },
     }
     const c9 = cfgGia(JSON.stringify({ maKho: 'HH', tuDong: batTd }))
@@ -529,8 +529,8 @@ async function main() {
     const nua = lanCua(c9)
     dut = false
     const kqNot = await tuDongDayMotCuaHang(c9.sp, 's', luc('08:10'), ptDut)
-    dung('đứt giữa chừng ⇒ báo đúng 10/26 đã lên, hẹn thử lại; gửi nốt xong ⇒ 26/26',
-        nua?.daGui === 10 && nua?.sanSang === 26 && !!nua?.thuLaiLuc && kqNot.startsWith('26/26 phiếu') && lanCua(c9)?.tong === 26, { nua, cuoi: lanCua(c9) })
+    dung('đứt giữa chừng ⇒ báo đúng 10/25 đã lên, hẹn thử lại; gửi nốt xong ⇒ 25/25',
+        nua?.daGui === 10 && nua?.sanSang === 25 && !!nua?.thuLaiLuc && kqNot.startsWith('25/25 phiếu') && lanCua(c9)?.tong === 25, { nua, cuoi: lanCua(c9) })
 
     /* Gọi MISA thật qua fetch GIẢ — không mạng. n = lần gọi thứ mấy (token đếm riêng) */
     const fetchGoc = globalThis.fetch
