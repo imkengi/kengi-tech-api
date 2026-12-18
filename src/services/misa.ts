@@ -150,9 +150,16 @@ export const MISA_DATA_TYPE_LABEL: Record<number, string> = {
 export const MISA_DEBT_TYPE = { PHAI_THU: 0, PHAI_TRA: 1 } as const
 
 export class MisaError extends Error {
+    /** KHÔNG GỌI TỚI được máy chủ MISA (rớt mạng, bị ngắt kết nối, chờ quá lâu) */
+    matMang = false
     constructor(message: string, public status?: number, public body?: string) {
         super(message)
         this.name = 'MisaError'
+    }
+    /** Hỏng TẠM THỜI, lát nữa gọi lại có thể được: không gọi tới nơi, hoặc MISA báo bận / đang bảo trì. Sai tài khoản, sai dữ liệu thì không.
+     *  Lượt tự đẩy (lib/misaTuDong.ts) nhìn đây để hẹn thử lại. */
+    get tamThoi(): boolean {
+        return this.matMang || [429, 502, 503, 504].includes(Number(this.status))
     }
 }
 
@@ -166,6 +173,29 @@ export function clearMisaToken(creds?: MisaCreds): void {
     else tokenCache.clear()
 }
 
+/**
+ * Rớt mạng thì nghỉ bấy nhiêu ms rồi gọi lại (4 lần nghỉ = 5 lần gọi). 17/12/2026: máy chủ cổng cũ ngắt kết nối lúc được lúc không,
+ * mỗi lần rớt báo ngay; bước xin token khi đó KHÔNG gọi lại nên rớt đúng một lần là hỏng cả lượt đẩy.
+ */
+export const NGHI_ROT_MANG_MS = [400, 800, 1600, 3200]
+const nghi = (ms: number) => new Promise<void>(r => setTimeout(r, ms))
+const laQuaHan = (e: any) => e?.name === 'AbortError' || e?.name === 'TimeoutError'
+
+/** Lý do rớt đọc được — fetch chỉ nói "fetch failed", lý do thật nằm trong `cause` */
+function lyDoRot(e: any): string {
+    const ma = String(e?.cause?.code || e?.code || '')
+    if (laQuaHan(e) || /TIMEDOUT|TIMEOUT/.test(ma)) return 'chờ quá lâu không thấy trả lời'
+    if (/ECONNRESET|UND_ERR_SOCKET|EPIPE/.test(ma)) return `MISA ngắt kết nối (${ma})`
+    if (/ENOTFOUND|EAI_AGAIN/.test(ma)) return `không tìm ra địa chỉ máy chủ (${ma})`
+    return `${e?.message || e}${ma ? ` (${ma})` : ''}`
+}
+
+function loiMatMang(dau: string, soLan: number, e: any): MisaError {
+    const loi = new MisaError(`${dau} (đã thử ${soLan} lần): ${lyDoRot(e)}`)
+    loi.matMang = true
+    return loi
+}
+
 export async function getMisaToken(creds: MisaCreds, force = false): Promise<string> {
     const key = cacheKeyOf(creds)
     const cached = tokenCache.get(key)
@@ -174,25 +204,31 @@ export async function getMisaToken(creds: MisaCreds, force = false): Promise<str
 
     const base = baseOf(creds)
     const moi = diCongMoi(creds)
-    const ctrl = new AbortController()
-    const timer = setTimeout(() => ctrl.abort(), 30_000)
     let resp: Response
-    try {
-        resp = await fetch(moi ? `${base}/amiskt/v1/token` : `${base}/api/oauth/actopen/connect`, {
-            method: 'POST',
-            headers: headersOf(creds),
-            body: JSON.stringify(moi
-                ? { access_code: creds.accessCode, org_company_code: creds.orgCompanyCode }
-                : { app_id: creds.appId, access_code: creds.accessCode, org_company_code: creds.orgCompanyCode }),
-            signal: ctrl.signal,
-        })
-    } catch (e: any) {
-        throw new MisaError(`Không gọi được máy chủ MISA: ${e?.message || e}`)
-    } finally {
-        clearTimeout(timer)
+    let text: string
+    for (let lan = 0; ; lan++) {
+        const ctrl = new AbortController()
+        const timer = setTimeout(() => ctrl.abort(), 30_000)
+        try {
+            resp = await fetch(moi ? `${base}/amiskt/v1/token` : `${base}/api/oauth/actopen/connect`, {
+                method: 'POST',
+                headers: headersOf(creds),
+                body: JSON.stringify(moi
+                    ? { access_code: creds.accessCode, org_company_code: creds.orgCompanyCode }
+                    : { app_id: creds.appId, access_code: creds.accessCode, org_company_code: creds.orgCompanyCode }),
+                signal: ctrl.signal,
+            })
+            text = await resp.text()
+            break
+        } catch (e: any) {
+            // Rớt ngay thì gọi lại; đã chờ đủ 30 giây thì thôi, không bắt người bấm nút chờ thêm
+            if (laQuaHan(e) || lan >= NGHI_ROT_MANG_MS.length) throw loiMatMang('Không gọi được máy chủ MISA', lan + 1, e)
+            await nghi(NGHI_ROT_MANG_MS[lan])
+        } finally {
+            clearTimeout(timer)
+        }
     }
 
-    const text = await resp.text()
     if (!resp.ok) {
         throw new MisaError(`Lấy token MISA thất bại: HTTP ${resp.status}`, resp.status, text.slice(0, 500))
     }
@@ -234,11 +270,14 @@ export function unwrap(raw: any): any {
 /** Mã lỗi token hết hạn theo mục Authentication của tài liệu cổng mới. */
 const LOI_TOKEN = /InvalidToken|ExpiredToken|InvalidAccessToken/i
 
-/** POST tới MISA kèm token; tự xin token mới đúng một lần khi bị từ chối. */
+/**
+ * POST tới MISA kèm token. Hai kiểu gọi lại, đếm RIÊNG: `lanRot` = rớt mạng (giữ token đang có — xin lại là thêm một lần dễ rớt);
+ * `daDoiToken` = MISA từ chối token (đã gỡ khỏi bộ nhớ ⇒ lần gọi lại tự xin token mới), đúng một lần.
+ */
 async function misaPost(
-    creds: MisaCreds, path: string, body: Record<string, any>, attempt = 0, method: 'POST' | 'DELETE' = 'POST',
+    creds: MisaCreds, path: string, body: Record<string, any>, lanRot = 0, method: 'POST' | 'DELETE' = 'POST', daDoiToken = false,
 ): Promise<any> {
-    const token = await getMisaToken(creds, attempt > 0)
+    const token = await getMisaToken(creds)
     const base = baseOf(creds)
     const duongDan = pathOf(creds, path)
     // Cổng cũ đòi app_id trong thân; cổng mới thay bằng header ClientID
@@ -249,6 +288,7 @@ async function misaPost(
     const ctrl = new AbortController()
     const timer = setTimeout(() => ctrl.abort(), 60_000)
     let resp: Response
+    let text: string
     try {
         resp = await fetch(`${base}${duongDan}`, {
             method,
@@ -256,22 +296,23 @@ async function misaPost(
             body: JSON.stringify(than),
             signal: ctrl.signal,
         })
+        text = await resp.text()
     } catch (e: any) {
-        if (attempt < 3) {
-            await new Promise(r => setTimeout(r, 1000 * Math.pow(2, attempt)))
-            return misaPost(creds, path, body, attempt + 1, method)
+        // Chờ đủ 60 giây mà không trả lời thì gọi lại tối đa 3 lần như cũ; bị ngắt ngay thì theo NGHI_ROT_MANG_MS
+        if (lanRot < (laQuaHan(e) ? 3 : NGHI_ROT_MANG_MS.length)) {
+            await nghi(NGHI_ROT_MANG_MS[lanRot] ?? 1000)
+            return misaPost(creds, path, body, lanRot + 1, method, daDoiToken)
         }
-        throw new MisaError(`Lỗi mạng khi gọi MISA ${duongDan} (đã thử ${attempt + 1} lần): ${e?.message || e}`)
+        throw loiMatMang(`Lỗi mạng khi gọi MISA ${duongDan}`, lanRot + 1, e)
     } finally {
         clearTimeout(timer)
     }
 
-    if ((resp.status === 401 || resp.status === 403) && attempt === 0) {
+    if ((resp.status === 401 || resp.status === 403) && !daDoiToken) {
         clearMisaToken(creds)
-        return misaPost(creds, path, body, 1, method)
+        return misaPost(creds, path, body, lanRot, method, true)
     }
 
-    const text = await resp.text()
     if (!resp.ok) {
         throw new MisaError(`MISA ${duongDan} lỗi HTTP ${resp.status}`, resp.status, text.slice(0, 400))
     }
@@ -283,9 +324,9 @@ async function misaPost(
     if (data?.Success === false || data?.success === false) {
         const ma = String(data?.ErrorCode || data?.errorCode || '')
         // Token hết hạn có thể về dạng HTTP 200 + ErrorCode — xin token mới đúng một lần
-        if (attempt === 0 && LOI_TOKEN.test(ma)) {
+        if (!daDoiToken && LOI_TOKEN.test(ma)) {
             clearMisaToken(creds)
-            return misaPost(creds, path, body, 1, method)
+            return misaPost(creds, path, body, lanRot, method, true)
         }
         const msg = data?.ErrorMessage || data?.errorMessage || 'không rõ nguyên nhân'
         throw new MisaError(`MISA ${duongDan} báo lỗi${ma ? ` [${ma}]` : ''}: ${msg}`, resp.status, text.slice(0, 400))

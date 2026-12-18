@@ -3,8 +3,9 @@
  * Trang Vận Hành › "Đẩy HĐ sang MISA": mã HUTI đến từ KiotViet, phần lớn không trùng mã vật tư MISA; MISA lưu khách theo MST.
  * Prisma giả, không DB, không gọi MISA. */
 import { dungChiMuc, goiYVatTu, timVatTu, trangThaiLienKet, noiHang, nhapLienKetPrtcode, docNhomChon, cayNhomHang } from '../src/lib/misaLienKet'
-import { lapKeHoach, docCaiDat, tenKhongDau, NHAN_TIEU_DUNG, cungDvt, capNhatCaiDat, tonCuaMa, type DanhMucMisa, type TonKhoMisa } from '../src/services/misaPush'
-import { denLuot, khoangNgayPhieu, tuDongDayMotCuaHang, TREO_MS } from '../src/lib/misaTuDong'
+import { lapKeHoach, guiDi, docCaiDat, tenKhongDau, NHAN_TIEU_DUNG, cungDvt, capNhatCaiDat, tonCuaMa, type DanhMucMisa, type TonKhoMisa } from '../src/services/misaPush'
+import { denLuot, khoangNgayPhieu, tuDongDayMotCuaHang, gioVN, TREO_MS, THU_LAI_SAU_MS } from '../src/lib/misaTuDong'
+import { getMisaToken, clearMisaToken, MISA, MisaError, NGHI_ROT_MANG_MS } from '../src/services/misa'
 import { batLayHoaDonKhachLuonLay } from '../src/lib/zaloNhom'
 
 let loi = 0
@@ -434,6 +435,170 @@ async function main() {
     const lanLoi = JSON.parse(c5.raw).tuDongLan
     dung('MISA hỏng giữa chừng ⇒ lượt vẫn đóng (xong) kèm lỗi nguyên văn — không treo "đang chạy" cả ngày',
         lanLoi?.xong === true && String(lanLoi?.ghiChu).includes('sai App ID') && kqLoi.startsWith('0/'), lanLoi)
+    dung('MISA trả lời rồi từ chối ⇒ KHÔNG hẹn thử lại, nhịp sau không chạy nữa',
+        lanLoi?.thuLaiLuc === undefined && denLuot(docCaiDat(c5.raw), luc('12:00')).lyDo === 'da-chay')
+
+    /* ── KHÔNG GỌI ĐƯỢC MÁY CHỦ MISA (17/12/2026: máy chủ cổng cũ ngắt kết nối đúng giờ chạy ⇒ lượt đóng luôn, phiếu cả ngày không lên) ── */
+    const matMang = () => { const e = new MisaError('Không gọi được máy chủ MISA (đã thử 5 lần): MISA ngắt kết nối (ECONNRESET)'); e.matMang = true; return e }
+    let soLanDoc = 0
+    const ptRot: any = { ...ptGia, docDanhMuc: async () => { soLanDoc++; if (soLanDoc === 1) throw matMang(); return dm } }
+    const c6 = cfgGia(JSON.stringify({ maKho: 'HH', tuDong: batTd }))
+    goi.guiIds = []
+    await tuDongDayMotCuaHang(c6.sp, 's', luc('08:00'), ptRot)
+    const lanHen = JSON.parse(c6.raw).tuDongLan
+    dung('không gọi được MISA ⇒ hẹn chạy lại sau 10 phút, lời nhắc có giờ hẹn cho người xem, chưa gửi gì',
+        lanHen?.thuLaiLuc === new Date(luc('08:00').getTime() + THU_LAI_SAU_MS).toISOString() && THU_LAI_SAU_MS === 600_000
+        && String(lanHen?.ghiChu).startsWith('Lỗi:') && String(lanHen?.ghiChu).includes('tự thử lại từ 08:10') && goi.guiIds.length === 0, lanHen)
+    const kqSom = await tuDongDayMotCuaHang(c6.sp, 's', luc('08:05'), ptRot)
+    dung('nhịp 5 phút sau ⇒ chưa tới giờ hẹn, không gọi MISA',
+        kqSom === '' && soLanDoc === 1 && denLuot(docCaiDat(c6.raw), luc('08:05')).lyDo === 'cho-thu-lai')
+    const kqLai = await tuDongDayMotCuaHang(c6.sp, 's', luc('08:10'), ptRot)
+    const lanLai = JSON.parse(c6.raw).tuDongLan
+    dung('tới giờ hẹn ⇒ chạy lại, gửi đúng phiếu sẵn sàng rồi đóng lượt (bỏ giờ hẹn cũ)',
+        kqLai.startsWith('1/2 phiếu') && JSON.stringify(goi.guiIds) === JSON.stringify(['a', 'c']) && lanLai?.xong === true && lanLai?.thuLaiLuc === undefined, lanLai)
+    const kqSauLai = await tuDongDayMotCuaHang(c6.sp, 's', luc('08:15'), ptRot)
+    dung('chạy lại được rồi ⇒ nhịp sau không chạy nữa', kqSauLai === '' && soLanDoc === 2)
+    dung('nhịp tới sớm hơn giờ hẹn chưa đầy một giây ⇒ vẫn chạy, không trễ thêm một nhịp',
+        denLuot(docCaiDat(JSON.stringify({ tuDong: batTd, tuDongLan: lanHen })), new Date(luc('08:10').getTime() - 700)).duoc)
+
+    /* MISA ngắt từ 20:04 tối tới sáng hôm sau (17→18/12/2026) ⇒ chỉ thử lại trong ngày thì vẫn mất phiếu: phải làm nốt qua nửa đêm */
+    let misaHong = true
+    const kyDay: string[] = []
+    const ptDem: any = {
+        ...ptGia,
+        docDanhMuc: async () => { if (misaHong) throw matMang(); return dm },
+        lapKeHoach: async (sp: any, c: any, cd: any, d: any, ts: any) => { kyDay.push(`${gioVN(ts.tu).ngay}→${gioVN(ts.den).ngay}`); return ptGia.lapKeHoach(sp, c, cd, d, ts) },
+    }
+    const batToi = { ...batTd, gio: '20:00', ngay: 'hom_nay' }
+    const MAI = '2026-10-21'
+    const chay = (c: any, gio: string, ngay?: string) => tuDongDayMotCuaHang(c.sp, 's', luc(gio, ngay), ptDem)
+    const lanCua = (c: any) => JSON.parse(c.raw).tuDongLan
+    const c7 = cfgGia(JSON.stringify({ maKho: 'HH', tuDong: batToi }))
+    await chay(c7, '23:54')
+    const khuya1 = lanCua(c7)
+    await chay(c7, '00:04', MAI)
+    const khuya2 = lanCua(c7)
+    dung('rớt sát nửa đêm ⇒ hẹn sang 00:04; 00:04 vẫn rớt ⇒ hẹn tiếp, ghi đúng ngày giờ chạy thật mà vẫn là lượt của hôm trước',
+        khuya1?.thuLaiLuc === luc('00:04', MAI).toISOString() && khuya2?.ngay === MAI && khuya2?.luotCua === '2026-10-20' && khuya2?.ngayPhieu === '2026-10-20'
+        && khuya2?.thuLaiLuc === luc('00:14', MAI).toISOString(), { khuya1, khuya2 })
+    misaHong = false
+    await chay(c7, '00:14', MAI)
+    dung('00:14 gọi được ⇒ đẩy phiếu của HÔM TRƯỚC (20/10), đóng lượt', JSON.stringify(kyDay) === JSON.stringify(['2026-10-20→2026-10-20'])
+        && lanCua(c7)?.xong === true && lanCua(c7)?.thuLaiLuc === undefined && lanCua(c7)?.daGui === 1, { kyDay, lan: lanCua(c7) })
+    const kqSang = await chay(c7, '09:00', MAI)
+    await chay(c7, '20:04', MAI)
+    dung('làm nốt lúc 00:14 KHÔNG ăn mất lượt 20:00 của ngày mới: sáng đứng yên, tối đẩy phiếu 21/10',
+        kqSang === '' && JSON.stringify(kyDay) === JSON.stringify(['2026-10-20→2026-10-20', '2026-10-21→2026-10-21'])
+        && lanCua(c7)?.ngayPhieu === MAI && lanCua(c7)?.luotCua === undefined, { kyDay, lan: lanCua(c7) })
+
+    misaHong = true; kyDay.length = 0
+    const c8 = cfgGia(JSON.stringify({ maKho: 'HH', tuDong: batToi }))
+    await chay(c8, '20:04'); await chay(c8, '19:54', MAI)
+    const toiGioMoi = denLuot(docCaiDat(c8.raw), luc('20:00', MAI))
+    await chay(c8, '20:00', MAI)
+    const ganh1 = lanCua(c8)
+    misaHong = false
+    await chay(c8, '20:10', MAI)
+    const ganh2 = lanCua(c8)
+    dung('hỏng suốt tới giờ chạy hôm sau ⇒ lượt mới chạy ngay và gánh cả phiếu hôm trước; hỏng tiếp vẫn nhớ; gọi được thì đẩy đủ 20→21/10',
+        toiGioMoi.duoc && ganh1?.phieuTu === '2026-10-20' && ganh1?.ngayPhieu === MAI && ganh1?.luotCua === undefined && !!ganh1?.thuLaiLuc
+        && JSON.stringify(kyDay) === JSON.stringify(['2026-10-20→2026-10-21']) && ganh2?.thuLaiLuc === undefined, { toiGioMoi, ganh1, ganh2, kyDay })
+    dung('gánh xong ⇒ lượt sau chỉ còn phiếu của ngày nó', khoangNgayPhieu(docCaiDat(c8.raw), luc('20:00', '2026-10-22')).phieuTu === '2026-10-22'
+        && denLuot(docCaiDat(c8.raw), luc('20:20', MAI)).lyDo === 'da-chay')
+
+    const doCu = { ngay: '2026-10-18', batDau: luc('20:04', '2026-10-18').toISOString(), xong: true, ngayPhieu: '2026-10-18', thuLaiLuc: luc('20:14', '2026-10-18').toISOString() }
+    dung('lượt dở bỏ quá một ngày (tắt tự đẩy rồi bật lại) ⇒ KHÔNG tự lôi phiếu cũ ra đẩy',
+        denLuot(cdTd(batToi, doCu), luc('21:00', '2026-10-19')).duoc && denLuot(cdTd(batToi, doCu), luc('10:00')).lyDo === 'chua-den-gio'
+        && khoangNgayPhieu(cdTd(batToi, doCu), luc('20:00')).phieuTu === '2026-10-20')
+    const treoCu = { ngay: '2026-10-19', batDau: luc('23:50', '2026-10-19').toISOString(), xong: false }
+    const kpTreo = khoangNgayPhieu(cdTd(batToi, treoCu), luc('00:15'))
+    dung('bản máy chết lúc 23:50 ⇒ 00:05 còn coi là đang chạy, 00:15 làm nốt đúng phiếu hôm trước (bản ghi cũ không có ngày phiếu cũng suy ra được)',
+        denLuot(cdTd(batToi, treoCu), luc('00:05')).lyDo === 'dang-chay' && denLuot(cdTd(batToi, treoCu), luc('00:15')).duoc
+        && kpTreo.luotCua === '2026-10-19' && kpTreo.ngay === '2026-10-19' && kpTreo.phieuTu === '2026-10-19', kpTreo)
+
+    // 26 phiếu gửi theo mẻ 10, đứt ở mẻ thứ hai rồi 10 phút sau gửi nốt
+    let dut = true
+    const dsPhieu = (n: number, tu = 0, trangThai = 'san_sang') => Array.from({ length: n }, (_, i) => ({ localId: `p${tu + i}`, refNo: `HD${tu + i}`, trangThai, payload: {} }))
+    const ptDut: any = {
+        docDanhMuc: async () => dm,
+        lapKeHoach: async () => ({ dong: dut ? dsPhieu(26) : [...dsPhieu(10, 0, 'da_day'), ...dsPhieu(16, 10)], dem: { thieu: 0 }, canhBaoChung: [] }),
+        guiDi: async (_sp: any, _c: any, _l: string, d: any[], kq: any) => { if (dut) { kq.daGui = 10; throw matMang() } return { daGui: d.length, loi: [], xuLy: [] } },
+    }
+    const c9 = cfgGia(JSON.stringify({ maKho: 'HH', tuDong: batTd }))
+    await tuDongDayMotCuaHang(c9.sp, 's', luc('08:00'), ptDut)
+    const nua = lanCua(c9)
+    dut = false
+    const kqNot = await tuDongDayMotCuaHang(c9.sp, 's', luc('08:10'), ptDut)
+    dung('đứt giữa chừng ⇒ báo đúng 10/26 đã lên, hẹn thử lại; gửi nốt xong ⇒ 26/26',
+        nua?.daGui === 10 && nua?.sanSang === 26 && !!nua?.thuLaiLuc && kqNot.startsWith('26/26 phiếu') && lanCua(c9)?.tong === 26, { nua, cuoi: lanCua(c9) })
+
+    /* Gọi MISA thật qua fetch GIẢ — không mạng. n = lần gọi thứ mấy (token đếm riêng) */
+    const fetchGoc = globalThis.fetch
+    const nghiGoc = NGHI_ROT_MANG_MS.splice(0, NGHI_ROT_MANG_MS.length, 1, 1, 1, 1)
+    const cr = { appId: 'app-gia', accessCode: 'ma-gia', orgCompanyCode: 'cty-gia' }
+    const dem = { token: 0, goi: 0 }
+    const rot = () => Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } })
+    const quaHan = () => Object.assign(new Error('This operation was aborted'), { name: 'AbortError' })
+    const tra = (o: any, status = 200) => new Response(JSON.stringify(o), { status })
+    const tokenOk = () => tra({ Success: true, Data: { access_token: 'tk' } })
+    const khoOk = () => tra({ Success: true, Data: [{ stock_code: 'HH' }] })
+    const dat = (tk: (n: number) => any, g: (n: number) => any = khoOk) => {
+        dem.token = 0; dem.goi = 0; clearMisaToken()
+        globalThis.fetch = (async (url: any) => { const la = /connect$|token$/.test(String(url)); const r = la ? tk(++dem.token) : g(++dem.goi); if (r instanceof Error) throw r; return r }) as any
+    }
+    const docKho = () => MISA.danhMuc(cr, 3, {}, { take: 5, maxPages: 1 }).then(r => ({ so: r.items.length, loi: null as any }), e => ({ so: -1, loi: e }))
+    const xinToken = () => getMisaToken(cr).then(tk => ({ tk, loi: null as any }), e => ({ tk: '', loi: e }))
+    try {
+        dat(n => (n < 3 ? rot() : tokenOk()))
+        const k1 = await xinToken()
+        dung('xin token: rớt mạng 2 lần rồi được ⇒ tự gọi lại, ra token ở lần 3', k1.tk === 'tk' && dem.token === 3, { ...dem })
+        dat(() => rot())
+        const k2 = await xinToken()
+        dung('xin token: rớt hoài ⇒ dừng sau 5 lần, lỗi nói rõ MISA ngắt kết nối, mang cờ matMang',
+            dem.token === 5 && k2.loi instanceof MisaError && k2.loi.matMang === true && /đã thử 5 lần.*ngắt kết nối.*ECONNRESET/.test(k2.loi.message), k2.loi?.message)
+        dat(() => quaHan())
+        const k3 = await xinToken()
+        dung('xin token: đã chờ hết hạn 30 giây ⇒ không gọi lại nữa', dem.token === 1 && k3.loi?.matMang === true, k3.loi?.message)
+        dat(() => tra({ ErrorMessage: 'sai' }, 400))
+        const k4 = await xinToken()
+        dung('xin token: MISA trả lời HTTP 400 ⇒ không gọi lại, không phải matMang', dem.token === 1 && k4.loi?.status === 400 && k4.loi?.matMang === false, k4.loi?.message)
+        dat(tokenOk, n => (n < 3 ? rot() : khoOk()))
+        const k5 = await docKho()
+        dung('gọi dữ liệu: rớt mạng 2 lần rồi được ⇒ giữ token đang có, KHÔNG xin token lại', k5.so === 1 && dem.goi === 3 && dem.token === 1, { ...dem })
+        dat(tokenOk, () => rot())
+        const k6 = await docKho()
+        dung('gọi dữ liệu: rớt hoài ⇒ dừng sau 5 lần, cờ matMang', dem.goi === 5 && dem.token === 1 && k6.loi?.matMang === true, k6.loi?.message)
+        dat(tokenOk, n => (n === 1 ? tra({}, 401) : khoOk()))
+        const k7 = await docKho()
+        dung('token bị từ chối (401) ⇒ xin token mới đúng một lần rồi gọi lại', k7.so === 1 && dem.token === 2 && dem.goi === 2, { ...dem })
+        dat(tokenOk, () => tra({}, 401))
+        const k8 = await docKho()
+        dung('token mới vẫn bị từ chối ⇒ dừng, không lặp vô hạn', k8.loi?.status === 401 && k8.loi?.matMang === false && dem.token === 2 && dem.goi === 2, { ...dem })
+        dat(tokenOk, n => (n === 1 ? rot() : n === 2 ? tra({ Success: false, ErrorCode: 'ExpiredToken' }) : khoOk()))
+        const k9 = await docKho()
+        dung('rớt mạng rồi mới gặp token hết hạn ⇒ vẫn xin token mới được (trước đây bỏ cuộc)', k9.so === 1 && dem.token === 2 && dem.goi === 3, { ...dem })
+        dung('hỏng tạm thời = không gọi tới / MISA báo bận (429, 502, 503, 504); sai dữ liệu, sai tài khoản, lỗi 500 ⇒ không',
+            k6.loi?.tamThoi === true && [429, 502, 503, 504].every(m => new MisaError('x', m).tamThoi) && ![400, 401, 403, 500, undefined].some(m => new MisaError('x', m).tamThoi))
+        // guiDi THẬT, 12 phiếu = mẻ 10 + mẻ 2
+        const so: string[] = []
+        const spGui: any = { misaPushItem: { upsert: async (a: any) => { so.push(a.create?.trangThai ?? a.update?.trangThai); return {} }, findMany: async () => [] } }
+        const gui = (kq: any) => guiDi(spGui, cr, 'banhang', dsPhieu(12) as any, kq).then(r => ({ r, loi: null as any }), e => ({ r: null as any, loi: e }))
+        dat(tokenOk, n => (n === 1 ? tra({ Success: true }) : tra({}, 503)))
+        const demGui = { daGui: 0, loi: [] as any[], xuLy: [] as string[] }
+        const g1 = await gui(demGui)
+        dung('gửi phiếu: mẻ sau gặp MISA bận (503) ⇒ dừng hẳn, đếm được 10 phiếu đã lên, KHÔNG gửi lẻ từng phiếu, không ghi oan "lỗi"',
+            g1.loi?.status === 503 && demGui.daGui === 10 && dem.goi === 2 && so.length === 10 && so.every(t => t === 'da_gui'), { loi: g1.loi?.message, demGui, goi: dem.goi, so })
+        so.length = 0
+        dat(tokenOk, n => (n === 1 ? tra({}, 400) : tra({ Success: true })))
+        const g2 = await gui({ daGui: 0, loi: [], xuLy: [] })
+        dung('gửi phiếu: MISA chê dữ liệu cả mẻ (400) ⇒ vẫn gửi lẻ từng phiếu như cũ', g2.r?.daGui === 12 && dem.goi === 12 && so.length === 12, { r: g2.r, goi: dem.goi, loi: g2.loi?.message })
+    } finally {
+        globalThis.fetch = fetchGoc
+        NGHI_ROT_MANG_MS.splice(0, NGHI_ROT_MANG_MS.length, ...nghiGoc)
+        clearMisaToken()
+    }
+    dung('lịch nghỉ khi rớt mạng: 4 lần nghỉ, cộng lại dưới 7 giây (người bấm nút không phải chờ lâu)',
+        NGHI_ROT_MANG_MS.length === 4 && NGHI_ROT_MANG_MS.reduce((a, b) => a + b, 0) < 7000, NGHI_ROT_MANG_MS)
 
     // tồn MISA theo mã + kho đang đẩy (khoá không phân biệt hoa thường)
     const tonGia: TonKhoMisa = { layLuc: Date.now(), soDong: 3, catBot: false, theoMa: new Map([['DCX125', { tong: 12, kho: { HH: 10, KHO2: 2 } }]]) }

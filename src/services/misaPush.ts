@@ -98,13 +98,17 @@ export interface TuDongDay {
 }
 
 export interface LanTuDong {
-    /** Ngày chạy (giờ VN) — mỗi ngày MỘT lượt */
+    /** Ngày chạy THẬT (giờ VN) — mỗi ngày MỘT lượt, xem `luotCua` */
     ngay: string
+    /** Lượt của ngày nào, khi làm nốt lượt dở sang ngày khác. Trống = của chính `ngay` */
+    luotCua?: string
     batDau: string
     xong: boolean
     ketThuc?: string
-    /** Ngày bán của các phiếu được xét */
+    /** Ngày bán của các phiếu được xét (ngày cuối, khi gánh nhiều ngày) */
     ngayPhieu?: string
+    /** Gánh cả phiếu mấy hôm trước chưa gửi được: từ ngày này tới `ngayPhieu`. Trống = chỉ `ngayPhieu` */
+    phieuTu?: string
     tong?: number
     sanSang?: number
     daGui?: number
@@ -112,6 +116,8 @@ export interface LanTuDong {
     thieu?: number
     /** Lỗi chung (MISA từ chối kết nối, danh mục hỏng…) hoặc vài lỗi đầu của từng phiếu */
     ghiChu?: string | null
+    /** MISA hỏng tạm thời (MisaError.tamThoi) ⇒ từ mốc này (ISO) nhịp chạy lại, kể cả đã sang hôm sau. Trống = lượt đã đóng hẳn */
+    thuLaiLuc?: string
 }
 
 const GIO_HOP_LE = /^([01]\d|2[0-3]):[0-5]\d$/
@@ -1269,8 +1275,11 @@ async function ghiSoTuDien(sp: any, t: { localId: string; refNo: string; payload
     })
 }
 
-export async function guiDi(sp: any, creds: MisaCreds, loai: LoaiDay, dong: DongKeHoach[]): Promise<KetQuaGui> {
-    const kq: KetQuaGui = { daGui: 0, loi: [], xuLy: [] }
+export async function guiDi(
+    sp: any, creds: MisaCreds, loai: LoaiDay, dong: DongKeHoach[],
+    /** Đếm dần vào đây ⇒ rớt mạng giữa chừng (ném lỗi) thì nơi gọi vẫn biết đã gửi được mấy phiếu */
+    kq: KetQuaGui = { daGui: 0, loi: [], xuLy: [] },
+): Promise<KetQuaGui> {
     const lo = CO_LO[loai]
     const goi = async (ds: DongKeHoach[]) => {
         if (!LA_CHUNG_TU[loai]) return MISA.saveDictionary(creds, ds.map(d => d.payload))
@@ -1303,8 +1312,8 @@ export async function guiDi(sp: any, creds: MisaCreds, loai: LoaiDay, dong: Dong
             for (const d of nhom) { await ghiSo(sp, loai, d, 'da_gui', null); kq.xuLy.push(d.localId) }
             kq.daGui += nhom.length
         } catch (e: any) {
-            // Lỗi MẠNG/token thì gửi lẻ cũng chết — dừng hẳn, nói nguyên văn
-            if (!(e instanceof MisaError) || !e.status) throw e
+            // Lỗi MẠNG/token, MISA bận thì gửi lẻ cũng chết — dừng hẳn, nói nguyên văn
+            if (!(e instanceof MisaError) || !e.status || e.tamThoi) throw e
             if (nhom.length === 1) {
                 await ghiSo(sp, loai, nhom[0], 'loi_gui', loiChu(e))
                 kq.loi.push({ refNo: nhom[0].refNo, loi: loiChu(e) })
@@ -1318,7 +1327,7 @@ export async function guiDi(sp: any, creds: MisaCreds, loai: LoaiDay, dong: Dong
                     kq.daGui++
                     kq.xuLy.push(d.localId)
                 } catch (e2: any) {
-                    if (!(e2 instanceof MisaError) || !e2.status) throw e2
+                    if (!(e2 instanceof MisaError) || !e2.status || e2.tamThoi) throw e2
                     await ghiSo(sp, loai, d, 'loi_gui', loiChu(e2))
                     kq.loi.push({ refNo: d.refNo, loi: loiChu(e2) })
                     kq.xuLy.push(d.localId)

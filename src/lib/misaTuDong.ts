@@ -9,15 +9,24 @@
  *   4. ghi kết quả vào tuDongLan — trang "Đẩy HĐ sang MISA" hiện "Lần tự đẩy gần nhất"
  * Lượt đang chạy mà treo quá 20 phút (bản máy chết giữa chừng) thì nhịp sau được giành lại. Phiếu đã gửi đã vào sổ MisaPushItem nên
  * chạy lại không gửi trùng.
+ * MISA hỏng TẠM THỜI (MisaError.tamThoi: ngắt kết nối, báo bận) thì lượt đó là LƯỢT DỞ, 10 phút sau chạy lại, kể cả đã qua nửa đêm; tới giờ của
+ * hôm sau mà vẫn dở thì lượt mới gánh luôn phiếu các ngày đó. 17/12/2026: máy chủ MISA ngắt kết nối từ giờ chạy tới sáng hôm sau, lượt bị
+ * đóng ngay lần hỏng đầu nên phiếu cả ngày không lên. MISA trả lời rồi từ chối (sai tài khoản…) thì đóng như cũ: chạy lại cũng vậy.
  *
  * org_refid băm từ CHUỖI SCHEMA: nhịp dùng Store.schema (registry), nút bấm tay dùng schema của phiên đăng nhập. Đo 20/10/2026 trên
  * HUTI: 23/23 phiếu đã đẩy khớp GUID băm bằng Store.schema (đối chứng sai một ký tự: 0/23) ⇒ hai đường ra cùng mã chứng từ.
  */
-import { docCaiDat, docDanhMucMisa, lapKeHoach, guiDi, capNhatCaiDat, type CaiDatDay, type LanTuDong } from '../services/misaPush'
+import { docCaiDat, docDanhMucMisa, lapKeHoach, guiDi, capNhatCaiDat, type CaiDatDay, type LanTuDong, type KetQuaGui } from '../services/misaPush'
 import type { MisaCreds } from '../services/misa'
 
 /** Lượt "đang chạy" quá lâu coi như bản máy đã chết giữa chừng */
 export const TREO_MS = 20 * 60_000
+
+/** MISA hỏng tạm thời ⇒ nghỉ bấy lâu rồi nhịp sau mới thử lại */
+export const THU_LAI_SAU_MS = 10 * 60_000
+
+/** Lượt dở mà bấy lâu không ai chạy tiếp (tắt tự đẩy, mấy tuần sau bật lại) thì bỏ — đừng tự lôi phiếu cũ ra đẩy */
+export const BO_LUOT_DO_MS = 24 * 3600_000
 
 /** 'YYYY-MM-DD' + 'HH:MM' giờ VN của một thời điểm */
 export function gioVN(d: Date): { ngay: string; gio: string } {
@@ -25,24 +34,48 @@ export function gioVN(d: Date): { ngay: string; gio: string } {
     return { ngay: s.slice(0, 10), gio: s.slice(11, 16) }
 }
 
+/** Lượt gần nhất CHƯA TỚI NƠI: MISA hỏng tạm thời (có thuLaiLuc) hoặc chưa báo xong. null = đã đóng hẳn */
+function luotDo(cd: CaiDatDay, now: Date): LanTuDong | null {
+    const lan = cd.tuDongLan
+    if (!lan || (lan.xong && !lan.thuLaiLuc)) return null
+    return now.getTime() - Date.parse(lan.batDau) >= BO_LUOT_DO_MS ? null : lan
+}
+const luotCua = (lan: LanTuDong): string => lan.luotCua || lan.ngay
+
 /** Tới lượt tự đẩy chưa — HÀM THUẦN (scripts/check-misa-lien-ket.ts) */
-export function denLuot(cd: CaiDatDay, now: Date): { duoc: boolean; lyDo: 'tat' | 'chua-den-gio' | 'da-chay' | 'dang-chay' | 'den-luot' } {
+export function denLuot(cd: CaiDatDay, now: Date): { duoc: boolean; lyDo: 'tat' | 'chua-den-gio' | 'da-chay' | 'cho-thu-lai' | 'dang-chay' | 'den-luot' } {
     if (!cd.tuDong.bat) return { duoc: false, lyDo: 'tat' }
     const { ngay, gio } = gioVN(now)
-    if (gio < cd.tuDong.gio) return { duoc: false, lyDo: 'chua-den-gio' }
     const lan = cd.tuDongLan
-    if (lan && lan.ngay === ngay) {
-        if (lan.xong) return { duoc: false, lyDo: 'da-chay' }
-        const tu = Date.parse(lan.batDau)
-        if (Number.isFinite(tu) && now.getTime() - tu < TREO_MS) return { duoc: false, lyDo: 'dang-chay' }
+    const dangDo = luotDo(cd, now)
+    const conLuotHomNay = gio >= cd.tuDong.gio && !(lan && luotCua(lan) === ngay)
+    if (dangDo) {
+        if (!dangDo.xong && now.getTime() - Date.parse(dangDo.batDau) < TREO_MS) return { duoc: false, lyDo: 'dang-chay' }
+        // Lượt hôm nay tới giờ thì chạy luôn, khỏi chờ hẹn. Trừ hao 1 phút: nhịp xê dịch vài giây là hẹn 10 phút thành 15
+        if (!conLuotHomNay && now.getTime() + 60_000 < Date.parse(dangDo.thuLaiLuc || '')) return { duoc: false, lyDo: 'cho-thu-lai' }
+        return { duoc: true, lyDo: 'den-luot' }
     }
-    return { duoc: true, lyDo: 'den-luot' }
+    if (gio < cd.tuDong.gio) return { duoc: false, lyDo: 'chua-den-gio' }
+    return conLuotHomNay ? { duoc: true, lyDo: 'den-luot' } : { duoc: false, lyDo: 'da-chay' }
 }
 
-/** Ngày bán của phiếu được đẩy: hôm qua hoặc hôm nay (giờ VN) */
-export function khoangNgayPhieu(cd: CaiDatDay, now: Date): { ngay: string; tu: Date; den: Date } {
-    const ngay = gioVN(new Date(now.getTime() - (cd.tuDong.ngay === 'hom_qua' ? 86400_000 : 0))).ngay
-    return { ngay, tu: new Date(`${ngay}T00:00:00+07:00`), den: new Date(`${ngay}T23:59:59.999+07:00`) }
+/** Ngày bán của phiếu mà lượt ngày `ngay` phải đẩy: hôm đó hoặc hôm trước đó */
+const ngayPhieuCua = (cd: CaiDatDay, ngay: string): string =>
+    cd.tuDong.ngay === 'hom_nay' ? ngay : new Date(Date.parse(`${ngay}T00:00:00Z`) - 86400_000).toISOString().slice(0, 10)
+
+/**
+ * Lượt sắp chạy là lượt của ngày nào (`luotCua`), đẩy phiếu bán từ ngày nào (`phieuTu`) tới ngày nào (`ngay`), giờ VN — HÀM THUẦN.
+ * Lượt dở thì làm NỐT đúng ngày phiếu của nó dù đã qua nửa đêm; tới giờ của hôm nay mà vẫn dở thì lượt hôm nay gánh luôn các ngày đó.
+ */
+export function khoangNgayPhieu(cd: CaiDatDay, now: Date): { luotCua: string; phieuTu: string; ngay: string; tu: Date; den: Date } {
+    const { ngay: homNay, gio } = gioVN(now)
+    const dangDo = luotDo(cd, now)
+    const lamNot = !!dangDo && (luotCua(dangDo) === homNay || gio < cd.tuDong.gio)
+    const cua = lamNot ? luotCua(dangDo!) : homNay
+    const ngay = (lamNot && dangDo!.ngayPhieu) || ngayPhieuCua(cd, cua)
+    const conThieuTu = dangDo ? dangDo.phieuTu || dangDo.ngayPhieu || ngayPhieuCua(cd, luotCua(dangDo)) : ngay
+    const phieuTu = conThieuTu < ngay ? conThieuTu : ngay
+    return { luotCua: cua, phieuTu, ngay, tu: new Date(`${phieuTu}T00:00:00+07:00`), den: new Date(`${ngay}T23:59:59.999+07:00`) }
 }
 
 function credsOf(cfg: any): MisaCreds {
@@ -72,12 +105,26 @@ export async function tuDongDayMotCuaHang(sp: any, schema: string, now = new Dat
 
     const { ngay } = gioVN(now)
     const batDau = now.toISOString()
+    let kp = khoangNgayPhieu(docCaiDat(cfg.pushConfig), now)
     // GIÀNH lượt: xét lại "tới lượt" trên bản VỪA ĐỌC trong cùng lần ghi có điều kiện ⇒ hai bản máy không cùng chạy
-    const gianh = await capNhatCaiDat(sp, cu => (denLuot(cu, now).duoc ? { ...cu, tuDongLan: { ngay, batDau, xong: false } } : null))
+    const gianh = await capNhatCaiDat(sp, cu => {
+        if (!denLuot(cu, now).duoc) return null
+        kp = khoangNgayPhieu(cu, now)
+        const tuDongLan: LanTuDong = { ngay, batDau, xong: false, ngayPhieu: kp.ngay }
+        if (kp.luotCua !== ngay) tuDongLan.luotCua = kp.luotCua
+        if (kp.phieuTu !== kp.ngay) tuDongLan.phieuTu = kp.phieuTu
+        // Làm nốt lượt dở thì đếm tiếp từ chỗ lần trước đã gửi được
+        const truoc = cu.tuDongLan
+        if (truoc && luotCua(truoc) === kp.luotCua) {
+            for (const k of ['tong', 'sanSang', 'daGui', 'thieu'] as const) if (truoc[k] !== undefined) tuDongLan[k] = truoc[k]
+        }
+        return { ...cu, tuDongLan }
+    })
     if (!gianh) return ''
 
-    const kp = khoangNgayPhieu(gianh, now)
-    const lan: LanTuDong = { ngay, batDau, xong: true, ngayPhieu: kp.ngay }
+    const lan: LanTuDong = { ...gianh.tuDongLan!, xong: true }
+    const daGuiTruoc = lan.daGui || 0
+    const dem: KetQuaGui = { daGui: 0, loi: [], xuLy: [] }
     try {
         const creds = credsOf(cfg)
         const dm = await pt.docDanhMuc(creds, schema)
@@ -86,25 +133,32 @@ export async function tuDongDayMotCuaHang(sp: any, schema: string, now = new Dat
         })
         const sanSang = kh.dong.filter(d => d.trangThai === 'san_sang')
         lan.tong = kh.dong.length
-        lan.sanSang = sanSang.length
+        lan.sanSang = daGuiTruoc + sanSang.length
         lan.thieu = kh.dem.thieu || 0
-        lan.daGui = 0
+        lan.daGui = daGuiTruoc
         if (sanSang.length) {
-            const kq = await pt.guiDi(sp, creds, 'banhang', sanSang)
-            lan.daGui = kq.daGui
+            const kq = await pt.guiDi(sp, creds, 'banhang', sanSang, dem)
+            lan.daGui = daGuiTruoc + kq.daGui
             lan.loi = kq.loi.length
             if (kq.loi.length) lan.ghiChu = kq.loi.slice(0, 3).map(l => `${l.refNo}: ${l.loi}`).join(' · ').slice(0, 300)
         } else if (kh.canhBaoChung.length) {
             lan.ghiChu = kh.canhBaoChung.join(' · ').slice(0, 300)
         }
+        if (lan.phieuTu && !lan.ghiChu) lan.ghiChu = `Gồm cả phiếu từ ${lan.phieuTu.split('-').reverse().join('/')} — mấy hôm đó chưa gọi được MISA`
     } catch (e: any) {
-        lan.ghiChu = `Lỗi: ${String(e?.message || e).slice(0, 280)}`
+        if (dem.daGui) lan.daGui = daGuiTruoc + dem.daGui   // đứt giữa chừng: các mẻ trước đó đã lên MISA
+        lan.ghiChu = `Lỗi: ${String(e?.message || e).slice(0, 200)}`
+        if (e?.tamThoi === true) {
+            const hen = new Date(now.getTime() + THU_LAI_SAU_MS)
+            lan.thuLaiLuc = hen.toISOString()
+            lan.ghiChu += ` — Kengi tự thử lại từ ${gioVN(hen).gio}`
+        }
     }
     lan.ketThuc = new Date().toISOString()
     // Chỉ đè kết quả của ĐÚNG lượt này; người dùng vừa lưu thiết lập giữa chừng thì capNhatCaiDat đọc lại, giữ thiết lập mới
     await capNhatCaiDat(sp, cu => (cu.tuDongLan?.batDau === batDau ? { ...cu, tuDongLan: lan } : null), 5)
     const tom = `${lan.daGui ?? 0}/${lan.sanSang ?? 0} phiếu${lan.loi ? `, ${lan.loi} lỗi` : ''}${lan.thieu ? `, ${lan.thieu} thiếu` : ''}`
-    console.log(`[misa-tu-dong] ${schema} — phiếu ngày ${kp.ngay}: ${tom}${lan.ghiChu ? ` — ${lan.ghiChu}` : ''}`)
+    console.log(`[misa-tu-dong] ${schema} — phiếu ngày ${kp.phieuTu !== kp.ngay ? `${kp.phieuTu} → ` : ''}${kp.ngay}: ${tom}${lan.ghiChu ? ` — ${lan.ghiChu}` : ''}`)
     return tom
 }
 
