@@ -22,8 +22,9 @@ import { registryPrisma, getStorePrisma } from '../lib/prisma'
 import { traMst, LoiTraMst } from '../lib/traMst'
 import {
     ungVienMaDon, kiemYeuCau, trangThaiDonKhach, cheMst, cheEmail, ngayVN, cuaHangNhanYeuCau, KENH_THEO_TIEN_TO,
-    donTuPhieu, maPhieuUngVien, hoaDonCoDanhTinh, quyetDinhGui, emailNhanHoaDon,
+    donTuPhieu, maPhieuUngVien, hoaDonCoDanhTinh, quyetDinhGui, emailNhanHoaDon, laDonMiiKhach, tienDonKhach,
 } from '../lib/yeuCauHoaDon'
+import { docGiaKhachMon, vuTraMiiConHieuLuc } from '../services/giaKhachMii'
 
 const router = Router()
 
@@ -69,14 +70,16 @@ async function docCuaHang(): Promise<CuaHang[]> {
     return ra
 }
 
+const snMii = (o: any) => String(o.orderNumber).replace(/^MII-/i, '')
+
 /** Tìm đơn theo mã khách nhập trong các cửa hàng nhận yêu cầu — đơn sàn + phiếu bán + hoá đơn đã xuất (nếu có). */
 async function timDon(ungVien: string[]) {
     for (const ch of await moCuaHang()) {
         let o: any = await ch.prisma.onlineOrder.findFirst({
             where: { orderNumber: { in: ungVien } },
             select: {
-                orderNumber: true, platform: true, channelName: true, status: true, total: true, createdAt: true, deliveredAt: true,
-                items: { select: { productName: true, quantity: true, unitPrice: true, lineTotal: true } },
+                orderNumber: true, platform: true, channelName: true, status: true, total: true, createdAt: true, deliveredAt: true, note: true,
+                items: { select: { productName: true, quantity: true, unitPrice: true, lineTotal: true, externalItemId: true } },
             },
         })
         let tx: any = null
@@ -100,6 +103,13 @@ async function timDon(ungVien: string[]) {
             if (!p) continue
             tx = { id: p.id, vatBuyerInfo: p.vatBuyerInfo }
             o = donTuPhieu(p, await tenGianHangDonDaXoa(ch.prisma, p.receiptNumber))
+        }
+        /* SHOPEE MII (18/12/2026): khiếu nại trả hàng nằm ở bảng riêng (MiiTraHang), trạng thái đơn trong tệp S-Retail vẫn ghi
+         * «hoàn thành» ⇒ soát thêm, kẻo mời khách gửi thông tin cho đơn đã hoàn tiền. Đọc hỏng ⇒ giữ trạng thái đơn: đường xuất
+         * (lib/hoaDonMii) tự soát lại và chặn. */
+        if (laDonMiiKhach(o)) {
+            const vu = await vuTraMiiConHieuLuc(ch.prisma, snMii(o))
+            if (vu?.length) o = { ...o, status: 'returned' }
         }
         // Chỉ HĐ BÁN / THAY THẾ — HĐ điều chỉnh (trả hàng) cùng phiếu thì không phải tờ khách cần, tải theo Fkey cũng lệch số
         const hd = tx ? await ch.prisma.eInvoice.findFirst({
@@ -159,12 +169,15 @@ router.post('/tra-cuu', gioiHanTraCuu, async (req: Request, res: Response) => {
         const hddt = await ch.prisma.eInvoiceConfig.findFirst({ where: { isActive: true }, select: { companyName: true, taxCode: true, companyAddress: true } }).catch(() => null)
         const vbi = docThongTin(tx?.vatBuyerInfo)
         const tienTo = String(o.orderNumber).split('-')[0]
+        // Đơn MII nhiều món: tiền từng món đọc riêng; đọc hỏng ⇒ chỉ hiện tổng
+        const tien = tienDonKhach(o, laDonMiiKhach(o) && o.items?.length > 1 ? await docGiaKhachMon(ch.prisma, snMii(o)).catch(() => []) : [])
         res.json({
             success: true,
             data: {
                 cuaHang: {
                     // Tên GIAN HÀNG khách đã mua ("Kengi Store", "Kengi Tools" — đo 20/10) chứ không phải mã cửa hàng nội bộ
-                    ten: o.channelName || cai?.name || hddt?.companyName || ch.code,
+                    // Đơn MII: tên kênh «Shopee MII» là tên nội bộ, khách không biết ⇒ ghi tên cửa hàng
+                    ten: (laDonMiiKhach(o) ? null : o.channelName) || cai?.name || hddt?.companyName || ch.code,
                     tenPhapLy: hddt?.companyName || '', mst: hddt?.taxCode || '',
                     diaChi: hddt?.companyAddress || cai?.address || '', sdt: cai?.phone || '',
                 },
@@ -172,10 +185,11 @@ router.post('/tra-cuu', gioiHanTraCuu, async (req: Request, res: Response) => {
                     ma: String(o.orderNumber).slice(tienTo.length + 1),
                     kenh: KENH_THEO_TIEN_TO[tienTo] || o.platform || 'Sàn',
                     ngayDat: ngayVN(o.createdAt), ngayGiao: ngayVN(o.deliveredAt),
-                    tongTien: Number(o.total) || 0, trangThai,
-                    mon: (o.items || []).slice(0, 60).map((i: any) => ({
+                    // Tiền đi qua tienDonKhach: đơn MII trong Kengi ghi giá S-Retail mua, không được đưa ra trang công khai (null = ẩn)
+                    tongTien: tien.tong, trangThai,
+                    mon: (o.items || []).slice(0, 60).map((i: any, n: number) => ({
                         ten: String(i.productName || ''), sl: Number(i.quantity) || 0,
-                        gia: Number(i.unitPrice) || 0, thanhTien: Number(i.lineTotal) || 0,
+                        gia: tien.dong[n]?.gia ?? null, thanhTien: tien.dong[n]?.thanhTien ?? null,
                     })),
                 },
                 hoaDon: hd

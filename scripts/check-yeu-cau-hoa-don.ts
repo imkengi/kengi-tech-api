@@ -7,8 +7,9 @@
  */
 import {
     ungVienMaDon, kiemYeuCau, trangThaiDonKhach, cheMst, cheEmail, ngayVN, cuaHangNhanYeuCau, donTuPhieu, maPhieuUngVien,
-    hoaDonCoDanhTinh, quyetDinhGui, emailNhanHoaDon,
+    hoaDonCoDanhTinh, quyetDinhGui, emailNhanHoaDon, laDonMiiKhach, tienDonKhach, KENH_THEO_TIEN_TO,
 } from '../src/lib/yeuCauHoaDon'
+import { ghiChuDonMii } from '../src/lib/miiShopee'
 
 let loi = 0
 const dung = (ten: string, ok: boolean, chiTiet?: unknown) => {
@@ -18,7 +19,10 @@ const dung = (ten: string, ok: boolean, chiTiet?: unknown) => {
 const bang = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 
 // 1. mã đơn
-dung('Shopee trần ⇒ thử cả 3 tiền tố', bang(ungVienMaDon('2610203UKRG5FA'), ['SPE-2610203UKRG5FA', 'TIK-2610203UKRG5FA', 'LZD-2610203UKRG5FA']), ungVienMaDon('2610203UKRG5FA'))
+dung('mã trần ⇒ thử cả 4 tiền tố (MII = đơn S-Retail bán trên Shopee, khách chỉ biết mã Shopee)',
+    bang(ungVienMaDon('2610203UKRG5FA'), ['SPE-2610203UKRG5FA', 'TIK-2610203UKRG5FA', 'LZD-2610203UKRG5FA', 'MII-2610203UKRG5FA']), ungVienMaDon('2610203UKRG5FA'))
+dung('dán mã hệ thống MII- / ONLINE-MII- ⇒ đúng một ứng viên', bang(ungVienMaDon('mii-2610203UKRG5FA'), ['MII-2610203UKRG5FA']) && bang(ungVienMaDon('ONLINE-MII-2610203UKRG5FA'), ['MII-2610203UKRG5FA']))
+dung('đơn MII hiện với khách là «Shopee»', KENH_THEO_TIEN_TO.MII === 'Shopee')
 dung('chữ thường + dấu cách + # ⇒ chuẩn hoá', bang(ungVienMaDon(' #2610 203ukrg5fa '), ungVienMaDon('2610203UKRG5FA')))
 dung('dán mã hệ thống SPE- ⇒ đúng một ứng viên', bang(ungVienMaDon('spe-2610203UKRG5FA'), ['SPE-2610203UKRG5FA']))
 dung('dán ONLINE-TIK- ⇒ bỏ ONLINE-', bang(ungVienMaDon('ONLINE-TIK-586612345678901234'), ['TIK-586612345678901234']))
@@ -131,6 +135,32 @@ dung('email nhận HĐ: web gửi SAU mốc xuất (người cầm mã đơn) / 
     && emailNhanHoaDon({}, { email: 'la@ke.vn', nguon: 'khach-web', luc: '2026-11-09T02:00:00Z' }) === null
     && emailNhanHoaDon(hdXuat, { email: 'khong-phai-email' }) === null
     && emailNhanHoaDon(hdXuat, { name: 'A' }) === null && emailNhanHoaDon(hdXuat, null) === null)
+
+// 7. 18/12/2026 — SỐ TIỀN HIỆN CHO KHÁCH. Đơn + phiếu Shopee MII ghi giá S-RETAIL MUA của cửa hàng ⇒ không bao giờ ra trang công khai
+{
+    const GIA_MUA = 80000
+    const note = (khachTra: number) => ghiChuDonMii({ khachTra, kien: 'K1', lyDoHuy: null, ghiChu: null } as any)
+    const mon = (externalItemId: string, quantity: number, gia = GIA_MUA) => ({ productName: 'Món', externalItemId, quantity, unitPrice: gia, lineTotal: gia * quantity })
+    const mii = (o: any = {}) => ({ orderNumber: 'MII-TEST0001', platform: 'mii', total: GIA_MUA, note: note(123450), items: [mon('m1', 1)], ...o })
+    const sach = (t: unknown) => !JSON.stringify(t).includes(String(GIA_MUA))
+    dung('nhận đơn MII theo tiền tố hoặc theo sàn; đơn khác thì không', laDonMiiKhach(mii()) && laDonMiiKhach({ orderNumber: 'X', platform: ' MII ' }) && laDonMiiKhach({ orderNumber: 'mii-1' })
+        && !laDonMiiKhach({ orderNumber: 'SPE-1', platform: 'shopee' }) && !laDonMiiKhach(null) && !laDonMiiKhach({}))
+    dung('MII một món ⇒ số khách trả ở cả dòng lẫn tổng', bang(tienDonKhach(mii()), { tong: 123450, dong: [{ gia: 123450, thanhTien: 123450 }] }), tienDonKhach(mii()))
+    dung('MII một món, nhiều cái ⇒ đơn giá = tiền ÷ số lượng', bang(tienDonKhach(mii({ items: [mon('m1', 3)] })), { tong: 123450, dong: [{ gia: 41150, thanhTien: 123450 }] }))
+    const hai = mii({ items: [mon('m1', 1), mon('m2', 2)] })
+    const giaMon = [{ modelId: 'm2', soLuong: 2, khachTra: 63450 }, { modelId: 'm1', soLuong: 1, khachTra: 60000 }]
+    dung('MII hai món có tiền từng món ⇒ hiện đúng từng món', bang(tienDonKhach(hai, giaMon), { tong: 123450, dong: [{ gia: 60000, thanhTien: 60000 }, { gia: 31725, thanhTien: 63450 }] }), tienDonKhach(hai, giaMon))
+    const chiTong = { tong: 123450, dong: [{ gia: null, thanhTien: null }, { gia: null, thanhTien: null }] }
+    dung('MII hai món thiếu / lệch tiền từng món ⇒ chỉ hiện tổng', bang(tienDonKhach(hai), chiTong) && bang(tienDonKhach(hai, [giaMon[0]]), chiTong)
+        && bang(tienDonKhach(hai, [giaMon[0], { ...giaMon[1], khachTra: 59000 }]), chiTong) && bang(tienDonKhach(hai, [giaMon[0], { ...giaMon[1], soLuong: 9 }]), chiTong))
+    const an = { tong: null, dong: [{ gia: null, thanhTien: null }] }
+    dung('MII chưa biết khách trả bao nhiêu ⇒ ẩn (null), KHÔNG 0đ và KHÔNG rơi về giá S-Retail mua',
+        bang(tienDonKhach(mii({ note: null })), an) && bang(tienDonKhach(mii({ note: 'Kiện K1' })), an) && bang(tienDonKhach(mii({ note: note(0) })), an))
+    const tuPhieu = donTuPhieu({ receiptNumber: 'ONLINE-MII-TEST0001', status: 'partial', total: GIA_MUA, createdAt: '2026-12-18T00:00:00Z', items: [mon('m1', 1)] } as any)
+    dung('đơn MII đã bị dọn, dựng lại từ phiếu ⇒ vẫn ẩn tiền', laDonMiiKhach(tuPhieu) && bang(tienDonKhach(tuPhieu as any), an), tienDonKhach(tuPhieu as any))
+    dung('giá S-Retail mua không lọt ra ở bất kỳ ca nào', [mii(), hai, mii({ note: null }), tuPhieu as any].every(o => sach(tienDonKhach(o)) && sach(tienDonKhach(o, giaMon))))
+    dung('đơn sàn khác (SPE / TIK / LZD) ⇒ tiền như cũ', ['SPE', 'TIK', 'LZD'].every(t => bang(tienDonKhach({ orderNumber: `${t}-1`, platform: 'x', total: 92000, items: [mon('m', 2, 46000)] }), { tong: 92000, dong: [{ gia: 46000, thanhTien: 92000 }] })))
+}
 
 console.log(loi ? `\n✗ ${loi} ca SAI` : '\n✓ Tất cả ca đều đúng')
 process.exit(loi ? 1 : 0)

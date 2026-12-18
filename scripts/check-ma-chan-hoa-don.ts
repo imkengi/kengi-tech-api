@@ -15,10 +15,10 @@
  *  E. "THÀ IM CÒN HƠN BÁO SAI": đọc hỏng ở BẤT KỲ bước nào ⇒ lỗi (HTTP 500), không bao giờ "0 mã".
  *  F. HTTP + QUYỀN: y như GET /queue (einvoiceAuth + einvoice.view — từ 10/12/2026; trước chỉ cần
  *     đăng nhập), khai trước /:id, không trả chi tiết từng phiếu, chưa đăng nhập ⇒ 401, thiếu quyền ⇒ 403.
- *  G. SHOPEE MII CHƯA ĐƯỢC XUẤT HĐĐT (chủ shop 11/12/2026; chốt 16/12/2026 — phieuThuocDonMii): đường xuất TỪNG PHIẾU
- *     (issueInvoiceForTransaction, POST /issue, /queue/run theo tick, nháp /from-sale) PHẢI CHẶN phiếu ONLINE-MII- và phiếu
- *     có đơn platform 'mii' — không bản ghi EInvoice (kể cả ERROR), không gọi NCC, lô chừa lại rồi chạy tiếp; PHẢI CHO QUA
- *     phiếu ONLINE-SPE- thường và phiếu quầy; đọc đơn online hỏng ⇒ không xuất.
+ *  G. SHOPEE MII (18/12/2026 chủ shop cho xuất): phiếu ghi giá S-Retail MUA ⇒ MỌI đường xuất (issueInvoiceForTransaction,
+ *     POST /issue, /queue/run theo tick, lượt đêm) phải xuất theo GIÁ KHÁCH TRẢ; chưa đủ điều kiện thì chừa lại kèm lý do —
+ *     không bản ghi EInvoice (kể cả ERROR), không gọi NCC, lô chạy tiếp; nháp /from-sale vẫn chặn hẳn. Lượt đêm CHỈ đụng tới
+ *     phiếu MII khi công tắc riêng bật (từ mốc của nó) hoặc khách đã gửi thông tin. Phiếu Shopee thường / quầy xuất như cũ.
  *  H. TRẦN = SỐ LẦN GỌI NHÀ CUNG CẤP, không phải số phiếu đầu hàng đợi (17/12/2026): phiếu bị chặn ở đầu
  *     hàng ≥ trần vẫn để phiếu mới xuất được; đủ 300 lần gọi thì dừng và BÁO; hàng đợi dài hơn trần quét thì
  *     BÁO; VNPT hỏng không ăn tồn; chốt tồn của đường xuất chặn giữa lượt ⇒ danh sách thiếu có cấu trúc;
@@ -30,6 +30,7 @@
 import express from 'express'
 import type { AddressInfo } from 'net'
 import einvoiceRouter, { maChanHoaDon, issueInvoiceForTransaction, phieuThuocDonMii, LOI_CHAN_HD_MII } from '../src/routes/einvoice'
+import { ghiChuDonMii } from '../src/lib/miiShopee'
 import { runQueueForStore } from '../src/cron/einvoiceQueue'
 import { getProvider } from '../src/services/einvoice'
 import {
@@ -62,7 +63,8 @@ type Phieu = {
     total: number; subtotal: number; tax: number; customerName: string | null; branchId: null
     items: DongHang[]
     // nenTang = OnlineOrder.platform của đơn nối được (receiptNumber = 'ONLINE-' + orderNumber)
-    don: { deliveredAt: Date | null; createdAt: Date; traHang: boolean; nenTang: string }
+    // khachTra = số người mua trả (đơn Shopee MII: nằm ở ghi chú đơn); bỏ trống ⇒ chưa biết
+    don: { deliveredAt: Date | null; createdAt: Date; traHang: boolean; nenTang: string; khachTra?: number }
 }
 type Db = {
     config: any | null
@@ -92,7 +94,7 @@ function sp(db: Db, id: string, sku: string, them: Record<string, any> = {}) {
     db.sanPham[id] = { id, sku, name: `Hàng thử ${sku || '(không mã)'}`, bundleId: null, sellingPrice: 10000, baseUnit: 'Cái', invoiceUnit: null, ...them }
 }
 /** dòng: [mã sản phẩm, số lượng, baseQuantity?]. soPhieu/nenTang: số phiếu + platform đơn online (mặc định ONLINE-TEST-…/'test') */
-function phieu(db: Db, so: number, dong: [string, number, number?][], o: { ngay: number; gio?: number; traHang?: boolean; vatBuyerInfo?: string | null; soPhieu?: string; nenTang?: string }) {
+function phieu(db: Db, so: number, dong: [string, number, number?][], o: { ngay: number; gio?: number; traHang?: boolean; vatBuyerInfo?: string | null; soPhieu?: string; nenTang?: string; khachTra?: number }) {
     const id = `tx-test-${so}`
     const items: DongHang[] = dong.map(([pid, sl, goc], i) => {
         const p = db.sanPham[pid]
@@ -105,7 +107,7 @@ function phieu(db: Db, so: number, dong: [string, number, number?][], o: { ngay:
     db.phieu[id] = {
         id, receiptNumber: o.soPhieu ?? `ONLINE-TEST-${String(so).padStart(4, '0')}`, status: 'completed',
         vatBuyerInfo: o.vatBuyerInfo ?? null, total: tong, subtotal: tong, tax: 0, customerName: 'Khách thử', branchId: null,
-        items, don: { deliveredAt: ngayTruoc(o.ngay, o.gio || 0), createdAt: ngayTruoc(o.ngay + 1, o.gio || 0), traHang: !!o.traHang, nenTang: o.nenTang ?? 'test' },
+        items, don: { deliveredAt: ngayTruoc(o.ngay, o.gio || 0), createdAt: ngayTruoc(o.ngay + 1, o.gio || 0), traHang: !!o.traHang, nenTang: o.nenTang ?? 'test', khachTra: o.khachTra },
     }
     return id
 }
@@ -117,7 +119,7 @@ function chon(row: any, select: any): any {
     for (const [k, v] of Object.entries(select)) {
         if (!v) continue
         if (v === true) out[k] = row[k]
-        else if (typeof v === 'object' && (v as any).select) out[k] = row[k] == null ? null : chon(row[k], (v as any).select)
+        else if (typeof v === 'object' && (v as any).select) out[k] = row[k] == null ? null : Array.isArray(row[k]) ? row[k].map((x: any) => chon(x, (v as any).select)) : chon(row[k], (v as any).select)
         else throw new Error(`bộ soát chưa hiểu select.${k}`)
     }
     return out
@@ -145,6 +147,7 @@ function khop(row: any, where: any, choPhep: string[]): boolean {
 }
 
 const TRANG_THAI_BAN = ['completed', 'partial', 'returned']
+const laMii = (t: Phieu) => t.don.nenTang.trim().toLowerCase() === 'mii' || t.receiptNumber.startsWith('ONLINE-MII-')
 const daXuatHd = (db: Db, txId: string) => db.hoaDon.some(h => h.transactionId === txId && ['issued', 'SENT'].includes(h.status))
 const ngayDon = (t: Phieu) => (t.don.deliveredAt || t.don.createdAt).getTime()
 
@@ -184,7 +187,12 @@ function taoPrisma(db: Db, o: { choGhi?: boolean; hong?: string[]; sauDocNhap?: 
         if (!(from instanceof Date) || !(to instanceof Date)) throw new Error('hàng đợi giả cần from/to kiểu Date')
         const lim = Number((sql.match(/LIMIT (\d+)/) || [])[1] ?? 1e9)
         const off = Number((sql.match(/OFFSET (\d+)/) || [])[1] ?? 0)
+        // Phiếu Shopee MII: đúng luật ghi trong câu SQL — khách đã gửi thông tin, hoặc giao từ mốc riêng (nếu câu SQL có mốc)
+        const luatMii = sql.match(/AND \(NOT \(.+?\) OR t\."vatBuyerInfo" IS NOT NULL(?: OR COALESCE\(o\."deliveredAt", o\."createdAt"\) >= '([^']+)'::timestamp)?\)/)
+        if (!luatMii) throw new Error('hàng đợi không còn lọc phiếu Shopee MII')
+        const mocMii = luatMii[1] ? new Date(luatMii[1]).getTime() : Infinity
         return Object.values(db.phieu)
+            .filter(t => !laMii(t) || t.vatBuyerInfo !== null || ngayDon(t) >= mocMii)
             .filter(t => TRANG_THAI_BAN.includes(t.status))
             .filter(t => ngayDon(t) >= from.getTime() && ngayDon(t) <= to.getTime())
             .filter(t => !daXuatHd(db, t.id))
@@ -192,9 +200,10 @@ function taoPrisma(db: Db, o: { choGhi?: boolean; hong?: string[]; sauDocNhap?: 
             .sort((a, b) => ngayDon(a) - ngayDon(b) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
             .slice(off, off + lim)
             .map(t => ({
-                id: t.id, receiptNumber: t.receiptNumber, customerName: t.customerName, customerPhone: null, total: t.total,
+                id: t.id, receiptNumber: t.receiptNumber, customerName: laMii(t) ? null : t.customerName, customerPhone: null,
+                total: laMii(t) ? t.don.khachTra ?? null : t.total,
                 buyerTaxCode: null, buyerAddress: null, orderDate: t.don.createdAt,
-                deliveredAt: t.don.deliveredAt || t.don.createdAt, orderStatus: 'COMPLETED', platform: 'test',
+                deliveredAt: t.don.deliveredAt || t.don.createdAt, orderStatus: 'COMPLETED', platform: t.don.nenTang,
                 hasReturn: t.don.traHang, hasBuyerInfo: t.vatBuyerInfo !== null,
             }))
     }
@@ -226,6 +235,12 @@ function taoPrisma(db: Db, o: { choGhi?: boolean; hong?: string[]; sauDocNhap?: 
             if (sql.includes(`adj."invoiceType" = 'ADJUSTMENT'`)) { vo('traLai'); return theoKhoa(db.traLai, params[0]) }
             if (sql.includes(`LIKE 'ONLINE-SPE-%'`)) return []
             if (sql.includes('"DeviceToken"')) return []
+            // Khiếu nại trả hàng của đơn MII nằm ở bảng riêng; bảng tiền từng món chưa có (kịch bản chỉ có đơn một món)
+            if (/to_regclass\('"MiiTraHang"'\)/.test(sql)) { vo('bangMii'); return [{ co: true }] }
+            if (/FROM "MiiTraHang" WHERE "sn" = \$1/.test(sql)) {
+                vo('traHangMii')
+                return Object.values(db.phieu).filter(t => t.receiptNumber === `ONLINE-MII-${params[0]}` && t.don.traHang).map(() => ({ maKhieuNai: 'KN-TEST', trangThai: 'DANG_TRA' }))
+            }
             // POST /queue/run theo tick chọn: bỏ phiếu đang trả hàng (t.status 'returned' / phiếu trả đang mở)
             if (sql.includes('t.id = ANY($1::text[])') && sql.includes('"ReturnOrder"')) {
                 vo('traHangChon')
@@ -245,7 +260,9 @@ function taoPrisma(db: Db, o: { choGhi?: boolean; hong?: string[]; sauDocNhap?: 
                 if (!db.config) return null
                 return a.where ? (db.config.active ? db.config : null) : db.config
             },
+            async update(a: any) { ghi('eInvoiceConfig.update'); Object.assign(db.config, a.data); return db.config },
         }),
+        returnOrder: bangGia('returnOrder', { async findMany() { return [] } }),
         transaction: bangGia('transaction', {
             async findMany(a: any) {
                 vo('choDuyet')
@@ -259,6 +276,11 @@ function taoPrisma(db: Db, o: { choGhi?: boolean; hong?: string[]; sauDocNhap?: 
                 if (!t) return null
                 const { don: _don, ...goc } = t
                 return { ...goc, items: t.items.map(it => ({ ...it, product: { ...db.sanPham[it.productId], unitConversions: [] } })), customer: null }
+            },
+            async findFirst(a: any) {
+                vo('phieu')
+                const t = Object.values(db.phieu).find(x => khop(x, a.where, ['receiptNumber']))
+                return t ? chon(t, a.select) : null
             },
             async update() { ghi('transaction.update'); return {} },
         }),
@@ -297,7 +319,11 @@ function taoPrisma(db: Db, o: { choGhi?: boolean; hong?: string[]; sauDocNhap?: 
                 if (!bang(Object.keys(a.where || {}), ['orderNumber'])) throw new Error('bộ soát chưa hiểu where đơn online')
                 dem.docDon.push(a.where.orderNumber)
                 const t = Object.values(db.phieu).find(x => x.receiptNumber === `ONLINE-${a.where.orderNumber}`)
-                return t ? chon({ orderNumber: a.where.orderNumber, platform: t.don.nenTang }, a.select) : null
+                return t ? chon({
+                    orderNumber: a.where.orderNumber, platform: t.don.nenTang, status: 'COMPLETED',
+                    note: t.don.khachTra ? ghiChuDonMii({ khachTra: t.don.khachTra, kien: 'K1', lyDoHuy: null, ghiChu: null } as any) : 'Kiện K1',
+                    items: t.items.map(it => ({ externalItemId: `m-${it.productId}`, productId: it.productId, quantity: it.quantity })),
+                }, a.select) : null
             },
         }),
         product: bangGia('product', {
@@ -384,20 +410,40 @@ function kichBanMocGan(): Db {
     return db
 }
 
-/** Shopee MII (chủ shop chưa cho xuất HĐĐT): hai dấu nhận phiếu MII, cạnh phiếu Shopee thường + phiếu quầy phải xuất như cũ.
- *  TEST-M đủ tồn kho thuế ⇒ phiếu bị chặn chỉ có thể vì MII. Số phiếu / mã đều giả (repo công khai). */
+/** Shopee MII: phiếu 10.000đ/cái là giá S-Retail mua, khách trả 18.000đ (khachTra). Cạnh phiếu Shopee thường + phiếu quầy phải xuất
+ *  như cũ. TEST-M đủ tồn kho thuế ⇒ phiếu bị chừa chỉ có thể vì MII. Số phiếu / mã / tiền đều giả (repo công khai). */
 function kichBanMii(): Db {
     const db = dbMoi({ provider: 'vnpt', extra: { autoIssueOnDelivery: true, autoIssueSince: ngayTruoc(30).toISOString() } })
     sp(db, 'p-m', 'TEST-M'); sp(db, 'p-thieu', 'TEST-THIEU')
     db.nhap.push({ sku: 'TEST-M', q: 50 })
-    phieu(db, 41, [['p-m', 1]], { ngay: 2, soPhieu: 'ONLINE-MII-TEST0041', nenTang: 'mii' })              // dấu 1: số phiếu ONLINE-MII-
-    phieu(db, 42, [['p-m', 1]], { ngay: 2, gio: 1, soPhieu: 'ONLINE-TEST-0042', nenTang: 'mii' })         // dấu 2: đơn nối được, platform mii
+    phieu(db, 41, [['p-m', 1]], { ngay: 2, soPhieu: 'ONLINE-MII-TEST0041', nenTang: 'mii', khachTra: 18000 })  // đủ điều kiện ⇒ xuất 18.000đ
+    phieu(db, 42, [['p-m', 1]], { ngay: 2, gio: 1, soPhieu: 'ONLINE-TEST-0042', nenTang: 'mii' })         // dấu 2: đơn nối được, platform mii — nhưng không có đơn MII-TEST-0042 ⇒ chừa
     phieu(db, 43, [['p-m', 1]], { ngay: 2, gio: 2, soPhieu: 'ONLINE-SPE-TEST0043', nenTang: 'shopee' })   // Shopee thường ⇒ cho qua
     phieu(db, 44, [['p-m', 1]], { ngay: 2, gio: 3, soPhieu: 'ONLINE-SPE-TEST0044', nenTang: 'shopee' })   // Shopee thường ⇒ cho qua
-    phieu(db, 45, [['p-thieu', 1]], { ngay: 2, gio: 4, soPhieu: 'ONLINE-MII-TEST0045', nenTang: 'mii' })  // MII + thiếu tồn thuế ⇒ báo MII, không «thiếu tồn»
+    phieu(db, 45, [['p-thieu', 1]], { ngay: 2, gio: 4, soPhieu: 'ONLINE-MII-TEST0045', nenTang: 'mii', khachTra: 18000 })  // MII đủ điều kiện nhưng thiếu tồn thuế
     phieu(db, 46, [['p-m', 1]], { ngay: 2, gio: 5, soPhieu: 'HD-TEST-0046' })                              // phiếu quầy ⇒ cho qua
     phieu(db, 47, [['p-m', 1]], { ngay: 2, gio: 6, soPhieu: 'ONLINE-TEST-0047', nenTang: ' MII ' })        // platform khác hoa/thường + cách
+    phieu(db, 48, [['p-m', 1]], { ngay: 2, gio: 7, soPhieu: 'ONLINE-MII-TEST0048', nenTang: 'mii' })                                      // chưa biết khách trả bao nhiêu ⇒ chừa
+    phieu(db, 49, [['p-m', 1]], { ngay: 2, gio: 8, soPhieu: 'ONLINE-MII-TEST0049', nenTang: 'mii', khachTra: 18000, traHang: true })     // đang khiếu nại trả hàng ⇒ chừa
     return db
+}
+
+/** Lượt đêm với đơn MII. cauHinh = extra của cấu hình HĐĐT. Giao 6 ngày trước (cũ) và 2 ngày trước (mới), cạnh hai phiếu Shopee thường. */
+function kichBanMiiDem(cauHinh: any): () => Db {
+    return () => {
+        const db = dbMoi({ provider: 'vnpt', extra: cauHinh })
+        sp(db, 'p-m', 'TEST-M')
+        db.nhap.push({ sku: 'TEST-M', q: 50 })
+        const M = { nenTang: 'mii', khachTra: 18000 }
+        phieu(db, 81, [['p-m', 1]], { ngay: 6, soPhieu: 'ONLINE-MII-TEST0081', ...M })                    // cũ
+        phieu(db, 82, [['p-m', 1]], { ngay: 6, gio: 1, soPhieu: 'ONLINE-SPE-TEST0082', nenTang: 'shopee' })
+        phieu(db, 83, [['p-m', 1]], { ngay: 5, soPhieu: 'ONLINE-MII-TEST0083', ...M, vatBuyerInfo: JSON.stringify({ name: 'Khách MII gửi thông tin' }) })
+        phieu(db, 84, [['p-m', 1]], { ngay: 2, soPhieu: 'ONLINE-MII-TEST0084', ...M })                    // mới
+        phieu(db, 85, [['p-m', 1]], { ngay: 2, gio: 1, soPhieu: 'ONLINE-MII-TEST0085', ...M, traHang: true })
+        phieu(db, 86, [['p-m', 1]], { ngay: 2, gio: 2, soPhieu: 'ONLINE-MII-TEST0086', nenTang: 'mii' })  // chưa biết khách trả
+        phieu(db, 87, [['p-m', 1]], { ngay: 2, gio: 3, soPhieu: 'ONLINE-SPE-TEST0087', nenTang: 'shopee' })
+        return db
+    }
 }
 
 const tuXuatBat30Ngay = () => dbMoi({ provider: 'vnpt', extra: { autoIssueOnDelivery: true, autoIssueSince: ngayTruoc(30).toISOString() } })
@@ -513,9 +559,11 @@ async function imLog<T>(fn: () => Promise<T>): Promise<T> {
 /* NCC hoá đơn giả — đêm thật gọi provider.issueInvoice; ở đây không chạm mạng. soGoiNcc đếm MỌI lần gọi (trần đêm
  * đếm theo nó), soHd chỉ lần phát hành được. nccHongLanToi = N ⇒ N lần gọi tới trả lỗi như VNPT từ chối. */
 let soHd = 0, soGoiNcc = 0, nccHongLanToi = 0
+let nccNhan: { id: string; total: number; buyerName: string }[] = []
 const vnpt: any = getProvider('vnpt')
-vnpt.issueInvoice = async () => {
+vnpt.issueInvoice = async (_c: any, d: any) => {
     soGoiNcc++
+    nccNhan.push({ id: String(d.transactionId), total: d.total, buyerName: String(d.buyerName || '') })
     if (nccHongLanToi > 0) { nccHongLanToi--; return { success: false, errorMessage: 'NCC giả từ chối (ca thử)' } }
     return { success: true, invoiceNumber: String(++soHd).padStart(8, '0'), lookupCode: 'TEST' }
 }
@@ -763,8 +811,8 @@ async function main() {
     ok('cùng khoá quyền GET /queue (einvoice.view) — ai xem được hàng đợi thì xem được mã chặn',
         bang(cMoi[1]?.quyenCan, ['einvoice.view']) && bang(cQueue[1]?.quyenCan, ['einvoice.view']), [cMoi[1]?.quyenCan, cQueue[1]?.quyenCan])
 
-    // ═══ G. SHOPEE MII — CHỦ SHOP CHƯA CHO XUẤT HĐĐT ═══
-    nhom('G. Shopee MII — chưa được xuất HĐĐT (đường xuất từng phiếu)')
+    // ═══ G. SHOPEE MII — XUẤT THEO GIÁ KHÁCH TRẢ ═══
+    nhom('G. Shopee MII — xuất theo giá khách trả, chưa đủ điều kiện thì chừa lại')
     {
         const { prisma, dem } = taoPrisma(kichBanMii())
         const nhan = async (so: unknown) => {
@@ -773,11 +821,11 @@ async function main() {
             return { la, docDon: dem.docDon.slice(truoc) }
         }
         const a = await nhan('ONLINE-MII-TEST0041')
-        ok('PHẢI CHẶN: số phiếu ONLINE-MII- (nhận ngay, không tốn câu đọc đơn)', a.la === true && a.docDon.length === 0, a)
+        ok('NHẬN LÀ MII: số phiếu ONLINE-MII- (nhận ngay, không tốn câu đọc đơn)', a.la === true && a.docDon.length === 0, a)
         const b = await nhan('ONLINE-TEST-0042')
-        ok('PHẢI CHẶN: số phiếu không mang dấu nhưng đơn nối được có platform mii', b.la === true && bang(b.docDon, ['TEST-0042']), b)
+        ok('NHẬN LÀ MII: số phiếu không mang dấu nhưng đơn nối được có platform mii', b.la === true && bang(b.docDon, ['TEST-0042']), b)
         const b2 = await nhan('ONLINE-TEST-0047')
-        ok('PHẢI CHẶN: platform « MII » (khác hoa/thường + dấu cách)', b2.la === true, b2)
+        ok('NHẬN LÀ MII: platform « MII » (khác hoa/thường + dấu cách)', b2.la === true, b2)
         const c = await nhan('ONLINE-SPE-TEST0043')
         ok('PHẢI CHO QUA: phiếu ONLINE-SPE- có đơn platform shopee (đã đọc đơn để soát)', c.la === false && bang(c.docDon, ['SPE-TEST0043']), c)
         const c2 = await nhan('ONLINE-SPE-TEST9999')
@@ -791,18 +839,32 @@ async function main() {
         ok('đọc đơn online HỎNG ⇒ ném lỗi, KHÔNG coi là «không phải MII»', nem)
     }
     {
-        // issueInvoiceForTransaction trên CSDL giả CẤM GHI (ghi gì cũng ném) — chặn phải xảy ra TRƯỚC mọi bước ghi / gọi NCC
-        for (const [id, ten] of [['tx-test-41', 'ONLINE-MII-'], ['tx-test-42', 'đơn platform mii'], ['tx-test-45', 'MII + thiếu tồn kho thuế']]) {
+        // issueInvoiceForTransaction trên CSDL giả CẤM GHI (ghi gì cũng ném) — chừa phải xảy ra TRƯỚC mọi bước ghi / gọi NCC
+        const chua: [string, string, RegExp, boolean][] = [
+            ['tx-test-48', 'chưa biết khách trả bao nhiêu', /chưa biết số tiền người mua đã trả/, true],
+            ['tx-test-49', 'đang khiếu nại trả hàng', /khiếu nại trả hàng KN-TEST/, true],
+            ['tx-test-42', 'platform mii mà không có đơn MII', /không có đơn MII này/, true],
+            ['tx-test-45', 'đủ điều kiện nhưng thiếu tồn kho thuế', /TỒN KHO THUẾ/, false],
+        ]
+        for (const [id, ten, mau, vìMii] of chua) {
             const db = kichBanMii(); const { prisma, dem } = taoPrisma(db)
-            const nccTruoc = soHd, mangTruoc = soLanGoiMang
+            const nccTruoc = soGoiNcc, mangTruoc = soLanGoiMang
             // Chốt hỏng ⇒ hàm đi tiếp tới bước ghi ⇒ CSDL giả ném "BỊ CẤM GHI": giữ lại thành ca đỏ, đừng để bộ soát sập
             let r: any
             try { r = await issueInvoiceForTransaction(prisma, id, {}, undefined, { thongBaoLe: true }) } catch (e: any) { r = { nem: String(e?.message || e) } }
-            ok(`PHẢI CHẶN (${ten}): success:false, chanMii, lỗi «${LOI_CHAN_HD_MII}», không phải «thiếu tồn»`,
-                r.success === false && r.chanMii === true && r.error === LOI_CHAN_HD_MII && !r.stockShort && !r.record, r)
-            ok(`PHẢI CHẶN (${ten}): KHÔNG bản ghi EInvoice (kể cả ERROR), không ghi gì, không gọi NCC, không chạm mạng`,
-                db.hoaDon.length === 0 && dem.ghi.length === 0 && soHd === nccTruoc && soLanGoiMang === mangTruoc,
-                { ghi: dem.ghi, hd: db.hoaDon, ncc: soHd - nccTruoc, mang: soLanGoiMang - mangTruoc })
+            ok(`PHẢI CHỪA (${ten}): success:false, nói đúng lý do, ${vìMii ? 'cờ chanMii' : 'cờ thiếu tồn như phiếu thường'}`,
+                r.success === false && mau.test(r.error || '') && (vìMii ? r.chanMii === true && !r.stockShort : !!r.stockShort && !r.chanMii) && !r.record, r)
+            ok(`PHẢI CHỪA (${ten}): KHÔNG bản ghi EInvoice (kể cả ERROR), không ghi gì, không gọi NCC, không chạm mạng`,
+                db.hoaDon.length === 0 && dem.ghi.length === 0 && soGoiNcc === nccTruoc && soLanGoiMang === mangTruoc,
+                { ghi: dem.ghi, hd: db.hoaDon, ncc: soGoiNcc - nccTruoc, mang: soLanGoiMang - mangTruoc })
+        }
+        {
+            const db = kichBanMii(); const { prisma, dem } = taoPrisma(db, { choGhi: true })
+            nccNhan = []
+            const r: any = await issueInvoiceForTransaction(prisma, 'tx-test-41', {}, undefined, { thongBaoLe: false }).catch((e: any) => ({ nem: String(e?.message || e) }))
+            ok('PHẢI XUẤT (MII đủ điều kiện): đúng 1 hoá đơn, số tiền là GIÁ KHÁCH TRẢ chứ không phải giá trên phiếu',
+                r.success === true && bang(dem.taoHd, ['tx-test-41']) && nccNhan.length === 1 && nccNhan[0].total === 18000 && db.phieu['tx-test-41'].total === 10000, { r, nccNhan })
+            ok('PHẢI XUẤT (MII): không ai khai thì ghi «Bán cho người tiêu dùng», không lấy tên khách trên phiếu', /^Bán cho người tiêu dùng/.test(nccNhan[0]?.buyerName || ''), nccNhan)
         }
         const choQua: [string, string, string[]][] = [['tx-test-43', 'ONLINE-SPE- thường', ['SPE-TEST0043']], ['tx-test-46', 'phiếu quầy', []]]
         for (const [id, ten, docDon] of choQua) {
@@ -817,12 +879,12 @@ async function main() {
     }
     {
         // HTTP thật: POST /issue/:id, POST /queue/run {transactionIds}, POST /from-sale/:id — vai trò admin
-        let pHt: any = null
+        let pHt: any = null, vaiTro = 'admin'
         const appG = express()
         appG.use(express.json())
         appG.use((req: any, _res, next) => {
             req.storePrisma = pHt
-            req.user = { role: 'admin', userId: 'nv-thu', storeSchema: 'test_mii', branchSchema: 'test_mii' }
+            req.user = { role: vaiTro, userId: 'nv-thu', storeSchema: 'test_mii', branchSchema: 'test_mii' }
             req.__viaAdminKey = true
             next()
         })
@@ -830,9 +892,9 @@ async function main() {
         const svG = appG.listen(0, '127.0.0.1')
         await new Promise(r => svG.once('listening', r))
         const congG = (svG.address() as AddressInfo).port
-        const gui = async (duong: string, than: any = {}) => {
+        const gui = async (duong: string, than: any = {}, method = 'POST') => {
             const r = await fetchGoc(`http://127.0.0.1:${congG}/api/einvoice${duong}`, {
-                method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(than),
+                method, headers: { 'content-type': 'application/json' }, body: method === 'GET' ? undefined : JSON.stringify(than),
             })
             return { status: r.status, body: await r.json().catch(() => null) as any }
         }
@@ -842,10 +904,10 @@ async function main() {
             {
                 const db = kichBanMii(); const p = taoPrisma(db, { choGhi: true }); pHt = p.prisma
                 const nccTruoc = soHd
-                const r = await gui('/issue/tx-test-41')
-                ok('POST /issue phiếu ONLINE-MII- ⇒ 400 {success:false, chanMii:true, lỗi tiếng Việt}',
-                    r.status === 400 && r.body?.success === false && r.body?.chanMii === true && r.body?.error === LOI_CHAN_HD_MII, r)
-                ok('POST /issue phiếu MII: không ghi hoá đơn / phiếu / thông báo, không gọi NCC',
+                const r = await gui('/issue/tx-test-48')
+                ok('POST /issue phiếu MII chưa đủ điều kiện ⇒ 400 {success:false, chanMii:true, lý do tiếng Việt}',
+                    r.status === 400 && r.body?.success === false && r.body?.chanMii === true && /chưa biết số tiền người mua đã trả/.test(r.body?.error || ''), r)
+                ok('POST /issue phiếu MII chưa đủ điều kiện: không ghi hoá đơn / phiếu / thông báo, không gọi NCC',
                     ghiDuLieu(p.dem).length === 0 && db.hoaDon.length === 0 && soHd === nccTruoc, { ghi: ghiDuLieu(p.dem), ncc: soHd - nccTruoc })
             }
             {
@@ -864,16 +926,24 @@ async function main() {
             }
             {
                 const db = kichBanMii(); const p = taoPrisma(db, { choGhi: true }); pHt = p.prisma
-                const r = await gui('/queue/run', { transactionIds: ['tx-test-41', 'tx-test-42', 'tx-test-44'] })
+                const r = await gui('/queue/run', { transactionIds: ['tx-test-48', 'tx-test-42', 'tx-test-41', 'tx-test-44'] })
                 const d = r.body?.data || {}
-                ok('POST /queue/run: CHỪA 2 phiếu MII (miiSkipped/miiBoQua), không đếm lỗi, không đếm thiếu tồn',
-                    r.status === 200 && d.miiSkipped === 2 && bang(d.miiBoQua, ['ONLINE-MII-TEST0041', 'ONLINE-TEST-0042'])
+                ok('POST /queue/run: CHỪA 2 phiếu MII chưa đủ điều kiện (miiSkipped/miiBoQua), không đếm lỗi, không đếm thiếu tồn',
+                    r.status === 200 && d.miiSkipped === 2 && bang(d.miiBoQua, ['ONLINE-TEST-0042', 'ONLINE-MII-TEST0048'])
                     && d.failed === 0 && d.stockSkipped === 0, d)
-                ok('POST /queue/run: CHẠY TIẾP — phiếu Shopee thường sau hai phiếu MII vẫn xuất, không bản ghi nào cho phiếu MII',
-                    d.issued === 1 && bang(p.dem.taoHd, ['tx-test-44']) && bang(db.hoaDon.map(h => h.transactionId), ['tx-test-44']),
+                ok('POST /queue/run: CHẠY TIẾP — phiếu MII đủ điều kiện và phiếu Shopee thường phía sau vẫn xuất',
+                    d.issued === 2 && bang(p.dem.taoHd, ['tx-test-41', 'tx-test-44']) && bang(db.hoaDon.map(h => h.transactionId), ['tx-test-41', 'tx-test-44']),
                     { issued: d.issued, hd: db.hoaDon })
-                ok('POST /queue/run: web bản cũ (đọc stockDetails[0] || errors[0]) vẫn nói lý do MII',
-                    String(d.stockDetails?.[0] || d.errors?.[0] || '').includes('Shopee MII'), d.errors)
+                ok('POST /queue/run: nói rõ lý do từng phiếu MII bị chừa',
+                    String(d.errors?.[0] || '').includes('ONLINE-MII-TEST0048') && /chưa biết số tiền người mua đã trả/.test(d.errors?.[0] || '') && d.miiLyDo?.length === 2, d.errors)
+                ok('POST /queue/run: câu mở đầu không lặp lại ở từng phiếu', !/Đơn Shopee MII chưa xuất được/.test(JSON.stringify(d)), d.errors)
+            }
+            {
+                const db = kichBanMii(); const p = taoPrisma(db, { choGhi: true }); pHt = p.prisma
+                const tong = async (ma: string) => { const r = await gui(`/buyer/by-order/${ma}`, undefined, 'GET'); return r.status === 200 ? r.body?.data?.total : r }
+                const xem = [await tong('MII-TEST0041'), await tong('MII-TEST0048'), await tong('SPE-TEST0043')]
+                ok('GET /buyer/by-order: đơn MII trả số khách trả (chưa biết ⇒ null, không đưa giá S-Retail mua ra), đơn Shopee thường theo phiếu',
+                    db.phieu['tx-test-41'].total !== 18000 && bang(xem, [18000, null, db.phieu['tx-test-43'].total]) && ghiDuLieu(p.dem).length === 0, { xem, phieu41: db.phieu['tx-test-41'].total })
             }
             {
                 const db = kichBanMii(); pHt = taoPrisma(db, { choGhi: true }).prisma
@@ -885,7 +955,52 @@ async function main() {
                 ok('POST /from-sale phiếu ONLINE-SPE- thường ⇒ 201, hoá đơn nháp DRAFT như cũ',
                     r2.status === 201 && r2.body?.success === true && bang(db2.hoaDon.map(h => h.status), ['DRAFT']), { status: r2.status, body: r2.body, hd: db2.hoaDon })
             }
+            // Công tắc riêng của MII: PUT /queue/auto-mii
+            {
+                const db = kichBanMii(); const p = taoPrisma(db, { choGhi: true }); pHt = p.prisma
+                const dat = (than: any) => gui('/queue/auto-mii', than, 'PUT')
+                const extra = () => JSON.parse(db.config.extra)
+                const bat = await dat({ enabled: true, from: '2026-12-01' })
+                ok('PUT /queue/auto-mii bật từ một ngày ⇒ mốc = 0h giờ VN ngày đó; công tắc của sàn khác giữ nguyên',
+                    bat.status === 200 && bat.body?.data?.autoIssueMiiSince === '2026-11-30T17:00:00.000Z' && extra().autoIssueMii === true && extra().autoIssueOnDelivery === true && !!extra().autoIssueSince, { bat, extra: extra() })
+                const truoc = Date.now(); const tuNay = await dat({ enabled: true }); const moc = new Date(tuNay.body?.data?.autoIssueMiiSince).getTime()
+                ok('bật không kèm ngày ⇒ chỉ đơn giao từ lúc bật', tuNay.status === 200 && moc >= truoc && moc <= Date.now(), tuNay)
+                const tat = await dat({ enabled: false })
+                ok('tắt ⇒ không còn tự xuất', tat.status === 200 && extra().autoIssueMii === false && mocQuetDem(extra(), new Date()).autoFromMii === null, extra())
+                const ghiTruoc = p.dem.ghi.length
+                const sai = [await dat({ enabled: true, from: '2026-13-40' }), await dat({ enabled: true, from: '18/12/2026' }), await dat({ enabled: true, from: '2999-01-01' })]
+                ok('ngày sai khuôn / ngày chưa tới ⇒ 400, không lưu gì', sai.every(x => x.status === 400 && x.body?.success === false) && p.dem.ghi.filter(g => !g.startsWith('$executeRaw')).length === ghiTruoc - p.dem.ghi.slice(0, ghiTruoc).filter(g => g.startsWith('$executeRaw')).length, sai.map(x => x.status))
+                ok('enabled không phải true ⇒ không bật', (await dat({ enabled: 'true' })).body?.data?.autoIssueMii === false && (await dat({})).body?.data?.autoIssueMii === false)
+                vaiTro = 'staff'
+                ok('nhân viên thường ⇒ 403, không đổi được công tắc', (await dat({ enabled: true })).status === 403 && extra().autoIssueMii === false)
+                vaiTro = 'admin'
+            }
         } finally { svG.close() }
+        {
+            // LƯỢT ĐÊM: chính runQueueForStore
+            const batSan = { autoIssueOnDelivery: true, autoIssueSince: ngayTruoc(30).toISOString() }
+            const batMii = { autoIssueMii: true, autoIssueMiiSince: ngayTruoc(3).toISOString() }
+            const dem = async (extra: any) => { nccNhan = []; const r = await chayDem(kichBanMiiDem(extra)(), [], { nghiMs: 0 }); return { ...r, xuat: r.dem.taoHd.map(x => Number(x.slice(-2))).sort(), tien: Object.fromEntries(nccNhan.map(x => [x.id.slice(-2), x.total])) } }
+            const a = await dem(batSan)
+            ok('đêm, công tắc MII TẮT (sàn khác bật từ 30 ngày trước): chỉ xuất phiếu thường + phiếu MII khách đã gửi thông tin', bang(a.xuat, [82, 83, 87]), a.xuat)
+            ok('… phiếu MII đó xuất theo giá khách trả, phiếu thường theo giá trên phiếu', bang([a.tien['83'], a.tien['82'], a.tien['87']], [18000, 10000, 10000]), a.tien)
+            const b = await dem({ ...batSan, ...batMii })
+            ok('đêm, công tắc MII BẬT từ 3 ngày trước: thêm phiếu MII giao sau mốc; phiếu giao trước mốc, phiếu đang trả hàng, phiếu chưa biết giá để lại', bang(b.xuat, [82, 83, 84, 87]), b.xuat)
+            ok('… log và tin tổng kết nói phiếu MII nào bị chừa, vì sao; không đếm là lỗi',
+                b.log.some(l => /chừa 1 phiếu Shopee MII/.test(l) && l.includes('ONLINE-MII-TEST0086')) && /1 đơn Shopee MII chưa xuất được, vd ONLINE-MII-TEST0086: .*chưa biết số tiền/.test(b.tin?.message || '') && !/lỗi/.test(b.tin?.title || ''), { tin: b.tin, log: b.log })
+            const c = await dem({ autoIssueOnDelivery: false, ...batMii })
+            ok('đêm, chỉ công tắc MII bật: không kéo theo đơn sàn khác', bang(c.xuat, [83, 84]), c.xuat)
+            const d = await dem({ autoIssueOnDelivery: false, autoIssueMii: true, autoIssueMiiSince: ngayTruoc(20).toISOString() })
+            ok('mốc MII lùi về 20 ngày trước ⇒ xuất bù cả phiếu cũ', bang(d.xuat, [81, 83, 84]), d.xuat)
+            for (const [ten, extra] of [['công tắc MII tắt', batSan], ['công tắc MII bật', { ...batSan, ...batMii }], ['chỉ MII bật', batMii]] as const) {
+                const man = await maChanHoaDon(taoPrisma(kichBanMiiDem(extra)()).prisma)
+                const r = await dem(extra)
+                // Màn «mã đang chặn» không soát lý do riêng của MII ⇒ phiếu chưa biết giá (86) vẫn tính là qua chốt tồn
+                ok(`màn «mã đang chặn» khớp lượt đêm khi ${ten}`, bang(man.phieu.filter(x => x.ketQua === 'qua').map(x => Number(x.id.slice(-2))).filter(x => x !== 86).sort(), r.xuat), { man: man.phieu.map(x => [x.id, x.ketQua]), dem: r.xuat })
+            }
+            const { prisma } = taoPrisma(kichBanMiiDem({ ...batSan, ...batMii })(), { hong: ['bangMii'] })
+            ok('không dò được bảng khiếu nại MII ⇒ NÉM, không coi là «không ai trả hàng»', await maChanHoaDon(prisma).then(() => false, () => true))
+        }
         ok('nhóm G không chạm mạng (NCC giả, không MST, không email)', soLanGoiMang === 0, soLanGoiMang)
     }
 

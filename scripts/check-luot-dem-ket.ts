@@ -318,6 +318,8 @@ function csdlGia(n: number, khi: Khi = () => { }, o: { combo?: boolean; cauHinh?
                     id: p.id, receiptNumber: p.receiptNumber, total: 10000, deliveredAt: new Date(Date.now() - 86400_000), hasReturn: false, hasBuyerInfo: false, platform: 'test',
                 }))
             }
+            // Cửa hàng không bán Shopee MII: chưa có bảng khiếu nại riêng của kênh này
+            if (/to_regclass\('"MiiTraHang"'\)/.test(sql)) { await khi('dò bảng MII', ''); return [{ co: false }] }
             if (sql.includes('"ImportReceiptItem"')) { await khi('tồn nhập', ''); return [{ k: 'test-x', q: 10_000 }] }
             if (sql.includes('FROM "TransactionItem" i JOIN "Transaction" t') || sql.includes(`adj."invoiceType" = 'ADJUSTMENT'`)) return []
             if (sql.includes(`LIKE 'ONLINE-SPE-%'`)) { await khi('soát HĐ đã xuất', ''); return [] }
@@ -446,7 +448,7 @@ async function phanC() {
         ok(`${ten} ở ĐẦU hàng đợi ⇒ lượt đầu dừng, lượt chạy lại bỏ qua chúng và xuất hết phiếu sau`,
             !!l1.kq?.chayLai && l1.daXuat.length === 0 && l2.daXuat.length === 4 && !l2.kq?.chayLai && new RegExp(`để lại ${soHong} phiếu đã hỏng ở lượt trước`).test(tongKet(l2.log)), { l1: l1.kq, l2: l2.kq, daXuat: l2.daXuat, tk: tongKet(l2.log) })
     }
-    for (const [buoc, ten] of [['tạo bảng', 'kiểm bảng HĐĐT'], ['cấu hình', 'đọc cấu hình HĐĐT'], ['hàng đợi', 'đọc hàng đợi'], ['tồn nhập', 'đọc chốt tồn kho thuế']] as const) {
+    for (const [buoc, ten] of [['tạo bảng', 'kiểm bảng HĐĐT'], ['cấu hình', 'đọc cấu hình HĐĐT'], ['hàng đợi', 'đọc hàng đợi'], ['dò bảng MII', 'đọc hàng đợi'], ['tồn nhập', 'đọc chốt tồn kho thuế']] as const) {
         const r = await chayDem(csdlGia(2, b => b === buoc ? KHONG_BAO_GIO() : undefined))
         ok(`CSDL treo ở «${ten}» ⇒ lượt ném lỗi nêu tên bước (lịch chạy lại), không đứng im`, !r.treo && laLoiQuaHan(r.loi) && r.loi.message.includes(`bước «${ten}»`), { treo: r.treo, loi: r.loi?.message })
     }

@@ -8,12 +8,15 @@
  *  PHẢI ĐÚNG: tiền dòng = tổng = bằng chữ = giá khách trả, người mua đúng người được khai, không lọt tên / MST / email S-Retail.
  *  PHẢI DỪNG (không gọi nhà cung cấp, không ghi gì): chưa biết khách trả bao nhiêu, đơn nhiều dòng chưa biết tiền từng dòng, đơn
  *  chưa giao, đang có khiếu nại trả hàng, đọc trả hàng hỏng, lệch số tiền đưa vào, thiếu tồn kho thuế, đã có hoá đơn.
+ *  KHÔNG TỰ Ý XUẤT: công tắc tự xuất MII tắt thì hàng đợi chỉ nhận đơn khách đã gửi thông tin (nhóm I).
  * Dữ liệu hoàn toàn giả (repo công khai). Không CSDL, không mạng.
  */
-import { khachTraTuGhiChu, phieuTheoGiaKhach, soatXuatHoaDonMii } from '../src/lib/hoaDonMii'
+import { ghepGiaKhachTheoDong, giaKhachMonCuaDon, khachTraTuGhiChu, mocTuXuatMii, phieuTheoGiaKhach, soatXuatHoaDonMii } from '../src/lib/hoaDonMii'
+import type { GiaKhachMon } from '../src/lib/hoaDonMii'
 import { ghiChuDonMii } from '../src/lib/miiShopee'
 import { xuatHoaDonMii } from '../src/services/hoaDonMii'
-import { issueInvoiceForTransaction, LOI_CHAN_HD_MII } from '../src/routes/einvoice'
+import { findInvoiceQueue, invoiceQueueStats, issueInvoiceForTransaction, miiChoXuatTheoNgay } from '../src/routes/einvoice'
+import { luuGiaKhachMon } from '../src/services/giaKhachMii'
 import { getProvider } from '../src/services/einvoice'
 
 let dat = 0, hong = 0
@@ -43,7 +46,7 @@ const SRETAIL = {
 interface KichBan {
     don?: any; phieu?: any; dong?: any[]; vuTra?: { sn: string; maKhieuNai: string; trangThai: string }[]
     phieuTra?: { originalInvoice: string; code: string; status: string }[]
-    hongTra?: boolean; khongCoBangTra?: boolean; tonNhap?: number; hoaDon?: any[]; sanPham?: Record<string, any>; combo?: any
+    hongTra?: boolean; khongCoBangTra?: boolean; giaMon?: GiaKhachMon[]; hongGiaMon?: boolean; hongDon?: boolean; tonNhap?: number; hoaDon?: any[]; sanPham?: Record<string, any>; combo?: any
 }
 const SN = 'TESTMII0001'
 const dongMau = (o: any = {}) => ({ id: 'd1', transactionId: 'tx-mii-1', productId: 'sp-1', productName: 'Hàng thử', sku: 'TEST-M', quantity: 1, baseQuantity: 1, unitPrice: 80000, discount: 0, lineTotal: 80000, ...o })
@@ -64,7 +67,9 @@ function csdl(k: KichBan = {}) {
     const chon = (r: any, sel: any) => (r && sel ? Object.fromEntries(Object.keys(sel).map(c => [c, r[c]])) : r)
     const sp: any = {
         async $queryRawUnsafe(sql: string, ...p: any[]) {
-            if (sql.includes('to_regclass')) { if (k.hongTra) throw new Error('đọc hỏng (giả)'); return [{ co: !k.khongCoBangTra }] }
+            if (sql.includes(`to_regclass('"MiiGiaKhach"')`)) return [{ co: !!k.giaMon || !!k.hongGiaMon }]
+            if (sql.includes(`to_regclass('"MiiTraHang"')`)) { if (k.hongTra) throw new Error('đọc hỏng (giả)'); return [{ co: !k.khongCoBangTra }] }
+            if (sql.includes('FROM "MiiGiaKhach"')) { if (k.hongGiaMon) throw new Error('đọc hỏng (giả)'); return p[0] === SN ? k.giaMon || [] : [] }
             if (sql.includes('"MiiTraHang"')) {
                 if (k.khongCoBangTra) throw new Error('relation "MiiTraHang" does not exist')
                 if (!sql.includes(`"trangThai" <> 'DA_HUY'`)) throw new Error('câu đọc khiếu nại phải bỏ vụ người mua đã huỷ')
@@ -91,7 +96,7 @@ function csdl(k: KichBan = {}) {
             },
             update: async (a: any) => { ghi.push(`transaction.update ${Object.keys(a.data).join(',')}`); return {} },
         },
-        onlineOrder: { findUnique: async (a: any) => (don && a.where.orderNumber === don.orderNumber ? chon(don, a.select) : null) },
+        onlineOrder: { findUnique: async (a: any) => { if (k.hongDon) throw new Error('đọc hỏng (giả)'); return don && a.where.orderNumber === don.orderNumber ? chon(don, a.select) : null } },
         returnOrder: { findMany: async (a: any) => (k.phieuTra || []).filter(t => a.where.originalInvoice.in.includes(t.originalInvoice) && !a.where.status.notIn.includes(t.status)) },
         bundle: { findUnique: async (a: any) => (k.combo?.id === a.where.id ? k.combo : null) },
         product: { findUnique: async (a: any) => (sanPham[a.where.id] ? { ...sanPham[a.where.id], unitConversions: [] } : null), findFirst: async () => null },
@@ -250,17 +255,112 @@ async function chay() {
         ca('PHẢI CHO QUA: khách khai chờ duyệt nhưng cửa hàng đưa thẳng người mua ⇒ dùng người mua cửa hàng đưa', r3.daXuat && daGui[0].buyerName === CONG_TY.buyerName, r3)
     }
 
-    nhom('G. Chốt chặn chung vẫn còn')
+    nhom('G. Đường xuất chung (nút ở từng phiếu, lô tick chọn, lượt 20:30) tự đổi sang giá khách trả')
     {
         datLai()
         const c = csdl()
         const r = await issueInvoiceForTransaction(c.sp, 'tx-mii-1', CONG_TY)
-        ca('gọi thẳng đường xuất chung (không kèm giá khách trả) ⇒ vẫn chặn', !r.success && r.chanMii === true && r.error === LOI_CHAN_HD_MII && daGui.length === 0 && c.ghi.length === 0, r)
+        ca('không kèm giá ⇒ tự đọc giá khách trả, KHÔNG xuất theo giá trên phiếu', r.success && daGui.length === 1 && daGui[0].total === 123450 && daGui[0].items[0].amount === 123450 && c.hoaDon[0]?.totalAmount === 123450, { r, gui: daGui[0] })
+        ca('không lọt thông tin S-Retail', !/s-retail|sretail|0123456789|0900000000/i.test(JSON.stringify(daGui[0])), daGui[0])
+        const chan: [string, KichBan, RegExp][] = [
+            ['chưa biết khách trả bao nhiêu', { don: { note: 'Kiện TEST1' } }, /chưa biết số tiền người mua đã trả/],
+            ['đơn chưa giao', { don: { status: 'SHIPPED' } }, /chưa giao xong/],
+            ['đang khiếu nại trả hàng', { vuTra: [{ sn: SN, maKhieuNai: 'KN1', trangThai: 'DANG_TRA' }] }, /khiếu nại trả hàng KN1/],
+            ['đọc trả hàng hỏng', { hongTra: true }, /chưa đọc được danh sách trả hàng/],
+            ['đọc đơn hỏng', { hongDon: true }, /chưa đọc được đơn/],
+            ['không tìm thấy đơn', { don: null }, /không có đơn MII này/],
+        ]
+        for (const [ten, k, mau] of chan) {
+            datLai()
+            const cc = csdl(k)
+            const im = console.warn; console.warn = () => { }
+            const x = await issueInvoiceForTransaction(cc.sp, 'tx-mii-1', CONG_TY).finally(() => { console.warn = im })
+            ca(`chừa lại, nói rõ lý do, không ném lỗi: ${ten}`, !x.success && x.chanMii === true && mau.test(x.error || '') && !x.record && daGui.length === 0 && cc.ghi.length === 0, { x, ghi: cc.ghi })
+        }
+        datLai()
         const b = csdl({ don: { platform: 'shopee', orderNumber: 'SPE-TEST0001' }, phieu: { receiptNumber: 'ONLINE-SPE-TEST0001', customerName: 'Khách' } })
         const r2 = await issueInvoiceForTransaction(b.sp, 'tx-mii-1', {}, undefined, { mii: { tong: 123450 } })
         ca('phiếu KHÔNG phải MII mà đưa giá khách trả ⇒ từ chối, không sửa giá phiếu khác', !r2.success && !r2.chanMii && daGui.length === 0 && b.ghi.length === 0, r2)
         const r3 = await issueInvoiceForTransaction(b.sp, 'tx-mii-1', {}, undefined, {})
         ca('phiếu Shopee thường vẫn xuất theo giá trên phiếu như cũ', r3.success && daGui[0]?.total === 80000, daGui[0])
+    }
+    nhom('H. Đơn nhiều món: tiền từng món lấy từ tệp S-Retail, không chia theo tỷ lệ')
+    {
+        const d = (modelId: any, soLuong: any, khachTra: any) => ({ modelId, soLuong, khachTra })
+        ca('đơn một món ⇒ không cần lưu (tổng ở ghi chú là đủ)', bang(giaKhachMonCuaDon({ dong: [d('m1', 1, 1000)] }), []))
+        ca('đơn hai món đủ số ⇒ lưu cả hai', bang(giaKhachMonCuaDon({ dong: [d('m1', 1, 60000), d('m2', 2, 63450)] }), [d('m1', 1, 60000), d('m2', 2, 63450)]))
+        for (const [ten, x] of [['thiếu tiền', d('m2', 1, null)], ['tiền 0đ', d('m2', 1, 0)], ['thiếu mã', d(null, 1, 5000)], ['số lượng 0', d('m2', 0, 5000)], ['trùng mã', d('m1', 1, 5000)]] as const) {
+            ca(`hai món, một món ${ten} ⇒ không lưu gì`, bang(giaKhachMonCuaDon({ dong: [d('m1', 1, 60000), x] }), []))
+        }
+        const P = (id: string, productId: string, quantity: number) => ({ id, productId, quantity })
+        const D = (externalItemId: string, productId: string | null, quantity: number) => ({ externalItemId, productId, quantity })
+        const mon = [d('m1', 1, 60000), d('m2', 2, 63450)]
+        ca('ghép đúng dòng dù thứ tự khác nhau', bang(ghepGiaKhachTheoDong([P('b', 'sp-2', 2), P('a', 'sp-1', 1)], [D('m1', 'sp-1', 1), D('m2', 'sp-2', 2)], mon).theoDong, { b: 63450, a: 60000 }))
+        ca('hai phân loại cùng một hàng kho, khác số lượng ⇒ vẫn ghép đúng', bang(ghepGiaKhachTheoDong([P('a', 'sp-1', 1), P('b', 'sp-1', 2)], [D('m2', 'sp-1', 2), D('m1', 'sp-1', 1)], mon).theoDong, { a: 60000, b: 63450 }))
+        ca('hai món cùng số lượng ⇒ ghép theo mã phân loại, không theo thứ tự trong tệp',
+            bang(ghepGiaKhachTheoDong([P('a', 'sp-1', 1), P('b', 'sp-2', 1)], [D('m1', 'sp-1', 1), D('m2', 'sp-2', 1)], [d('m2', 1, 63450), d('m1', 1, 60000)]).theoDong, { a: 60000, b: 63450 }))
+        const hong: [string, any[], any[], GiaKhachMon[]][] = [
+            ['chưa lưu tiền từng món', [P('a', 'sp-1', 1), P('b', 'sp-2', 2)], [D('m1', 'sp-1', 1), D('m2', 'sp-2', 2)], []],
+            ['tệp thiếu một món', [P('a', 'sp-1', 1), P('b', 'sp-2', 2)], [D('m1', 'sp-1', 1), D('m2', 'sp-2', 2)], [mon[0]]],
+            ['phiếu thừa một dòng', [P('a', 'sp-1', 1), P('b', 'sp-2', 2), P('c', 'sp-3', 1)], [D('m1', 'sp-1', 1), D('m2', 'sp-2', 2)], mon],
+            ['số lượng trên phiếu đã đổi', [P('a', 'sp-1', 1), P('b', 'sp-2', 1)], [D('m1', 'sp-1', 1), D('m2', 'sp-2', 2)], mon],
+            ['hàng trên phiếu khác hàng của đơn', [P('a', 'sp-1', 1), P('b', 'sp-9', 2)], [D('m1', 'sp-1', 1), D('m2', 'sp-2', 2)], mon],
+            ['dòng đơn chưa ghép hàng kho', [P('a', 'sp-1', 1), P('b', 'sp-2', 2)], [D('m1', 'sp-1', 1), D('m2', null, 2)], mon],
+            ['số lượng trong tệp khác đơn', [P('a', 'sp-1', 1), P('b', 'sp-2', 2)], [D('m1', 'sp-1', 1), D('m2', 'sp-2', 2)], [mon[0], d('m2', 1, 63450)]],
+        ]
+        for (const [ten, p, o, m] of hong) ca(`không ghép được ⇒ lý do: ${ten}`, !!ghepGiaKhachTheoDong(p, o, m).loi)
+
+        const haiMon: KichBan = {
+            don: { items: [D('m1', 'sp-1', 1), D('m2', 'sp-2', 2)] },
+            dong: [dongMau({ id: 'a' }), dongMau({ id: 'b', productId: 'sp-2', sku: 'TEST-N', productName: 'Hàng thử 2', quantity: 2, baseQuantity: 2, lineTotal: 40000, unitPrice: 20000 })],
+            sanPham: {
+                'sp-1': { id: 'sp-1', sku: 'TEST-M', name: 'Món 1', baseUnit: 'Cái', bundleId: null }, 'sp-2': { id: 'sp-2', sku: 'TEST-N', name: 'Món 2', baseUnit: 'Cái', bundleId: null },
+            },
+        }
+        datLai()
+        const c = csdl({ ...haiMon, giaMon: mon })
+        const r = await issueInvoiceForTransaction(c.sp, 'tx-mii-1', {})
+        ca('xuất được: từng dòng đúng tiền món đó, tổng đúng số khách trả', r.success && bang(daGui[0]?.items.map((i: any) => [i.name ?? i.itemName, i.amount]).map((x: any) => x[1]), [60000, 63450]) && daGui[0].total === 123450, daGui[0])
+        for (const [ten, k, mau] of [
+            ['chưa có tiền từng món', haiMon, /chưa biết người mua trả bao nhiêu cho từng món/],
+            ['từng món cộng lại khác tổng', { ...haiMon, giaMon: [mon[0], d('m2', 2, 63000)] }, /khác tổng người mua trả/],
+            ['đọc tiền từng món hỏng', { ...haiMon, hongGiaMon: true }, /chưa đọc được tiền từng món/],
+        ] as [string, KichBan, RegExp][]) {
+            datLai()
+            const cc = csdl(k)
+            const im = console.warn; console.warn = () => { }
+            const x = await issueInvoiceForTransaction(cc.sp, 'tx-mii-1', {}).finally(() => { console.warn = im })
+            ca(`chừa lại, nói rõ lý do: ${ten}`, !x.success && x.chanMii === true && mau.test(x.error || '') && daGui.length === 0 && cc.ghi.length === 0, x)
+        }
+        let cau = '', thamSo: any[] = []
+        const spGhi = { $executeRawUnsafe: async (s: string, ...p: any[]) => { cau = s; thamSo = p; return 0 } }
+        await luuGiaKhachMon(spGhi, [{ sn: 'A', mon }, { sn: 'B', mon: [] }])
+        ca('lưu: bốn cột dài bằng nhau, đơn không có món nào thì không ghi dòng', /INSERT INTO "MiiGiaKhach"/.test(cau) && bang(thamSo, [['A', 'A'], ['m1', 'm2'], [1, 2], [60000, 63450]]), thamSo)
+        cau = ''
+        await luuGiaKhachMon(spGhi, [{ sn: 'B', mon: [] }])
+        ca('không có gì để lưu ⇒ không gọi CSDL', cau === '')
+    }
+
+    nhom('I. Hàng đợi: đơn MII chỉ vào khi khách gửi thông tin, hoặc giao từ mốc bật tự xuất MII')
+    {
+        const luc = '2026-12-18T09:00:00.000Z'
+        ca('công tắc tắt / thiếu mốc / mốc hỏng ⇒ không tự xuất', [{}, null, { autoIssueMii: true }, { autoIssueMiiSince: luc }, { autoIssueMii: false, autoIssueMiiSince: luc }, { autoIssueMii: true, autoIssueMiiSince: 'hỏng' }].every(x => mocTuXuatMii(x) === null))
+        ca('bật đủ ⇒ đúng mốc', mocTuXuatMii({ autoIssueMii: true, autoIssueMiiSince: luc })?.toISOString() === luc)
+        ca('bật tự xuất của sàn khác KHÔNG kéo theo đơn MII', mocTuXuatMii({ autoIssueOnDelivery: true, autoIssueSince: luc }) === null)
+        const nghe = (coBang: boolean) => {
+            const cau: { sql: string; p: any[] }[] = []
+            return { cau, sp: { $queryRawUnsafe: async (sql: string, ...p: any[]) => { if (sql.includes('to_regclass')) return [{ co: coBang }]; cau.push({ sql, p }); return [] } } }
+        }
+        const gon = (s: string) => s.replace(/\s+/g, ' ')
+        const tat = nghe(true), bat = nghe(false)
+        await findInvoiceQueue(tat.sp, {}); await invoiceQueueStats(tat.sp, new Date(0), new Date())
+        await findInvoiceQueue(bat.sp, { miiTu: new Date(luc) }); await invoiceQueueStats(bat.sp, new Date(0), new Date(), undefined, undefined, new Date(luc)); await miiChoXuatTheoNgay(bat.sp)
+        ca('công tắc tắt: cả bốn câu chỉ nhận phiếu MII có thông tin khách', tat.cau.length === 4 && tat.cau.every(c => /'ONLINE-MII-%'\) OR t\."vatBuyerInfo" IS NOT NULL\)/.test(gon(c.sql))), tat.cau.map(c => gon(c.sql)))
+        ca('công tắc bật: thêm phiếu giao từ mốc', bat.cau.slice(0, 4).every(c => c.sql.includes(`>= '${luc}'::timestamp)`)))
+        ca('số tham số khớp đúng câu SQL (thừa một tham số là Postgres từ chối)', [...tat.cau, ...bat.cau].every(c => Math.max(...[...c.sql.matchAll(/\$(\d+)/g)].map(m => Number(m[1]))) === c.p.length), [...tat.cau, ...bat.cau].map(c => c.p.length))
+        ca('có bảng khiếu nại MII thì tính là đang trả hàng; chưa có bảng thì không nhắc tới', tat.cau.filter(c => c.sql.includes('$4')).every(c => c.sql.includes('"MiiTraHang"')) && bat.cau.every(c => !c.sql.includes('"MiiTraHang"')))
+        ca('tên + địa chỉ S-Retail không ra hàng đợi', [tat.cau[0], bat.cau[0]].every(c => bang(gon(c.sql).match(/THEN NULL ELSE (?:t\."customerName"|c\.address) END/g), ['THEN NULL ELSE t."customerName" END', 'THEN NULL ELSE c.address END'])), gon(tat.cau[0].sql).slice(0, 400))
+        ca('tiền hàng đợi của đơn MII không lấy giá trên phiếu', [...tat.cau, ...bat.cau].every(c => !/SUM\(t\.total\)|, t\.total,/.test(c.sql)))
     }
     ca('lời gọi mạng duy nhất là tra MST (bị chặn mà vẫn xuất được)', goiMang.length > 0 && goiMang.every(u => u.includes(CONG_TY.buyerTaxCode)), goiMang)
 

@@ -195,6 +195,9 @@ function phanC() {
     const d = (sn: string) => g.don.find(x => x.sn === sn)!
     ca('C2 gom theo mã đơn, dòng dán trùng y hệt bị bỏ và đếm', g.don.length === 8 && g.trungYHet === 1 && d('TEST000000000A').dong.length === 2)
     ca('C2 tiền người mua trả CỘNG theo dòng (cột tính theo dòng)', d('TEST000000000A').khachTra === 250000)
+    const thieuTien = (o: unknown) => M.gomDon(M.docDongDon(M.timBang([bangDon([TIEU_DE_DON,
+        dDon('TEST000000000K', 'Đang giao', '9000000001', 1, { khachTra: 150000 }), dDon('TEST000000000K', 'Đang giao', '9000000002', 1, { khachTra: o })])], M.BAT_BUOC_DON)!).dong).don[0].khachTra
+    ca('C2 một dòng không đọc được tiền ⇒ cả đơn chưa biết khách trả bao nhiêu (0), không cộng thiếu', thieuTien('') === 0 && thieuTien('chưa có') === 0 && thieuTien(1000) === 151000, [thieuTien(''), thieuTien('chưa có'), thieuTien(1000)])
     ca('C2 hai dòng khác trạng thái ⇒ không có trạng thái + cảnh báo', d('TEST000000000G').trangThai === null && /khác nhau/.test(d('TEST000000000G').canhBao.join()))
     ca('C2 chữ trạng thái lạ ⇒ không có trạng thái + cảnh báo nêu nguyên chữ', d('TEST000000000F').trangThai === null && /Đang xử lý/.test(d('TEST000000000F').canhBao.join()))
     const g2 = M.gomDon(M.docDongDon(M.timBang([bangDon([TIEU_DE_DON,
@@ -1119,7 +1122,8 @@ function phanZ() {
     ca('Z1 mã nền tảng không chứa "shopee" (nhiều chỗ so includes)', !/shopee|tiktok|lazada/i.test(M.NEN_TANG_MII) && sanCuaDon(M.NEN_TANG_MII) === 'online')
     ca('Z2 lập phiếu đơn sàn (orderSync) bỏ đơn mii', /String\(order\.platform \|\| ''\) === 'mii'\) return false/.test(doc('src/services/orderSync.ts')))
     ca('Z3 thẻ phí sàn giữ lại bỏ phiếu MII', /NOT LIKE 'ONLINE-MII-%'/.test(doc('src/lib/phiSanGiuLai.ts')))
-    ca('Z4 hàng chờ HĐĐT người mua bỏ đơn mii', /COALESCE\(o\.platform, ''\) <> 'mii'/.test(doc('src/routes/einvoice.ts')))
+    // Từ 18/12/2026 đơn MII xuất HĐĐT được, nhưng chỉ khi khách gửi thông tin hoặc chủ shop bật công tắc riêng (check:hoa-don-mii nhóm I)
+    ca('Z4 hàng chờ HĐĐT chỉ nhận đơn mii có thông tin khách hoặc từ mốc tự xuất MII', /AND \(NOT \$\{LA_MII\} OR t\."vatBuyerInfo" IS NOT NULL\$\{miiTu/.test(doc('src/routes/einvoice.ts')))
     const kl = doc('src/lib/kiemLaiDonSan.ts')
     ca('Z5 kiểm lại đơn sàn bỏ đơn mii (kèm OR null) + phiếu ONLINE-MII-', /OR: \[\{ platform: null \}, \{ platform: \{ not: 'mii' \} \}\]/.test(kl) && /startsWith: 'ONLINE-MII-'/.test(kl))
     ca('Z6 thuế (doanh thu đơn sàn) bỏ đơn mii', /OR: \[\{ platform: null \}, \{ platform: \{ not: 'mii' \} \}\]/.test(doc('src/routes/tax.ts')))

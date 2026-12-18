@@ -29,7 +29,59 @@ export function khachTraTuGhiChu(ghiChu: unknown): number | null {
     return khac.length === 1 && Number.isSafeInteger(khac[0]) && khac[0] > 0 ? khac[0] : null
 }
 
+/** Cùng số với khachTraTuGhiChu, dạng SQL — CHỈ để hiện và cộng tiền hàng đợi. Số tiền trên hoá đơn luôn đi qua khachTraTuGhiChu. */
+export const sqlKhachTra = (cotGhiChu: string) =>
+    `NULLIF(REGEXP_REPLACE(SUBSTRING(${cotGhiChu} FROM 'Người mua trả Shopee\\s+(\\d[\\d.,]*)\\s*đ'), '[.,]', '', 'g'), '')::float8`
+
+/** Mốc TỰ XUẤT của đơn MII (cấu hình HĐĐT › extra): đơn giao từ mốc này mới tự xuất. null = công tắc tắt, hoặc mốc hỏng. Tách khỏi
+ *  mốc của đơn sàn khác (autoIssueSince): đơn MII mãi 18/12/2026 mới được xuất — dùng chung mốc là xuất dồn cả đơn cũ chưa ai duyệt. */
+export function mocTuXuatMii(extra: any): Date | null {
+    if (!extra?.autoIssueMii || !extra.autoIssueMiiSince) return null
+    const d = new Date(extra.autoIssueMiiSince)
+    return Number.isNaN(d.getTime()) ? null : d
+}
+
 const soDuong = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v > 0
+
+/** Tiền người mua trả cho MỘT món của đơn — khoá theo mã phân loại của S-Retail (modelId). */
+export interface GiaKhachMon { modelId: string; soLuong: number; khachTra: number }
+
+/** Tiền từng món của đơn NHIỀU món, đọc từ dòng tệp S-Retail. Đơn một món ⇒ [] (tổng ở ghi chú đơn là đủ). Thiếu ô tiền / mã / số
+ *  lượng, hay một mã nằm ở hai dòng ⇒ [] — lúc xuất sẽ báo chưa biết tiền từng món, không đoán. */
+export function giaKhachMonCuaDon(don: { dong: { modelId: string | null; soLuong: number | null; khachTra: number | null }[] }): GiaKhachMon[] {
+    if (don.dong.length < 2) return []
+    const ra: GiaKhachMon[] = []
+    for (const d of don.dong) {
+        if (!d.modelId || !soDuong(d.soLuong) || !soDuong(d.khachTra)) return []
+        ra.push({ modelId: d.modelId, soLuong: d.soLuong, khachTra: d.khachTra })
+    }
+    return new Set(ra.map(x => x.modelId)).size === ra.length ? ra : []
+}
+
+/**
+ * Ghép tiền từng món (mã phân loại S-Retail) vào từng DÒNG PHIẾU (hàng kho) qua dòng đơn online: dòng phiếu ↔ dòng đơn cùng hàng +
+ * cùng số lượng ↔ món cùng mã phân loại + cùng số lượng. Phải ghép hết cả ba bên; thừa thiếu bất kỳ dòng nào ⇒ { loi }.
+ */
+export function ghepGiaKhachTheoDong(
+    dongPhieu: { id: string; productId?: string | null; quantity: number }[],
+    dongDon: { externalItemId?: string | null; productId?: string | null; quantity: number }[],
+    mon: GiaKhachMon[],
+): { theoDong: Record<string, number>; loi?: undefined } | { loi: string; theoDong?: undefined } {
+    if (!mon.length) return { loi: `đơn có ${dongPhieu.length} món, chưa biết người mua trả bao nhiêu cho từng món` }
+    if (dongDon.length !== dongPhieu.length || mon.length !== dongPhieu.length) {
+        return { loi: `phiếu có ${dongPhieu.length} dòng, đơn có ${dongDon.length} dòng, tệp S-Retail có ${mon.length} món — không ghép được tiền từng món` }
+    }
+    const conDon = [...dongDon]
+    const theoDong: Record<string, number> = {}
+    for (const p of dongPhieu) {
+        const i = conDon.findIndex(d => !!d.productId && d.productId === p.productId && Number(d.quantity) === Number(p.quantity))
+        const d = i >= 0 ? conDon.splice(i, 1)[0] : null
+        const m = d && mon.find(x => x.modelId === d.externalItemId && x.soLuong === Number(d.quantity))
+        if (!m) return { loi: 'có dòng hàng trên phiếu không khớp món nào của đơn — không ghép được tiền từng món' }
+        theoDong[p.id] = m.khachTra
+    }
+    return { theoDong }
+}
 
 /**
  * Phiếu bán MII đổi sang GIÁ NGƯỜI MUA TRẢ — chỉ để dựng hoá đơn, KHÔNG ghi lại phiếu. Trả bản sao: dòng hàng, tổng tiền theo
@@ -46,7 +98,7 @@ export function phieuTheoGiaKhach<T extends { items?: any[] | null }>(phieu: T, 
         tien = [gia.tong]
     } else {
         const co = dong.map(d => gia.theoDong?.[String(d.id)])
-        if (!co.every(soDuong)) return { loi: `đơn có ${dong.length} dòng hàng, chưa biết người mua trả bao nhiêu cho từng dòng` }
+        if (!co.every(soDuong)) return { loi: `đơn có ${dong.length} món, chưa biết người mua trả bao nhiêu cho từng món` }
         tien = co as number[]
         const cong = tien.reduce((s, x) => s + x, 0)
         if (cong !== gia.tong) return { loi: `tiền từng dòng cộng lại ${cong.toLocaleString('vi-VN')}đ, khác tổng người mua trả ${gia.tong.toLocaleString('vi-VN')}đ` }

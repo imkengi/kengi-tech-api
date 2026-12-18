@@ -72,7 +72,7 @@ async function doAn(ten: string, fn: () => Promise<any>, hong: string[]): Promis
  * Ngày in ra là NGÀY VIỆT NAM (lib/vnTime) — máy chủ chạy giờ nào cũng ra một chữ. */
 const VD_HOA_DON = 20
 const RUT_LY_DO_HD = 160
-const TEN_SAN_HD: Record<string, string> = { shopee: 'Shopee', tiktok: 'TikTok', lazada: 'Lazada' }
+const TEN_SAN_HD: Record<string, string> = { shopee: 'Shopee', tiktok: 'TikTok', lazada: 'Lazada', mii: 'Shopee MII' }
 const lienPhieuBan = (id: string) => `/dashboard-transactions?id=${encodeURIComponent(id)}`
 const tienHD = (v: number) => `${Math.round(v || 0).toLocaleString('vi-VN')}đ`
 /** dd/mm/yyyy (coNam=false ⇒ dd/mm); mốc hỏng ⇒ null — thiếu ngày thì bỏ, không in "Invalid Date" */
@@ -88,7 +88,7 @@ function dongChoXuatHoaDon(p: PhieuChoXuat) {
         ma: p.receiptNumber,
         moTa: [
             giao ? `giao ${giao}` : null,
-            tienHD(p.total),
+            p.total === null ? 'chưa biết khách trả bao nhiêu' : tienHD(p.total),
             TEN_SAN_HD[p.platform.toLowerCase()] || p.platform || null,
             p.coTraHang ? 'đang trả hàng — không tự xuất' : null,
             p.coThongTinNguoiMua ? 'khách đã gửi thông tin xuất HĐ' : null,

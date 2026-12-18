@@ -13,6 +13,8 @@
  * nhận phần đọc/xuất qua tham số — đêm thật (cron) đưa đường xuất thật, màn hình đưa bản chỉ đọc.
  * Phần đọc CSDL nằm ở routes/einvoice.ts.
  */
+import { laPhieuMii, NEN_TANG_MII } from './miiShopee'
+import { mocTuXuatMii } from './hoaDonMii'
 
 /** Cửa sổ quét khi chưa bật tự xuất (nhánh phiếu khách yêu cầu HĐ). */
 export const SO_NGAY_NHIN_LAI_DEM = 7
@@ -45,14 +47,18 @@ export const CO_CHO_DUYET = '"choDuyet":true'
  *   VĨNH VIỄN — sót hoá đơn với CQT.
  * - sweepFrom: quét từ mốc bật nút để gom hết tồn đọng; tự xuất tắt thì giữ cửa sổ 7 ngày
  *   cho nhánh khách-yêu-cầu-HĐ.
+ * - autoFromMii: mốc riêng của đơn Shopee MII (lib/hoaDonMii mocTuXuatMii) — công tắc riêng, không theo autoFrom.
  */
-export function mocQuetDem(extra: any, now: Date): { lookback: Date; autoFrom: Date | null; sweepFrom: Date } {
+export function mocQuetDem(extra: any, now: Date): { lookback: Date; autoFrom: Date | null; autoFromMii: Date | null; sweepFrom: Date } {
     const lookback = new Date(now.getTime() - SO_NGAY_NHIN_LAI_DEM * 86400_000)
     const anchor = extra?.autoIssueSince ? new Date(extra.autoIssueSince) : null
     const autoFrom = extra?.autoIssueOnDelivery && anchor ? anchor : null
-    const sweepFrom = autoFrom && autoFrom < lookback ? autoFrom : lookback
-    return { lookback, autoFrom, sweepFrom }
+    const autoFromMii = mocTuXuatMii(extra)
+    const sweepFrom = [autoFrom, autoFromMii].reduce<Date>((som, m) => (m && m < som ? m : som), lookback)
+    return { lookback, autoFrom, autoFromMii, sweepFrom }
 }
+
+const laDongMii = (r: any) => laPhieuMii(r.receiptNumber) || String(r.platform ?? '').trim().toLowerCase() === NEN_TANG_MII
 
 /** Đơn có trả hàng/hoàn tiền KHÔNG tự xuất — chỉ hiện trên hàng đợi để xử lý tay. */
 export function boPhieuCoTraHang<T>(all: T[]): T[] {
@@ -61,16 +67,17 @@ export function boPhieuCoTraHang<T>(all: T[]): T[] {
 
 /**
  * Phiếu lượt đêm SẼ xuất: có thông tin người mua (khách yêu cầu HĐ) hoặc giao từ mốc bật
- * tự xuất. Thông tin HĐ chờ duyệt — hoặc ĐỌC CỜ HỎNG (docCoHong) — thì để lại mọi phiếu có
+ * tự xuất (phiếu Shopee MII: mốc autoFromMii, không bao giờ theo autoFrom). Thông tin HĐ chờ duyệt — hoặc ĐỌC CỜ HỎNG (docCoHong) — thì để lại mọi phiếu có
  * thông tin người mua: thà xuất muộn một đêm còn hơn xuất HĐ thật theo MST người lạ khai.
  */
 export function locPhieuXuatDem<T>(
     clean: T[],
-    o: { autoFrom: Date | null; choDuyet: Set<string>; docCoHong: boolean },
+    o: { autoFrom: Date | null; autoFromMii?: Date | null; choDuyet: Set<string>; docCoHong: boolean },
 ): T[] {
     return clean.filter((r: any) => {
         if (r.hasBuyerInfo && (o.docCoHong || o.choDuyet.has(String(r.id)))) return false
-        return r.hasBuyerInfo || (o.autoFrom && new Date(r.deliveredAt || r.orderDate) >= o.autoFrom)
+        const moc = laDongMii(r) ? o.autoFromMii : o.autoFrom
+        return r.hasBuyerInfo || (moc && new Date(r.deliveredAt || r.orderDate) >= moc)
     })
 }
 
@@ -233,6 +240,7 @@ export interface DongHangDoiDem {
     receiptNumber?: string | null
     hasReturn?: boolean | null
     hasBuyerInfo?: boolean | null
+    platform?: string | null
     deliveredAt?: Date | string | null
     orderDate?: Date | string | null
 }
@@ -304,7 +312,7 @@ export interface KetQuaLuotDem {
  */
 export async function chayLuotDem<R extends DongHangDoiDem>(
     nguon: NguonLuotDem<R>,
-    o: { autoFrom: Date | null; tranGoiNcc?: number; tranQuet?: number; coTrangDoc?: number; coDoanXet?: number },
+    o: { autoFrom: Date | null; autoFromMii?: Date | null; tranGoiNcc?: number; tranQuet?: number; coTrangDoc?: number; coDoanXet?: number },
 ): Promise<KetQuaLuotDem> {
     const tranGoi = o.tranGoiNcc ?? TRAN_GOI_NCC_MOI_DEM
     const tranQuet = o.tranQuet ?? TRAN_QUET_MOI_DEM
@@ -357,7 +365,7 @@ export async function chayLuotDem<R extends DongHangDoiDem>(
                 kq.soDeLaiDocCoHong += idsCoTt.length
             }
         }
-        const du = locPhieuXuatDem(doan, { autoFrom: o.autoFrom, choDuyet, docCoHong })
+        const du = locPhieuXuatDem(doan, { autoFrom: o.autoFrom, autoFromMii: o.autoFromMii, choDuyet, docCoHong })
         const deLai = doan.filter(r => r.hasBuyerInfo && (docCoHong || choDuyet.has(String(r.id)))).length
         kq.soChoDuyet += deLai
         kq.soNgoaiDieuKien += doan.length - du.length - deLai

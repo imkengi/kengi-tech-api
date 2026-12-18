@@ -15,6 +15,7 @@ import { Tool, ToolCtx, ToolError, canhBaoCat, canhBaoMau } from '../lib/mcpType
 import { tinhToKhaiGtgt, resolvePeriod, pad2 } from '../lib/toKhaiGtgt'
 import { docLichNghiaVu, soDuThuePhaiNop } from '../lib/lichNghiaVuThue'
 import { suyHoSoThue } from '../lib/taxCalendarStore'
+import { mocTuXuatMii } from '../lib/hoaDonMii'
 import { docQuyetToanTncn } from '../lib/quyetToanTncn'
 import { tonKhoThue, hoaDonCanDieuChinh, demXuatHoaDon, invoiceQueueStats, getActiveConfig, parseConfigExtra } from './einvoice'
 
@@ -248,7 +249,7 @@ export const TAX_TOOLS: Tool[] = [
                 // Hàng đợi tính TỪ MỐC BẬT TỰ XUẤT nếu có — y như GET /einvoice/queue
                 const neo = extra.autoIssueSince ? new Date(extra.autoIssueSince) : null
                 const tuHangDoi = neo && !isNaN(neo.getTime()) ? neo : tuLichSu
-                const stats: any = await invoiceQueueStats(prisma, tuHangDoi, now)
+                const stats: any = await invoiceQueueStats(prisma, tuHangDoi, now, undefined, undefined, mocTuXuatMii(extra))
                 const dem = await demXuatHoaDon(prisma, tuLichSu)
                 const loi: any[] = await prisma.eInvoice.findMany({
                     where: { transactionId: { not: null }, createdAt: { gte: tuLichSu }, status: 'ERROR' },

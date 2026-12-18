@@ -95,12 +95,12 @@ export async function runQueueForStore(schema: string, storeName: string, prisma
         theo.sang('nghỉ sau khi gọi nhà cung cấp')
         return nghiMs > 0 ? new Promise(r2 => setTimeout(r2, nghiMs)) : Promise.resolve()
     }
-    const { autoFrom, sweepFrom } = mocQuetDem(extra, bayGio)
+    const { autoFrom, autoFromMii, sweepFrom } = mocQuetDem(extra, bayGio)
 
     let issued = 0, failed = 0, mii = 0
     let quaHanLienTiep = 0, hongLienTiep = 0, soDongPhieuCham = 0, deLaiVuaHong = 0
     const hongDemNay = o.hongDemNay ?? new Set<string>()
-    const errors: string[] = []
+    const errors: string[] = [], lyDoMii: string[] = []
     /* Lỗi KHÔNG phải thiếu tồn (VNPT, mạng…) — dạng chữ, để bản gộp đếm "N lỗi khác". Thiếu tồn kho thuế thì
      * gom từ danh sách CÓ CẤU TRÚC của chốt tồn (dưới) — đo tối 16/08/2026: gần nửa số phiếu một đêm bị chặn mà chủ
      * shop chỉ thấy 3 dòng ví dụ, không biết phải nhập chứng từ cho mã nào. */
@@ -108,7 +108,7 @@ export async function runQueueForStore(schema: string, storeName: string, prisma
     const hoiShopee = { daHoi: 0, coKhai: 0, dungDuoc: 0, daGhi: 0, caNhanBiChe: 0, loi: [] as string[] }
 
     const luot = await chayLuotDem<any>({
-        docTrang: (offset, limit) => lam('đọc hàng đợi', () => findInvoiceQueue(prisma, { from: sweepFrom, to: bayGio, limit, offset })),
+        docTrang: (offset, limit) => lam('đọc hàng đợi', () => findInvoiceQueue(prisma, { from: sweepFrom, to: bayGio, limit, offset, miiTu: autoFromMii })),
         docChotTon: ds => lam('đọc chốt tồn kho thuế', nhipTho => docChotTonDem(prisma, ds, nhipTho)),
         /* 12/11/2026 — thông tin HĐ CÓ MST gửi qua trang công khai kengi.vn/hoadon mang cờ choDuyet (routes/yeuCauHoaDon):
          * ai cầm mã đơn (in trên tem kiện) cũng gửi được form ⇒ KHÔNG tự xuất HĐĐT thật theo MST người lạ khai, kể cả khi
@@ -163,8 +163,12 @@ export async function runQueueForStore(schema: string, storeName: string, prisma
                     if (!rs.thieu?.length) tatCaLoi.push(moTaLoi(rs.error))   // không kèm danh sách ⇒ dự phòng tách chữ
                     return { goiNcc: false, daPhatHanh: false, chan: true, thieu: rs.thieu || [] }
                 }
-                // Shopee MII: chủ shop chưa cho xuất HĐĐT — chừa lại, không phải lỗi
-                if (rs.chanMii) { mii++; return { goiNcc: false, daPhatHanh: false } }
+                // Đơn Shopee MII chưa đủ điều kiện (đang khiếu nại trả hàng, chưa biết khách trả bao nhiêu…) — chừa lại, không phải lỗi
+                if (rs.chanMii) {
+                    mii++
+                    if (lyDoMii.length < 3) lyDoMii.push(`${r.receiptNumber}: ${rs.lyDo || rs.error}`)
+                    return { goiNcc: false, daPhatHanh: false }
+                }
                 theo.daHong = ++failed
                 tatCaLoi.push(moTaLoi(rs.error))
                 if (errors.length < 3) errors.push(`${r.receiptNumber}: ${rs.error}`)
@@ -190,7 +194,7 @@ export async function runQueueForStore(schema: string, storeName: string, prisma
                 phieu.dong()
             }
         },
-    }, { autoFrom })
+    }, { autoFrom, autoFromMii })
 
     const giay = Math.round((Date.now() - batDau) / 1000)
     const dem = demKetQua(luot.ketQua)
@@ -236,7 +240,7 @@ export async function runQueueForStore(schema: string, storeName: string, prisma
     console.log(`[EInvoiceQueue] ${storeName}: quét ${luot.soQuet} phiếu, xét ${dem.kiem} phiếu đủ điều kiện → ` +
         `gọi NCC ${luot.soLanGoiNcc} lần: xuất ${issued}, lỗi ${failed}` +
         (soChan ? `, chặn ${soChan} phiếu thiếu tồn kho thuế (không tính vào trần)` : '') +
-        (mii ? `, chừa ${mii} phiếu Shopee MII` : '') +
+        (mii ? `, chừa ${mii} phiếu Shopee MII (vd: ${lyDoMii.join('; ')})` : '') +
         (deLaiVuaHong ? `, để lại ${deLaiVuaHong} phiếu đã hỏng ở lượt trước trong đêm` : '') +
         ` · ${giay}s` +
         (chayLai ? ` | DỪNG SỚM: ${chayLai}, còn ${luot.soChuaToiLuot} phiếu chưa tới lượt` : '') +
@@ -244,7 +248,7 @@ export async function runQueueForStore(schema: string, storeName: string, prisma
         (errors.length ? ` | vd: ${errors.join('; ')}` : ''))
     if (cauTran) console.warn(`[EInvoiceQueue] ${storeName}: ${cauTran}`)
     // Thông báo tổng kết đêm (web + app Android đọc chung GET /notifications)
-    if (issued > 0 || failed > 0 || soChan > 0) {
+    if (issued > 0 || failed > 0 || soChan > 0 || mii > 0) {
         // MỘT tin + MỘT push cho cả đêm (06/10/2026) — thay cho push từng hoá đơn.
         const tin = await theo.lam('tạo tin tổng kết', han.guiTinMs, () => (prisma as any).notification.create({
             data: {
@@ -258,6 +262,7 @@ export async function runQueueForStore(schema: string, storeName: string, prisma
                 message: (`Lượt 20:30 xét ${dem.kiem} phiếu đủ điều kiện.`
                     + (chayLai ? ` Lượt dừng giữa chừng: ${chayLai} — còn ${luot.soChuaToiLuot} phiếu chưa tới lượt, hệ thống tự chạy lại.` : '')
                     + (cauTran ? ` ${cauTran}` : '')
+                    + (mii ? ` ${mii} đơn Shopee MII chưa xuất được, vd ${lyDoMii[0]}.` : '')
                     + (tomTat ? ` ${tomTat}` : '')
                     + (errors.length ? ` · Lỗi: ${errors.join('; ')}` : '')).slice(0, 500),
             },

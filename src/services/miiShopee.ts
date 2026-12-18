@@ -20,6 +20,8 @@
 import { randomUUID } from 'crypto'
 import * as M from '../lib/miiShopee'
 import { moTaLoi } from '../lib/gomLoi'
+import { giaKhachMonCuaDon } from '../lib/hoaDonMii'
+import { SQL_TAO_GIA_KHACH, luuGiaKhachMon } from './giaKhachMii'
 import { DAU_DAO_HOAN_TIEN, DAU_CHO_HANG_VE, DAU_DA_CONG_KHO, hangVeTuGhiChu, cheDoKhoTuBien } from '../lib/donHoanTienSan'
 
 type SP = any
@@ -238,7 +240,7 @@ const CO_BANG_TRA = new WeakMap<object, { co: boolean; luc: number }>()
 export async function damBaoBangMii(sp: SP): Promise<void> {
     if (DA_TAO.get(sp)) return
     for (const [ten, sql] of [
-        ['MiiSanPham', SQL_TAO_SP], ['MiiLuotDoc', SQL_TAO_LUOT], ['MiiTraHang', SQL_TAO_TRA],
+        ['MiiSanPham', SQL_TAO_SP], ['MiiLuotDoc', SQL_TAO_LUOT], ['MiiTraHang', SQL_TAO_TRA], ['MiiGiaKhach', SQL_TAO_GIA_KHACH],
         ['MiiTraHang_sn_idx', `CREATE INDEX IF NOT EXISTS "MiiTraHang_sn_idx" ON "MiiTraHang" ("sn")`],
         ['MiiTraHang_vanDonTra_idx', `CREATE INDEX IF NOT EXISTS "MiiTraHang_vanDonTra_idx" ON "MiiTraHang" ("vanDonTra")`],
     ] as const) {
@@ -1163,6 +1165,10 @@ export async function chayLuotMii(sp: SP, kenh: any | null, o: TuyChonLuotMii): 
         if (luu) {
             await damBaoBangMii(sp)
             await luuBangGia(sp, sp1.sp, [...chiTrongDon.values()])
+            // Tiền khách trả từng món của đơn nhiều món: tệp chỉ giữ ~7 ngày, hoá đơn xuất sau đó vẫn cần (services/giaKhachMii).
+            // Hỏng thì đơn đó chưa xuất được hoá đơn — không được kéo đổ cả lượt đọc đơn.
+            await luuGiaKhachMon(sp, g.don.map(d => ({ sn: d.sn, mon: giaKhachMonCuaDon(d) })))
+                .catch(e => console.warn(`[MII] lưu tiền khách trả từng món hỏng — ${moTaLoi(e)}`))
             // bảng giữ lần đọc cuối khi tab trả hàng biến mất / đổi tên (không đánh dấu cả bảng «không còn trong tệp»)
             const traMoi = tTra ? await luuVuTraMii(sp, tra.vu, bayGio) : { moi: [], vuaVe: [] }
             if (o.baoDonMoi) await baoTraHangMii(sp, phu, traMoi, kq, bayGio).catch(() => { })

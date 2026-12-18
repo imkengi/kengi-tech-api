@@ -32,6 +32,8 @@ export const maDonMii = (sn: string) => `MII-${sn}`
 /** Số phiếu = 'ONLINE-' || orderNumber như mọi đơn sàn — ~20 chỗ (thuế, đối soát, sức khoẻ dữ liệu…) nối theo khoá này. */
 export const maPhieuMii = (sn: string) => `ONLINE-${maDonMii(sn)}`
 export const laPhieuMii = (receiptNumber?: string | null) => /^ONLINE-MII-/.test(String(receiptNumber || ''))
+/** Mã đơn trên Shopee lấy ngược từ số phiếu. */
+export const snTuPhieuMii = (receiptNumber?: string | null) => String(receiptNumber || '').replace(/^ONLINE-(MII-)?/, '')
 
 const LECH_VN_MS = 7 * 3600_000
 
@@ -387,7 +389,8 @@ export interface DonMii {
     kien: string | null
     lyDoHuy: string | null
     ghiChu: string | null
-    /** Σ "Tổng số tiền Người mua thanh toán" — cột này tính THEO DÒNG (đo: đơn 2 dòng mang 2 số khác nhau). Chỉ để xem. */
+    /** Σ "Tổng số tiền Người mua thanh toán" — cột này tính THEO DÒNG (đo: đơn 2 dòng mang 2 số khác nhau). Có dòng không đọc được
+     *  ⇒ 0 = chưa biết: số này thành số tiền trên hoá đơn điện tử (lib/hoaDonMii), cộng thiếu một dòng là xuất sai. */
     khachTra: number
     canhBao: string[]
 }
@@ -447,7 +450,7 @@ export function gomDon(dong: DongDonMii[]): { don: DonMii[]; trungYHet: number }
             kien: kien.length ? kien.join(', ') : null,
             lyDoHuy: dauTien(ds.map(d => d.lyDoHuy)),
             ghiChu: dauTien(ds.map(d => d.ghiChu)),
-            khachTra: ds.reduce((s, d) => s + (d.khachTra || 0), 0),
+            khachTra: ds.some(d => d.khachTra === null) ? 0 : ds.reduce((s, d) => s + (d.khachTra || 0), 0),
             canhBao,
         })
     }

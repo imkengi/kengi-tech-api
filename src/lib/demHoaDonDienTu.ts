@@ -65,6 +65,8 @@ export interface HangDoiHoaDon {
     den: Date
     /** lượt tự xuất 20:30 có xuất phiếu giao từ mốc không — cùng luật với cron (lib/maChanHoaDon mocQuetDem) */
     tuXuatBat: boolean
+    /** mốc tự xuất riêng của đơn Shopee MII (null = công tắc tắt ⇒ chỉ đếm phiếu MII khách đã gửi thông tin HĐ) */
+    miiTu: Date | null
 }
 
 /** Đầu cửa sổ hàng đợi — y như GET /einvoice/queue khi không chọn tháng: từ mốc bật tự xuất, không có mốc thì 30 ngày gần nhất. */
@@ -75,10 +77,10 @@ function dauCuaSoHangDoi(cauHinh: any, bayGio: Date): Date {
 
 async function demTheoCauHinh(prisma: any, cauHinh: any, bayGio: Date): Promise<HangDoiHoaDon> {
     const tu = dauCuaSoHangDoi(cauHinh, bayGio)
-    const tk: any = await invoiceQueueStats(prisma, tu, bayGio)
+    const { autoFrom, autoFromMii } = mocQuetDem(parseConfigExtra(cauHinh), bayGio)
+    const tk: any = await invoiceQueueStats(prisma, tu, bayGio, undefined, undefined, autoFromMii)
     const n = Number(tk?.totals?.n)
     if (!Number.isFinite(n)) throw new Error('hàng đợi không trả số')
-    const { autoFrom } = mocQuetDem(parseConfigExtra(cauHinh), bayGio)
     return {
         n,
         soTien: Number(tk.totals.amount) || 0,
@@ -86,6 +88,7 @@ async function demTheoCauHinh(prisma: any, cauHinh: any, bayGio: Date): Promise<
         tu,
         den: bayGio,
         tuXuatBat: !!autoFrom && !Number.isNaN(autoFrom.getTime()),
+        miiTu: autoFromMii,
     }
 }
 
@@ -116,7 +119,8 @@ export async function phepDemHangDoiHoaDon(prisma: any): Promise<(() => Promise<
 export interface PhieuChoXuat {
     id: string
     receiptNumber: string
-    total: number
+    /** tiền sẽ lên hoá đơn; null = đơn Shopee MII chưa biết khách trả bao nhiêu */
+    total: number | null
     /** lúc khách nhận hàng (đơn không ghi thì lúc đặt) — đúng mốc trang Hàng đợi dùng để xếp và lọc */
     giaoLuc: Date | null
     platform: string
@@ -128,15 +132,15 @@ export interface PhieuChoXuat {
 
 /**
  * ≤ `toiDa` phiếu CŨ NHẤT của hàng đợi (giao sớm nhất trước) — gọi lại findInvoiceQueue của trang HĐĐT với ĐÚNG cửa sổ
- * [tu, den] của phép đếm, cùng bộ lọc QUEUE_FROM ⇒ mọi phiếu trong danh sách đều nằm trong con số. Đọc hỏng ⇒ NÉM.
+ * [tu, den] của phép đếm, cùng bộ lọc queueFrom ⇒ mọi phiếu trong danh sách đều nằm trong con số. Đọc hỏng ⇒ NÉM.
  */
-export async function phieuChoXuatHoaDon(prisma: any, hd: Pick<HangDoiHoaDon, 'tu' | 'den'>, toiDa = 20): Promise<PhieuChoXuat[]> {
-    const ds: any[] = await findInvoiceQueue(prisma, { from: hd.tu, to: hd.den, limit: toiDa })
+export async function phieuChoXuatHoaDon(prisma: any, hd: Pick<HangDoiHoaDon, 'tu' | 'den' | 'miiTu'>, toiDa = 20): Promise<PhieuChoXuat[]> {
+    const ds: any[] = await findInvoiceQueue(prisma, { from: hd.tu, to: hd.den, limit: toiDa, miiTu: hd.miiTu })
     if (!Array.isArray(ds)) throw new Error('hàng đợi không trả danh sách phiếu')
     return ds.map(r => ({
         id: String(r.id),
         receiptNumber: String(r.receiptNumber || ''),
-        total: Number(r.total) || 0,
+        total: r.total === null ? null : Number(r.total) || 0,
         giaoLuc: r.deliveredAt ? new Date(r.deliveredAt) : null,
         platform: String(r.platform || ''),
         coTraHang: r.hasReturn === true,

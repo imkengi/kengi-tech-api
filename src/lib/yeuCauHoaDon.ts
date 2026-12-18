@@ -9,9 +9,11 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { mstHopLe } from './hoaDonKhach'
+import { khachTraTuGhiChu, type GiaKhachMon } from './hoaDonMii'
 
-/** Tiền tố mã đơn trong hệ thống → tên sàn hiện cho khách */
-export const KENH_THEO_TIEN_TO: Record<string, string> = { SPE: 'Shopee', TIK: 'TikTok', LZD: 'Lazada' }
+/** Tiền tố mã đơn trong hệ thống → tên sàn hiện cho khách. MII (18/12/2026) = đơn S-Retail bán trên Shopee: khách chỉ biết mình mua
+ *  trên Shopee, mã đơn cũng là mã Shopee 14 ký tự. */
+export const KENH_THEO_TIEN_TO: Record<string, string> = { SPE: 'Shopee', TIK: 'TikTok', LZD: 'Lazada', MII: 'Shopee' }
 
 /** Cửa hàng nhận yêu cầu qua trang công khai — biến môi trường, mặc định KENGISTORE (cửa hàng duy nhất có HĐĐT thật). */
 export function cuaHangNhanYeuCau(env = process.env.HOA_DON_KHACH_CUA_HANG): string[] {
@@ -27,7 +29,7 @@ export function cuaHangNhanYeuCau(env = process.env.HOA_DON_KHACH_CUA_HANG): str
 export function ungVienMaDon(vao: unknown): string[] | null {
     const s = String(vao ?? '').toUpperCase().replace(/[\s#]/g, '').replace(/^ONLINE-/, '')
     if (!s || s.length > 40) return null
-    if (/^(SPE|TIK|LZD)-[A-Z0-9]{6,30}$/.test(s)) return [s]
+    if (/^(SPE|TIK|LZD|MII)-[A-Z0-9]{6,30}$/.test(s)) return [s]
     if (!/^[A-Z0-9]{8,30}$/.test(s)) return null
     return Object.keys(KENH_THEO_TIEN_TO).map(t => `${t}-${s}`)
 }
@@ -222,6 +224,38 @@ export interface DonKhach {
     items: Array<{ productName: string; quantity: number; unitPrice: number; lineTotal: number }>
     /** true = dựng từ phiếu bán vì bản ghi đơn sàn đã bị dọn */
     tuPhieu: boolean
+}
+
+export const laDonMiiKhach = (o: { orderNumber?: string | null; platform?: string | null } | null | undefined): boolean =>
+    /^MII-/i.test(String(o?.orderNumber ?? '')) || String(o?.platform ?? '').trim().toLowerCase() === 'mii'
+
+/** Tiền của đơn nói với khách; null = chưa biết ⇒ trang ẩn, KHÔNG ghi 0đ. */
+export interface TienDonKhach {
+    tong: number | null
+    dong: Array<{ gia: number | null; thanhTien: number | null }>
+}
+
+/**
+ * SỐ TIỀN HIỆN CHO KHÁCH. Đơn Shopee MII: đơn và phiếu trong Kengi ghi giá S-RETAIL MUA của cửa hàng — giá vốn làm ăn, KHÔNG
+ * được lộ ra trang công khai, và cũng không phải số khách trả. Chỉ lấy số người mua đã trả: tổng ở ghi chú đơn, từng món của đơn
+ * nhiều món ở `giaMon` (services/giaKhachMii); món không ghép được, hoặc cộng lại khác tổng ⇒ chỉ hiện tổng. Đơn sàn khác: như cũ.
+ */
+export function tienDonKhach(
+    o: { orderNumber?: string | null; platform?: string | null; total?: any; note?: string | null; items?: any[] | null },
+    giaMon: GiaKhachMon[] = [],
+): TienDonKhach {
+    const mon = o.items || []
+    if (!laDonMiiKhach(o)) {
+        return { tong: Number(o.total) || 0, dong: mon.map(i => ({ gia: Number(i?.unitPrice) || 0, thanhTien: Number(i?.lineTotal) || 0 })) }
+    }
+    const tong = khachTraTuGhiChu(o.note)
+    const sl = Number(mon[0]?.quantity)
+    if (tong !== null && mon.length === 1 && sl > 0) return { tong, dong: [{ gia: tong / sl, thanhTien: tong }] }
+    const khop = mon.map(i => giaMon.find(g => g.modelId === i?.externalItemId && g.soLuong === Number(i?.quantity)))
+    if (mon.length > 1 && khop.reduce((s, g) => s + (g?.khachTra ?? NaN), 0) === tong) {
+        return { tong, dong: khop.map(g => ({ gia: g!.khachTra / g!.soLuong, thanhTien: g!.khachTra })) }
+    }
+    return { tong, dong: mon.map(() => ({ gia: null, thanhTien: null })) }
 }
 
 /**
