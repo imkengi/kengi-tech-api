@@ -47,6 +47,7 @@ import { docDauHuy } from '../lib/nguonPhieu'
 import { nguonPhieuTra } from '../lib/traHangPhieu'
 import { DAU_DAO_HOAN_TIEN } from '../lib/donHoanTienSan'
 import { laPhieuMii, NEN_TANG_MII } from '../lib/miiShopee'
+import { phieuTheoGiaKhach, type GiaKhachTra } from '../lib/hoaDonMii'
 import {
     CO_CHO_DUYET, TRAN_GOI_NCC_MOI_DEM, TRAN_QUET_MOI_DEM, mocQuetDem, chayLuotDem, moTaChamTran,
     khoaMaCuaDong, thieuTonThue, gomMaChan, demKetQua,
@@ -392,7 +393,7 @@ export function maDonTuReceipt(receiptNumber: any): string {
     return String(receiptNumber || '')
         .trim()
         .replace(/^ONLINE-/i, '')
-        .replace(/^(TIK|SPE|LZD|SHOPEE|TIKTOK|LAZADA)-/i, '')
+        .replace(/^(TIK|SPE|LZD|MII|SHOPEE|TIKTOK|LAZADA)-/i, '')
         .trim()
 }
 
@@ -766,15 +767,16 @@ router.get('/history', einvoiceAuth, requirePermission('einvoice.view'), async (
  *  (chốt chống trùng của issueInvoiceForTransaction; màn «Mã đang chặn hoá đơn» đọc cùng danh sách). */
 const TRANG_THAI_HD_DA_CO_SO = ['ISSUING', 'issued', 'SIGNED', 'SENT']
 
-/** SHOPEE MII — CHƯA ĐƯỢC XUẤT HĐĐT (chủ shop 11/12/2026: «đừng có cho xuất nhe, chưa biết xuất sao»).
- *  Phiếu MII ghi theo GIÁ S-RETAIL MUA, khách SRETAIL; hoá đơn người mua cuối xin (qua tệp đối soát của Shopee) phải theo
- *  GIÁ KHÁCH TRẢ, đứng tên CÔNG TY CỦA KHÁCH ⇒ xuất từ phiếu Kengi là sai cả số tiền lẫn người mua.
- *  Hàng đợi (QUEUE_FROM) đã loại platform 'mii'; đây là chốt cho đường xuất THEO TỪNG PHIẾU: POST /issue/:id, /queue/run
- *  theo tick chọn, nháp /from-sale/:id. Nhận theo HAI dấu: số phiếu ONLINE-MII- (lib/miiShopee) HOẶC đơn online nối được
- *  (receiptNumber = 'ONLINE-' + orderNumber, như QUEUE_FROM) có platform 'mii'.
+/** SHOPEE MII — KHÔNG XUẤT HĐĐT TỪ GIÁ TRÊN PHIẾU (chủ shop 11/12/2026 chưa cho xuất; 18/12/2026 chốt cách xuất).
+ *  Phiếu MII ghi theo GIÁ S-RETAIL MUA, khách SRETAIL; hoá đơn phải theo GIÁ KHÁCH TRẢ, đứng tên NGƯỜI MUA CUỐI ⇒ xuất thẳng
+ *  từ phiếu Kengi là sai cả số tiền lẫn người mua. Đường xuất đúng: services/hoaDonMii (đọc giá người mua trả, soát đơn) gọi
+ *  issueInvoiceForTransaction kèm opts.mii. Lời gọi KHÔNG kèm opts.mii vẫn bị chặn ở đây: POST /issue/:id, /queue/run theo
+ *  tick chọn, nháp /from-sale/:id, lượt đêm (QUEUE_FROM cũng đã loại platform 'mii').
+ *  Nhận theo HAI dấu: số phiếu ONLINE-MII- (lib/miiShopee) HOẶC đơn online nối được (receiptNumber = 'ONLINE-' + orderNumber,
+ *  như QUEUE_FROM) có platform 'mii'.
  *  Đọc đơn HỎNG ⇒ NÉM, không coi là «không phải MII» rồi xuất hoá đơn thật — hoá đơn đã lên cơ quan thuế không rút lại được.
  *  Bộ soát: check:ma-chan-hoa-don (nhóm G). */
-export const LOI_CHAN_HD_MII = 'Đơn Shopee MII: chủ shop chưa cho xuất hoá đơn'
+export const LOI_CHAN_HD_MII = 'Đơn Shopee MII: phiếu ghi giá S-Retail mua, không xuất hoá đơn từ giá này'
 export async function phieuThuocDonMii(prisma: any, receiptNumber: unknown): Promise<boolean> {
     const so = String(receiptNumber ?? '').trim()
     if (laPhieuMii(so)) return true
@@ -795,7 +797,9 @@ export async function issueInvoiceForTransaction(
     // chôn mất tin quan trọng trên web lẫn app Android).
     // buoc/conCan: lượt đêm theo dõi (18/12/2026) — `buoc` được gọi TRƯỚC mỗi bước chờ để khi treo còn biết treo ở đâu;
     // `conCan` hỏi ngay trước khi gọi nhà cung cấp: phiếu đã bị lượt đêm bỏ vì quá hạn mà tỉnh lại thì dừng, không xuất nữa.
-    opts: { thongBaoLe?: boolean; buoc?: (ten: string) => void; conCan?: () => boolean } = {},
+    // mii: CHỈ services/hoaDonMii đưa vào — số tiền người mua trả cho một đơn Shopee MII. Thiếu nó thì phiếu MII bị chặn.
+    // xemThu: đi hết mọi chốt rồi trả nội dung sẽ gửi ở `xemThu`, KHÔNG gọi nhà cung cấp, KHÔNG ghi gì.
+    opts: { thongBaoLe?: boolean; buoc?: (ten: string) => void; conCan?: () => boolean; mii?: GiaKhachTra; xemThu?: boolean } = {},
 ): Promise<{
     success: boolean; skipped?: boolean; stockShort?: boolean; chanMii?: boolean; error?: string; invoiceNumber?: string; record?: any
     /** stockShort: ĐỦ danh sách mã thiếu (câu `error` chỉ nêu 3 mã đầu) — cron gom theo mã từ đây, không tách chữ. */
@@ -804,6 +808,8 @@ export async function issueInvoiceForTransaction(
     goiNcc?: boolean
     /** Hỏng vì nhà cung cấp không trả lời trong hạn (IssueResult.quaHan). */
     quaHan?: boolean
+    /** opts.xemThu: nội dung hoá đơn sẽ gửi nhà cung cấp — chưa gửi. */
+    xemThu?: EInvoiceData
 }> {
     const buoc = opts.buoc || (() => { })
     buoc('đọc cấu hình')
@@ -836,18 +842,27 @@ export async function issueInvoiceForTransaction(
     if (existing) return { success: true, skipped: true, invoiceNumber: existing.invoiceNumber, error: `Đã xuất HĐ số ${existing.invoiceNumber}` }
 
     buoc('đọc phiếu')
-    const tx = await prisma.transaction.findUnique({
+    let tx = await prisma.transaction.findUnique({
         where: { id: txId },
         // unitConversions: cần để quy đổi ĐVT khi hoá đơn ghi theo vỉ/thùng
         include: { items: { include: { product: { include: { unitConversions: true } } } }, customer: true },
     })
     if (!tx) return { success: false, error: 'Không tìm thấy giao dịch' }
 
-    // SHOPEE MII: chủ shop chưa cho xuất (xem phieuThuocDonMii). Trả TRƯỚC mọi bước gọi NCC / ghi ⇒ KHÔNG tạo bản ghi
+    // SHOPEE MII: không xuất từ giá trên phiếu (xem phieuThuocDonMii). Trả TRƯỚC mọi bước gọi NCC / ghi ⇒ KHÔNG tạo bản ghi
     // EInvoice ERROR (không thành «xuất lỗi» ở Việc Cần Làm — lib/demHoaDonDienTu), không tra MST, không gửi VNPT.
     // chanMii: lô xuất CHỪA phiếu này lại (như stockShort), không đếm là lỗi.
     buoc('soát đơn MII')
-    if (await phieuThuocDonMii(prisma, tx.receiptNumber)) return { success: false, chanMii: true, error: LOI_CHAN_HD_MII }
+    const laDonMii = await phieuThuocDonMii(prisma, tx.receiptNumber)
+    if (laDonMii && !opts.mii) return { success: false, chanMii: true, error: LOI_CHAN_HD_MII }
+    if (opts.mii) {
+        if (!laDonMii) return { success: false, error: 'Phiếu này không phải đơn Shopee MII — không xuất theo giá người mua trả' }
+        // Từ đây `tx` là bản sao theo giá người mua trả, không còn khách S-Retail ⇒ tiền dòng, tổng, bằng chữ, người mua, thông
+        // báo đều theo nó. Phiếu trong CSDL giữ nguyên.
+        const doi = phieuTheoGiaKhach<any>(tx, opts.mii)
+        if (!doi.phieu) return { success: false, error: `Đơn Shopee MII: ${doi.loi}` }
+        tx = doi.phieu
+    }
 
     // BUNG COMBO TRƯỚC MỌI THỨ: hoá đơn phải ghi từng THÀNH PHẦN (mã combo là mã
     // ảo, không có chứng từ đầu vào) và chốt tồn kho thuế cũng phải kiểm theo
@@ -989,6 +1004,8 @@ export async function issueInvoiceForTransaction(
             transactionId: tx.id,
             receiptNumber: tx.receiptNumber || '',
         }
+
+    if (opts.xemThu) return { success: true, xemThu: invoiceData }
 
     // Chốt cuối của lượt đêm: phiếu này đã bị bỏ vì quá hạn (lượt đi tiếp từ lâu) ⇒ dừng TRƯỚC khi xuất. Qua chỗ này rồi thì
     // chạy cho hết — hoá đơn đã phát hành phải được ghi vào sổ, dù lượt không còn chờ.

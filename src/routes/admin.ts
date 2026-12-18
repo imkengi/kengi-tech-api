@@ -15557,6 +15557,38 @@ router.post('/mii-thu', async (req: Request, res: Response) => {
 })
 
 /**
+ * XUẤT HOÁ ĐƠN CHO MỘT ĐƠN SHOPEE MII (18/12/2026, services/hoaDonMii.ts) — POST /admin/xuat-hd-mii
+ *   { storeCode, sn, nguoiMua?: { buyerName, buyerTaxCode, buyerAddress, buyerEmail, buyerPhone, buyerIdNo }, tongTien? }
+ *       chạy thử: đi hết mọi chốt, trả nội dung sẽ gửi (xemThu), KHÔNG gửi nhà cung cấp, KHÔNG ghi
+ *   { …, tongTien, apply: true }   XUẤT THẬT một hoá đơn — bắt buộc kèm tongTien để đối chiếu với số người mua trả
+ * Hoá đơn đã lên cơ quan thuế không rút lại được ⇒ một đơn một lệnh, không nhận danh sách.
+ */
+router.post('/xuat-hd-mii', async (req: Request, res: Response) => {
+    try {
+        const b = req.body || {}
+        const storeCode = String(b.storeCode || '').trim()
+        const apply = b.apply === true
+        if (!storeCode || typeof b.sn !== 'string' || !b.sn.trim()) { res.status(400).json({ success: false, error: 'cần storeCode và sn (một mã đơn)' }); return }
+        const tongTien = b.tongTien === undefined || b.tongTien === null ? null : Number(b.tongTien)
+        if (tongTien !== null && !(Number.isSafeInteger(tongTien) && tongTien > 0)) { res.status(400).json({ success: false, error: 'tongTien phải là số đồng nguyên dương' }); return }
+        if (apply && tongTien === null) { res.status(400).json({ success: false, error: 'xuất thật cần tongTien — số người mua trả, để đối chiếu với đơn' }); return }
+        const store = await prisma.store.findFirst({ where: { code: storeCode }, select: { schema: true } })
+        if (!store) { res.status(404).json({ success: false, error: 'store?' }); return }
+        const n = b.nguoiMua && typeof b.nguoiMua === 'object' ? b.nguoiMua : {}
+        const nguoiMua: Record<string, string> = {}
+        for (const k of ['buyerName', 'buyerTaxCode', 'buyerAddress', 'buyerEmail', 'buyerPhone', 'buyerIdNo']) {
+            if (n[k] !== undefined && n[k] !== null && String(n[k]).trim()) nguoiMua[k] = String(n[k]).trim()
+        }
+        const { xuatHoaDonMii } = await import('../services/hoaDonMii')
+        const kq = await xuatHoaDonMii(getStorePrisma(store.schema), { sn: b.sn, nguoiMua, tongTien }, { ghi: apply })
+        if (apply) console.log(`[HdMii] ${storeCode} ${kq.sn}: ${kq.daXuat ? `đã xuất số ${kq.soHoaDon}` : `không xuất — ${kq.loi.join('; ')}`}`)
+        res.status(kq.ok ? 200 : 400).json({ success: kq.ok, data: kq, ...(kq.ok ? {} : { error: kq.loi.join('; ') }) })
+    } catch (err: any) {
+        res.status(500).json({ success: false, error: moTaLoi(err) })
+    }
+})
+
+/**
  * DỜI NGÀY BÚT TOÁN CŨ VỀ NGÀY VIỆT NAM CỦA CHỨNG TỪ (04/12/2026, lib/doiNgayButToanCu.ts) — POST /admin/doi-ngay-but-toan-cu
  *   { storeCode } | { storeCodes: [...] } | { tatCa: true }      chạy thử (CHỈ ĐỌC): số bút toán sẽ đổi theo kỳ + nguyên nhân
  *   { storeCode, apply: true, loai: ['hong' | 'utc' | 'ngayTao' | 'phieuSua', …] }   GHI — một cửa hàng, loại phải nêu rõ
