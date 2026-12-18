@@ -18,7 +18,7 @@
  *       cùng MST + số hoá đơn đã có trong sổ (hoaDonDaCo)
  *    5. đọc không chắc (số không tự khớp…) ⇒ KHÔNG tạo phiếu, báo lỗi kèm tên tệp để nhập tay
  * ═══════════════════════════════════════════════════════════════════════════════ */
-import { loadMailboxAccounts, withImap, moTaLoiHopThu, type HopThu } from '../lib/hopThuImap'
+import { loadMailboxAccounts, withImap, moTaLoiHopThu, HAN_IM_LANG_DAI, type HopThu } from '../lib/hopThuImap'
 import { hoaDonDaCo } from '../lib/hoaDonDauVao'
 import { moTaLoi } from '../lib/gomLoi'
 import {
@@ -132,7 +132,7 @@ export async function quetHoaDonTikTokEmail(
                     }
                 }
             } finally { lock.release() }
-        })
+        }, opts.cheDo === 'tu-dong' ? { socketTimeout: HAN_IM_LANG_DAI } : {})   // lượt 23:00 chạy nền, CPU có lúc bị cắt
         return tep
     }
 

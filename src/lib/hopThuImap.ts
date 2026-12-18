@@ -180,27 +180,71 @@ export async function thuDangNhap(cfg: MailboxCfg): Promise<void> {
 let imapGia: ((cfg: MailboxCfg) => any) | null = null
 export function __datImapGia(f: ((cfg: MailboxCfg) => any) | null): void { imapGia = f }
 
-export async function withImap<T>(cfg: MailboxCfg, fn: (client: any) => Promise<T>): Promise<T> {
-    if (imapGia) {
-        const gia = imapGia(cfg)
-        await gia.connect()
-        try { return await fn(gia) } finally { await gia.logout?.().catch?.(() => { }) }
-    }
+/* ─── MỘT CỬA DUY NHẤT MỞ KẾT NỐI IMAP: withImap (18/12/2026) ───────────────────
+ * ImapFlow là EventEmitter: socket hết giờ / đứt ⇒ nó phát 'error'. Không ai nghe thì Node coi là lỗi không bắt được và
+ * THOÁT CẢ TIẾN TRÌNH API — mọi request và việc nền đang chạy chết theo. try/catch quanh await không đỡ được: 'error'
+ * phát từ bộ hẹn giờ của socket, không từ lời gọi đang chờ. Nghe rồi vẫn còn hai bẫy của imapflow 1.6 (đo bằng thư viện
+ * thật + máy chủ IMAP giả — scripts/check-imap-khong-sap.ts):
+ *  - search() / status() đang chờ mà đứt ⇒ trả false; fetchOne() / fetch() gọi SAU khi đứt ⇒ undefined / không dòng nào.
+ *    Không ném gì ⇒ lượt quét tưởng "hộp không có thư" rồi đẩy mốc quét qua khoảng CHƯA đọc ⇒ withImap tự ném.
+ *  - đăng nhập hỏng ⇒ thư viện để socket mở, hết socketTimeout lại phát 'error' ⇒ withImap tự đóng.
+ * ⛔ Không `new ImapFlow` ở nơi khác: gọi withImap (bộ kiểm trên soát cả src). */
+
+/** Nghe 'error' + 'close' của client suốt đời nó. Nhật ký CHỈ có mã + câu lỗi (địa chỉ email bị che), không có cấu hình. */
+function ngheDutKetNoi(client: any): { dut: boolean; loi: any } {
+    const noi = { dut: false, loi: null as any }
+    client.on?.('error', (e: any) => {
+        noi.dut = true
+        if (!noi.loi) noi.loi = e
+        const cau = String(e?.message || e || 'lỗi không rõ').replace(/\s+/g, ' ').replace(/\S+@\S+/g, '<email>').slice(0, 200)
+        console.warn(`[IMAP] mất kết nối hộp thư — ${e?.code ? `${e.code}: ` : ''}${cau}`)
+        // Đóng ngay để lệnh đang chờ bị huỷ (reject), không treo; imapflow cũng tự đóng, gọi hai lần vô hại
+        try { client.close?.() } catch { /* đã đóng */ }
+    })
+    client.on?.('close', () => { noi.dut = true })
+    return noi
+}
+
+/**
+ * Hạn im lặng DÀI của socket (5 phút = mặc định của imapflow) — cho việc nền và route chẩn đoán. Cloud Run cắt CPU khi
+ * không có request: việc nền đông cứng vài chục giây, tỉnh dậy là hạn 30 giây nổ ngay dù hộp thư vẫn trả lời tốt.
+ */
+export const HAN_IM_LANG_DAI = 5 * 60_000
+
+/**
+ * Mở hộp thư → chạy `fn` → luôn đóng. Kết nối đứt trước khi `fn` xong ⇒ NÉM lỗi gốc, kể cả khi `fn` trả về êm: kết quả
+ * lúc đó có thể thiếu. `fn` không tự logout() / close().
+ */
+export async function withImap<T>(
+    cfg: MailboxCfg, fn: (client: any) => Promise<T>, tuyChon: { socketTimeout?: number } = {},
+): Promise<T> {
     const { ImapFlow } = require('imapflow') as typeof import('imapflow')
-    const client = new ImapFlow({
+    const client: any = imapGia ? imapGia(cfg) : new ImapFlow({
         host: imapHostOf(cfg),
         port: 993,
         secure: true,
         auth: { user: cfg.user, pass: cfg.pass },
         logger: false,
         // Hộp thư nghẽn không được kéo sập request — fail nhanh còn báo lỗi tử tế
-        socketTimeout: 30_000,
+        socketTimeout: tuyChon.socketTimeout ?? 30_000,
     })
-    await client.connect()
+    const noi = ngheDutKetNoi(client)              // NGAY sau khi tạo, trước cả connect()
+    const loiDut = () => noi.loi || Object.assign(new Error('máy chủ thư ngắt kết nối giữa chừng'), { code: 'NoConnection' })
     try {
-        return await fn(client)
+        await client.connect()
+    } catch (e) {
+        try { client.close?.() } catch { /* đã đóng */ }
+        throw e
+    }
+    try {
+        const kq = await fn(client)
+        if (noi.dut) throw loiDut()
+        return kq
+    } catch (e: any) {
+        // Lệnh bị huỷ vì đứt thì imapflow chỉ nói chung chung "Connection not available" ⇒ báo nguyên nhân thật
+        throw noi.dut && (e?.code === 'NoConnection' || e?.code === 'EConnectionClosed') ? loiDut() : e
     } finally {
-        await client.logout().catch(() => { })
+        try { await client.logout() } catch { /* đứt rồi thì thôi */ }
     }
 }
 

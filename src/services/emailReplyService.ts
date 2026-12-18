@@ -1,4 +1,4 @@
-import { ImapFlow } from 'imapflow'
+import { withImap, HAN_IM_LANG_DAI } from '../lib/hopThuImap'
 import { SmtpConfig } from './emailService'
 
 // Suy host IMAP từ host SMTP (smtp.gmail.com → imap.gmail.com); cho override qua config
@@ -36,19 +36,10 @@ export async function scanRepliesViaImap(
         byEmail.get(key)!.push(l)
     }
 
-    const client = new ImapFlow({
-        host: deriveImapHost(cfg),
-        port: 993,
-        secure: true,
-        auth: { user: cfg.user, pass: cfg.pass },
-        logger: false,
-    })
-
     const hits: ReplyHit[] = []
     const seenLogIds = new Set<string>()
 
-    await client.connect()
-    try {
+    await withImap({ user: cfg.user, pass: cfg.pass, host: deriveImapHost(cfg) }, async (client) => {
         const lock = await client.getMailboxLock('INBOX')
         try {
             const since = new Date(Date.now() - sinceDays * 86400_000)
@@ -89,9 +80,7 @@ export async function scanRepliesViaImap(
         } finally {
             lock.release()
         }
-    } finally {
-        await client.logout().catch(() => { })
-    }
+    }, { socketTimeout: HAN_IM_LANG_DAI })
 
     return hits
 }

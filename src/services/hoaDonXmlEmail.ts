@@ -24,7 +24,7 @@
  *  Đường quay lại: phiếu chi chờ duyệt tạo nhầm → "Chuyển sang nhập hàng" huỷ
  *  phiếu chi (chỉ khi còn chờ duyệt) và đưa hoá đơn về hàng đợi.
  * ═══════════════════════════════════════════════════════════════════════════════ */
-import { loadMailboxAccounts, withImap, moTaLoiHopThu, type HopThu } from '../lib/hopThuImap'
+import { loadMailboxAccounts, withImap, moTaLoiHopThu, HAN_IM_LANG_DAI, type HopThu } from '../lib/hopThuImap'
 import {
     parseVnEInvoiceXml, laXmlHoaDon, khopSanPhamHoaDon, hoaDonDaCo, mstCuaHang,
     chuanMst, chuanSoHoaDon, type HoaDonXml, type ParsedInvoiceItem,
@@ -345,7 +345,7 @@ export async function quetHoaDonXmlEmail(prisma: any, opts: { cheDo: CheDoQuet; 
                         }
                     }
                 } finally { lock.release() }
-            })
+            }, opts.cheDo === 'tu-dong' ? { socketTimeout: HAN_IM_LANG_DAI } : {})   // lượt 23:00 chạy nền, CPU có lúc bị cắt
             return tep
         }
 

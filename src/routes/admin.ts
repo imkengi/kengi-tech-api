@@ -11507,14 +11507,13 @@ router.get('/mailbox-debug', async (req: Request, res: Response) => {
         const n = Math.min(30, Math.max(1, Number(req.query.n) || 3))
 
         // Nhiều hộp thư (06/12/2026): ?account=<id hoặc email> — thiếu ⇒ hộp ĐẦU
-        const { loadMailboxAccounts, imapHostOf } = await import('../lib/hopThuImap')
+        const { loadMailboxAccounts, withImap, HAN_IM_LANG_DAI } = await import('../lib/hopThuImap')
         const dsHop = await loadMailboxAccounts(sp)
         if (!dsHop.length) { res.json({ success: false, error: 'chua gan hop thu' }); return }
         const chonHop = String(req.query.account || '').trim().toLowerCase()
         const cfg = chonHop ? dsHop.find(h => h.id === chonHop || h.user.toLowerCase() === chonHop) : dsHop[0]
         if (!cfg) { res.json({ success: false, error: 'khong thay hop thu', hopThu: dsHop.map(h => ({ id: h.id, email: h.user })) }); return }
 
-        const { ImapFlow } = require('imapflow') as typeof import('imapflow')
         const { simpleParser } = require('mailparser') as typeof import('mailparser')
         const { htmlToText, parseBankEmail, toFieldMap } = await import('../services/bankEmailParser')
         const { parseEInvoiceEmail } = await import('../services/einvoiceEmailParser')
@@ -11544,11 +11543,8 @@ router.get('/mailbox-debug', async (req: Request, res: Response) => {
             }).catch((e: any) => [{ loi: e?.message?.slice(0, 200) }])
             : undefined
 
-        const host = imapHostOf(cfg)
-        const client = new ImapFlow({ host, port: 993, secure: true, auth: { user: cfg.user, pass: cfg.pass }, logger: false })
-        await client.connect()
         const out: any[] = []
-        try {
+        await withImap(cfg, async (client) => {
             const lock = await client.getMailboxLock('INBOX', { readOnly: true })
             try {
                 const uids = invoiceMode
@@ -11591,7 +11587,7 @@ router.get('/mailbox-debug', async (req: Request, res: Response) => {
                     })
                 }
             } finally { lock.release() }
-        } finally { await client.logout().catch(() => { }) }
+        }, { socketTimeout: HAN_IM_LANG_DAI })
         res.json({ success: true, data: out, pendingInDb, invoiceExpensesAll })
     } catch (err: any) {
         res.status(500).json({ success: false, error: err?.message || String(err) })
