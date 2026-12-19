@@ -566,11 +566,12 @@ export class ShopeeService extends PlatformService {
         return (data.response?.order_list || []).map((d: any) => this.mapOrder(d, instantIds))
     }
 
-    /** Shopee ĐÃ trả lời và chê dữ liệu của lượt hỏi (vd một mã đơn lạ), không phải hỏng mạng / token / quá nhịp / máy Shopee
-     *  bận ⇒ chia nhỏ lô hỏi lại thì mới có ích. */
+    /** Shopee ĐÃ trả lời và chê dữ liệu của lượt hỏi (vd một mã đơn lạ) ⇒ chia nhỏ lô hỏi lại thì mới có ích. Hỏng mạng, quá
+     *  nhịp, máy Shopee bận, hay hỏng CẢ GIAN (token, chữ ký, khoá app hết hạn: error_partner_key_expired…) thì không. */
     static laLoiCuaDon(e: any): boolean {
         const ma = String(e?.maLoiShopee || '')
-        return !!ma && !ShopeeService.isChannelAuthError(ma) && !/limit|frequen|too_many|busy|server|internal|system|timeout|inner/i.test(ma)
+        return !!ma && !ShopeeService.isChannelAuthError(ma)
+            && !/limit|frequen|too_many|busy|server|internal|system|timeout|inner|network|partner|_key|sign|token|auth|permission|shop|whitelist|_ip\b|banned/i.test(ma)
     }
 
     async getOrderDetail(externalOrderId: string): Promise<PlatformOrder | null> {

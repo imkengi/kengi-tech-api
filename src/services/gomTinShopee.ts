@@ -84,6 +84,8 @@ const THAT: PhuThuocGom = {
 
 const LO_NHAT = 300
 const LO_HOI = 25
+/** Một lô chia nhỏ hỏi lại tối đa chừng này lượt HỎNG (một đơn lạ trong 25 đơn mất khoảng 6); quá nữa là lỗi chung, đừng hỏi dồn. */
+const CHIA_HONG_TOI_DA = 12
 const NHIP_NHAT_MS = 700
 const GOM_MS = 2_000
 const NAN_MS = 2_000
@@ -193,7 +195,7 @@ async function motLuot(pt: PhuThuocGom, tuLuc: number): Promise<{ hetGio: boolea
     }
 
     /** Hỏi Shopee một lô rồi lưu từng đơn. Một đơn hỏng không kéo các đơn khác theo. */
-    const lamLo = async (gian: GianShopee, lo: DonCho[]): Promise<void> => {
+    const lamLo = async (gian: GianShopee, lo: DonCho[], chia = { hong: 0 }): Promise<void> => {
         const hong = async (ds: DonCho[], e: unknown) => {
             const tin = ds.flatMap(d => d.tin)
             dem.hong += tin.length
@@ -204,10 +206,10 @@ async function motLuot(pt: PhuThuocGom, tuLuc: number): Promise<{ hetGio: boolea
             dem.luotHoi++
             chiTiet = new Map((await gian.hoiDon(lo.map(d => d.maDon))).map(o => [o.externalOrderId, o]))
         } catch (e) {
-            if (lo.length === 1 || !gian.loiCuaDon(e)) return hong(lo, e)
+            if (lo.length === 1 || !gian.loiCuaDon(e) || ++chia.hong >= CHIA_HONG_TOI_DA) return hong(lo, e)
             const giua = Math.ceil(lo.length / 2)
-            await lamLo(gian, lo.slice(0, giua))
-            return lamLo(gian, lo.slice(giua))
+            await lamLo(gian, lo.slice(0, giua), chia)
+            return lamLo(gian, lo.slice(giua), chia)
         }
         const xong: TinGom[] = []
         for (const d of lo) {

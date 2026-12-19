@@ -269,6 +269,11 @@ async function main() {
         for (let i = 0; i < 20; i++) b.sk.them({ don: `D${i}` })
         await b.dh.chay(chayGomShopee(b.pt))
         ca('A8c lỗi không phải của đơn ⇒ MỘT lượt hỏi, cả lô hẹn lại', b.hoi.length === 1 && b.dong.every(d => b.sk.tt(d) === 'loi:1'), b.hoi.length)
+        const c = sanKhau()
+        c.sk.loiHoi = () => Object.assign(new Error('Shopee chê cả lô'), { cuaDon: true })
+        for (let i = 0; i < 25; i++) c.sk.them({ don: `D${i}` })
+        await c.dh.chay(chayGomShopee(c.pt))
+        ca('A8d lỗi chung mà trông như lỗi của đơn ⇒ chia có chừng rồi hẹn lại, không hỏi dồn từng đơn', c.hoi.length <= 24 && c.dong.every(d => c.sk.tt(d) === 'loi:1'), c.hoi.length)
     }
     {
         // A9. một đơn lưu hỏng / Shopee không trả một đơn ⇒ chỉ tin của đơn đó hẹn lại
@@ -555,6 +560,7 @@ async function main() {
         ca('G1b lỗi mạng KHÔNG tính là lỗi của đơn', !ShopeeService.laLoiCuaDon(treo))
         const thuMa = async (error: string) => { globalThis.fetch = (async () => traVe({ error, message: 'm' })) as any; return ShopeeService.laLoiCuaDon(await loi(() => sv.layChiTietNhieuDon(['A', 'B']))) }
         ca('G2 Shopee chê dữ liệu ⇒ chia nhỏ hỏi lại', await thuMa('error_not_found') && await thuMa('error_param') && await thuMa('order.order_list_invalid'))
+        ca('G2c khoá app hết hạn / sai chữ ký / gian bị khoá ⇒ không chia (hỏng cả gian)', !(await thuMa('error_partner_key_expired')) && !(await thuMa('error_sign')) && !(await thuMa('error_shop_banned')) && !(await thuMa('invalid_partner_id')))
         ca('G2b token / quyền / quá nhịp / máy Shopee bận ⇒ không chia', !(await thuMa('invalid_access_token')) && !(await thuMa('error_auth')) && !(await thuMa('error_permission')) && !(await thuMa('error_rate_limit')) && !(await thuMa('error_server')) && !(await thuMa('error_inner')))
         globalThis.fetch = (async (u: any) => traVe(/get_channel_list/.test(String(u)) ? { response: { logistics_channel_list: [] } } : { response: { order_list: [{ order_sn: 'A', order_status: 'SHIPPED', item_list: [] }] } })) as any
         const ok = await sv.layChiTietNhieuDon(['A', 'B'])
