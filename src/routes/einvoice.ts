@@ -48,6 +48,7 @@ import { nguonPhieuTra } from '../lib/traHangPhieu'
 import { DAU_DAO_HOAN_TIEN } from '../lib/donHoanTienSan'
 import { laPhieuMii, NEN_TANG_MII, snTuPhieuMii } from '../lib/miiShopee'
 import { mocTuXuatMii, phieuTheoGiaKhach, sqlKhachTra, type GiaKhachTra } from '../lib/hoaDonMii'
+import { sqlTienDoiSoat } from '../lib/doiSoatMii'
 import { coBangMiiLuoi, docHoaDonMii } from '../services/giaKhachMii'
 import {
     CO_CHO_DUYET, TRAN_GOI_NCC_MOI_DEM, TRAN_QUET_MOI_DEM, mocQuetDem, chayLuotDem, moTaChamTran,
@@ -770,7 +771,8 @@ const TRANG_THAI_HD_DA_CO_SO = ['ISSUING', 'issued', 'SIGNED', 'SENT']
 
 /** SHOPEE MII — KHÔNG XUẤT HĐĐT TỪ GIÁ TRÊN PHIẾU (chủ shop 11/12/2026 chưa cho xuất; 18/12/2026 chốt cách xuất).
  *  Phiếu MII ghi theo GIÁ S-RETAIL MUA, khách SRETAIL; hoá đơn phải theo GIÁ KHÁCH TRẢ, đứng tên NGƯỜI MUA CUỐI ⇒ xuất thẳng
- *  từ phiếu Kengi là sai cả số tiền lẫn người mua. issueInvoiceForTransaction tự đổi sang giá khách trả (services/giaKhachMii)
+ *  từ phiếu Kengi là sai cả số tiền lẫn người mua. issueInvoiceForTransaction tự đổi sang giá khách trả — cột «Giá bán» của bảng
+ *  đối soát S-Retail (services/giaKhachMii) —
  *  cho MỌI đường xuất — nút ở từng phiếu, lô tick chọn, lượt đêm, /admin/xuat-hd-mii; chưa đủ điều kiện thì trả chanMii + lý do.
  *  Riêng nháp /from-sale/:id chép thẳng dòng phiếu nên vẫn bị chặn hẳn (LOI_CHAN_HD_MII).
  *  Nhận theo HAI dấu: số phiếu ONLINE-MII- (lib/miiShopee) HOẶC đơn online nối được (receiptNumber = 'ONLINE-' + orderNumber,
@@ -799,14 +801,17 @@ export async function issueInvoiceForTransaction(
     // buoc/conCan: lượt đêm theo dõi (18/12/2026) — `buoc` được gọi TRƯỚC mỗi bước chờ để khi treo còn biết treo ở đâu;
     // `conCan` hỏi ngay trước khi gọi nhà cung cấp: phiếu đã bị lượt đêm bỏ vì quá hạn mà tỉnh lại thì dừng, không xuất nữa.
     // mii: số tiền người mua trả, khi người gọi đã soát đơn (services/hoaDonMii). Bỏ trống thì phiếu MII tự soát ở đây.
+    // chapNhanChuaDoiSoat: người dùng đã gật xuất MỘT đơn MII chưa lên bảng đối soát, theo số người mua trả ghi ở đơn.
     // xemThu: đi hết mọi chốt rồi trả nội dung sẽ gửi ở `xemThu`, KHÔNG gọi nhà cung cấp, KHÔNG ghi gì.
-    opts: { thongBaoLe?: boolean; buoc?: (ten: string) => void; conCan?: () => boolean; mii?: GiaKhachTra; xemThu?: boolean } = {},
+    opts: { thongBaoLe?: boolean; buoc?: (ten: string) => void; conCan?: () => boolean; mii?: GiaKhachTra; chapNhanChuaDoiSoat?: boolean; xemThu?: boolean } = {},
 ): Promise<{
     success: boolean; skipped?: boolean; stockShort?: boolean; chanMii?: boolean; error?: string; invoiceNumber?: string; record?: any
     /** stockShort: ĐỦ danh sách mã thiếu (câu `error` chỉ nêu 3 mã đầu) — cron gom theo mã từ đây, không tách chữ. */
     thieu?: ThieuMotMa[]
     /** chanMii: riêng phần lý do, không kèm câu mở đầu của `error` — lô xuất liệt kê theo từng phiếu. */
     lyDo?: string
+    /** chanMii mà vướng DUY NHẤT là đơn chưa lên bảng đối soát: số tiền sẽ xuất nếu người dùng gật (chapNhanChuaDoiSoat). */
+    chuaDoiSoat?: { khachTra: number }
     /** Đã gọi nhà cung cấp HĐĐT (thành công hay hỏng) — lượt đêm tính trần theo cờ này. */
     goiNcc?: boolean
     /** Hỏng vì nhà cung cấp không trả lời trong hạn (IssueResult.quaHan). */
@@ -861,8 +866,8 @@ export async function issueInvoiceForTransaction(
         let gia: GiaKhachTra | null | undefined = opts.mii
         if (!gia) {
             buoc('đọc giá người mua trả (đơn MII)')
-            const doc = await docHoaDonMii(prisma, snTuPhieuMii(tx.receiptNumber), tx)
-            if (doc.loi.length || !doc.gia) return chua(doc.loi.join('; '))
+            const doc = await docHoaDonMii(prisma, snTuPhieuMii(tx.receiptNumber), tx, { chapNhanChuaDoiSoat: opts.chapNhanChuaDoiSoat })
+            if (doc.loi.length || !doc.gia) return { ...chua(doc.loi.join('; ') || undefined), ...(doc.chuaDoiSoat && doc.gia ? { chuaDoiSoat: { khachTra: doc.gia.tong } } : {}) }
             gia = doc.gia
         }
         // Từ đây `tx` là bản sao theo giá người mua trả, không còn khách S-Retail ⇒ tiền dòng, tổng, bằng chữ, người mua, thông
@@ -1115,11 +1120,12 @@ router.post('/issue/:transactionId', einvoiceAuth, requireRole('admin', 'manager
         await ensureTables(req)
         const prisma = req.storePrisma! as any
         const r = await issueInvoiceForTransaction(prisma, String(req.params.transactionId), req.body || {},
-            (req as any).storeId || req.user?.branchSchema || req.user?.storeSchema)
+            (req as any).storeId || req.user?.branchSchema || req.user?.storeSchema,
+            { chapNhanChuaDoiSoat: req.body?.chapNhanChuaDoiSoat === true })
         if (!r.success || r.skipped) {
             if (r.skipped) return res.status(400).json({ success: false, error: r.error })
-            // Đơn Shopee MII chưa đủ điều kiện xuất — cờ riêng để web nói đúng lý do (không phải lỗi NCC)
-            if (r.chanMii) return res.status(400).json({ success: false, chanMii: true, error: r.error })
+            // Đơn Shopee MII chưa đủ điều kiện xuất — cờ riêng để web nói đúng lý do (không phải lỗi NCC); chuaDoiSoat ⇒ web hỏi lại
+            if (r.chanMii) return res.status(400).json({ success: false, chanMii: true, chuaDoiSoat: r.chuaDoiSoat, error: r.error })
             if (!r.record) return res.status(400).json({ success: false, error: r.error })
         }
         res.json({ success: r.success, data: r.record })
@@ -1158,8 +1164,17 @@ const HAS_RETURN_EXPR = `(o.status = ANY($4) OR t.status = 'returned' OR ${OPEN_
 
 /** Đơn Shopee MII — cùng hai dấu với phieuThuocDonMii. */
 const LA_MII = `(LOWER(TRIM(COALESCE(o.platform, ''))) = 'mii' OR t."receiptNumber" LIKE 'ONLINE-MII-%')`
-/** Tiền sẽ ghi trên hoá đơn: đơn MII là số người mua trả (NULL = chưa biết), không phải giá trên phiếu. */
-const TIEN_HOA_DON = `(CASE WHEN ${LA_MII} THEN ${sqlKhachTra('o.note')} ELSE t.total END)`
+/**
+ * Các biểu thức của hàng đợi đọc bảng MII tạo lười — bảng chưa có mà nhắc tới là cả câu hỏng.
+ *  - traHang: đơn có trả hàng / hoàn tiền;
+ *  - doiSoat: tiền theo «Giá bán» ở bảng đối soát S-Retail, NULL = đơn chưa có đơn giá chắc chắn;
+ *  - tien: tiền sẽ ghi trên hoá đơn. Đơn MII là giá đối soát, chưa có thì tạm hiện số người mua trả (NULL = chưa biết); không bao giờ
+ *    là giá trên phiếu.
+ */
+async function bieuThucHangDoi(prisma: any): Promise<{ traHang: string; doiSoat: string; tien: string }> {
+    const doiSoat = (await coBangMiiLuoi(prisma, 'MiiDoiSoat')) ? sqlTienDoiSoat('SUBSTRING(o."orderNumber" FROM 5)') : 'NULL::float8'
+    return { traHang: await bieuThucTraHang(prisma), doiSoat, tien: `(CASE WHEN ${LA_MII} THEN COALESCE(${doiSoat}, ${sqlKhachTra('o.note')}) ELSE t.total END)` }
+}
 
 // Điều kiện chung của hàng đợi (dùng cho cả list, stats, group theo ngày).
 // NGÀY dùng để lọc/gom = COALESCE(deliveredAt, createdAt) — deliveredAt (ngày giao
@@ -1167,13 +1182,16 @@ const TIEN_HOA_DON = `(CASE WHEN ${LA_MII} THEN ${sqlKhachTra('o.note')} ELSE t.
 // bump lên ngày sync → cả kho đơn cũ (chưa có deliveredAt) dồn hết vào 1 ngày sync
 // (vd 5903 đơn nhảy vào 15/07). createdAt = ngày ĐẶT trên sàn, ổn định, không bị
 // sync dịch, nên gom trải đúng theo ngày phát sinh + neo anchor cron mới vững.
-const queueFrom = (miiTu: Date | null) => `FROM "Transaction" t
+// giaDoiSoat: biểu thức giá đối soát của đơn MII (bieuThucHangDoi().doiSoat) — phiếu MII vào hàng theo mốc tự xuất thì PHẢI có giá
+// này; null ⇒ không đòi (chỉ để đếm).
+const queueFrom = (miiTu: Date | null, giaDoiSoat: string | null) => `FROM "Transaction" t
          JOIN "OnlineOrder" o ON ('ONLINE-' || o."orderNumber") = t."receiptNumber"
          LEFT JOIN "Customer" c ON c.id = t."customerId"
          WHERE t.channel = 'online' AND t.status IN ('completed', 'partial', 'returned')
-           -- Shopee MII (18/12/2026): chỉ phiếu khách đã gửi thông tin HĐ, và phiếu giao từ mốc tự xuất MII (công tắc riêng)
+           -- Shopee MII (18/12/2026): chỉ phiếu khách đã gửi thông tin HĐ, và phiếu giao từ mốc tự xuất MII (công tắc riêng) đã có
+           -- đơn giá ở bảng đối soát S-Retail (19/12/2026)
            AND (NOT ${LA_MII} OR t."vatBuyerInfo" IS NOT NULL${miiTu
-        ? ` OR COALESCE(o."deliveredAt", o."createdAt") >= '${miiTu.toISOString()}'::timestamp` : ''})
+        ? ` OR (COALESCE(o."deliveredAt", o."createdAt") >= '${miiTu.toISOString()}'::timestamp${giaDoiSoat ? ` AND ${giaDoiSoat} IS NOT NULL` : ''})` : ''})
            AND (o.status = ANY($1) OR o."deliveredAt" IS NOT NULL)
            AND COALESCE(o."deliveredAt", o."createdAt") >= $2
            AND COALESCE(o."deliveredAt", o."createdAt") <= $3
@@ -1582,8 +1600,9 @@ router.get('/tax-stock-gap', einvoiceAuth, requirePermission('einvoice.view', 't
         }
         // Phiếu chờ xuất trong khoảng, BỎ đơn trả hàng/hoàn tiền
         const miiTu = mocTuXuatMii(parseConfigExtra(await getActiveConfig(prisma)))
-        const queueCte = `SELECT t.id ${queueFrom(miiTu)}
-             AND NOT ${await bieuThucTraHang(prisma)}${platFilter}`
+        const bt = await bieuThucHangDoi(prisma)
+        const queueCte = `SELECT t.id ${queueFrom(miiTu, bt.doiSoat)}
+             AND NOT ${bt.traHang}${platFilter}`
 
         const rows = await prisma.$queryRawUnsafe(`
             WITH q AS (${queueCte}),
@@ -1827,7 +1846,8 @@ router.get('/tax-stock-gap', einvoiceAuth, requirePermission('einvoice.view', 't
 /** Phiếu online đủ điều kiện xuất HĐ (đã giao, chưa có HĐ) trong khoảng ngày giao. */
 export async function findInvoiceQueue(
     prisma: any,
-    // miiTu: phiếu Shopee MII giao từ mốc này mới vào hàng (mocTuXuatMii). Bỏ trống ⇒ chỉ phiếu MII khách đã gửi thông tin HĐ.
+    // miiTu: phiếu Shopee MII giao từ mốc này và đã có đơn giá ở bảng đối soát mới vào hàng (mocTuXuatMii). Bỏ trống ⇒ chỉ phiếu MII
+    // khách đã gửi thông tin HĐ.
     opts: { from?: Date; to?: Date; limit?: number; offset?: number; day?: string; platform?: string; miiTu?: Date | null } = {}
 ): Promise<any[]> {
     const from = opts.from || new Date(Date.now() - 30 * 86400_000)
@@ -1849,17 +1869,18 @@ export async function findInvoiceQueue(
         params.push(opts.platform.toLowerCase())
         dayFilter += ` AND LOWER(COALESCE(o.platform,'')) = $${params.length}`
     }
-    const coTraHang = await bieuThucTraHang(prisma)
+    const bt = await bieuThucHangDoi(prisma)
     // Khách của phiếu MII là S-Retail, không phải người mua ⇒ không đưa tên / địa chỉ đó ra hàng đợi hoá đơn
     return prisma.$queryRawUnsafe(
         `SELECT t.id, t."receiptNumber", CASE WHEN ${LA_MII} THEN NULL ELSE t."customerName" END AS "customerName",
-                t."customerPhone", ${TIEN_HOA_DON} AS total,
+                t."customerPhone", ${bt.tien} AS total,
                 NULL::text AS "buyerTaxCode", CASE WHEN ${LA_MII} THEN NULL ELSE c.address END AS "buyerAddress",
                 o."createdAt" AS "orderDate",
                 COALESCE(o."deliveredAt", o."createdAt") AS "deliveredAt", o.status AS "orderStatus", o.platform,
-                ${coTraHang} AS "hasReturn",
-                (t."vatBuyerInfo" IS NOT NULL) AS "hasBuyerInfo"
-         ${queueFrom(opts.miiTu ?? null)}
+                ${bt.traHang} AS "hasReturn",
+                (t."vatBuyerInfo" IS NOT NULL) AS "hasBuyerInfo",
+                (${LA_MII} AND ${bt.doiSoat} IS NULL) AS "choDoiSoat"
+         ${queueFrom(opts.miiTu ?? null, bt.doiSoat)}
          ${dayFilter}
          -- t.id phá hoà: hai phiếu cùng giờ giao mà không có thứ tự xác định thì phân trang OFFSET (lượt đêm
          -- đọc nhiều trang, bảng hàng đợi trên web) có thể lặp một phiếu và sót phiếu kia.
@@ -2057,36 +2078,50 @@ export async function invoiceQueueStats(prisma: any, from: Date, to: Date, platf
     // TUẦN TỰ, không Promise.all: mỗi truy vấn ôm 1 kết nối, chạy song song là
     // MỘT lần tải trang ngốn 3-4 kết nối — pool per-store nhỏ, đụng cron dọn dẹp
     // là cạn pool → 500 (đã sập thật 29/07). Tuần tự chỉ chậm thêm ~200ms.
-    const tu = queueFrom(miiTu)
-    const coTraHang = await bieuThucTraHang(prisma)
+    const bt = await bieuThucHangDoi(prisma)
+    const tu = queueFrom(miiTu, bt.doiSoat)
     const totals = await prisma.$queryRawUnsafe(
-        `SELECT COUNT(*)::int AS n, COALESCE(SUM(${TIEN_HOA_DON}),0)::float8 AS amount,
-                COUNT(*) FILTER (WHERE ${coTraHang})::int AS returns
+        `SELECT COUNT(*)::int AS n, COALESCE(SUM(${bt.tien}),0)::float8 AS amount,
+                COUNT(*) FILTER (WHERE ${bt.traHang})::int AS returns
          ${tu}${platFilter}`, ...params)
     // LƯU Ý: query này không dùng $4 — truyền thừa tham số là Postgres từ chối
     const byPlatform = await prisma.$queryRawUnsafe(
-        `SELECT COALESCE(o.platform,'?') AS platform, COUNT(*)::int AS n, COALESCE(SUM(${TIEN_HOA_DON}),0)::float8 AS amount
+        `SELECT COALESCE(o.platform,'?') AS platform, COUNT(*)::int AS n, COALESCE(SUM(${bt.tien}),0)::float8 AS amount
          ${tu} GROUP BY 1 ORDER BY 2 DESC`, DELIVERED_STATUSES, from, to)
     const byDay = await prisma.$queryRawUnsafe(
         `SELECT to_char((COALESCE(o."deliveredAt", o."createdAt") AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Ho_Chi_Minh')::date, 'YYYY-MM-DD') AS day,
-                COUNT(*)::int AS n, COALESCE(SUM(${TIEN_HOA_DON}),0)::float8 AS amount,
-                COUNT(*) FILTER (WHERE ${coTraHang})::int AS returns
+                COUNT(*)::int AS n, COALESCE(SUM(${bt.tien}),0)::float8 AS amount,
+                COUNT(*) FILTER (WHERE ${bt.traHang})::int AS returns
          ${tu}${platFilter} GROUP BY 1 ORDER BY 1 DESC`, ...params)
     return { totals: (totals as any[])[0] || { n: 0, amount: 0, returns: 0 }, byPlatform, byDay }
 }
 
-/** Đơn Shopee MII đã giao mà chưa có hoá đơn, gom theo NGÀY GIAO (giờ VN), tiền theo số khách trả — để chủ shop chọn mốc bật tự xuất
- *  và biết trước sẽ ra bao nhiêu tờ. Đếm MỌI đơn, kể cả khi công tắc đang tắt. Chỉ đọc. */
-export async function miiChoXuatTheoNgay(prisma: any, den: Date = new Date()): Promise<{ ngay: string; phieu: number; tien: number; chuaBietTien: number; traHang: number }[]> {
+export interface NgayMiiChoXuat {
+    ngay: string
+    /** Đơn chưa có hoá đơn, không vướng trả hàng — gồm cả đơn chưa lên bảng đối soát. */
+    phieu: number
+    tien: number
+    /** Trong `phieu`: đơn ĐÃ có đơn giá ở bảng đối soát — phần này mới tự xuất được. */
+    doiSoat: number
+    tienDoiSoat: number
+    chuaBietTien: number
+    traHang: number
+}
+
+/** Đơn Shopee MII đã giao mà chưa có hoá đơn, gom theo NGÀY GIAO (giờ VN), tiền theo số sẽ ghi trên hoá đơn — để chủ shop chọn mốc bật
+ *  tự xuất và biết trước sẽ ra bao nhiêu tờ. Đếm MỌI đơn, kể cả khi công tắc đang tắt và đơn chưa lên bảng đối soát. Chỉ đọc. */
+export async function miiChoXuatTheoNgay(prisma: any, den: Date = new Date()): Promise<NgayMiiChoXuat[]> {
     const tu = new Date(0)
-    const coTraHang = await bieuThucTraHang(prisma)
+    const bt = await bieuThucHangDoi(prisma)
     return prisma.$queryRawUnsafe(
         `SELECT to_char((COALESCE(o."deliveredAt", o."createdAt") AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Ho_Chi_Minh')::date, 'YYYY-MM-DD') AS ngay,
-                COUNT(*) FILTER (WHERE NOT ${coTraHang})::int AS phieu,
-                COALESCE(SUM(${TIEN_HOA_DON}) FILTER (WHERE NOT ${coTraHang}),0)::float8 AS tien,
-                COUNT(*) FILTER (WHERE ${TIEN_HOA_DON} IS NULL)::int AS "chuaBietTien",
-                COUNT(*) FILTER (WHERE ${coTraHang})::int AS "traHang"
-         ${queueFrom(tu)} AND ${LA_MII} GROUP BY 1 ORDER BY 1`, DELIVERED_STATUSES, tu, den, RETURN_STATUSES)
+                COUNT(*) FILTER (WHERE NOT ${bt.traHang})::int AS phieu,
+                COALESCE(SUM(${bt.tien}) FILTER (WHERE NOT ${bt.traHang}),0)::float8 AS tien,
+                COUNT(*) FILTER (WHERE NOT ${bt.traHang} AND ${bt.doiSoat} IS NOT NULL)::int AS "doiSoat",
+                COALESCE(SUM(${bt.doiSoat}) FILTER (WHERE NOT ${bt.traHang}),0)::float8 AS "tienDoiSoat",
+                COUNT(*) FILTER (WHERE ${bt.tien} IS NULL)::int AS "chuaBietTien",
+                COUNT(*) FILTER (WHERE ${bt.traHang})::int AS "traHang"
+         ${queueFrom(tu, null)} AND ${LA_MII} GROUP BY 1 ORDER BY 1`, DELIVERED_STATUSES, tu, den, RETURN_STATUSES)
 }
 
 // GET /einvoice/queue — hàng đợi + thống kê (tổng/theo sàn/theo ngày) + phân trang.
@@ -2178,10 +2213,16 @@ router.get('/queue/receipt/:txId', einvoiceAuth, requirePermission('einvoice.vie
         /* ĐƠN SHOPEE MII: hiện đúng nội dung sẽ lên hoá đơn — giá khách trả, KHÔNG khách S-Retail (màn này điền sẵn ô người mua từ
          * đây, để nguyên là xuất hoá đơn cho S-Retail). Chưa xuất được thì nói lý do và không đưa số tiền trên phiếu ra. */
         let tx: any = phieu
+        // mii: web dựa vào đây để ghi «giá theo bảng đối soát» và hỏi lại trước khi xuất đơn chưa lên bảng
+        let mii: { nguonGia: string | null; chuaDoiSoat: boolean } | null = null
         if (await phieuThuocDonMii(prisma, phieu.receiptNumber)) {
             const doc = await docHoaDonMii(prisma, snTuPhieuMii(phieu.receiptNumber), phieu)
+            mii = { nguonGia: doc.nguonGia, chuaDoiSoat: doc.chuaDoiSoat && !!doc.gia }
             const doi = doc.gia ? phieuTheoGiaKhach<any>(phieu, doc.gia) : null
             for (const l of doi?.loi ? [...doc.loi, doi.loi] : doc.loi) warnings.push(`Đơn Shopee MII chưa xuất được hoá đơn: ${l}`)
+            if (doc.lechVoiDon !== null) {
+                warnings.push(`Bảng đối soát ghi ${doc.khachTra?.toLocaleString('vi-VN')}đ, đơn ghi người mua trả ${doc.lechVoiDon.toLocaleString('vi-VN')}đ — hoá đơn theo bảng đối soát`)
+            }
             tx = doi?.phieu ?? {
                 ...phieu, customer: null, customerName: '', customerPhone: null, total: doc.khachTra, subtotal: doc.khachTra, discount: 0,
                 items: (phieu.items || []).map((i: any) => ({ ...i, unitPrice: null, lineTotal: null })),
@@ -2226,6 +2267,7 @@ router.get('/queue/receipt/:txId', einvoiceAuth, requirePermission('einvoice.vie
                     tuCombo: i._tuCombo || null, // hiện "(từ combo X)" cho dễ hiểu
                 })),
                 warnings,
+                mii,
             },
         })
     } catch (err: any) {
@@ -2624,13 +2666,34 @@ router.put('/queue/auto', einvoiceAuth, requireRole('admin', 'manager', 'superad
     }
 })
 
-// GET /einvoice/queue/mii — đơn Shopee MII đã giao chưa có hoá đơn, theo từng ngày giao + công tắc tự xuất riêng của MII. Chỉ đọc.
+// GET /einvoice/queue/mii — đơn Shopee MII đã giao chưa có hoá đơn, theo từng ngày giao + công tắc tự xuất riêng của MII + bảng đối soát
+// (nguồn đơn giá). Chỉ đọc.
 router.get('/queue/mii', einvoiceAuth, requirePermission('einvoice.view'), async (req: AuthRequest, res: Response) => {
     try {
         await ensureTables(req)
         const prisma = req.storePrisma! as any
         const moc = mocTuXuatMii(parseConfigExtra(await getActiveConfig(prisma, { nemLoi: true })))
-        res.json({ success: true, data: { bat: !!moc, tu: moc ? moc.toISOString() : null, ngay: await miiChoXuatTheoNgay(prisma) } })
+        const ngay = await miiChoXuatTheoNgay(prisma)
+        const { tomTatDoiSoat } = await import('../services/doiSoatMii')
+        res.json({ success: true, data: { bat: !!moc, tu: moc ? moc.toISOString() : null, ngay, doiSoat: await tomTatDoiSoat(prisma) } })
+    } catch (err: any) {
+        console.error('[EInvoiceQueue route]', err?.message || err)
+        res.status(500).json({ success: false, error: errMsg(err) })
+    }
+})
+
+// PUT /einvoice/queue/mii/doi-soat {link?} — lưu link bảng đối soát S-Retail rồi đọc ngay; bỏ trống link ⇒ đọc lại tệp đang nối.
+// Link được lưu cả khi tệp CHƯA chia sẻ cho tài khoản Google của cửa hàng: nhịp mỗi giờ tự thử lại, chia sẻ xong là chạy.
+router.put('/queue/mii/doi-soat', einvoiceAuth, requireRole('admin', 'manager', 'superadmin'), async (req: AuthRequest, res: Response) => {
+    try {
+        const prisma = req.storePrisma! as any
+        const { docDoiSoat, docNguonDoiSoat, luuLinkDoiSoat, tomTatDoiSoat } = await import('../services/doiSoatMii')
+        const link = String(req.body?.link ?? '').trim()
+        if (link ? !(await luuLinkDoiSoat(prisma, link)) : !(await docNguonDoiSoat(prisma))) {
+            return res.status(400).json({ success: false, error: 'Cần link Google Sheet của bảng đối soát (dạng docs.google.com/spreadsheets/d/…)' })
+        }
+        const luot = await docDoiSoat(prisma, { cachPhut: 1 })
+        res.json({ success: true, data: { luot, doiSoat: await tomTatDoiSoat(prisma) } })
     } catch (err: any) {
         console.error('[EInvoiceQueue route]', err?.message || err)
         res.status(500).json({ success: false, error: errMsg(err) })
@@ -2731,6 +2794,9 @@ router.post('/queue/run', einvoiceAuth, requireRole('admin', 'manager'), async (
         // Phiếu Shopee MII chưa đủ điều kiện xuất (chưa giao xong, đang khiếu nại trả hàng, chưa biết khách trả bao nhiêu…) — không phải lỗi
         const miiBoQua: string[] = []
         const miiLyDo: string[] = []
+        // …và phiếu chỉ vướng vì đơn chưa lên bảng đối soát: web hỏi lại, người dùng gật thì gửi lại ĐÚNG MỘT phiếu kèm chapNhanChuaDoiSoat
+        const miiChuaDoiSoat: { id: string; receiptNumber: string; khachTra: number }[] = []
+        const chapNhanChuaDoiSoat = b.chapNhanChuaDoiSoat === true && Array.isArray(b.transactionIds) && b.transactionIds.length === 1
         const errors: string[] = []
         if (choDuyetBoQua.length) {
             errors.push(`Để lại ${choDuyetBoQua.length} phiếu CHỜ DUYỆT thông tin MST khách gửi qua kengi.vn/hoadon (xác minh rồi bấm Lưu từng phiếu): `
@@ -2741,7 +2807,7 @@ router.post('/queue/run', einvoiceAuth, requireRole('admin', 'manager'), async (
             try {
                 const rs: any = await issueInvoiceForTransaction(prisma, r.id, buyerBody,
                     (req as any).storeId || req.user?.branchSchema || req.user?.storeSchema,
-                    { thongBaoLe: rows.length === 1 })
+                    { thongBaoLe: rows.length === 1, chapNhanChuaDoiSoat })
                 if (rs.success && !rs.skipped) issued++
                 else if (!rs.success) {
                     // ĐƠN SHOPEE MII chưa đủ điều kiện → CHỪA lại, chạy tiếp (không bản ghi lỗi, không đếm failed) — xem phieuThuocDonMii.
@@ -2752,6 +2818,7 @@ router.post('/queue/run', einvoiceAuth, requireRole('admin', 'manager'), async (
                     if (rs.chanMii) {
                         miiBoQua.push(String(r.receiptNumber || r.id))
                         miiLyDo.push(`${r.receiptNumber}: ${rs.lyDo || rs.error}`)
+                        if (rs.chuaDoiSoat) miiChuaDoiSoat.push({ id: r.id, receiptNumber: r.receiptNumber, khachTra: rs.chuaDoiSoat.khachTra })
                     } else if (rs.stockShort) {
                         stockSkipped++
                         if (stockDetails.length < 5) stockDetails.push(`${r.receiptNumber}: ${rs.error}`)
@@ -2767,7 +2834,7 @@ router.post('/queue/run', einvoiceAuth, requireRole('admin', 'manager'), async (
         if (miiBoQua.length) {
             errors.push(`Để lại ${miiBoQua.length} phiếu Shopee MII chưa xuất được — ${miiLyDo.slice(0, 5).join(' | ')}${miiLyDo.length > 5 ? ' …' : ''}`)
         }
-        res.json({ success: true, data: { candidates: rows.length, issued, failed, stockSkipped, stockDetails, miiSkipped: miiBoQua.length, miiBoQua, miiLyDo: miiLyDo.slice(0, 20), errors, choDuyetBoQua } })
+        res.json({ success: true, data: { candidates: rows.length, issued, failed, stockSkipped, stockDetails, miiSkipped: miiBoQua.length, miiBoQua, miiLyDo: miiLyDo.slice(0, 20), miiChuaDoiSoat: miiChuaDoiSoat.slice(0, 20), errors, choDuyetBoQua } })
     } catch (err: any) {
         console.error('[EInvoiceQueue route]', err?.message || err)
         res.status(500).json({ success: false, error: errMsg(err) })

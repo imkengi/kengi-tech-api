@@ -9,7 +9,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { mstHopLe } from './hoaDonKhach'
-import { khachTraTuGhiChu, type GiaKhachMon } from './hoaDonMii'
+import { khachTraTuGhiChu, mocTuXuatMii, type GiaKhachMon } from './hoaDonMii'
 
 /** Tiền tố mã đơn trong hệ thống → tên sàn hiện cho khách. MII (18/12/2026) = đơn S-Retail bán trên Shopee: khách chỉ biết mình mua
  *  trên Shopee, mã đơn cũng là mã Shopee 14 ký tự. */
@@ -228,6 +228,19 @@ export interface DonKhach {
 
 export const laDonMiiKhach = (o: { orderNumber?: string | null; platform?: string | null } | null | undefined): boolean =>
     /^MII-/i.test(String(o?.orderNumber ?? '')) || String(o?.platform ?? '').trim().toLowerCase() === 'mii'
+
+/**
+ * Đơn MII có TỰ xuất hoá đơn không (công tắc riêng, tính theo ngày giao) — trang khách dựa vào đây để không hứa «vài ngày là có».
+ * Đơn sàn khác ⇒ undefined: trang giữ câu cũ. `extra` = EInvoiceConfig.extra.
+ */
+export function donMiiTuXuat(o: { orderNumber?: string | null; platform?: string | null; deliveredAt?: any; createdAt?: any }, extra: unknown): boolean | undefined {
+    if (!laDonMiiKhach(o)) return undefined
+    let j: any = extra
+    if (typeof extra === 'string') { try { j = JSON.parse(extra) } catch { j = null } }
+    const moc = mocTuXuatMii(j)
+    // chưa giao ⇒ ngày giao còn ở phía sau, tức là sau mốc
+    return !!moc && (!o.deliveredAt || new Date(o.deliveredAt).getTime() >= moc.getTime())
+}
 
 /** Tiền của đơn nói với khách; null = chưa biết ⇒ trang ẩn, KHÔNG ghi 0đ. */
 export interface TienDonKhach {

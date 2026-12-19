@@ -15574,7 +15574,8 @@ router.post('/mii-thu', async (req: Request, res: Response) => {
  * XUẤT HOÁ ĐƠN CHO MỘT ĐƠN SHOPEE MII (18/12/2026, services/hoaDonMii.ts) — POST /admin/xuat-hd-mii
  *   { storeCode, sn, nguoiMua?: { buyerName, buyerTaxCode, buyerAddress, buyerEmail, buyerPhone, buyerIdNo }, tongTien? }
  *       chạy thử: đi hết mọi chốt, trả nội dung sẽ gửi (xemThu), KHÔNG gửi nhà cung cấp, KHÔNG ghi
- *   { …, tongTien, apply: true }   XUẤT THẬT một hoá đơn — bắt buộc kèm tongTien để đối chiếu với số người mua trả
+ *   { …, tongTien, apply: true }   XUẤT THẬT một hoá đơn — bắt buộc kèm tongTien để đối chiếu với số tiền sẽ xuất
+ *   { …, chapNhanChuaDoiSoat: true }   đơn chưa lên bảng đối soát: lấy số người mua trả ghi ở đơn (chủ shop phải gật)
  * Hoá đơn đã lên cơ quan thuế không rút lại được ⇒ một đơn một lệnh, không nhận danh sách.
  */
 router.post('/xuat-hd-mii', async (req: Request, res: Response) => {
@@ -15585,7 +15586,7 @@ router.post('/xuat-hd-mii', async (req: Request, res: Response) => {
         if (!storeCode || typeof b.sn !== 'string' || !b.sn.trim()) { res.status(400).json({ success: false, error: 'cần storeCode và sn (một mã đơn)' }); return }
         const tongTien = b.tongTien === undefined || b.tongTien === null ? null : Number(b.tongTien)
         if (tongTien !== null && !(Number.isSafeInteger(tongTien) && tongTien > 0)) { res.status(400).json({ success: false, error: 'tongTien phải là số đồng nguyên dương' }); return }
-        if (apply && tongTien === null) { res.status(400).json({ success: false, error: 'xuất thật cần tongTien — số người mua trả, để đối chiếu với đơn' }); return }
+        if (apply && tongTien === null) { res.status(400).json({ success: false, error: 'xuất thật cần tongTien — số tiền trên hoá đơn, để đối chiếu' }); return }
         const store = await prisma.store.findFirst({ where: { code: storeCode }, select: { schema: true } })
         if (!store) { res.status(404).json({ success: false, error: 'store?' }); return }
         const n = b.nguoiMua && typeof b.nguoiMua === 'object' ? b.nguoiMua : {}
@@ -15594,9 +15595,37 @@ router.post('/xuat-hd-mii', async (req: Request, res: Response) => {
             if (n[k] !== undefined && n[k] !== null && String(n[k]).trim()) nguoiMua[k] = String(n[k]).trim()
         }
         const { xuatHoaDonMii } = await import('../services/hoaDonMii')
-        const kq = await xuatHoaDonMii(getStorePrisma(store.schema), { sn: b.sn, nguoiMua, tongTien }, { ghi: apply })
+        const kq = await xuatHoaDonMii(getStorePrisma(store.schema), { sn: b.sn, nguoiMua, tongTien, chapNhanChuaDoiSoat: b.chapNhanChuaDoiSoat === true }, { ghi: apply })
         if (apply) console.log(`[HdMii] ${storeCode} ${kq.sn}: ${kq.daXuat ? `đã xuất số ${kq.soHoaDon}` : `không xuất — ${kq.loi.join('; ')}`}`)
         res.status(kq.ok ? 200 : 400).json({ success: kq.ok, data: kq, ...(kq.ok ? {} : { error: kq.loi.join('; ') }) })
+    } catch (err: any) {
+        res.status(500).json({ success: false, error: moTaLoi(err) })
+    }
+})
+
+/**
+ * BẢNG ĐỐI SOÁT CỦA S-RETAIL (19/12/2026, services/doiSoatMii.ts) — POST /admin/mii-doi-soat { storeCode, link?, ghi? }
+ *   không link, không ghi   xem: link đang nối, lần đọc gần nhất, các kỳ đã lưu
+ *   link                    đọc thử tệp đó, KHÔNG ghi gì
+ *   ghi: true               lưu link (nếu có) rồi đọc và lưu các kỳ. Chỉ lưu đơn giá để xuất hoá đơn — không xuất hoá đơn nào
+ */
+router.post('/mii-doi-soat', async (req: Request, res: Response) => {
+    try {
+        const b = req.body || {}
+        const store = await prisma.store.findFirst({ where: { code: String(b.storeCode || '').trim() }, select: { schema: true } })
+        if (!store) { res.status(404).json({ success: false, error: 'store?' }); return }
+        const sp: any = getStorePrisma(store.schema)
+        const D = await import('../services/doiSoatMii')
+        const link = String(b.link || '').trim()
+        if (b.ghi === true) {
+            if (link && !(await D.luuLinkDoiSoat(sp, link))) { res.status(400).json({ success: false, error: 'link không phải tệp Google Sheet' }); return }
+            const luot = await D.docDoiSoat(sp, { cachPhut: 1 })
+            res.json({ success: true, data: { luot, ...(await D.tomTatDoiSoat(sp)) } })
+            return
+        }
+        const thu = link ? await D.docThuDoiSoat(sp, link) : null
+        if (link && !thu) { res.status(400).json({ success: false, error: 'link không phải tệp Google Sheet' }); return }
+        res.json({ success: true, data: thu ?? await D.tomTatDoiSoat(sp) })
     } catch (err: any) {
         res.status(500).json({ success: false, error: moTaLoi(err) })
     }

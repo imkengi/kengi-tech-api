@@ -3,7 +3,9 @@
  *
  * Đơn MII mang HAI giá. Phiếu bán ở Kengi ghi giá S-Retail MUA của cửa hàng (doanh thu, công nợ, sổ sách đi theo giá này);
  * người mua trên Shopee trả giá bán lẻ, cao hơn. Trước 18/12/2026 chủ shop chưa cho xuất vì chưa rõ xuất kiểu nào; nay chốt:
- * hoá đơn xuất cho NGƯỜI MUA CUỐI, đúng SỐ TIỀN HỌ TRẢ (tệp S-Retail: «Tổng số tiền Người mua thanh toán»).
+ * hoá đơn xuất cho NGƯỜI MUA CUỐI, đúng SỐ TIỀN HỌ TRẢ; đơn giá lấy ở cột «Giá bán» của BẢNG ĐỐI SOÁT (chủ shop 19/12/2026,
+ * lib/doiSoatMii). Đơn chưa lên bảng đối soát thì không tự xuất; người dùng gật từng đơn thì xuất theo số người mua trả ghi ở đơn
+ * (tệp đơn: «Tổng số tiền Người mua thanh toán»).
  *
  * Hoá đơn đã lên cơ quan thuế thì không rút lại được, nên mọi chỗ thiếu dữ liệu ở đây trả LÝ DO chứ không đoán:
  *  - chưa biết khách trả bao nhiêu ⇒ không xuất (KHÔNG rơi về giá trên phiếu);
@@ -13,6 +15,7 @@
  * Bộ soát: check:hoa-don-mii, check:ma-chan-hoa-don (nhóm G).
  */
 import { TRANG_THAI_BAN } from './sucKhoeTaiChinhKhach'
+import type { DonDoiSoat } from './doiSoatMii'
 
 /** Tiền người mua trả cho cả đơn, và cho từng dòng phiếu (khoá = TransactionItem.id) khi đơn có nhiều dòng. */
 export interface GiaKhachTra {
@@ -43,7 +46,7 @@ export function mocTuXuatMii(extra: any): Date | null {
 
 const soDuong = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v > 0
 
-/** Tiền người mua trả cho MỘT món của đơn — khoá theo mã phân loại của S-Retail (modelId). */
+/** Tiền người mua trả cho MỘT món của đơn (cả số lượng) — khoá theo mã phân loại của S-Retail (modelId). */
 export interface GiaKhachMon { modelId: string; soLuong: number; khachTra: number }
 
 /** Tiền từng món của đơn NHIỀU món, đọc từ dòng tệp S-Retail. Đơn một món ⇒ [] (tổng ở ghi chú đơn là đủ). Thiếu ô tiền / mã / số
@@ -61,23 +64,27 @@ export function giaKhachMonCuaDon(don: { dong: { modelId: string | null; soLuong
 /**
  * Ghép tiền từng món (mã phân loại S-Retail) vào từng DÒNG PHIẾU (hàng kho) qua dòng đơn online: dòng phiếu ↔ dòng đơn cùng hàng +
  * cùng số lượng ↔ món cùng mã phân loại + cùng số lượng. Phải ghép hết cả ba bên; thừa thiếu bất kỳ dòng nào ⇒ { loi }.
+ * Đơn một món: chỉ có một dòng phiếu để nhận tiền nên không so hàng kho (phiếu tính theo đơn vị kho, có thể khác số lượng đặt).
  */
 export function ghepGiaKhachTheoDong(
     dongPhieu: { id: string; productId?: string | null; quantity: number }[],
     dongDon: { externalItemId?: string | null; productId?: string | null; quantity: number }[],
     mon: GiaKhachMon[],
+    nguon = 'tệp S-Retail',
 ): { theoDong: Record<string, number>; loi?: undefined } | { loi: string; theoDong?: undefined } {
     if (!mon.length) return { loi: `đơn có ${dongPhieu.length} món, chưa biết người mua trả bao nhiêu cho từng món` }
     if (dongDon.length !== dongPhieu.length || mon.length !== dongPhieu.length) {
-        return { loi: `phiếu có ${dongPhieu.length} dòng, đơn có ${dongDon.length} dòng, tệp S-Retail có ${mon.length} món — không ghép được tiền từng món` }
+        return { loi: `phiếu có ${dongPhieu.length} dòng, đơn có ${dongDon.length} dòng, ${nguon} có ${mon.length} món — không ghép được tiền từng món` }
     }
+    const motMon = dongPhieu.length === 1
     const conDon = [...dongDon]
     const theoDong: Record<string, number> = {}
     for (const p of dongPhieu) {
-        const i = conDon.findIndex(d => !!d.productId && d.productId === p.productId && Number(d.quantity) === Number(p.quantity))
+        const i = conDon.findIndex(d => motMon || (!!d.productId && d.productId === p.productId && Number(d.quantity) === Number(p.quantity)))
         const d = i >= 0 ? conDon.splice(i, 1)[0] : null
-        const m = d && mon.find(x => x.modelId === d.externalItemId && x.soLuong === Number(d.quantity))
-        if (!m) return { loi: 'có dòng hàng trên phiếu không khớp món nào của đơn — không ghép được tiền từng món' }
+        if (!d) return { loi: 'có dòng hàng trên phiếu không khớp món nào của đơn — không ghép được tiền từng món' }
+        const m = mon.find(x => x.modelId === d.externalItemId && x.soLuong === Number(d.quantity))
+        if (!m) return { loi: `${nguon} không có món nào cùng mã hàng và số lượng với đơn — không ghép được tiền từng món` }
         theoDong[p.id] = m.khachTra
     }
     return { theoDong }
@@ -120,24 +127,50 @@ export interface DeXuatHoaDonMii {
     phieu: { status?: string | null } | null
     /** Vụ trả hàng chưa huỷ của đơn này (bảng MiiTraHang); null = chưa đọc được ⇒ không xuất. */
     vuTra: { maKhieuNai: string; trangThai: string }[] | null
+    /** Đơn này trên bảng đối soát S-Retail; null = chưa lên bảng (hoặc chưa nối bảng); undefined = chưa đọc được ⇒ không xuất. */
+    doiSoat: Pick<DonDoiSoat, 'trangThai' | 'lyDo' | 'tong'> | null | undefined
+    /** Người dùng đã gật xuất đơn CHƯA lên bảng đối soát, theo số người mua trả ghi ở đơn. */
+    chapNhanChuaDoiSoat?: boolean
     /** Số tiền người gọi đưa để đối chiếu; bỏ trống ⇒ không đối chiếu. */
     tongTien?: number | null
 }
 
-/** Có xuất được hoá đơn cho đơn MII này không. loi rỗng ⇒ được, kèm số tiền người mua trả. */
-export function soatXuatHoaDonMii(v: DeXuatHoaDonMii): { loi: string[]; khachTra: number | null } {
+export interface KetSoatHoaDonMii {
+    /** Đủ mọi lý do không xuất được; rỗng ⇒ xuất được. */
+    loi: string[]
+    /** Tổng tiền hoá đơn: theo bảng đối soát; đơn chưa lên bảng thì là số người mua trả ghi ở đơn. null = chưa biết. */
+    khachTra: number | null
+    nguonGia: 'doi-soat' | 'don' | null
+    /** Vướng DUY NHẤT là đơn chưa lên bảng đối soát ⇒ người dùng gật thì xuất được theo `khachTra`. */
+    chuaDoiSoat: boolean
+}
+
+/** Có xuất được hoá đơn cho đơn MII này không, và theo số tiền nào. */
+export function soatXuatHoaDonMii(v: DeXuatHoaDonMii): KetSoatHoaDonMii {
     const loi: string[] = []
-    if (!v.don) return { loi: ['không có đơn MII này trong Kengi'], khachTra: null }
-    const khachTra = khachTraTuGhiChu(v.don.note)
+    if (!v.don) return { loi: ['không có đơn MII này trong Kengi'], khachTra: null, nguonGia: null, chuaDoiSoat: false }
     const tt = String(v.don.status || '').toUpperCase()
     if (!DON_MII_DA_GIAO.includes(tt)) loi.push(`đơn chưa giao xong (đang «${v.don.status || 'trống'}») — chỉ xuất hoá đơn khi khách đã nhận hàng`)
     if (!v.phieu) loi.push('đơn chưa lên phiếu bán')
     else if (!TRANG_THAI_BAN.has(String(v.phieu.status || ''))) loi.push(`phiếu bán đang ở trạng thái «${v.phieu.status}»`)
     if (v.vuTra === null) loi.push('chưa đọc được danh sách trả hàng của kênh MII')
     else if (v.vuTra.length) loi.push(`đơn có khiếu nại trả hàng ${v.vuTra.map(x => x.maKhieuNai).join(', ')}`)
-    if (khachTra === null) loi.push('chưa biết số tiền người mua đã trả cho đơn này')
-    else if (v.tongTien !== undefined && v.tongTien !== null && v.tongTien !== khachTra) {
-        loi.push(`số tiền đưa vào ${Number(v.tongTien).toLocaleString('vi-VN')}đ khác số người mua trả ${khachTra.toLocaleString('vi-VN')}đ`)
+    let khachTra: number | null = null
+    let nguonGia: KetSoatHoaDonMii['nguonGia'] = null
+    let cho = false
+    if (v.doiSoat === undefined) loi.push('chưa đọc được bảng đối soát đã lưu')
+    else if (v.doiSoat?.trangThai === 'co-gia') { khachTra = v.doiSoat.tong; nguonGia = 'doi-soat' }
+    else if (v.doiSoat) loi.push(v.doiSoat.lyDo || 'bảng đối soát chưa cho đơn giá chắc chắn')
+    else {
+        khachTra = khachTraTuGhiChu(v.don.note)
+        if (khachTra === null) loi.push('đơn chưa có trong bảng đối soát của S-Retail, và chưa biết số tiền người mua đã trả cho đơn này')
+        else {
+            nguonGia = 'don'
+            if (!v.chapNhanChuaDoiSoat) { cho = true; loi.push('đơn chưa có trong bảng đối soát của S-Retail nên chưa có đơn giá xuất') }
+        }
     }
-    return { loi, khachTra }
+    if (khachTra !== null && v.tongTien !== undefined && v.tongTien !== null && v.tongTien !== khachTra) {
+        loi.push(`số tiền đưa vào ${Number(v.tongTien).toLocaleString('vi-VN')}đ khác số tiền xuất hoá đơn ${khachTra.toLocaleString('vi-VN')}đ`)
+    }
+    return { loi, khachTra, nguonGia, chuaDoiSoat: cho && loi.length === 1 }
 }

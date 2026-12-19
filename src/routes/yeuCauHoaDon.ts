@@ -22,7 +22,7 @@ import { registryPrisma, getStorePrisma } from '../lib/prisma'
 import { traMst, LoiTraMst } from '../lib/traMst'
 import {
     ungVienMaDon, kiemYeuCau, trangThaiDonKhach, cheMst, cheEmail, ngayVN, cuaHangNhanYeuCau, KENH_THEO_TIEN_TO,
-    donTuPhieu, maPhieuUngVien, hoaDonCoDanhTinh, quyetDinhGui, emailNhanHoaDon, laDonMiiKhach, tienDonKhach,
+    donTuPhieu, maPhieuUngVien, hoaDonCoDanhTinh, quyetDinhGui, emailNhanHoaDon, laDonMiiKhach, donMiiTuXuat, tienDonKhach,
 } from '../lib/yeuCauHoaDon'
 import { docGiaKhachMon, vuTraMiiConHieuLuc } from '../services/giaKhachMii'
 
@@ -166,7 +166,7 @@ router.post('/tra-cuu', gioiHanTraCuu, async (req: Request, res: Response) => {
         const trangThai = trangThaiDonKhach(o, !!tx)
         // Lần lượt, không Promise.all — prod pool 1 kết nối/cửa hàng (bộ nhớ prisma-pool-promiseall-trap)
         const cai = await ch.prisma.storeSettings.findFirst({ select: { name: true, phone: true, address: true } }).catch(() => null)
-        const hddt = await ch.prisma.eInvoiceConfig.findFirst({ where: { isActive: true }, select: { companyName: true, taxCode: true, companyAddress: true } }).catch(() => null)
+        const hddt = await ch.prisma.eInvoiceConfig.findFirst({ where: { isActive: true }, select: { companyName: true, taxCode: true, companyAddress: true, extra: true } }).catch(() => null)
         const vbi = docThongTin(tx?.vatBuyerInfo)
         const tienTo = String(o.orderNumber).split('-')[0]
         // Đơn MII nhiều món: tiền từng món đọc riêng; đọc hỏng ⇒ chỉ hiện tổng
@@ -194,7 +194,7 @@ router.post('/tra-cuu', gioiHanTraCuu, async (req: Request, res: Response) => {
                 },
                 hoaDon: hd
                     ? { daXuat: true, so: hd.invoiceNumber || '', kyHieu: hd.invoiceSymbol || '', ngay: ngayVN(hd.issuedAt || hd.createdAt), coMst: !!hd.buyerTaxCode, thayThe: hd.invoiceType === 'REPLACEMENT' }
-                    : { daXuat: false },
+                    : { daXuat: false, tuXuat: donMiiTuXuat(o, hddt?.extra) },
                 yeuCau: vbi && (vbi.taxCode || vbi.name || vbi.email)
                     ? { loai: vbi.loai || (vbi.taxCode ? 'cong_ty' : 'ca_nhan'), mst: cheMst(vbi.taxCode || ''), email: cheEmail(vbi.email || ''), luc: ngayVN(vbi.luc), tuKhach: vbi.nguon === 'khach-web', choDuyet: !!vbi.choDuyet }
                     : null,

@@ -7,7 +7,7 @@
  */
 import {
     ungVienMaDon, kiemYeuCau, trangThaiDonKhach, cheMst, cheEmail, ngayVN, cuaHangNhanYeuCau, donTuPhieu, maPhieuUngVien,
-    hoaDonCoDanhTinh, quyetDinhGui, emailNhanHoaDon, laDonMiiKhach, tienDonKhach, KENH_THEO_TIEN_TO,
+    hoaDonCoDanhTinh, quyetDinhGui, emailNhanHoaDon, laDonMiiKhach, donMiiTuXuat, tienDonKhach, KENH_THEO_TIEN_TO,
 } from '../src/lib/yeuCauHoaDon'
 import { ghiChuDonMii } from '../src/lib/miiShopee'
 
@@ -145,6 +145,11 @@ dung('email nhận HĐ: web gửi SAU mốc xuất (người cầm mã đơn) / 
     const sach = (t: unknown) => !JSON.stringify(t).includes(String(GIA_MUA))
     dung('nhận đơn MII theo tiền tố hoặc theo sàn; đơn khác thì không', laDonMiiKhach(mii()) && laDonMiiKhach({ orderNumber: 'X', platform: ' MII ' }) && laDonMiiKhach({ orderNumber: 'mii-1' })
         && !laDonMiiKhach({ orderNumber: 'SPE-1', platform: 'shopee' }) && !laDonMiiKhach(null) && !laDonMiiKhach({}))
+    const bat = { autoIssueMii: true, autoIssueMiiSince: '2026-12-18T17:00:00.000Z' }, sau = new Date('2026-12-20T03:00:00Z'), truoc = new Date('2026-12-10T03:00:00Z')
+    dung('MII tự xuất: bật + giao từ mốc (hoặc chưa giao) ⇒ true; giao trước mốc / công tắc tắt / cấu hình hỏng ⇒ false',
+        donMiiTuXuat(mii({ deliveredAt: sau }), JSON.stringify(bat)) === true && donMiiTuXuat(mii({ deliveredAt: null }), bat) === true && donMiiTuXuat(mii({ deliveredAt: truoc }), bat) === false
+        && [null, undefined, '', '{hỏng', '{}', JSON.stringify({ autoIssueOnDelivery: true, autoIssueSince: '2026-01-01' })].every(e => donMiiTuXuat(mii({ deliveredAt: sau }), e) === false))
+    dung('đơn sàn khác ⇒ không gửi cờ này, trang giữ câu cũ', donMiiTuXuat({ orderNumber: 'SPE-TEST0001', platform: 'shopee', deliveredAt: sau }, bat) === undefined && !('tuXuat' in JSON.parse(JSON.stringify({ tuXuat: donMiiTuXuat({ orderNumber: 'TIK-1', platform: 'tiktok' }, bat) }))))
     dung('MII một món ⇒ số khách trả ở cả dòng lẫn tổng', bang(tienDonKhach(mii()), { tong: 123450, dong: [{ gia: 123450, thanhTien: 123450 }] }), tienDonKhach(mii()))
     dung('MII một món, nhiều cái ⇒ đơn giá = tiền ÷ số lượng', bang(tienDonKhach(mii({ items: [mon('m1', 3)] })), { tong: 123450, dong: [{ gia: 41150, thanhTien: 123450 }] }))
     const hai = mii({ items: [mon('m1', 1), mon('m2', 2)] })

@@ -1,9 +1,9 @@
 /**
  * XUẤT HOÁ ĐƠN CHO MỘT ĐƠN SHOPEE MII THEO MÃ ĐƠN (18/12/2026) — POST /admin/xuat-hd-mii.
  *
- * Người mua = người mua cuối trên Shopee, số tiền = số họ trả (luật ở lib/hoaDonMii, đọc ở services/giaKhachMii). Hơn các đường
- * xuất khác ở chỗ: CHẠY THỬ là mặc định — đi hết mọi chốt rồi trả nội dung sẽ gửi, chỉ ghi: true mới xuất — và đối chiếu được
- * số tiền người gọi đưa vào.
+ * Người mua = người mua cuối trên Shopee, đơn giá = cột «Giá bán» của bảng đối soát (luật ở lib/hoaDonMii, đọc ở services/giaKhachMii).
+ * Hơn các đường xuất khác ở chỗ: CHẠY THỬ là mặc định — đi hết mọi chốt rồi trả nội dung sẽ gửi, chỉ ghi: true mới xuất — và đối
+ * chiếu được số tiền người gọi đưa vào.
  */
 import type { EInvoiceData } from './einvoice'
 import { maPhieuMii } from '../lib/miiShopee'
@@ -32,6 +32,10 @@ export interface KetQuaHdMii {
     /** Đơn này đã có hoá đơn từ trước — không xuất thêm. */
     daCoTruoc?: boolean
     khachTra?: number | null
+    /** Số tiền lấy ở đâu: bảng đối soát, hay số người mua trả ghi ở đơn (đơn chưa lên bảng, người gọi đã gật). */
+    nguonGia?: 'doi-soat' | 'don' | null
+    /** Vướng duy nhất là đơn chưa lên bảng đối soát — gọi lại kèm chapNhanChuaDoiSoat để xuất theo số người mua trả. */
+    chuaDoiSoat?: boolean
     tienPhieu?: number
     /** Chạy thử: nội dung sẽ gửi nhà cung cấp. */
     xemThu?: EInvoiceData
@@ -43,7 +47,7 @@ const coGi = (n?: NguoiMuaHd) => !!n && Object.values(n).some(v => String(v ?? '
 /** snVao: mã đơn Shopee, có hay không có «MII-» đều được. tongTien: số tiền để đối chiếu — lệch số người mua trả thì không xuất. */
 export async function xuatHoaDonMii(
     sp: SP,
-    vao: { sn: string; nguoiMua?: NguoiMuaHd; tongTien?: number | null },
+    vao: { sn: string; nguoiMua?: NguoiMuaHd; tongTien?: number | null; chapNhanChuaDoiSoat?: boolean },
     opts: { ghi?: boolean; thongBaoLe?: boolean; buoc?: (ten: string) => void; conCan?: () => boolean } = {},
 ): Promise<KetQuaHdMii> {
     const sn = String(vao.sn || '').trim().toUpperCase().replace(/^(ONLINE-)?MII-/, '')
@@ -54,8 +58,10 @@ export async function xuatHoaDonMii(
         where: { receiptNumber: maPhieuMii(sn) },
         select: { id: true, status: true, total: true, vatBuyerInfo: true, items: { select: { id: true, productId: true, quantity: true } } },
     })
-    const doc = await docHoaDonMii(sp, sn, phieu, vao.tongTien)
+    const doc = await docHoaDonMii(sp, sn, phieu, { tongTien: vao.tongTien, chapNhanChuaDoiSoat: vao.chapNhanChuaDoiSoat })
     kq.khachTra = doc.khachTra
+    kq.nguonGia = doc.nguonGia
+    kq.chuaDoiSoat = doc.chuaDoiSoat
     kq.tienPhieu = phieu ? Number(phieu.total) || 0 : undefined
     kq.loi.push(...doc.loi)
 

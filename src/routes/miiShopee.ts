@@ -12,7 +12,7 @@ import { requirePermission } from '../middleware/permissionMiddleware'
 import { registryPrisma } from '../lib/prisma'
 import { moTaLoi } from '../lib/gomLoi'
 import * as M from '../lib/miiShopee'
-import { chayLuotMii, coBangMii, damBaoBangMii, docMiiSanPham, docNhatKyMii, docTraHangMii, emailMayChu, gianhLuotMii, PHU_THUOC_THAT } from '../services/miiShopee'
+import { chayLuotMii, coBangMii, damBaoBangMii, docMiiSanPham, docNhatKyMii, docTraHangMii, gianhLuotMii, PHU_THUOC_THAT, taiKhoanDocTep } from '../services/miiShopee'
 import { laChayThu, ketQuaLoi } from '../lib/tonKhoMii'
 import { dienTonKhoMii } from '../services/tonKhoMii'
 
@@ -37,11 +37,7 @@ router.get('/trang-thai', authMiddleware, XEM, async (req: AuthRequest, res: Res
     try {
         const sp: any = req.storePrisma!
         const kenh = await kenhMii(sp)
-        let taiKhoan: { nguon: string; email: string | null }
-        try {
-            const st = await sp.storeSettings.findFirst({ select: { driveOauthToken: true, driveOauthEmail: true } })
-            taiKhoan = st?.driveOauthToken ? { nguon: 'chu-shop', email: st.driveOauthEmail || null } : { nguon: 'service-account', email: await emailMayChu() }
-        } catch { taiKhoan = { nguon: 'service-account', email: await emailMayChu() } }
+        const taiKhoan = await taiKhoanDocTep(sp)
         const khach = await sp.customer.findUnique({ where: { code: M.MA_KHACH_MII }, select: { id: true, code: true, name: true, debt: true } }).catch(() => null)
         const luot = kenh ? await docNhatKyMii(sp, kenh.id, 10) : []
         const dem: any[] = kenh ? await sp.onlineOrder.groupBy({ by: ['status'], where: { platform: M.NEN_TANG_MII }, _count: { _all: true } }) : []

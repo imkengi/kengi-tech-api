@@ -66,6 +66,12 @@ export async function emailMayChu(): Promise<string | null> {
     } catch { return null }
 }
 
+/** Tài khoản Google đang đọc tệp của cửa hàng — người gửi phải chia sẻ tệp cho đúng tài khoản này. */
+export async function taiKhoanDocTep(sp: SP): Promise<TaiKhoanDoc> {
+    const st = await sp.storeSettings.findFirst({ select: { driveOauthToken: true, driveOauthEmail: true } }).catch(() => null)
+    return st?.driveOauthToken ? { nguon: 'chu-shop', email: st.driveOauthEmail || null } : { nguon: 'service-account', email: await emailMayChu() }
+}
+
 /** Lỗi Google ⇒ câu tiếng Việt + NGUYÊN VĂN lời Google (lỗi bên thứ ba không phải chi tiết nội bộ). */
 async function loiGoogle(r: Response, tk: TaiKhoanDoc, viec: string): Promise<LoiTepMii> {
     let goc = ''
@@ -237,13 +243,9 @@ const DA_TAO = new WeakMap<object, boolean>()
 const CO_BANG = new WeakMap<object, { co: boolean; luc: number }>()
 const CO_BANG_TRA = new WeakMap<object, { co: boolean; luc: number }>()
 
-export async function damBaoBangMii(sp: SP): Promise<void> {
-    if (DA_TAO.get(sp)) return
-    for (const [ten, sql] of [
-        ['MiiSanPham', SQL_TAO_SP], ['MiiLuotDoc', SQL_TAO_LUOT], ['MiiTraHang', SQL_TAO_TRA], ['MiiGiaKhach', SQL_TAO_GIA_KHACH],
-        ['MiiTraHang_sn_idx', `CREATE INDEX IF NOT EXISTS "MiiTraHang_sn_idx" ON "MiiTraHang" ("sn")`],
-        ['MiiTraHang_vanDonTra_idx', `CREATE INDEX IF NOT EXISTS "MiiTraHang_vanDonTra_idx" ON "MiiTraHang" ("vanDonTra")`],
-    ] as const) {
+/** Chạy lần lượt các câu CREATE … IF NOT EXISTS: [tên bảng / chỉ mục, câu lệnh]. */
+export async function taoBangLuoi(sp: SP, ds: readonly (readonly [ten: string, sql: string])[]): Promise<void> {
+    for (const [ten, sql] of ds) {
         try {
             await sp.$executeRawUnsafe(sql)
         } catch (e) {
@@ -252,6 +254,15 @@ export async function damBaoBangMii(sp: SP): Promise<void> {
             if (!r?.[0]?.co) throw e
         }
     }
+}
+
+export async function damBaoBangMii(sp: SP): Promise<void> {
+    if (DA_TAO.get(sp)) return
+    await taoBangLuoi(sp, [
+        ['MiiSanPham', SQL_TAO_SP], ['MiiLuotDoc', SQL_TAO_LUOT], ['MiiTraHang', SQL_TAO_TRA], ['MiiGiaKhach', SQL_TAO_GIA_KHACH],
+        ['MiiTraHang_sn_idx', `CREATE INDEX IF NOT EXISTS "MiiTraHang_sn_idx" ON "MiiTraHang" ("sn")`],
+        ['MiiTraHang_vanDonTra_idx', `CREATE INDEX IF NOT EXISTS "MiiTraHang_vanDonTra_idx" ON "MiiTraHang" ("vanDonTra")`],
+    ])
     DA_TAO.set(sp, true)
     CO_BANG.set(sp, { co: true, luc: Date.now() })
     CO_BANG_TRA.set(sp, { co: true, luc: Date.now() })
@@ -1251,6 +1262,12 @@ export async function nhipMii(nganSachMs = 45_000): Promise<string> {
                         console.log(`[MII] ${s.code}/${k.name}: ${kq.soDon} đơn · mới ${kq.donMoi} · lên phiếu ${kq.daGhi} (${kq.tongDaGhi}đ) · huỷ ${kq.daHuy} · trả hàng ${kq.daDaoTra}/${kq.seDaoTra} · giữ ${kq.giuLai.length} · lỗi ${kq.loiGhi.length}`)
                     }
                     ra.push(`${s.code}:${kq.ok ? `ok ${kq.daGhi}/${kq.seGhi}` : 'loi ' + (kq.maLoi || '')}`)
+                }
+                // Bảng đối soát (đơn giá xuất hoá đơn) — hỏng thì nằm ở hàng nguồn của nó, không kéo theo lượt đọc đơn
+                if (hetHan - Date.now() > 15_000) {
+                    const { nhipDoiSoat } = await import('./doiSoatMii')
+                    const ds = await nhipDoiSoat(sp).catch((e: any) => { console.warn(`[MII] ${s.code}: đọc bảng đối soát hỏng — ${moTaLoi(e)}`); return 'doi-soat loi' })
+                    if (ds) ra.push(`${s.code}:${ds}`)
                 }
             } finally { nha() }
         } catch (e: any) {

@@ -319,7 +319,7 @@ function csdlGia(n: number, khi: Khi = () => { }, o: { combo?: boolean; cauHinh?
                 }))
             }
             // Cửa hàng không bán Shopee MII: chưa có bảng khiếu nại riêng của kênh này
-            if (/to_regclass\('"MiiTraHang"'\)/.test(sql)) { await khi('dò bảng MII', ''); return [{ co: false }] }
+            if (/to_regclass\('"Mii(TraHang|DoiSoat)"'\)/.test(sql)) { await khi('dò bảng MII', ''); return [{ co: false }] }
             if (sql.includes('"ImportReceiptItem"')) { await khi('tồn nhập', ''); return [{ k: 'test-x', q: 10_000 }] }
             if (sql.includes('FROM "TransactionItem" i JOIN "Transaction" t') || sql.includes(`adj."invoiceType" = 'ADJUSTMENT'`)) return []
             if (sql.includes(`LIKE 'ONLINE-SPE-%'`)) { await khi('soát HĐ đã xuất', ''); return [] }

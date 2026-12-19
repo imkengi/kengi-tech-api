@@ -6,12 +6,14 @@
  * Luật ở lib/hoaDonMii (hàm thuần). Chỉ ĐỌC; đọc hỏng ⇒ trả LÝ DO chứ không ném và không đoán: lượt đêm dừng cả cửa hàng sau 10
  * phiếu lỗi liền nhau, vài đơn MII đọc hỏng không được kéo theo đơn sàn khác.
  *
- * Tiền khách trả cả đơn nằm ở ghi chú đơn (lib/miiShopee ghiChuDonMii). Đơn nhiều món cần thêm tiền TỪNG món: tệp S-Retail có,
- * nhưng tệp chỉ giữ ~7 ngày ⇒ mỗi lượt đọc tệp lưu lại vào bảng MiiGiaKhach (tạo lười). Đơn một món không cần bảng này.
+ * ĐƠN GIÁ lấy ở bảng đối soát của S-Retail (bảng MiiDoiSoat, services/doiSoatMii đọc về — chủ shop 19/12/2026). Đơn chưa lên bảng thì
+ * chừa lại; người dùng gật (chapNhanChuaDoiSoat) mới dùng số người mua trả ghi ở đơn: cả đơn nằm ở ghi chú đơn (lib/miiShopee
+ * ghiChuDonMii), từng món của đơn nhiều món ở bảng MiiGiaKhach — tệp đơn chỉ giữ ~7 ngày nên mỗi lượt đọc tệp lưu lại.
  */
 import { maDonMii, maPhieuMii, NEN_TANG_MII } from '../lib/miiShopee'
-import { ghepGiaKhachTheoDong, soatXuatHoaDonMii } from '../lib/hoaDonMii'
-import type { GiaKhachMon, GiaKhachTra } from '../lib/hoaDonMii'
+import { ghepGiaKhachTheoDong, khachTraTuGhiChu, soatXuatHoaDonMii } from '../lib/hoaDonMii'
+import type { GiaKhachMon, GiaKhachTra, KetSoatHoaDonMii } from '../lib/hoaDonMii'
+import { gopDonDoiSoat, type DonDoiSoat } from '../lib/doiSoatMii'
 import { moTaLoi } from '../lib/gomLoi'
 
 type SP = any
@@ -26,9 +28,9 @@ export const SQL_TAO_GIA_KHACH = `CREATE TABLE IF NOT EXISTS "MiiGiaKhach" (
 )`
 
 const DA_CO_BANG = new WeakMap<object, Set<string>>()
-/** Hai bảng MII tạo lười (lượt đọc tệp đầu tiên tạo) — cửa hàng không bán MII thì không có. Đã thấy thì nhớ, chưa thấy thì lần sau
+/** Bảng MII tạo lười (lượt đọc tệp đầu tiên tạo) — cửa hàng không bán MII thì không có. Đã thấy thì nhớ, chưa thấy thì lần sau
  *  hỏi lại. Đọc hỏng ⇒ NÉM: không coi là «chưa có bảng», vì như vậy là bỏ qua khiếu nại trả hàng. */
-export async function coBangMiiLuoi(sp: SP, ten: 'MiiTraHang' | 'MiiGiaKhach'): Promise<boolean> {
+export async function coBangMiiLuoi(sp: SP, ten: 'MiiTraHang' | 'MiiGiaKhach' | 'MiiDoiSoat' | 'MiiNguonDoiSoat'): Promise<boolean> {
     if (DA_CO_BANG.get(sp)?.has(ten)) return true
     const r: any[] = await sp.$queryRawUnsafe(`SELECT to_regclass('"${ten}"') IS NOT NULL AS co`)
     if (r?.[0]?.co !== true) return false
@@ -76,16 +78,22 @@ export async function luuGiaKhachMon(sp: SP, ds: { sn: string; mon: GiaKhachMon[
     )
 }
 
-export interface HoaDonMiiDoc {
-    /** Đủ MỌI lý do không xuất được; rỗng ⇒ xuất được theo `gia`. */
-    loi: string[]
-    khachTra: number | null
+/** Đơn này trên bảng đối soát đã lưu; chưa nối bảng / đơn chưa lên bảng ⇒ null. Đọc hỏng ⇒ NÉM. */
+export async function docDonDoiSoat(sp: SP, sn: string): Promise<DonDoiSoat | null> {
+    if (!(await coBangMiiLuoi(sp, 'MiiDoiSoat'))) return null
+    return gopDonDoiSoat(await sp.$queryRawUnsafe(`SELECT "ky", "loai", "modelId", "soLuong", "giaBan", "loi" FROM "MiiDoiSoat" WHERE "sn" = $1`, sn))
+}
+
+export interface HoaDonMiiDoc extends KetSoatHoaDonMii {
     gia: GiaKhachTra | null
+    /** Bảng đối soát ghi khác số người mua trả ghi ở đơn — hoá đơn vẫn theo bảng đối soát, đây là để nhắc. null = không khác. */
+    lechVoiDon: number | null
 }
 
 /** Soát đơn MII + tính giá để xuất hoá đơn. `phieu` = phiếu bán kèm dòng hàng (đúng bản ghi sắp xuất). */
 export async function docHoaDonMii(
-    sp: SP, sn: string, phieu: { status?: string | null; items?: any[] | null } | null, tongTien?: number | null,
+    sp: SP, sn: string, phieu: { status?: string | null; items?: any[] | null } | null,
+    o: { tongTien?: number | null; chapNhanChuaDoiSoat?: boolean } = {},
 ): Promise<HoaDonMiiDoc> {
     let don: any
     try {
@@ -95,20 +103,28 @@ export async function docHoaDonMii(
         })
     } catch (e) {
         console.warn(`[HdMii] ${sn}: đọc đơn hỏng — ${moTaLoi(e)}`)
-        return { loi: ['chưa đọc được đơn này'], khachTra: null, gia: null }
+        return { loi: ['chưa đọc được đơn này'], khachTra: null, nguonGia: null, chuaDoiSoat: false, gia: null, lechVoiDon: null }
     }
+    let doiSoat: DonDoiSoat | null | undefined
+    try { doiSoat = await docDonDoiSoat(sp, sn) } catch (e) { console.warn(`[HdMii] ${sn}: đọc bảng đối soát hỏng — ${moTaLoi(e)}`) }
     const laMii = String(don?.platform ?? '').trim().toLowerCase() === NEN_TANG_MII
-    const soat = soatXuatHoaDonMii({ don: laMii ? don : null, phieu, vuTra: await vuTraMiiConHieuLuc(sp, sn), tongTien })
-    if (soat.khachTra === null || !phieu) return { loi: soat.loi, khachTra: soat.khachTra, gia: null }
+    const soat = soatXuatHoaDonMii({ don: laMii ? don : null, phieu, vuTra: await vuTraMiiConHieuLuc(sp, sn), doiSoat, ...o })
+    const tong = soat.khachTra
+    const theoDon = soat.nguonGia === 'doi-soat' ? khachTraTuGhiChu(don?.note) : null
+    const ra = (gia: GiaKhachTra | null, themLoi?: string): HoaDonMiiDoc => ({
+        ...soat, gia, lechVoiDon: theoDon !== null && theoDon !== tong ? theoDon : null,
+        ...(themLoi ? { loi: [...soat.loi, themLoi], chuaDoiSoat: false } : {}),
+    })
+    if (tong === null || !phieu) return ra(null)
 
     const dong: any[] = phieu.items || []
-    if (dong.length <= 1) return { loi: soat.loi, khachTra: soat.khachTra, gia: { tong: soat.khachTra } }
+    const theoBang = soat.nguonGia === 'doi-soat'
+    if (!theoBang && dong.length <= 1) return ra({ tong })
     let mon: GiaKhachMon[]
-    try { mon = await docGiaKhachMon(sp, sn) } catch (e) {
+    try { mon = theoBang ? doiSoat!.mon : await docGiaKhachMon(sp, sn) } catch (e) {
         console.warn(`[HdMii] ${sn}: đọc tiền từng món hỏng — ${moTaLoi(e)}`)
-        return { loi: [...soat.loi, 'chưa đọc được tiền từng món của đơn'], khachTra: soat.khachTra, gia: null }
+        return ra(null, 'chưa đọc được tiền từng món của đơn')
     }
-    const ghep = ghepGiaKhachTheoDong(dong, don?.items || [], mon)
-    if (ghep.loi !== undefined) return { loi: [...soat.loi, ghep.loi], khachTra: soat.khachTra, gia: null }
-    return { loi: soat.loi, khachTra: soat.khachTra, gia: { tong: soat.khachTra, theoDong: ghep.theoDong } }
+    const ghep = ghepGiaKhachTheoDong(dong, don?.items || [], mon, theoBang ? 'bảng đối soát' : undefined)
+    return ghep.loi !== undefined ? ra(null, ghep.loi) : ra({ tong, theoDong: ghep.theoDong })
 }
