@@ -1,6 +1,7 @@
 import { PlatformService, PlatformCredentials, PlatformOrder, PlatformOrderItem, PlatformProduct, TokenResponse, DanhMucSan } from './base'
 import { proxyCircuitOpen, proxyCircuitError, noteProxySuccess, noteProxyFailure, goiQuaProxy, docHetPhanHoi } from '../../lib/proxyBreaker'
 import { moTaLoi } from '../../lib/gomLoi'
+import { hoiKep } from '../../lib/hoiKep'
 import { guiJsonKemBase64, CHO_BASE64 } from '../../lib/khoiVideo'
 // flashSaleKiemGia không import gì ⇒ không vòng import
 import { tonNguoiBan } from '../../lib/flashSaleKiemGia'
@@ -150,36 +151,48 @@ export class ShopeeService extends PlatformService {
     private static readonly FETCH_RETRIES = 3
 
     /* soLan: số lần thử. Lệnh TẠO (add_item, add_discount) gọi với 1 — đứt mạng sau khi Shopee đã nhận mà
-     * thử lại là tạo TRÙNG; bên gọi tự báo "không rõ" để người kiểm trước. hanMs: hạn của MỖI lần thử. */
+     * thử lại là tạo TRÙNG; bên gọi tự báo "không rõ" để người kiểm trước. hanMs: hạn của MỖI lần thử.
+     * kepSauMs (CHỈ lệnh đọc): gửi đi quá chừng này mà chưa có trả lời thì hỏi thêm một lượt y hệt song song — xem lib/hoiKep. */
     private async shopeeFetch(
         url: string, method: 'GET' | 'POST', body?: any, soLan: number = ShopeeService.FETCH_RETRIES, hanMs: number = ShopeeService.FETCH_TIMEOUT_MS,
+        kepSauMs = 0,
     ): Promise<Response> {
         const proxy = process.env.SHOPEE_FORWARD_PROXY
         const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
         // Proxy đang chết → hỏng ngay, đừng để mỗi đơn treo 30s (xem proxyBreaker)
         if (proxy && proxyCircuitOpen()) throw proxyCircuitError()
 
-        const attempt = async (): Promise<Response> => {
+        /** Tín hiệu dừng của một lần gọi: hết hạn, hoặc lượt hỏi song song đã có trả lời trước. */
+        const hanGio = (huy?: AbortSignal) => {
+            const ac = new AbortController()
+            const cat = () => ac.abort()
+            const timer = setTimeout(cat, hanMs)
+            if (huy?.aborted) cat()
+            else huy?.addEventListener('abort', cat, { once: true })
+            return { signal: ac.signal, thoi: () => { clearTimeout(timer); huy?.removeEventListener('abort', cat) } }
+        }
+
+        const attempt = async (huy?: AbortSignal, coCho?: () => void): Promise<Response> => {
             if (!proxy) {
-                const ac = new AbortController()
-                const timer = setTimeout(() => ac.abort(), hanMs)
+                const han = hanGio(huy)
+                coCho?.()
                 try {
                     return await fetch(url, {
                         method,
                         headers: { 'Content-Type': 'application/json' },
                         body: method === 'POST' ? JSON.stringify(body ?? {}) : undefined,
-                        signal: ac.signal,
+                        signal: han.signal,
                     })
                 } finally {
-                    clearTimeout(timer)
+                    han.thoi()
                 }
             }
             /* Qua proxy Tino: XẾP HÀNG — mỗi bản tối đa PROXY_DONG_THOI_TOI_DA lời gọi cùng lúc (16/11/2026
              * ~140 push dồn một lúc làm Tino chặn IP bản chính 6 giờ — xem proxyBreaker). Hẹn giờ tính từ lúc
              * CÓ CHỖ; đọc hết thân trong lúc giữ chỗ (hẹn giờ phủ luôn phần thân). */
             return goiQuaProxy(async () => {
-                const ac = new AbortController()
-                const timer = setTimeout(() => ac.abort(), hanMs)
+                const han = hanGio(huy)
+                coCho?.()
                 try {
                     const res = await fetch(proxy, {
                         method: 'POST',
@@ -190,19 +203,26 @@ export class ShopeeService extends PlatformService {
                             method,
                             body: method === 'POST' ? (body ?? {}) : undefined,
                         }),
-                        signal: ac.signal,
+                        signal: han.signal,
                     })
                     return await docHetPhanHoi(res)
                 } finally {
-                    clearTimeout(timer)
+                    han.thoi()
                 }
             })
         }
 
+        const motLan = () => (kepSauMs > 0 && method === 'GET'
+            ? hoiKep(attempt, kepSauMs, {
+                dungDuoc: r => r.ok,
+                khiKep: (luot, ms) => console.log(`[Shopee fetch] quá ${kepSauMs / 1000}s chưa trả lời, đã hỏi thêm một lượt — ${luot ? `lượt ${luot} về trước` : 'không lượt nào dùng được'}, ${(ms / 1000).toFixed(1)}s`),
+            })
+            : attempt())
+
         let lastErr: any
         for (let i = 0; i < soLan; i++) {
             try {
-                const res = await attempt()
+                const res = await motLan()
                 if (proxy) noteProxySuccess()
                 return res
             } catch (e: any) {
@@ -226,8 +246,8 @@ export class ShopeeService extends PlatformService {
         )
     }
 
-    protected async httpGet(url: string, _headers?: Record<string, string>, hanMs?: number): Promise<any> {
-        return this.parseResponse(await this.shopeeFetch(url, 'GET', undefined, undefined, hanMs))
+    protected async httpGet(url: string, _headers?: Record<string, string>, hanMs?: number, kepSauMs?: number): Promise<any> {
+        return this.parseResponse(await this.shopeeFetch(url, 'GET', undefined, undefined, hanMs, kepSauMs))
     }
 
     protected async httpPost(url: string, body: any): Promise<any> {
@@ -553,16 +573,17 @@ export class ShopeeService extends PlatformService {
         }
     }
 
-    /** Chi tiết NHIỀU đơn theo mã (≤ 50 / lượt) — cùng phép ánh xạ với fetchOrders. Dùng cho kéo bù đơn cũ (lib/keoBuDonSan.ts). */
-    async layChiTietNhieuDon(orderSns: string[], hanMs?: number): Promise<PlatformOrder[]> {
+    /** Chi tiết NHIỀU đơn theo mã (≤ 50 / lượt) — cùng phép ánh xạ với fetchOrders. Dùng cho kéo bù đơn cũ (lib/keoBuDonSan.ts) và lượt
+     *  gom push (routes/webhooks.ts). `kepSauMs`: chờ quá chừng này thì hỏi thêm một lượt song song. */
+    async layChiTietNhieuDon(orderSns: string[], hanMs?: number, kepSauMs?: number): Promise<PlatformOrder[]> {
         if (!orderSns.length) return []
         if (orderSns.length > 50) throw new Error('layChiTietNhieuDon: tối đa 50 đơn một lượt')
         const url = this.apiUrl('/api/v2/order/get_order_detail') +
             `&order_sn_list=${orderSns.join(',')}` +
             `&response_optional_fields=buyer_user_id,buyer_username,estimated_shipping_fee,recipient_address,actual_shipping_fee,item_list,pay_time,ship_by_date,pickup_done_time,package_list,total_amount,order_chargeable_weight,tracking_no,shipping_carrier`
-        const data = await this.httpGet(url, undefined, hanMs)
+        const data = await this.httpGet(url, undefined, hanMs, kepSauMs)
         if (data.error) throw Object.assign(new Error(`Shopee get_order_detail: ${data.error} - ${data.message}`), { maLoiShopee: String(data.error) })
-        const instantIds = await this.getInstantChannelIdsSafe(hanMs)
+        const instantIds = await this.getInstantChannelIdsSafe(hanMs, kepSauMs)
         return (data.response?.order_list || []).map((d: any) => this.mapOrder(d, instantIds))
     }
 
@@ -751,21 +772,21 @@ export class ShopeeService extends PlatformService {
     /** Danh sách logistics_channel_id HỎA TỐC của shop (service_type_identifier
      *  ='instant'). Lỗi API → Set rỗng: đơn chỉ thiếu cờ isInstant tạm thời,
      *  KHÔNG được làm gãy cả lượt sync đơn. */
-    private async getInstantChannelIdsSafe(hanMs?: number): Promise<Set<number>> {
+    private async getInstantChannelIdsSafe(hanMs?: number, kepSauMs?: number): Promise<Set<number>> {
         const key = String(this.credentials.shopId || '')
         const hit = instantChannelCache.get(key)
         if (hit && Date.now() - hit.at < hit.ttl) return hit.ids
         const dang = instantChannelDangHoi.get(key)
         if (dang) return dang
-        const hua = this.hoiKenhHoaToc(key, hit?.ids, hanMs).finally(() => { instantChannelDangHoi.delete(key) })
+        const hua = this.hoiKenhHoaToc(key, hit?.ids, hanMs, kepSauMs).finally(() => { instantChannelDangHoi.delete(key) })
         instantChannelDangHoi.set(key, hua)
         return hua
     }
 
     /** Hỏi thật + ghi đệm cho getInstantChannelIdsSafe. Không bao giờ ném. */
-    private async hoiKenhHoaToc(key: string, idsCu?: Set<number>, hanMs?: number): Promise<Set<number>> {
+    private async hoiKenhHoaToc(key: string, idsCu?: Set<number>, hanMs?: number, kepSauMs?: number): Promise<Set<number>> {
         try {
-            const data = await this.httpGet(this.apiUrl('/api/v2/logistics/get_channel_list'), undefined, hanMs)
+            const data = await this.httpGet(this.apiUrl('/api/v2/logistics/get_channel_list'), undefined, hanMs, kepSauMs)
             if (data.error) throw new Error(`${data.error} - ${data.message}`)
             const ids = new Set<number>()
             for (const c of (data.response?.logistics_channel_list || [])) {

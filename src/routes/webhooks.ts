@@ -556,6 +556,8 @@ async function ghiMaVanDonShopee(storePrisma: any, channel: any, ds: MaVanDonMoi
 
 /** Hạn mỗi lần hỏi lô: bình thường Shopee trả lời trong một, hai giây; treo thì cắt sớm rồi hỏi lại, đừng bắt cả lô chờ 30 giây. */
 const HAN_HOI_LO_MS = 12_000
+/** Bình thường trả lời về dưới một giây. Quá chừng này thì gửi thêm một lượt y hệt song song, lượt nào về trước thì dùng (lib/hoiKep.ts). */
+const KEP_HOI_LO_MS = 2_500
 
 /** Mở một gian cho lượt gom (services/gomTinShopee.ts) — cùng các hàm với đường từng tin ở trên. */
 async function moGianShopee(shopId: string): Promise<GianShopee | null> {
@@ -571,7 +573,7 @@ async function moGianShopee(shopId: string): Promise<GianShopee | null> {
         tuPush: tuPushShopee,
         kiemChuKy: tin => kiemChuKyShopee(tin, channel, khoa),
         ghiMaVanDon: ds => ghiMaVanDonShopee(storePrisma, channel, ds),
-        hoiDon: ds => shopee.layChiTietNhieuDon(ds, HAN_HOI_LO_MS),
+        hoiDon: ds => shopee.layChiTietNhieuDon(ds, HAN_HOI_LO_MS, KEP_HOI_LO_MS),
         loiCuaDon: ShopeeService.laLoiCuaDon,
         luuDon: (maDon, chiTiet, tuPush) => luuDonShopee(storePrisma, channel, maDon, chiTiet, tuPush, true),
     }

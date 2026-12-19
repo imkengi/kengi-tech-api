@@ -5,8 +5,9 @@
  * lượt vào proxy Tino, mã vận đơn (nằm sẵn trong push) phải chờ theo. Và năm báo cáo AI lúc 7 giờ chạy NGAY trong nhịp mỗi phút nên
  * giữ nhịp 10–15 phút, mọi việc đứng sau phải chờ.
  *
- *  A. Lượt gom (services/gomTinShopee.ts) trên hộp thư giả + đồng hồ giả: bỏ bản lặp, kiểm chữ ký, ghi mã vận đơn TRƯỚC khi hỏi, hỏi
- *     theo lô, tin tới giữa lúc hỏi được hỏi thêm, một đơn hỏng không kéo đơn khác, trả khoá rồi nhìn lại, hết giờ thì mở lượt mới.
+ *  A. Lượt gom (services/gomTinShopee.ts) trên hộp thư giả + đồng hồ giả: bỏ bản lặp, kiểm chữ ký, ghi mã vận đơn TRƯỚC khi hỏi, vắng thì
+ *     hỏi ngay, dồn thì hỏi theo lô có giãn nhịp, tin tới giữa lúc hỏi được hỏi thêm, một đơn hỏng không kéo đơn khác, trả khoá rồi
+ *     nhìn lại, hết giờ thì mở lượt mới.
  *  B. ketLuanTin: cùng luật thử lại / hoãn / bỏ cuộc với đường từng tin.
  *  C. Khoá việc nền trên CSDL (lib/khoaViecNen.ts) với CSDL giả.
  *  D. Yêu cầu riêng (lib/yeuCauRieng.ts) qua máy chủ HTTP thật trên máy này: đầu đáp về ngay, sai khoá 401, ba kết cục khi gọi.
@@ -14,6 +15,7 @@
  *  F. Nhịp phút: trên Cloud Run chỉ MỞ yêu cầu tác vụ AI, không chạy trong nhịp.
  *  G. ShopeeService.layChiTietNhieuDon: hạn giờ riêng, phân biệt lỗi của đơn với lỗi mạng / token / quá nhịp.
  *  H. Nối dây + chỉ mục + thời gian nhớ kết quả kiểm CORS.
+ *  I. Hỏi kẹp (lib/hoiKep.ts): lượt hỏi treo thì có lượt song song trả lời thay; không bao giờ tệ hơn không kẹp; lệnh ghi không kẹp.
  *
  * Không gọi ra ngoài, không đụng CSDL thật. Chạy: npm run check:gomshopee
  */
@@ -73,9 +75,10 @@ function sanKhau() {
     const viec: string[] = []            // nhật ký theo thứ tự xảy ra
     const don = new Map<string, { ma: string; lanLuu: number }>()   // đơn ĐÃ có trong hệ thống
     const hoi: string[][] = []
+    const lucHoi: Array<{ shop: string; luc: number }> = []
     const khoa = { chu: null as string | null, cacLan: 0, mat: false }
     const sk = {
-        dh, dong, viec, don, hoi, khoa,
+        dh, dong, viec, don, hoi, lucHoi, khoa,
         treHoiMs: 1_000, treLuuMs: 50,
         loiHoi: null as null | ((ds: string[]) => unknown),
         loiLuu: null as null | ((ma: string) => unknown),
@@ -111,6 +114,7 @@ function sanKhau() {
         },
         hoiDon: async ds => {
             hoi.push(ds)
+            lucHoi.push({ shop: shopId, luc: dh.nay })
             viec.push(`hoi ${shopId} ×${ds.length}`)
             await dh.ngu(sk.treHoiMs)
             const e = sk.loiHoi?.(ds)
@@ -185,7 +189,7 @@ async function main() {
         ca('A1 mười hai tin của một đơn ⇒ ĐÚNG MỘT lượt hỏi Shopee', hoi.length === 1, hoi)
         ca('A1b bốn sự kiện xong, tám bản lặp bỏ', dong.filter(d => d.tt === 'xong').length === 4 && dong.filter(d => d.tt === 'bo' && /bản lặp/.test(d.ghiChu)).length === 8, dong.map(sk.tt))
         ca('A1c đơn lưu một lần, có mã vận đơn từ push', don.get('D1')?.lanLuu === 1 && don.get('D1')?.ma === 'VD1', [...don])
-        ca('A1d xong trong ≤ 4 giây kể từ lúc nhận', dong.filter(d => d.tt === 'xong').every(d => d.xong! - tu <= 4_000), dong.map(d => d.xong! - tu))
+        ca('A1d vắng ⇒ hỏi NGAY, xong ngay khi Shopee trả lời (giả: hỏi 1 giây + lưu 0,05 giây), không ngồi chờ gom', dong.filter(d => d.tt === 'xong').every(d => d.xong! - tu <= 1_100), dong.map(d => d.xong! - tu))
         ca('A1e lượt tự kết thúc, trả khoá, nhả client', /^xong/.test(kq) && sk.khoa.chu === null && sk.giuClient === 0, kq)
     }
     {
@@ -386,6 +390,38 @@ async function main() {
         await dh.chay(chayGomShopee(pt))
         ca('A19 tin bỏ dở được nhặt lại', sk.tt(t) === 'xong:2', t)
     }
+    {
+        // A20. ba bản của một sự kiện không tới cùng lúc: bản đầu được hỏi ngay, hai bản sau là bản lặp ⇒ không hỏi thêm
+        const { sk, pt, dh, dong, hoi } = sanKhau()
+        sk.treHoiMs = 300
+        sk.them({ don: 'D1', ts: 7 })
+        for (const ms of [300, 900]) sk.sau(ms, () => { sk.them({ don: 'D1', ts: 7 }) })
+        await dh.chay(chayGomShopee(pt))
+        ca('A20 bản lặp tới rải rác ⇒ vẫn MỘT lượt hỏi, đơn xong trong nửa giây', hoi.length === 1 && dong[0]!.xong! - dong[0]!.nhan <= 500 && dong.slice(1).every(d => d.tt === 'bo'), { hoi: hoi.length, tt: dong.map(d => [d.tt, d.xong! - d.nhan]) })
+        // Sự kiện kế của đúng đơn đó tới sau 0,4 giây: hỏi thêm một lượt, không phải chờ lâu
+        const b = sanKhau()
+        b.sk.treHoiMs = 300
+        b.sk.them({ don: 'D1', ma: 3 })
+        b.sk.sau(400, () => { b.sk.them({ don: 'D1', ma: 30 }) })
+        await b.dh.chay(chayGomShopee(b.pt))
+        ca('A20b sự kiện kế của đơn đó ⇒ lượt hỏi thứ hai, cách lượt đầu ít nhất một giây, xong dưới 1,5 giây', b.hoi.length === 2 && b.sk.lucHoi[1]!.luc - b.sk.lucHoi[0]!.luc >= 1_000 && b.dong[1]!.xong! - b.dong[1]!.nhan <= 1_500, b.sk.lucHoi)
+    }
+    {
+        // A21. đợt dồn: cứ 0,1 giây một đơn, suốt 15 giây, Shopee trả lời nhanh ⇒ số lượt hỏi theo thời gian, không theo số tin
+        const { sk, pt, dh, dong, hoi } = sanKhau()
+        sk.treHoiMs = 300; sk.treLuuMs = 5
+        for (let i = 0; i < 150; i++) sk.sau(i * 100, () => { sk.them({ don: `D${i}` }) })
+        sk.them({ don: 'DAU' })
+        // một gian khác chỉ có một đơn lẻ tới giữa đợt
+        let le: Dong | null = null
+        sk.sau(7_050, () => { le = sk.them({ shop: '2', don: 'LE' }) })
+        await dh.chay(chayGomShopee(pt))
+        const g1 = sk.lucHoi.filter(x => x.shop === '1').map(x => x.luc), cach = g1.slice(1).map((x, i) => x - g1[i]!)
+        ca('A21 dồn 150 đơn trong 15 giây ⇒ không quá 18 lượt hỏi', hoi.length <= 18 && hoi.flat().length === 152, hoi.length)
+        ca('A21b hai lượt hỏi của một gian cách nhau ít nhất một giây', cach.every(c => c >= 1_000), cach)
+        ca('A21c không đơn nào phải chờ quá 2,5 giây', dong.every(d => d.tt === 'xong' && d.xong! - d.nhan <= 2_500), Math.max(...dong.map(d => d.xong! - d.nhan)))
+        ca('A21d gian khác có đơn lẻ giữa đợt ⇒ không bị nhịp của gian kia giữ lại', (le as Dong | null)!.xong! - (le as Dong | null)!.nhan <= 1_100, le)
+    }
     moLog()
 
     // ═══ B. ketLuanTin ═══
@@ -568,6 +604,90 @@ async function main() {
         ca('G4 quá 50 đơn một lượt ⇒ ném', !!(await loi(() => sv.layChiTietNhieuDon(Array.from({ length: 51 }, (_, i) => `D${i}`)))))
         globalThis.fetch = fetchGoc
         moLog()
+    }
+
+    // ═══ I. HỎI KẸP ═══
+    {
+        const { hoiKep } = await import('../src/lib/hoiKep')
+        /** Kịch bản từng lượt gọi: sau `ms` thì trả `kq` hoặc ném `loi`; ms = Infinity là treo tới khi bị huỷ */
+        const san = (kb: Array<{ ms: number; kq?: any; loi?: string; khongCoCho?: boolean }>) => {
+            const nk = { goi: 0, huy: [] as number[], kep: [] as number[] }
+            const goi = (huy: AbortSignal, coCho: () => void) => {
+                const i = nk.goi++, k = kb[i]!
+                if (!k.khongCoCho) coCho()
+                return new Promise<any>((r, j) => {
+                    huy.addEventListener('abort', () => { nk.huy.push(i + 1); j(Object.assign(new Error('aborted'), { name: 'AbortError' })) })
+                    if (k.ms !== Infinity) setTimeout(() => (k.loi ? j(new Error(k.loi)) : r(k.kq)), k.ms)
+                })
+            }
+            return { nk, chay: async (sauMs: number) => {
+                const t = Date.now()
+                const kq = await hoiKep(goi, sauMs, { dungDuoc: (x: any) => x !== 'qua-tai', khiKep: l => nk.kep.push(l) }).then(v => ({ v }), e => ({ e: e.message }))
+                return { ...kq, ms: Date.now() - t } as { v?: any; e?: string; ms: number }
+            } }
+        }
+        const chua: unknown[] = []
+        const batNem = (e: unknown) => { chua.push(e) }
+        process.on('unhandledRejection', batNem)
+        const a = san([{ ms: 10, kq: 'A' }]), ra = await a.chay(60)
+        await ngu(90)
+        ca('I1 trả lời nhanh ⇒ đúng MỘT lời gọi', ra.v === 'A' && a.nk.goi === 1 && !a.nk.kep.length && !a.nk.huy.length, { ra, nk: a.nk })
+        const b = san([{ ms: Infinity }, { ms: 10, kq: 'B' }]), rb = await b.chay(60)
+        ca('I2 lượt đầu treo ⇒ lượt hỏi thêm trả lời thay, lượt treo bị huỷ', rb.v === 'B' && rb.ms < 400 && b.nk.goi === 2 && b.nk.huy.join() === '1' && b.nk.kep.join() === '2', { rb, nk: b.nk })
+        const c = san([{ ms: 110, kq: 'A' }, { ms: 5_000, kq: 'B' }]), rc = await c.chay(60)
+        ca('I3 lượt đầu chậm mà vẫn về trước ⇒ dùng lượt đầu, huỷ lượt hỏi thêm', rc.v === 'A' && c.nk.goi === 2 && c.nk.huy.join() === '2' && c.nk.kep.join() === '1', { rc, nk: c.nk })
+        const d = san([{ ms: 10, loi: 'đứt' }]), rd = await d.chay(60)
+        await ngu(90)
+        ca('I4 lượt đầu hỏng sớm ⇒ báo hỏng ngay, không hỏi thêm (bên gọi có nhịp thử lại riêng)', rd.e === 'đứt' && d.nk.goi === 1, { rd, nk: d.nk })
+        const e = san([{ ms: 160, kq: 'A' }, { ms: 10, kq: 'qua-tai' }]), re = await e.chay(60)
+        ca('I5 lượt hỏi thêm bị cổng từ chối ⇒ chờ tiếp lượt đầu, không lấy câu từ chối', re.v === 'A', re)
+        const e2 = san([{ ms: 160, kq: 'A' }, { ms: 10, loi: 'đứt' }]), re2 = await e2.chay(60)
+        ca('I5b lượt hỏi thêm đứt mạng ⇒ vẫn chờ lượt đầu', re2.v === 'A', re2)
+        const f = san([{ ms: 120, kq: 'qua-tai' }, { ms: 10, loi: 'đứt' }]), rf = await f.chay(60)
+        ca('I6 không lượt nào dùng được ⇒ trả đúng câu trả lời có, như khi không kẹp', rf.v === 'qua-tai', rf)
+        const g = san([{ ms: 120, loi: 'lỗi đầu' }, { ms: 10, loi: 'lỗi sau' }]), rg = await g.chay(60)
+        ca('I6b cả hai hỏng ⇒ ném lỗi của lượt đầu, không treo', rg.e === 'lỗi đầu' && g.nk.goi === 2, rg)
+        const g2 = san([{ ms: 120, loi: 'lỗi đầu' }, { ms: 10, kq: 'qua-tai' }]), rg2 = await g2.chay(60)
+        ca('I6c lượt đầu đứt mạng, lượt thêm bị cổng từ chối ⇒ vẫn là đứt mạng (bên gọi thử lại), không thành «đã có trả lời»', rg2.e === 'lỗi đầu' && g2.nk.kep.join() === '0', { rg2, nk: g2.nk })
+        const g3 = san([{ ms: 90, loi: 'lỗi đầu' }, { ms: 90, kq: 'qua-tai' }]), rg3 = await g3.chay(60)
+        ca('I6d như trên nhưng lượt đầu hỏng TRƯỚC ⇒ kết cục vẫn theo lượt đầu', rg3.e === 'lỗi đầu' && g3.nk.goi === 2, { rg3, nk: g3.nk })
+        const h = san([{ ms: 200, kq: 'A', khongCoCho: true }]), rh = await h.chay(40)
+        ca('I7 lượt đầu còn xếp hàng (chưa gửi đi) ⇒ chưa tính giờ, không hỏi thêm', rh.v === 'A' && h.nk.goi === 1, { rh, nk: h.nk })
+
+        // Qua ShopeeService thật, có proxy: lượt đầu treo
+        const { ShopeeService } = await import('../src/services/platforms/shopee')
+        const { thongKeHangChoProxy } = await import('../src/lib/proxyBreaker')
+        const fetchGoc = globalThis.fetch
+        process.env.SHOPEE_FORWARD_PROXY = 'https://trung-chuyen.test/x.php'
+        imLog()
+        const goiDich: string[] = []
+        let treoLuot = 1, treMs = 0
+        globalThis.fetch = (async (_u: any, o: any) => {
+            const dich = String(JSON.parse(o.body).url), stt = goiDich.push(dich)
+            if (stt === treoLuot) return new Promise((_r, j) => o.signal.addEventListener('abort', () => j(Object.assign(new Error('aborted'), { name: 'AbortError' }))))
+            if (treMs) await ngu(treMs)
+            return new Response(JSON.stringify(/get_channel_list/.test(dich) ? { response: { logistics_channel_list: [] } } : { response: { order_list: [{ order_sn: 'A', order_status: 'SHIPPED', item_list: [] }] } }), { status: 200 })
+        }) as any
+        const sv = new ShopeeService({ apiKey: '1', apiSecret: 'x', accessToken: 'x', shopId: 'kep-1' } as any)
+        const t0 = Date.now(), kq = await sv.layChiTietNhieuDon(['A'], 5_000, 80), ms = Date.now() - t0
+        ca('I8 lượt hỏi đơn treo ⇒ có trả lời ngay sau lượt hỏi thêm, không chờ hết hạn', kq[0]?.externalOrderId === 'A' && ms < 1_000 && goiDich.filter(x => /get_order_detail/.test(x)).length === 2, { ms, goiDich: goiDich.length })
+        await ngu(30)
+        ca('I8b lượt treo bị huỷ ⇒ trả lại chỗ gọi proxy', thongKeHangChoProxy().dangGoi === 0, thongKeHangChoProxy())
+        goiDich.length = 0; treoLuot = 1
+        const tCu = Date.now(), loiCu = await sv.layChiTietNhieuDon(['A'], 60).then(() => null, (x: any) => x)
+        ca('I8c không bật kẹp ⇒ giữ nguyên cách cũ (hết hạn rồi thử lại)', loiCu === null && Date.now() - tCu >= 1_000 && goiDich.length === 2, { n: goiDich.length, ms: Date.now() - tCu })
+        goiDich.length = 0; treoLuot = -1; treMs = 120
+        await (sv as any).shopeeFetch('https://san.test/doc', 'GET', undefined, 1, 5_000, 20)
+        const soDoc = goiDich.length; goiDich.length = 0
+        await (sv as any).shopeeFetch('https://san.test/ghi', 'POST', {}, 1, 5_000, 20)
+        await ngu(20)
+        ca('I9 cùng một cổng chậm: lệnh ĐỌC được hỏi thêm, lệnh GHI thì không bao giờ', soDoc === 2 && goiDich.length === 1, { soDoc, ghi: goiDich.length })
+        globalThis.fetch = fetchGoc
+        delete process.env.SHOPEE_FORWARD_PROXY
+        moLog()
+        ca('I10 không lời hứa nào hỏng mà bỏ rơi', chua.length === 0, chua.map(x => String(x)))
+        process.off('unhandledRejection', batNem)
+        ca('I11 lượt gom có bật kẹp, mốc nhỏ hơn hạn', /layChiTietNhieuDon\(ds, HAN_HOI_LO_MS, KEP_HOI_LO_MS\)/.test(doc('src/routes/webhooks.ts')))
     }
 
     // ═══ H. NỐI DÂY ═══

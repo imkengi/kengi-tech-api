@@ -9,7 +9,9 @@
  *   1. routes/webhooks.ts ghi push vào hộp thư rồi trả lời Shopee ngay; chưa có lượt nào chạy thì đánh thức một lượt.
  *   2. Lượt gom chạy trong yêu cầu RIÊNG (POST /api/cron/xa-tin-shopee) nên có CPU tới khi xong. Cứ ~0,7 giây nhặt tin mới: kiểm
  *      chữ ký, bỏ bản lặp, GHI MÃ VẬN ĐƠN NGAY (không chờ Shopee), rồi xếp đơn vào hàng của gian.
- *   3. Mỗi gian một hàng đơn, gom 2 giây rồi hỏi tối đa 25 đơn một lượt; đang hỏi mà có tin mới thì lượt hỏi sau gánh luôn.
+ *   3. Mỗi gian một hàng đơn, hỏi tối đa 25 đơn một lượt. Đang vắng thì hỏi NGAY; đang dồn thì hai lượt hỏi của một gian cách nhau ít
+ *      nhất một giây, tin tới trong lúc đó gom vào lượt sau. (Bản đầu cho mọi đơn chờ gom 2 giây: lúc vắng trạng thái về chậm hơn
+ *      hẳn cách cũ. Hỏi ngay thì Shopee đã trả trạng thái mới, đã đối chiếu từng sự kiện với câu trả lời đầu tiên.)
  *      Tin tới SAU khi đã bắt đầu hỏi luôn có một lượt hỏi nữa ⇒ không bỏ lỡ trạng thái nào.
  * Hỏng thì đúng lịch thử lại của hộp thư (30 giây, 2 phút, 10 phút, 30 phút, 2 giờ); ngắt mạch proxy thì hoãn 2 phút, không ăn
  * lượt thử. Lỡ đánh thức thì nhịp mỗi phút (routes/cronTick.ts) nhặt. Tắt cả cách này: biến môi trường SHOPEE_GOM_TIN=tat.
@@ -87,7 +89,8 @@ const LO_HOI = 25
 /** Một lô chia nhỏ hỏi lại tối đa chừng này lượt HỎNG (một đơn lạ trong 25 đơn mất khoảng 6); quá nữa là lỗi chung, đừng hỏi dồn. */
 const CHIA_HONG_TOI_DA = 12
 const NHIP_NHAT_MS = 700
-const GOM_MS = 2_000
+/** Hai lượt hỏi của một gian BẮT ĐẦU cách nhau ít nhất chừng này. Lượt đầu của một đợt không phải chờ. */
+const CACH_HOI_MS = 1_000
 const NAN_MS = 2_000
 /** Thôi nhận tin mới sau chừng này, tính từ đầu yêu cầu (Cloud Run cắt yêu cầu ở 15 phút); còn tin thì yêu cầu khác làm tiếp. */
 const NHAN_TOI_DA_MS = 8 * 60_000
@@ -97,7 +100,8 @@ const LAM_TOI_DA_MS = 11 * 60_000
 export const DAU_DA_GHI_MA = '[đã ghi mã vận đơn]'
 
 interface DonCho { maDon: string; tin: TinGom[]; maVanDon: string; maLuc: number; ngayNhan: Date | null }
-interface HangGian { gian: GianShopee; nha: () => void; cho: Map<string, DonCho>; tu: number; chay: Promise<void> | null }
+/** `hoiLuc`: lượt hỏi gần nhất của gian bắt đầu lúc nào (trong lượt gom này). */
+interface HangGian { gian: GianShopee; nha: () => void; cho: Map<string, DonCho>; hoiLuc: number; chay: Promise<void> | null }
 
 const demTrang = () => ({ tin: 0, banLap: 0, boQua: 0, don: 0, luotHoi: 0, maVanDon: 0, hong: 0 })
 /** Đếm từ lúc bản máy này khởi động — hiện ở GET /api/admin/do-hop-thu-webhook. */
@@ -144,7 +148,7 @@ async function motLuot(pt: PhuThuocGom, tuLuc: number): Promise<{ hetGio: boolea
                 return
             }
             if (h) h.gian = gian
-            else hang.set(shopId, h = { gian, nha: gian.giu(), cho: new Map(), tu: 0, chay: null })
+            else hang.set(shopId, h = { gian, nha: gian.giu(), cho: new Map(), hoiLuc: -Infinity, chay: null })
 
             const bo = new Map<string, string>()   // mã tin → lý do bỏ
             const nhan: Array<{ t: TinGom; maDon: string; tuPush: TuPush }> = []
@@ -170,7 +174,6 @@ async function motLuot(pt: PhuThuocGom, tuLuc: number): Promise<{ hetGio: boolea
             }
             if (ma.size) dem.maVanDon += await gian.ghiMaVanDon([...ma.values()])
 
-            if (!h.cho.size) h.tu = pt.bayGio()
             for (const { t, maDon, tuPush } of nhan) {
                 let d = h.cho.get(maDon)
                 if (!d) h.cho.set(maDon, d = { maDon, tin: [], maVanDon: '', maLuc: -1, ngayNhan: null })
@@ -227,10 +230,10 @@ async function motLuot(pt: PhuThuocGom, tuLuc: number): Promise<{ hetGio: boolea
         await ket(xong, t => ketLuanTin(t, xongPush()))
     }
 
-    /** Người làm của một gian: gom một nhịp rồi làm từng lô, tới khi hết hàng. */
+    /** Người làm của một gian: hỏi ngay, lượt sau cách lượt trước một nhịp, tới khi hết hàng. */
     const hoiVaLuu = async (h: HangGian) => {
         while (h.cho.size) {
-            const choThem = GOM_MS - (pt.bayGio() - h.tu)
+            const choThem = h.hoiLuc + CACH_HOI_MS - pt.bayGio()
             if (choThem > 0 && h.cho.size < LO_HOI && !hetGioLam()) await pt.ngu(choThem)
             if (hetGioLam()) {
                 const con = [...h.cho.values()].flatMap(d => d.tin)
@@ -241,7 +244,7 @@ async function motLuot(pt: PhuThuocGom, tuLuc: number): Promise<{ hetGio: boolea
             // Lấy lô ra khỏi hàng TRƯỚC khi hỏi: tin mới của đúng đơn đó tới giữa chừng sẽ xếp hàng lại và được hỏi thêm một lượt
             const lo = [...h.cho.values()].slice(0, LO_HOI)
             for (const d of lo) h.cho.delete(d.maDon)
-            h.tu = pt.bayGio()
+            h.hoiLuc = pt.bayGio()
             await lamLo(h.gian, lo)
         }
     }
