@@ -36,7 +36,7 @@ export const CO_TRANG_DOC_DEM = 1000
 /** Cỡ một đoạn khi XÉT: hỏi Shopee thông tin HĐ khách khai + đọc cờ chờ duyệt theo từng đoạn, nên lượt
  *  dừng vì đủ trần gọi thì các đoạn sau không tốn lượt hỏi Shopee. Bằng cửa sổ của trần cũ. */
 export const CO_DOAN_XET_DEM = 300
-/** Cờ trên vatBuyerInfo: thông tin HĐ có MST gửi qua trang công khai, chờ nhân viên duyệt. */
+/** Cờ trên vatBuyerInfo: thông tin HĐ khách khai (trang công khai, bảng đối soát S-Retail), chờ nhân viên duyệt. */
 export const CO_CHO_DUYET = '"choDuyet":true'
 
 /**

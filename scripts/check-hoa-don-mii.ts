@@ -9,11 +9,11 @@
  *  MST / email S-Retail.
  *  PHẢI DỪNG (không gọi nhà cung cấp, không ghi gì): đơn chưa lên bảng đối soát mà chưa ai gật, S-Retail đã lấy lại tiền, đơn nhiều
  *  dòng chưa biết tiền từng dòng, đơn chưa giao, đang có khiếu nại trả hàng, đọc trả hàng hỏng, lệch số tiền đưa vào, thiếu tồn kho
- *  thuế, đã có hoá đơn.
+ *  thuế, đã có hoá đơn, khách xin hoá đơn mang tên mình mà chưa ai duyệt thông tin.
  *  KHÔNG TỰ Ý XUẤT: công tắc tự xuất MII tắt thì hàng đợi chỉ nhận đơn khách đã gửi thông tin (nhóm I).
  * Dữ liệu hoàn toàn giả (repo công khai). Không CSDL, không mạng.
  */
-import { ghepGiaKhachTheoDong, giaKhachMonCuaDon, khachTraTuGhiChu, mocTuXuatMii, phieuTheoGiaKhach, soatXuatHoaDonMii } from '../src/lib/hoaDonMii'
+import { coNguoiMuaTay, ghepGiaKhachTheoDong, giaKhachMonCuaDon, khachTraTuGhiChu, mocTuXuatMii, phieuTheoGiaKhach, soatXuatHoaDonMii } from '../src/lib/hoaDonMii'
 import type { GiaKhachMon } from '../src/lib/hoaDonMii'
 import { ghiChuDonMii } from '../src/lib/miiShopee'
 import { xuatHoaDonMii } from '../src/services/hoaDonMii'
@@ -52,6 +52,8 @@ interface KichBan {
     /** Dòng của đơn này trên bảng đối soát: bỏ trống ⇒ một dòng khớp đơn mẫu; [] ⇒ đơn chưa lên bảng; null ⇒ chưa nối bảng */
     doiSoat?: any[] | null; hongDoiSoat?: boolean
     hoaDon?: any[]; sanPham?: Record<string, any>; combo?: any
+    /** Danh sách khách xin hoá đơn ở bảng đối soát: bỏ trống ⇒ chưa có bảng; 'giu' ⇒ đơn này còn chờ; 'xong' ⇒ đã điền, người đã quyết */
+    khachXin?: 'giu' | 'xong' | 'khong-co-ten' | 'hong'
 }
 const SN = 'TESTMII0001'
 /** Một dòng bảng đối soát của đơn mẫu: mã hàng m1, 1 cái, giá bán 123.450đ. */
@@ -77,6 +79,11 @@ function csdl(k: KichBan = {}) {
         async $queryRawUnsafe(sql: string, ...p: any[]) {
             if (sql.includes(`to_regclass('"MiiDoiSoat"')`)) return [{ co: k.doiSoat !== null }]
             if (sql.includes('FROM "MiiDoiSoat"')) { if (k.hongDoiSoat) throw new Error('đọc hỏng (giả)'); return p[0] === SN ? k.doiSoat ?? [dsMau()] : [] }
+            if (sql.includes(`to_regclass('"MiiXinHoaDon"')`)) { if (k.khachXin === 'hong') throw new Error('đọc hỏng (giả)'); return [{ co: !!k.khachXin }] }
+            if (sql.includes('FROM "MiiXinHoaDon"')) {
+                if (!sql.includes('"xong" IS NULL')) throw new Error('câu đọc danh sách khách xin phải bỏ đơn đã xong')
+                return k.khachXin === 'giu' && p[0] === SN ? [{ sn: SN }] : []
+            }
             if (sql.includes(`to_regclass('"MiiGiaKhach"')`)) return [{ co: !!k.giaMon || !!k.hongGiaMon }]
             if (sql.includes(`to_regclass('"MiiTraHang"')`)) { if (k.hongTra) throw new Error('đọc hỏng (giả)'); return [{ co: !k.khongCoBangTra }] }
             if (sql.includes('FROM "MiiGiaKhach"')) { if (k.hongGiaMon) throw new Error('đọc hỏng (giả)'); return p[0] === SN ? k.giaMon || [] : [] }
@@ -115,6 +122,8 @@ function csdl(k: KichBan = {}) {
     return { sp, ghi, hoaDon, phieu, dong }
 }
 const datLai = () => { daGui = []; thuDaGui = [] }
+/** Phiếu có thông tin khách khai mà chưa ai duyệt. */
+const CHUA_DUYET = { vatBuyerInfo: JSON.stringify({ name: 'CÔNG TY CHỜ DUYỆT', taxCode: '0987654321', choDuyet: true }) }
 const CONG_TY = { buyerName: 'CÔNG TY TNHH NGƯỜI MUA THỬ', buyerTaxCode: '0987654321', buyerAddress: 'Số 1 đường Thử', buyerEmail: 'ke-toan@vi-du.test' }
 
 async function chay() {
@@ -167,6 +176,13 @@ async function chay() {
         ca('chưa lên bảng, ghi chú cũng không có số ⇒ dừng kể cả đã gật', [false, true].every(c => { const x = g({ doiSoat: null, chapNhanChuaDoiSoat: c, don: { ...d, note: 'Kiện 1' } }); return x.loi.length === 1 && x.khachTra === null && !x.chuaDoiSoat }))
         ca('đọc bảng đối soát hỏng (undefined) ⇒ dừng kể cả đã gật, không coi là «chưa lên bảng»', [false, true].every(c => { const x = g({ doiSoat: undefined, chapNhanChuaDoiSoat: c }); return x.loi.length === 1 && x.khachTra === null && !x.chuaDoiSoat }))
         for (const tt of ['lay-lai', 'den-bu', 'khong-chac']) ca(`bảng đối soát ghi «${tt}» ⇒ dừng kể cả đã gật, không rơi về số ở đơn`, [false, true].every(c => { const x = g({ doiSoat: { trangThai: tt, lyDo: 'lý do thử', tong: 0 }, chapNhanChuaDoiSoat: c }); return bang(x.loi, ['lý do thử']) && x.khachTra === null && !x.chuaDoiSoat }))
+        for (const [v, mau] of [['cho-duyet', /chưa ai duyệt/], ['chua-co', /phiếu chưa có thông tin người mua/], ['doc-hong', /chưa đọc được danh sách khách xin/]] as const) {
+            ca(`khách xin hoá đơn (${v}) ⇒ dừng, nói rõ; gật «chưa lên bảng» không bỏ qua chốt này`, g({ khachXin: v }).loi.length === 1 && mau.test(g({ khachXin: v }).loi[0])
+                && g({ khachXin: v, doiSoat: null, chapNhanChuaDoiSoat: true }).loi.length === 1 && !g({ khachXin: v, doiSoat: null }).chuaDoiSoat)
+        }
+        ca('không vướng (null / bỏ trống) ⇒ xuất được', g({ khachXin: null }).loi.length === 0 && g({}).loi.length === 0)
+        ca('đưa thẳng người mua = có MST, địa chỉ, email hoặc CCCD; chỉ có tên («Khách lẻ» màn phiếu tự điền) thì chưa tính',
+            [CONG_TY, { buyerTaxCode: '0987654321' }, { buyerAddress: 'x' }, { buyerEmail: 'a@vi-du.test' }, { buyerIdNo: '079000000001' }].every(coNguoiMuaTay) && ![{}, null, undefined, { buyerName: 'Khách lẻ' }, { buyerName: 'X', buyerTaxCode: ' ', buyerEmail: '' }].some(coNguoiMuaTay))
         ca('số tiền đưa vào lệch ⇒ dừng', g({ tongTien: 123451 }).loi.length > 0)
         ca('số tiền đưa vào khớp ⇒ được', g({ tongTien: 123450 }).loi.length === 0)
         ca('nhiều chỗ sai ⇒ nói đủ các lý do', g({ phieu: null, vuTra: null, doiSoat: null, don: { status: 'SHIPPED', note: '' } }).loi.length === 4)
@@ -255,7 +271,11 @@ async function chay() {
         ['bảng đối soát ghi số lượng khác đơn', { doiSoat: [dsMau({ soLuong: 2 })] }, { chapNhanChuaDoiSoat: true }],
         ['đơn hai dòng, chưa biết tiền từng dòng', { dong: [dongMau({ id: 'a' }), dongMau({ id: 'b' })] }],
         ['thiếu tồn kho thuế', { tonNhap: 0 }],
-        ['khách khai đang chờ duyệt', { phieu: { vatBuyerInfo: JSON.stringify({ name: 'X', choDuyet: true }) } }],
+        ['khách khai đang chờ duyệt', { phieu: CHUA_DUYET }],
+        ['khách khai đang chờ duyệt, lệnh chỉ đưa mỗi tên', { phieu: CHUA_DUYET }, { nguoiMua: { buyerName: 'Khách lẻ' } }],
+        ['khách xin hoá đơn ở bảng đối soát, phiếu chưa có thông tin', { khachXin: 'giu' }],
+        ['khách xin hoá đơn ở bảng đối soát, đã gật «chưa lên bảng»', { khachXin: 'giu', doiSoat: [] }, { chapNhanChuaDoiSoat: true }],
+        ['không đọc được danh sách khách xin hoá đơn', { khachXin: 'hong' }],
         ['thông tin khách khai hỏng', { phieu: { vatBuyerInfo: '{hỏng' } }],
         ['số tiền đưa vào lệch 1đ', {}, { tongTien: 123451 }],
         ['MST sai khuôn', {}, { nguoiMua: { ...CONG_TY, buyerTaxCode: '12345' } }],
@@ -278,8 +298,19 @@ async function chay() {
         const r2 = await xuatHoaDonMii(csdl({ khongCoBangTra: true }).sp, { sn: SN }, { ghi: true })
         ca('PHẢI CHO QUA: cửa hàng chưa từng có bảng khiếu nại MII', r2.daXuat, r2)
         datLai()
-        const r3 = await xuatHoaDonMii(csdl({ phieu: { vatBuyerInfo: JSON.stringify({ name: 'X', choDuyet: true }) } }).sp, { sn: SN, nguoiMua: CONG_TY }, { ghi: true })
-        ca('PHẢI CHO QUA: khách khai chờ duyệt nhưng cửa hàng đưa thẳng người mua ⇒ dùng người mua cửa hàng đưa', r3.daXuat && daGui[0].buyerName === CONG_TY.buyerName, r3)
+        for (const k of [{ phieu: CHUA_DUYET }, { khachXin: 'giu' }, { khachXin: 'hong' }] as KichBan[]) {
+            datLai()
+            const r3 = await xuatHoaDonMii(csdl(k).sp, { sn: SN, nguoiMua: CONG_TY }, { ghi: true })
+            ca(`PHẢI CHO QUA: ${k.khachXin ?? 'khách khai chờ duyệt'}, nhưng cửa hàng đưa thẳng người mua ⇒ dùng người mua cửa hàng đưa`, r3.daXuat && daGui[0].buyerName === CONG_TY.buyerName, r3)
+        }
+        for (const khachXin of ['xong', 'khong-co-ten'] as const) {
+            datLai()
+            const r4 = await xuatHoaDonMii(csdl({ khachXin }).sp, { sn: SN }, { ghi: true })
+            ca(`PHẢI CHO QUA: đơn ${khachXin === 'xong' ? 'người đã bấm Gỡ' : 'không có trong danh sách khách xin'} ⇒ hoá đơn bán lẻ`, r4.daXuat && !daGui[0].buyerTaxCode, r4)
+        }
+        datLai()
+        const daDuyet = await xuatHoaDonMii(csdl({ khachXin: 'giu', phieu: { vatBuyerInfo: JSON.stringify({ name: 'CÔNG TY ĐÃ DUYỆT', taxCode: '0987654321' }) } }).sp, { sn: SN }, { ghi: true })
+        ca('PHẢI CHO QUA: người đã bấm Lưu thông tin ⇒ xuất theo thông tin đó, không cần đợi danh sách', daDuyet.daXuat && daGui[0].buyerName === 'CÔNG TY ĐÃ DUYỆT', daDuyet)
     }
 
     {
@@ -326,6 +357,22 @@ async function chay() {
             const x = await issueInvoiceForTransaction(cc.sp, 'tx-mii-1', CONG_TY).finally(() => { console.warn = im })
             ca(`chừa lại, nói rõ lý do, không ném lỗi: ${ten}`, !x.success && x.chanMii === true && mau.test(x.error || '') && !x.record && daGui.length === 0 && cc.ghi.length === 0, { x, ghi: cc.ghi })
         }
+        for (const [ten, k, mau] of [
+            ['thông tin khách khai chưa duyệt', { phieu: CHUA_DUYET }, /chưa ai duyệt/],
+            ['khách xin hoá đơn mà phiếu chưa có thông tin', { khachXin: 'giu' }, /phiếu chưa có thông tin người mua/],
+            ['danh sách khách xin đọc hỏng', { khachXin: 'hong' }, /chưa đọc được danh sách khách xin/],
+        ] as [string, KichBan, RegExp][]) {
+            for (const body of [{}, { buyerName: 'Khách lẻ' }]) {
+                datLai()
+                const cc = csdl(k)
+                const im = console.warn; console.warn = () => { }
+                const x = await issueInvoiceForTransaction(cc.sp, 'tx-mii-1', body).finally(() => { console.warn = im })
+                ca(`chừa lại khi không đưa người mua (${JSON.stringify(body)}): ${ten}`, !x.success && x.chanMii === true && mau.test(x.error || '') && daGui.length === 0 && cc.ghi.length === 0, { x, ghi: cc.ghi })
+            }
+            datLai()
+            const tay = await issueInvoiceForTransaction(csdl(k).sp, 'tx-mii-1', CONG_TY)
+            ca(`người xem lại ở màn phiếu rồi bấm xuất ⇒ ra đúng người mua đó: ${ten}`, tay.success && daGui[0]?.buyerTaxCode === CONG_TY.buyerTaxCode, tay)
+        }
         datLai()
         const choGat = await issueInvoiceForTransaction(csdl({ doiSoat: [] }).sp, 'tx-mii-1', {})
         ca('chỉ vướng bảng đối soát ⇒ trả kèm số tiền để web hỏi lại; vướng thêm chỗ khác thì không', choGat.chuaDoiSoat?.khachTra === 123450
@@ -338,6 +385,9 @@ async function chay() {
         ca('phiếu KHÔNG phải MII mà đưa giá khách trả ⇒ từ chối, không sửa giá phiếu khác', !r2.success && !r2.chanMii && daGui.length === 0 && b.ghi.length === 0, r2)
         const r3 = await issueInvoiceForTransaction(b.sp, 'tx-mii-1', {}, undefined, {})
         ca('phiếu Shopee thường vẫn xuất theo giá trên phiếu như cũ', r3.success && daGui[0]?.total === 80000, daGui[0])
+        datLai()
+        const s = csdl({ khachXin: 'hong', don: { platform: 'shopee', orderNumber: 'SPE-TEST0001' }, phieu: { receiptNumber: 'ONLINE-SPE-TEST0001', customerName: 'Khách', ...CHUA_DUYET } })
+        ca('chốt khách xin hoá đơn chỉ áp cho đơn MII: phiếu sàn khác bấm xuất từng phiếu vẫn như cũ', (await issueInvoiceForTransaction(s.sp, 'tx-mii-1', {})).success && daGui.length === 1, daGui)
     }
     nhom('H. Đơn nhiều món: tiền từng món lấy từ tệp S-Retail, không chia theo tỷ lệ')
     {
@@ -410,18 +460,30 @@ async function chay() {
         ca('công tắc tắt / thiếu mốc / mốc hỏng ⇒ không tự xuất', [{}, null, { autoIssueMii: true }, { autoIssueMiiSince: luc }, { autoIssueMii: false, autoIssueMiiSince: luc }, { autoIssueMii: true, autoIssueMiiSince: 'hỏng' }].every(x => mocTuXuatMii(x) === null))
         ca('bật đủ ⇒ đúng mốc', mocTuXuatMii({ autoIssueMii: true, autoIssueMiiSince: luc })?.toISOString() === luc)
         ca('bật tự xuất của sàn khác KHÔNG kéo theo đơn MII', mocTuXuatMii({ autoIssueOnDelivery: true, autoIssueSince: luc }) === null)
-        const nghe = (coBang: boolean) => {
+        const nghe = (coBang: boolean, thieu = '') => {
             const cau: { sql: string; p: any[] }[] = []
-            return { cau, sp: { $queryRawUnsafe: async (sql: string, ...p: any[]) => { if (sql.includes('to_regclass')) return [{ co: coBang }]; cau.push({ sql, p }); return [] } } }
+            return { cau, sp: { $queryRawUnsafe: async (sql: string, ...p: any[]) => { if (sql.includes('to_regclass')) return [{ co: coBang && !(thieu && sql.includes(thieu)) }]; cau.push({ sql, p }); return [] } } }
         }
         const gon = (s: string) => s.replace(/\s+/g, ' ')
-        const tat = nghe(true), bat = nghe(false), batCoBang = nghe(true)
+        const tat = nghe(true), bat = nghe(false), batCoBang = nghe(true), chuaCoDs = nghe(true, 'MiiXinHoaDon')
         await findInvoiceQueue(tat.sp, {}); await invoiceQueueStats(tat.sp, new Date(0), new Date())
         await findInvoiceQueue(bat.sp, { miiTu: new Date(luc) }); await invoiceQueueStats(bat.sp, new Date(0), new Date(), undefined, undefined, new Date(luc)); await miiChoXuatTheoNgay(bat.sp)
         ca('công tắc tắt: cả bốn câu chỉ nhận phiếu MII có thông tin khách', tat.cau.length === 4 && tat.cau.every(c => /'ONLINE-MII-%'\) OR t\."vatBuyerInfo" IS NOT NULL\)/.test(gon(c.sql))), tat.cau.map(c => gon(c.sql)))
         await findInvoiceQueue(batCoBang.sp, { miiTu: new Date(luc) }); await invoiceQueueStats(batCoBang.sp, new Date(0), new Date(), undefined, undefined, new Date(luc)); await miiChoXuatTheoNgay(batCoBang.sp)
         ca('công tắc bật, chưa nối bảng đối soát: không phiếu nào vào theo mốc', bat.cau.slice(0, 4).every(c => gon(c.sql).includes(`>= '${luc}'::timestamp AND NULL::float8 IS NOT NULL)`)) && bat.cau.every(c => !c.sql.includes('"MiiDoiSoat"')), gon(bat.cau[0].sql))
-        ca('công tắc bật, đã nối bảng: phiếu theo mốc phải có giá đối soát', batCoBang.cau.slice(0, 4).every(c => new RegExp(`>= '${luc}'::timestamp AND \\(SELECT CASE WHEN BOOL_AND.+?FROM "MiiDoiSoat" d WHERE d\\."sn" = SUBSTRING\\(o\\."orderNumber" FROM 5\\)\\) IS NOT NULL\\)`).test(gon(c.sql))), gon(batCoBang.cau[0].sql))
+        await findInvoiceQueue(chuaCoDs.sp, { miiTu: new Date(luc) }); await invoiceQueueStats(chuaCoDs.sp, new Date(0), new Date(), undefined, undefined, new Date(luc)); await miiChoXuatTheoNgay(chuaCoDs.sp)
+        const CO_GIA = `>= '${luc}'::timestamp AND \\(SELECT CASE WHEN BOOL_AND.+?FROM "MiiDoiSoat" d WHERE d\\."sn" = SUBSTRING\\(o\\."orderNumber" FROM 5\\)\\) IS NOT NULL`
+        const CHUA_DIEN = '(t."vatBuyerInfo" IS NULL AND EXISTS (SELECT 1 FROM "MiiXinHoaDon" x WHERE x."sn" = SUBSTRING(o."orderNumber" FROM 5) AND x."xong" IS NULL))'
+        const thoat = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        ca('công tắc bật, đã nối bảng: phiếu theo mốc phải có giá đối soát VÀ không phải đơn khách xin hoá đơn chưa điền', batCoBang.cau.slice(0, 4).every(c => new RegExp(`${CO_GIA} AND NOT ${thoat(CHUA_DIEN)}\\)`).test(gon(c.sql))), gon(batCoBang.cau[0].sql))
+        ca('chưa có danh sách khách xin ⇒ chỉ đòi giá, không nhắc tới bảng chưa có', chuaCoDs.cau.slice(0, 4).every(c => new RegExp(`${CO_GIA}\\)`).test(gon(c.sql))) && chuaCoDs.cau.every(c => !c.sql.includes('"MiiXinHoaDon"')), gon(chuaCoDs.cau[0].sql))
+        const CO_CO = `POSITION('"choDuyet":true' IN COALESCE(t."vatBuyerInfo", '')) > 0`
+        ca('danh sách nói rõ phiếu nào chờ duyệt: cờ trên phiếu, hoặc đơn MII khách xin mà chưa điền', gon(batCoBang.cau[0].sql).includes(`OR (`) && new RegExp(`\\(${thoat(CO_CO)} OR \\(.+?'mii'.+? AND ${thoat(CHUA_DIEN)}\\)\\) AS "choDuyet"`).test(gon(batCoBang.cau[0].sql)) && gon(bat.cau[0].sql).includes(`(${CO_CO}) AS "choDuyet"`), gon(batCoBang.cau[0].sql))
+        {
+            const ngay = gon(batCoBang.cau[4].sql)
+            const loc = (cot: string) => ngay.match(new RegExp(`FILTER \\(WHERE ([^"]*(?:"(?!${cot}")[^"]*)*)\\)(?:,0\\))?::(?:int|float8) AS "?${cot}"?`))?.[1] ?? ''
+            ca('màn chọn ngày: đơn chờ duyệt KHÔNG nằm trong số sẽ xuất, đếm riêng', ngay.includes('AS "choDuyet"') && (ngay.match(/AND NOT \(POSITION\(/g) || []).length === 4 && / AND \(POSITION\([^;]+?\)::int AS "choDuyet"/.test(ngay), [loc('phieu'), ngay])
+        }
         ca('màn chọn ngày vẫn đếm cả đơn chưa lên bảng đối soát', /IS NOT NULL OR \(COALESCE\(o\."deliveredAt", o\."createdAt"\) >= '1970-01-01T00:00:00\.000Z'::timestamp\)\)/.test(gon(batCoBang.cau[4].sql)), gon(batCoBang.cau[4].sql))
         ca('số tham số khớp đúng câu SQL (thừa một tham số là Postgres từ chối)', [...tat.cau, ...bat.cau, ...batCoBang.cau].every(c => Math.max(...[...c.sql.matchAll(/\$(\d+)/g)].map(m => Number(m[1]))) === c.p.length), [...tat.cau, ...bat.cau].map(c => c.p.length))
         ca('có bảng khiếu nại MII thì tính là đang trả hàng; chưa có bảng thì không nhắc tới', tat.cau.filter(c => c.sql.includes('$4')).every(c => c.sql.includes('"MiiTraHang"')) && bat.cau.every(c => !c.sql.includes('"MiiTraHang"')))

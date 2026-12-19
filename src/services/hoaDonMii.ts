@@ -10,6 +10,7 @@
 import type { EInvoiceData } from './einvoice'
 import { maPhieuMii } from '../lib/miiShopee'
 import { mstHopLe } from '../lib/hoaDonKhach'
+import { coNguoiMuaTay } from '../lib/hoaDonMii'
 import { docHoaDonMii } from './giaKhachMii'
 import { congNgayMii, datTuXuatMii, issueInvoiceForTransaction, mocTuNgayVN, tinhTrangTuXuatMii, xemTruocTuXuatMii } from '../routes/einvoice'
 
@@ -44,8 +45,6 @@ export interface KetQuaHdMii {
     hoaDon?: { id: string; status: string; notes?: string | null }
 }
 
-const coGi = (n?: NguoiMuaHd) => !!n && Object.values(n).some(v => String(v ?? '').trim())
-
 /** snVao: mã đơn Shopee, có hay không có «MII-» đều được. tongTien: số tiền để đối chiếu — lệch số người mua trả thì không xuất. */
 export async function xuatHoaDonMii(
     sp: SP,
@@ -60,17 +59,14 @@ export async function xuatHoaDonMii(
         where: { receiptNumber: maPhieuMii(sn) },
         select: { id: true, status: true, total: true, vatBuyerInfo: true, items: { select: { id: true, productId: true, quantity: true } } },
     })
-    const doc = await docHoaDonMii(sp, sn, phieu, { tongTien: vao.tongTien, chapNhanChuaDoiSoat: vao.chapNhanChuaDoiSoat })
+    const doc = await docHoaDonMii(sp, sn, phieu, { tongTien: vao.tongTien, chapNhanChuaDoiSoat: vao.chapNhanChuaDoiSoat, nguoiMuaTay: coNguoiMuaTay(vao.nguoiMua) })
     kq.khachTra = doc.khachTra
     kq.nguonGia = doc.nguonGia
     kq.chuaDoiSoat = doc.chuaDoiSoat
     kq.tienPhieu = phieu ? Number(phieu.total) || 0 : undefined
     kq.loi.push(...doc.loi)
 
-    // Khách tự khai thông tin xuất hoá đơn mà cửa hàng CHƯA DUYỆT ⇒ chờ duyệt, trừ khi người gọi đưa thẳng người mua
-    let khai: any = {}
-    try { khai = phieu?.vatBuyerInfo ? JSON.parse(phieu.vatBuyerInfo) : {} } catch { kq.loi.push('thông tin người mua trên phiếu không đọc được') }
-    if (khai?.choDuyet === true && !coGi(vao.nguoiMua)) kq.loi.push('thông tin người mua khách khai đang chờ cửa hàng duyệt')
+    try { if (phieu?.vatBuyerInfo) JSON.parse(phieu.vatBuyerInfo) } catch { kq.loi.push('thông tin người mua trên phiếu không đọc được') }
     const mst = String(vao.nguoiMua?.buyerTaxCode ?? '').trim()
     if (mst && !mstHopLe(mst)) kq.loi.push('mã số thuế người mua không đúng khuôn')
     const email = String(vao.nguoiMua?.buyerEmail ?? '').trim()

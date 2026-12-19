@@ -5,6 +5,7 @@
  * «Giá bán» của bảng này, không phải số suy ra từ nơi khác. Mỗi kỳ thanh toán S-Retail thêm một trang tính vào CÙNG tệp:
  *   · trang bán hàng: Giá bán (người mua trả cho MỘT cái), Phí dịch vụ, Khấu trừ thuế, Giá trị còn lại (tiền về cửa hàng);
  *   · trang «… Đền bù»: Đơn giá, Giá trị đền bù — S-Retail đền hàng hỏng / mất, KHÔNG phải bán cho người mua.
+ * Một trang chung «Xuất hóa đơn» liệt kê đơn mà người mua XIN HOÁ ĐƠN mang tên mình (services/khachXinHoaDonMii).
  * Dòng số lượng ÂM = S-Retail lấy lại tiền của đơn đã trả ở kỳ trước (khách trả hàng) ⇒ cộng ròng qua MỌI kỳ.
  *
  * Nhận trang theo TÊN CỘT và lấy kỳ từ cột «Kỳ thanh toán»: tệp tải về dạng xlsx bị Google bỏ dấu «/» trong tên trang tính.
@@ -14,6 +15,7 @@
  */
 import { docMaSo, khoaChu, sach, timBang, type BangDaTim, type BangTho } from './miiShopee'
 import type { GiaKhachMon } from './hoaDonMii'
+import type { LoaiHoaDon } from './yeuCauHoaDon'
 
 const COT = {
     ky: 'Kỳ thanh toán', sn: 'Mã đơn hàng', ma: 'Mã sản phẩm', ten: 'Tên hàng hóa', soLuong: 'Số lượng',
@@ -22,6 +24,9 @@ const COT = {
 } as const
 const BAT_BUOC_BAN = [COT.ky, COT.sn, COT.ma, COT.soLuong, COT.giaBan, COT.phi, COT.thue, COT.conLai] as const
 const BAT_BUOC_DEN_BU = [COT.ky, COT.sn, COT.ma, COT.soLuong, COT.donGia, COT.denBu] as const
+/** Trang khách xin hoá đơn. Không có cột tên công ty: «Họ & Tên» là tên người mua. */
+const COT_XIN = { mst: 'Mã số thuế', yeuCau: 'Yêu cầu hóa đơn', loai: 'Loại hóa đơn', ten: 'Họ & Tên', diaChi: 'Địa chỉ', email: 'Email' } as const
+const BAT_BUOC_XIN = [COT.sn, COT_XIN.mst] as const
 
 export type LoaiDoiSoat = 'ban' | 'den-bu'
 
@@ -62,13 +67,26 @@ export interface KyDoiSoat {
     dongLoi: number
 }
 
+/** Một đơn mà người mua xin hoá đơn mang tên mình. THÔNG TIN CÁ NHÂN: chỉ ghi lên phiếu của đơn — không đưa vào cảnh báo, tin báo, log. */
+export interface KhachXinHoaDon {
+    sn: string
+    loai: LoaiHoaDon
+    /** Tên NGƯỜI mua. */
+    ten: string
+    mst: string
+    diaChi: string
+    email: string
+}
+
 export interface KetQuaDocDoiSoat {
     dong: DongDoiSoat[]
     ky: KyDoiSoat[]
     canhBao: string[]
-    /** Trang mang tên một kỳ thanh toán, có chữ mà không đủ cột ⇒ KHÔNG đọc được kỳ đó (có thể có dòng lấy lại tiền) — người gọi coi là
-     *  lỗi cả tệp. Trang trắng (bên kia mới tạo, chưa điền) thì bỏ qua. */
+    /** Trang mang tên một kỳ thanh toán, hoặc trang «Xuất hóa đơn», có chữ mà không đủ cột ⇒ KHÔNG đọc được (có thể có dòng lấy lại
+     *  tiền, có khách xin hoá đơn) — người gọi coi là lỗi cả tệp. Trang trắng (bên kia mới tạo, chưa điền) thì bỏ qua. */
     trangLa: string[]
+    /** Đơn khách xin hoá đơn, mỗi đơn một mục. null = tệp không có trang này ⇒ KHÔNG biết khách nào xin, khác với [] = không ai xin. */
+    khachXin: KhachXinHoaDon[] | null
 }
 
 /** Số CÓ DẤU, có lẻ: «1234,56», «123.450», «1.234,56», «-12.345», «(12.345)». Dạng khác ⇒ null. */
@@ -93,8 +111,41 @@ export const khoaKy = (ky: string) => ky.slice(-10).split('/').reverse().join('-
 
 /** Tên trang tính mang một kỳ thanh toán — xlsx tải về mất dấu «/»: «07122026-13122026», «07122026-13122026 Đền bù». */
 const TEN_TRANG_KY = /\d{2}\/?\d{2}\/?\d{4}\s*[-–]\s*\d{2}\/?\d{2}\/?\d{4}/
+const MA_DON = /^[0-9A-Z]{8,32}$/
 
 const o = (t: BangDaTim, hang: unknown[], ten: string) => hang[t.cot.get(khoaChu(ten))!]
+
+/** «hoá đơn» và «hóa đơn» là hai cách bỏ dấu của cùng một chữ — bên kia gõ tay tên cột, tên trang. */
+const motCachBoDau = (s: string) => s.replace(/hoá/g, 'hóa')
+
+/** Mã số thuế: ô dạng SỐ mất số 0 đứng đầu (10 số còn 9, 12 số còn 11). */
+function docMst(v: unknown): string {
+    if (typeof v !== 'number') return sach(v).replace(/\s/g, '').slice(0, 20)
+    const s = Number.isSafeInteger(v) && v > 0 ? String(v) : ''
+    return s.length === 9 || s.length === 11 ? `0${s}` : s
+}
+
+/** Các đơn khách xin hoá đơn trên trang `t`, gộp vào `ra` (đơn nhiều món nằm ở nhiều dòng ⇒ lấy ô có chữ đầu tiên). */
+function docKhachXin(t: BangDaTim, ra: Map<string, KhachXinHoaDon>, canhBao: string[]): void {
+    const cot = new Map([...t.cot].map(([k, i]) => [motCachBoDau(k), i]))
+    for (let r = t.tieuDe + 1; r < t.dong.length; r++) {
+        const hang = t.dong[r] || []
+        const lay = (ten: string) => hang[cot.get(khoaChu(ten)) ?? -1]
+        // Ô bị Shopee che («N***n») thì coi như không có
+        const chu = (ten: string, dai: number) => { const s = sach(lay(ten)); return s.includes('*') ? '' : s.slice(0, dai) }
+        const sn = sach(lay(COT.sn)).toUpperCase()
+        if (!sn || /^(n|no|không|khong|0|false)$/.test(khoaChu(lay(COT_XIN.yeuCau)))) continue
+        if (!MA_DON.test(sn)) { canhBao.push(`Trang «${t.ten}» dòng ${t.dongDau + r}: không đọc được mã đơn của khách xin hoá đơn — bỏ qua dòng này`); continue }
+        const oMst = docMst(lay(COT_XIN.mst)), mst = oMst.includes('*') ? '' : oMst
+        const chuLoai = khoaChu(lay(COT_XIN.loai))
+        const loai: LoaiHoaDon = /hộ/.test(chuLoai) ? 'ho_kd' : /công ty|doanh nghiệp/.test(chuLoai) ? 'cong_ty' : /cá nhân/.test(chuLoai) ? 'ca_nhan' : mst ? 'cong_ty' : 'ca_nhan'
+        const x: KhachXinHoaDon = { sn, loai, ten: chu(COT_XIN.ten, 200), mst, diaChi: chu(COT_XIN.diaChi, 300), email: chu(COT_XIN.email, 120).toLowerCase() }
+        // Cá nhân mà tên bị che hết: hoá đơn bán lẻ cũng chính là thứ họ nhận được. Công ty thì dù không đọc được gì vẫn phải có người xem.
+        if (loai === 'ca_nhan' && !x.ten && !mst) continue
+        const cu = ra.get(sn)
+        ra.set(sn, cu ? { ...cu, ten: cu.ten || x.ten, mst: cu.mst || x.mst, diaChi: cu.diaChi || x.diaChi, email: cu.email || x.email } : x)
+    }
+}
 
 /** Ô tổng in ở các dòng TRÊN tiêu đề, cùng cột với cột tiền. */
 function tongInSan(t: BangDaTim, cotTien: string): number | null {
@@ -110,12 +161,17 @@ export function docBangDoiSoat(bang: BangTho[]): KetQuaDocDoiSoat {
     const dong: DongDoiSoat[] = []
     const canhBao: string[] = []
     const trangLa: string[] = []
+    const khachXin = new Map<string, KhachXinHoaDon>()
+    let coTrangXin = false
     const tongIn = new Map<string, number | null>()
     for (const b of bang) {
         const ban = timBang([b], BAT_BUOC_BAN)
         const t = ban ?? timBang([b], BAT_BUOC_DEN_BU)
         if (!t) {
-            if (TEN_TRANG_KY.test(b.ten) && b.dong.some(h => (h || []).some(x => sach(x)))) trangLa.push(b.ten)
+            const laTrangKy = TEN_TRANG_KY.test(b.ten)
+            const xin = laTrangKy ? null : timBang([b], BAT_BUOC_XIN)
+            if (xin) { coTrangXin = true; docKhachXin(xin, khachXin, canhBao) }
+            else if ((laTrangKy || motCachBoDau(khoaChu(b.ten)) === 'xuất hóa đơn') && b.dong.some(h => (h || []).some(x => sach(x)))) trangLa.push(b.ten)
             continue
         }
         const loai: LoaiDoiSoat = ban ? 'ban' : 'den-bu'
@@ -126,7 +182,7 @@ export function docBangDoiSoat(bang: BangTho[]): KetQuaDocDoiSoat {
             if (!sn) continue
             const soDong = t.dongDau + r
             const ky = docKy(o(t, hang, COT.ky))
-            if (!ky || !/^[0-9A-Z]{8,32}$/.test(sn)) {
+            if (!ky || !MA_DON.test(sn)) {
                 canhBao.push(`Trang «${b.ten}» dòng ${soDong}: không đọc được ${ky ? `mã đơn «${sn.slice(0, 30)}»` : `kỳ thanh toán của đơn ${sn.slice(0, 30)}`} — bỏ qua dòng này`)
                 continue
             }
@@ -181,7 +237,7 @@ export function docBangDoiSoat(bang: BangTho[]): KetQuaDocDoiSoat {
         return x
     })
     ky.sort((a, b) => khoaKy(b.ky).localeCompare(khoaKy(a.ky)) || a.loai.localeCompare(b.loai))
-    return { dong, ky, canhBao, trangLa }
+    return { dong, ky, canhBao, trangLa, khachXin: coTrangXin ? [...khachXin.values()] : null }
 }
 
 export interface DonDoiSoat {

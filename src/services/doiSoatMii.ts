@@ -8,7 +8,8 @@
  *   MiiNguonDoiSoat một hàng: link đang dùng + lần đọc gần nhất + lỗi. Đọc hỏng ⇒ ghi LỖI, không bao giờ coi là «không có đơn nào».
  *
  * Mọi kỳ của một lượt đọc ghi trong CÙNG một giao dịch CSDL, và chỉ ghi khi đọc được ĐỦ mọi kỳ: dòng «lấy lại tiền» nằm ở kỳ sau, ghi
- * được kỳ trước mà hỏng kỳ sau là đơn khách đã trả hàng thành «có giá xuất».
+ * được kỳ trước mà hỏng kỳ sau là đơn khách đã trả hàng thành «có giá xuất». Danh sách khách xin hoá đơn (trang «Xuất hóa đơn») ghi
+ * cùng giao dịch đó, rồi services/khachXinHoaDonMii điền lên phiếu cho người duyệt.
  */
 import { createHash } from 'crypto'
 import * as D from '../lib/doiSoatMii'
@@ -16,6 +17,7 @@ import { sqlKhachTra } from '../lib/hoaDonMii'
 import { maTepTuLink, NEN_TANG_MII } from '../lib/miiShopee'
 import { moTaLoi } from '../lib/gomLoi'
 import { coBangMiiLuoi } from './giaKhachMii'
+import { BANG_KHACH_XIN, dienKhachXin, tenLoi, type TraTenDangKy } from './khachXinHoaDonMii'
 import { LoiTepMii, taiKhoanDocTep, taiTepMii, taoBangLuoi, type TaiKhoanDoc, type TepMii } from './miiShopee'
 
 type SP = any
@@ -59,7 +61,7 @@ const DS_BANG = [
 export interface NguonDoiSoat {
     maTep: string; link: string; ten: string | null; docLuc: Date | null; docDuocLuc: Date | null
     loi: string | null; maLoi: string | null; canhBao: string[]
-    /** «loại|kỳ» ⇒ chữ ký nội dung đã lưu — kỳ không đổi thì không ghi lại. */
+    /** «loại|kỳ» ⇒ chữ ký nội dung đã lưu — kỳ không đổi thì không ghi lại. Thêm DAU_KHACH_XIN. */
     dau: Record<string, string>
 }
 
@@ -84,20 +86,25 @@ export async function luuLinkDoiSoat(sp: SP, link: string): Promise<boolean> {
     return true
 }
 
+/** Trong `dau`: mã tệp đã từng có trang khách xin hoá đơn. */
+const DAU_KHACH_XIN = 'khach-xin'
+
 const chuKy = (dong: D.DongDoiSoat[]) => createHash('sha1').update(JSON.stringify(dong)).digest('hex')
 
-/** Thay trọn từng kỳ ĐÃ ĐỔI, tất cả trong một giao dịch. Trả số kỳ đã ghi + chữ ký mới. */
-async function luuDong(sp: SP, dong: D.DongDoiSoat[], dauCu: Record<string, string>): Promise<{ dau: Record<string, string>; soKyGhi: number }> {
+/** Ghi mã đơn khách xin hoá đơn + thay trọn từng kỳ ĐÃ ĐỔI, tất cả trong một giao dịch. Trả chữ ký mới. */
+async function luuDong(sp: SP, dong: D.DongDoiSoat[], khachXin: D.KhachXinHoaDon[], dauCu: Record<string, string>): Promise<Record<string, string>> {
     const nhom = new Map<string, D.DongDoiSoat[]>()
     for (const d of dong) nhom.set(`${d.loai}|${d.ky}`, [...(nhom.get(`${d.loai}|${d.ky}`) ?? []), d])
     const dau = { ...dauCu }
     const viec: any[] = []
-    let soKyGhi = 0
+    if (khachXin.length) {
+        await taoBangLuoi(sp, BANG_KHACH_XIN)
+        viec.push(sp.$executeRawUnsafe(`INSERT INTO "MiiXinHoaDon" ("sn") SELECT unnest($1::text[]) ON CONFLICT ("sn") DO NOTHING`, khachXin.map(x => x.sn)))
+    }
     for (const [k, g] of nhom) {
         const moi = chuKy(g)
         if (dauCu[k] === moi) continue
         dau[k] = moi
-        soKyGhi++
         viec.push(
             sp.$executeRawUnsafe(`DELETE FROM "MiiDoiSoat" WHERE "ky" = $1 AND "loai" = $2`, g[0].ky, g[0].loai),
             sp.$executeRawUnsafe(
@@ -108,20 +115,28 @@ async function luuDong(sp: SP, dong: D.DongDoiSoat[], dauCu: Record<string, stri
         )
     }
     if (viec.length) await sp.$transaction(viec)
-    return { dau, soKyGhi }
+    return dau
 }
 
-export interface LuotDoiSoat { ok: boolean; loi: string | null; maLoi: string | null; ten: string | null; ky: D.KyDoiSoat[]; canhBao: string[]; soDong: number }
+export interface LuotDoiSoat {
+    ok: boolean; loi: string | null; maLoi: string | null; ten: string | null; ky: D.KyDoiSoat[]; canhBao: string[]; soDong: number
+    /** Số đơn khách xin hoá đơn mang tên mình; null = tệp không có trang đó. Nội dung không đưa ra ngoài. */
+    soKhachXin: number | null
+}
+const KHONG_CO_TRANG_XIN = 'không có trang «Xuất hóa đơn» nên không biết đơn nào khách xin hoá đơn mang tên mình'
 
 /** Tải + đọc tệp, KHÔNG ghi gì. Không ném: lỗi nằm ở kết quả. */
-async function taiVaDoc(sp: SP, maTep: string, taiTep: TaiTep): Promise<LuotDoiSoat & { dong: D.DongDoiSoat[] }> {
-    const rong = { ten: null, ky: [], canhBao: [], soDong: 0, dong: [] }
+async function taiVaDoc(sp: SP, maTep: string, taiTep: TaiTep): Promise<LuotDoiSoat & { dong: D.DongDoiSoat[]; khachXin: D.KhachXinHoaDon[] | null }> {
+    const rong = { ten: null, ky: [], canhBao: [], soDong: 0, soKhachXin: null, dong: [], khachXin: null }
     try {
         const tep = await taiTep(sp, maTep)
         const b = D.docBangDoiSoat(tep.bang)
-        const kq = { ten: tep.ten, ky: b.ky, canhBao: b.canhBao, soDong: b.dong.length, dong: b.dong }
+        const kq = {
+            ten: tep.ten, ky: b.ky, soDong: b.dong.length, dong: b.dong, khachXin: b.khachXin, soKhachXin: b.khachXin?.length ?? null,
+            canhBao: b.khachXin || !b.dong.length ? b.canhBao : [...b.canhBao, `Tệp ${KHONG_CO_TRANG_XIN} — các đơn đó sẽ ra hoá đơn bán lẻ`],
+        }
         if (b.trangLa.length) {
-            return { ...kq, ok: false, maLoi: 'thieu-cot', loi: `trang ${b.trangLa.map(t => `«${t}»`).join(', ')} không đủ cột của bảng đối soát nên chưa đọc được kỳ đó` }
+            return { ...kq, ok: false, maLoi: 'thieu-cot', loi: `trang ${b.trangLa.map(t => `«${t}»`).join(', ')} không đủ cột như mọi lần nên chưa đọc được` }
         }
         if (!b.dong.length) return { ...kq, ok: false, maLoi: 'khong-phai-doi-soat', loi: `tệp «${tep.ten}» không có trang nào mang đủ cột của bảng đối soát (Kỳ thanh toán, Mã đơn hàng, Giá bán, Giá trị còn lại…)` }
         return { ...kq, ok: true, loi: null, maLoi: null }
@@ -134,7 +149,7 @@ async function taiVaDoc(sp: SP, maTep: string, taiTep: TaiTep): Promise<LuotDoiS
 export async function docThuDoiSoat(sp: SP, link: string, taiTep: TaiTep = taiTepMii): Promise<LuotDoiSoat | null> {
     const maTep = maTepTuLink(link)
     if (!maTep) return null
-    const { dong: _, ...kq } = await taiVaDoc(sp, maTep, taiTep)
+    const { dong: _d, khachXin: _k, ...kq } = await taiVaDoc(sp, maTep, taiTep)
     return kq
 }
 
@@ -142,17 +157,23 @@ export async function docThuDoiSoat(sp: SP, link: string, taiTep: TaiTep = taiTe
  * MỘT lượt đọc + lưu. Giành lượt trên chính hàng nguồn (nhiều bản Cloud Run / bấm hai lần ⇒ một lượt chạy): null = chưa nối link,
  * hoặc lượt trước chưa tới `cachPhut`. `baoHong`: lượt tự động vừa từ đọc được sang hỏng ⇒ báo một tin trong app.
  */
-export async function docDoiSoat(sp: SP, o: { cachPhut: number; baoHong?: boolean }, taiTep: TaiTep = taiTepMii): Promise<LuotDoiSoat | null> {
+export async function docDoiSoat(
+    sp: SP, o: { cachPhut: number; baoHong?: boolean }, taiTep: TaiTep = taiTepMii, traTen?: TraTenDangKy,
+): Promise<LuotDoiSoat | null> {
     const cu = await docNguonDoiSoat(sp)
     if (!cu) return null
     const gianh: number = await sp.$executeRawUnsafe(
         `UPDATE "MiiNguonDoiSoat" SET "docLuc" = now() WHERE "id" = 1 AND "maTep" = $1 AND ("docLuc" IS NULL OR "docLuc" <= now() - make_interval(mins => $2::int))`,
         cu.maTep, o.cachPhut)
     if (!gianh) return null
-    const { dong, ...kq } = await taiVaDoc(sp, cu.maTep, taiTep)
+    const { dong, khachXin, ...kq } = await taiVaDoc(sp, cu.maTep, taiTep)
+    // Tệp này trước đây CÓ trang khách xin hoá đơn mà nay không thấy ⇒ không còn biết ai xin: coi là đọc hỏng, không nhận giá kỳ mới
+    if (kq.ok && !khachXin && cu.dau[DAU_KHACH_XIN] === cu.maTep) {
+        kq.ok = false; kq.maLoi = 'thieu-cot'; kq.loi = `tệp giờ ${KHONG_CO_TRANG_XIN}`
+    }
     let dau = cu.dau
     if (kq.ok) {
-        try { dau = (await luuDong(sp, dong, cu.dau)).dau } catch (e) {
+        try { dau = { ...await luuDong(sp, dong, khachXin ?? [], cu.dau), ...(khachXin ? { [DAU_KHACH_XIN]: cu.maTep } : {}) } } catch (e) {
             kq.ok = false; kq.maLoi = 'loi'; kq.loi = `đọc được tệp nhưng không lưu được — ${moTaLoi(e)}`
         }
     }
@@ -161,6 +182,9 @@ export async function docDoiSoat(sp: SP, o: { cachPhut: number; baoHong?: boolea
              "loi" = $4, "maLoi" = $5, "canhBao" = CASE WHEN $6 THEN $7::jsonb ELSE "canhBao" END, "dau" = $8::jsonb
          WHERE "id" = 1 AND "maTep" = $1`,
         cu.maTep, kq.ten, kq.ok, kq.loi, kq.maLoi, dong.length > 0, JSON.stringify(kq.canhBao.slice(0, 50)), JSON.stringify(dau))
+    if (kq.ok && khachXin) {
+        await dienKhachXin(sp, khachXin, traTen).catch(e => console.warn(`[HdMii] chưa điền được thông tin khách xin hoá đơn, các đơn đó vẫn bị giữ lại — ${tenLoi(e)}`))
+    }
     if (!kq.ok && o.baoHong && cu.docDuocLuc && !cu.maLoi) {
         await sp.notification.create({ data: {
             type: 'einvoice', title: 'Không đọc được bảng đối soát Shopee MII',

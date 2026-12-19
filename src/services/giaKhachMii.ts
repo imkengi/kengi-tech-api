@@ -12,8 +12,9 @@
  */
 import { maDonMii, maPhieuMii, NEN_TANG_MII } from '../lib/miiShopee'
 import { ghepGiaKhachTheoDong, khachTraTuGhiChu, soatXuatHoaDonMii } from '../lib/hoaDonMii'
-import type { GiaKhachMon, GiaKhachTra, KetSoatHoaDonMii } from '../lib/hoaDonMii'
+import type { GiaKhachMon, GiaKhachTra, KetSoatHoaDonMii, KhachXinChuaDuyet } from '../lib/hoaDonMii'
 import { gopDonDoiSoat, type DonDoiSoat } from '../lib/doiSoatMii'
+import { CO_CHO_DUYET } from '../lib/maChanHoaDon'
 import { moTaLoi } from '../lib/gomLoi'
 
 type SP = any
@@ -30,7 +31,7 @@ export const SQL_TAO_GIA_KHACH = `CREATE TABLE IF NOT EXISTS "MiiGiaKhach" (
 const DA_CO_BANG = new WeakMap<object, Set<string>>()
 /** Bảng MII tạo lười (lượt đọc tệp đầu tiên tạo) — cửa hàng không bán MII thì không có. Đã thấy thì nhớ, chưa thấy thì lần sau
  *  hỏi lại. Đọc hỏng ⇒ NÉM: không coi là «chưa có bảng», vì như vậy là bỏ qua khiếu nại trả hàng. */
-export async function coBangMiiLuoi(sp: SP, ten: 'MiiTraHang' | 'MiiGiaKhach' | 'MiiDoiSoat' | 'MiiNguonDoiSoat'): Promise<boolean> {
+export async function coBangMiiLuoi(sp: SP, ten: 'MiiTraHang' | 'MiiGiaKhach' | 'MiiDoiSoat' | 'MiiNguonDoiSoat' | 'MiiXinHoaDon'): Promise<boolean> {
     if (DA_CO_BANG.get(sp)?.has(ten)) return true
     const r: any[] = await sp.$queryRawUnsafe(`SELECT to_regclass('"${ten}"') IS NOT NULL AS co`)
     if (r?.[0]?.co !== true) return false
@@ -84,16 +85,30 @@ export async function docDonDoiSoat(sp: SP, sn: string): Promise<DonDoiSoat | nu
     return gopDonDoiSoat(await sp.$queryRawUnsafe(`SELECT "ky", "loai", "modelId", "soLuong", "giaBan", "loi" FROM "MiiDoiSoat" WHERE "sn" = $1`, sn))
 }
 
+/** Người mua xin hoá đơn mang tên mình mà chưa ai duyệt thông tin (services/khachXinHoaDonMii, kengi.vn/hoadon). null = không vướng. */
+async function docKhachXin(sp: SP, sn: string, thongTin: string | null | undefined): Promise<KhachXinChuaDuyet | null> {
+    if (thongTin) return thongTin.includes(CO_CHO_DUYET) ? 'cho-duyet' : null
+    try {
+        if (!(await coBangMiiLuoi(sp, 'MiiXinHoaDon'))) return null
+        const r: any[] = await sp.$queryRawUnsafe(`SELECT "sn" FROM "MiiXinHoaDon" WHERE "sn" = $1 AND "xong" IS NULL`, sn)
+        return r.length ? 'chua-co' : null
+    } catch (e) {
+        console.warn(`[HdMii] ${sn}: đọc danh sách khách xin hoá đơn hỏng — ${moTaLoi(e)}`)
+        return 'doc-hong'
+    }
+}
+
 export interface HoaDonMiiDoc extends KetSoatHoaDonMii {
     gia: GiaKhachTra | null
     /** Bảng đối soát ghi khác số người mua trả ghi ở đơn — hoá đơn vẫn theo bảng đối soát, đây là để nhắc. null = không khác. */
     lechVoiDon: number | null
 }
 
-/** Soát đơn MII + tính giá để xuất hoá đơn. `phieu` = phiếu bán kèm dòng hàng (đúng bản ghi sắp xuất). */
+/** Soát đơn MII + tính giá để xuất hoá đơn. `phieu` = phiếu bán kèm dòng hàng và vatBuyerInfo (đúng bản ghi sắp xuất).
+ *  nguoiMuaTay: người gọi đưa thẳng thông tin người mua (lib/hoaDonMii coNguoiMuaTay) ⇒ không chờ duyệt thông tin khách khai. */
 export async function docHoaDonMii(
-    sp: SP, sn: string, phieu: { status?: string | null; items?: any[] | null } | null,
-    o: { tongTien?: number | null; chapNhanChuaDoiSoat?: boolean } = {},
+    sp: SP, sn: string, phieu: { status?: string | null; items?: any[] | null; vatBuyerInfo?: string | null } | null,
+    { nguoiMuaTay, ...o }: { tongTien?: number | null; chapNhanChuaDoiSoat?: boolean; nguoiMuaTay?: boolean } = {},
 ): Promise<HoaDonMiiDoc> {
     let don: any
     try {
@@ -108,7 +123,10 @@ export async function docHoaDonMii(
     let doiSoat: DonDoiSoat | null | undefined
     try { doiSoat = await docDonDoiSoat(sp, sn) } catch (e) { console.warn(`[HdMii] ${sn}: đọc bảng đối soát hỏng — ${moTaLoi(e)}`) }
     const laMii = String(don?.platform ?? '').trim().toLowerCase() === NEN_TANG_MII
-    const soat = soatXuatHoaDonMii({ don: laMii ? don : null, phieu, vuTra: await vuTraMiiConHieuLuc(sp, sn), doiSoat, ...o })
+    const soat = soatXuatHoaDonMii({
+        don: laMii ? don : null, phieu, vuTra: await vuTraMiiConHieuLuc(sp, sn), doiSoat,
+        khachXin: phieu && !nguoiMuaTay ? await docKhachXin(sp, sn, phieu.vatBuyerInfo) : null, ...o,
+    })
     const tong = soat.khachTra
     const theoDon = soat.nguonGia === 'doi-soat' ? khachTraTuGhiChu(don?.note) : null
     const ra = (gia: GiaKhachTra | null, themLoi?: string): HoaDonMiiDoc => ({

@@ -10,7 +10,8 @@
  * Hoá đơn đã lên cơ quan thuế thì không rút lại được, nên mọi chỗ thiếu dữ liệu ở đây trả LÝ DO chứ không đoán:
  *  - chưa biết khách trả bao nhiêu ⇒ không xuất (KHÔNG rơi về giá trên phiếu);
  *  - đơn nhiều dòng mà chưa biết tiền từng dòng ⇒ không xuất (KHÔNG chia theo tỷ lệ giá nhập);
- *  - người mua không khai gì ⇒ «Bán cho người tiêu dùng», KHÔNG lấy tên / MST / email của khách «Shopee (S-Retail)» trên phiếu.
+ *  - người mua không khai gì ⇒ «Bán cho người tiêu dùng», KHÔNG lấy tên / MST / email của khách «Shopee (S-Retail)» trên phiếu;
+ *  - người mua xin hoá đơn mang tên mình mà chưa ai duyệt thông tin ⇒ không xuất, kể cả hoá đơn bán lẻ.
  *
  * Bộ soát: check:hoa-don-mii, check:ma-chan-hoa-don (nhóm G).
  */
@@ -122,6 +123,18 @@ export function phieuTheoGiaKhach<T extends { items?: any[] | null }>(phieu: T, 
 
 export const DON_MII_DA_GIAO = ['DELIVERED', 'COMPLETED']
 
+/** Người gọi đưa thẳng thông tin người mua (gõ ở màn phiếu, hoặc lệnh quản trị). Chỉ có TÊN thì chưa tính: màn phiếu tự điền «Khách lẻ». */
+export const coNguoiMuaTay = (b: any): boolean => ['buyerTaxCode', 'buyerAddress', 'buyerEmail', 'buyerIdNo'].some(k => !!String(b?.[k] ?? '').trim())
+
+/** Người mua xin hoá đơn mang tên mình mà chưa ai duyệt: thông tin đã nằm trên phiếu, kèm cờ chờ duyệt · đơn có trong danh sách xin hoá
+ *  đơn nhưng phiếu chưa có thông tin · không đọc được danh sách đó. */
+export type KhachXinChuaDuyet = 'cho-duyet' | 'chua-co' | 'doc-hong'
+const LY_DO_KHACH_XIN: Record<KhachXinChuaDuyet, string> = {
+    'cho-duyet': 'khách xin hoá đơn mang tên mình, thông tin chưa ai duyệt — kiểm lại rồi bấm Lưu ở phiếu này',
+    'chua-co': 'khách xin hoá đơn mang tên mình mà phiếu chưa có thông tin người mua — điền rồi bấm Lưu ở phiếu này',
+    'doc-hong': 'chưa đọc được danh sách khách xin hoá đơn',
+}
+
 export interface DeXuatHoaDonMii {
     don: { status?: string | null; note?: string | null } | null
     phieu: { status?: string | null } | null
@@ -131,6 +144,8 @@ export interface DeXuatHoaDonMii {
     doiSoat: Pick<DonDoiSoat, 'trangThai' | 'lyDo' | 'tong'> | null | undefined
     /** Người dùng đã gật xuất đơn CHƯA lên bảng đối soát, theo số người mua trả ghi ở đơn. */
     chapNhanChuaDoiSoat?: boolean
+    /** Bỏ trống ⇒ không vướng. */
+    khachXin?: KhachXinChuaDuyet | null
     /** Số tiền người gọi đưa để đối chiếu; bỏ trống ⇒ không đối chiếu. */
     tongTien?: number | null
 }
@@ -155,6 +170,7 @@ export function soatXuatHoaDonMii(v: DeXuatHoaDonMii): KetSoatHoaDonMii {
     else if (!TRANG_THAI_BAN.has(String(v.phieu.status || ''))) loi.push(`phiếu bán đang ở trạng thái «${v.phieu.status}»`)
     if (v.vuTra === null) loi.push('chưa đọc được danh sách trả hàng của kênh MII')
     else if (v.vuTra.length) loi.push(`đơn có khiếu nại trả hàng ${v.vuTra.map(x => x.maKhieuNai).join(', ')}`)
+    if (v.khachXin) loi.push(LY_DO_KHACH_XIN[v.khachXin])
     let khachTra: number | null = null
     let nguonGia: KetSoatHoaDonMii['nguonGia'] = null
     let cho = false
