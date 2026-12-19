@@ -1,5 +1,5 @@
 import { PlatformService, PlatformCredentials, PlatformOrder, PlatformOrderItem, PlatformProduct, TokenResponse, DanhMucSan } from './base'
-import { proxyCircuitOpen, proxyCircuitError, noteProxySuccess, noteProxyFailure, goiQuaProxy, docHetPhanHoi } from '../../lib/proxyBreaker'
+import { proxyCircuitOpen, proxyCircuitError, noteProxySuccess, noteProxyFailure, goiQuaProxy, docHetPhanHoi, loiHetLuotGoi } from '../../lib/proxyBreaker'
 import { moTaLoi } from '../../lib/gomLoi'
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -146,7 +146,7 @@ export class LazadaService extends PlatformService {
             })
         }
 
-        let lastErr: any
+        const cacLoi: any[] = []
         for (let i = 0; i < soLan; i++) {
             try {
                 const res = await attempt()
@@ -155,7 +155,7 @@ export class LazadaService extends PlatformService {
             } catch (e: any) {
                 // Ngắt mạch mở trong lúc xếp hàng: lệnh CHƯA gửi — ném nguyên, không thử lại, không đếm thêm.
                 if (e?.ngatMachProxy === true) throw e
-                lastErr = e
+                cacLoi.push(e)
                 if (i < soLan - 1) {
                     console.warn(`[Lazada fetch] lần ${i + 1} lỗi (${moTaLoi(e)}) — thử lại`)
                     await sleep(1000 * 2 ** i)
@@ -163,11 +163,7 @@ export class LazadaService extends PlatformService {
             }
         }
         if (proxy) noteProxyFailure()
-        const where = proxy ? `proxy ${proxy}` : 'Lazada trực tiếp'
-        throw new Error(
-            `Gọi ${where} thất bại sau ${soLan} lần` +
-            `${lastErr?.name === 'AbortError' ? ` (quá ${LazadaService.FETCH_TIMEOUT_MS / 1000}s)` : ''}: ${lastErr?.message || lastErr}`
-        )
+        throw loiHetLuotGoi(proxy ? `proxy ${proxy}` : 'Lazada trực tiếp', cacLoi, LazadaService.FETCH_TIMEOUT_MS)
     }
 
     /**

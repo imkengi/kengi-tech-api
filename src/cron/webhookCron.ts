@@ -1,5 +1,6 @@
 // Cron webhook đầu ra: refresh cờ fast-path (30s) + drain hàng đợi giao (12s).
 import { processWebhookQueue, refreshWebhookRegistry } from '../lib/webhookDispatch'
+import { ghiViecNen } from '../lib/viecNen'
 
 let drainTimer: NodeJS.Timeout | null = null
 let refreshTimer: NodeJS.Timeout | null = null
@@ -13,7 +14,7 @@ export function startWebhookCron(): void {
     }, 30_000)
 
     drainTimer = setInterval(() => {
-        processWebhookQueue().catch(() => { })
+        ghiViecNen('giao-webhook-ra', processWebhookQueue).catch(() => { })
     }, 12_000)
 
     console.log('🪝 Webhook cron started (refresh 30s, drain 12s)')

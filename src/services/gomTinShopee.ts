@@ -20,6 +20,7 @@ import crypto from 'crypto'
 import { laLoiMatKetNoi } from '../lib/prisma'
 import { moTaLoi } from '../lib/gomLoi'
 import { dangTat } from '../lib/choXong'
+import { doiMay } from '../lib/doiMay'
 import { giuKhoaViec, type KhoaViec } from '../lib/khoaViecNen'
 import { kichYeuCauRieng, tuGoiDuoc } from '../lib/yeuCauRieng'
 import type { PlatformOrder } from './platforms/base'
@@ -254,7 +255,7 @@ async function motLuot(pt: PhuThuocGom, tuLuc: number): Promise<{ hetGio: boolea
         await pt.goKet()
         let nhanCuoi = pt.bayGio()
         for (;;) {
-            if (!khoa.conGiu() || dangTat()) break
+            if (!khoa.conGiu() || dangTat() || doiMay.sapNghi()) break
             if (pt.bayGio() - tuLuc > NHAN_TOI_DA_MS) { hetGio = true; break }
             const ds = await pt.nhat(LO_NHAT)
             if (ds.length) {
@@ -291,6 +292,7 @@ export async function chayGomShopee(pt: PhuThuocGom = THAT): Promise<string> {
     const tu = pt.bayGio()
     let luot = 0
     for (;;) {
+        if (doiMay.sapNghi()) return 'may-sap-nghi'   // máy này đang chờ yên để nhường chỗ cho máy khác, đừng mở việc mới
         const kq = await motLuot(pt, tu)
         if (!kq) return luot ? `xong ${luot} lượt, có lượt khác nối tiếp` : 'dang-co-luot-khac'
         luot++

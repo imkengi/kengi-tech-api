@@ -17,6 +17,7 @@
  */
 import Redis from 'ioredis'
 import { nenNghiLichNen } from './trangThaiCsdl'
+import { ghiViecNen } from './viecNen'
 
 const REDIS_URL = process.env.REDIS_URL || ''
 let khoa: Redis | null = null
@@ -68,11 +69,12 @@ export function boLuotViMatCsdl(ten: string, bayGio = Date.now()): boolean {
 }
 
 /**
- * Chạy `viec` nếu giành được khoá `ten` trong `ttlMs`. Trả về true nếu đã chạy.
+ * Chạy `viecGoc` nếu giành được khoá `ten` trong `ttlMs`. Trả về true nếu đã chạy.
  * Redis không dùng được → chạy luôn (an toàn nghiệp vụ hơn là bỏ).
  */
-export async function chayNeuLanhDao(ten: string, ttlMs: number, viec: () => Promise<void> | void): Promise<boolean> {
+export async function chayNeuLanhDao(ten: string, ttlMs: number, viecGoc: () => Promise<void> | void): Promise<boolean> {
     if (boLuotViMatCsdl(ten)) return false
+    const viec = () => ghiViecNen(ten, viecGoc)
     const r = client()
     const key = `cron:leader:${ten}`
     if (!r || r.status !== 'ready') {

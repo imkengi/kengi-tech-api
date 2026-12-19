@@ -1,5 +1,6 @@
 import { registryPrisma, getStorePrisma, giuClient } from '../lib/prisma'
 import { doiChieuBaChieu } from '../lib/revenueReconcile'
+import { ghiViecNen } from '../lib/viecNen'
 
 /**
  * NHẮC ĐỐI CHIẾU BA CHIỀU SAU KHI CHỐT SỔ THÁNG — chạy ngày 05 hằng tháng, 09:00 VN.
@@ -222,7 +223,7 @@ export function startReconcileCron(): void {
         if (vn.getUTCDate() < RUN_DAY) return
         if (new Date().getUTCHours() < RUN_HOUR_UTC) return
         lastRunMonth = thang
-        runDoiChieu()
+        void ghiViecNen('doi-chieu-thang', runDoiChieu)
     }, 60 * 60 * 1000)
 }
 

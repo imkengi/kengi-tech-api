@@ -20,6 +20,7 @@ import { quetTuNgoai, chayTacVuAi } from '../cron/aiAgentCron'
 import { nhacBangChungTuNgoai } from '../cron/nhacBangChungTikTokCron'
 import { chupBoNho } from '../lib/canhBoNho'
 import { khoaNhip, dungKhoaNhip, phucVuYeuCauRieng } from '../lib/yeuCauRieng'
+import { doiMay } from '../lib/doiMay'
 
 export { khoaNhip }
 
@@ -173,6 +174,9 @@ router.post('/tick', async (req: Request, res: Response) => {
     const ai = /^kich 200|^dang-chay$|^khong-co-viec$|^may-khac/.test(ra.tacVuAi || '') ? '' : ` · AI: ${String(ra.tacVuAi).slice(0, 160)}`
     const gom = /^khong-co$|^tat$/.test(ra.gomShopee || '') ? '' : ` · gom Shopee: ${String(ra.gomShopee).slice(0, 160)}`
     console.log(`[Nhịp] ${Date.now() - batDau}ms · RAM ${ramDau.cgroupMB ?? ramDau.rssMB}→${ramCuoi.cgroupMB ?? ramCuoi.rssMB}/${ramCuoi.tranMB}MB (rss ${ramCuoi.rssMB}, heap ${ramCuoi.heapMB}, arrayBuffers ${ramCuoi.arrayBuffersMB})${video}${tua}${ai}${gom}`)
+    /* Máy này bị Tino chặn thì tự nghỉ cho Cloud Run bật máy khác (19/12/2026). Phải là bước CUỐI: thoát là hết nhịp. lib/doiMay.ts */
+    const doi = await doiMay.neuBiChan('/api/cron/tick')
+    if (doi) ra.doiMay = doi
     res.json({ success: true, data: { ...ra, ms: Date.now() - batDau } })
 })
 
@@ -208,7 +212,12 @@ router.post('/tac-vu-ai', async (req: Request, res: Response) => {
 })
 
 router.post('/xa-tin-shopee', async (req: Request, res: Response) => {
-    await phucVuYeuCauRieng(req, res, async () => (await import('../services/gomTinShopee')).chayGomShopee())
+    await phucVuYeuCauRieng(req, res, async () => {
+        const kq = await (await import('../services/gomTinShopee')).chayGomShopee()
+        // Chính lượt gom là chỗ thấy Tino chặn trước tiên ⇒ đổi máy luôn ở đây, khỏi chờ nhịp phút
+        const doi = await doiMay.neuBiChan('/api/cron/xa-tin-shopee')
+        return doi ? `${kq} · đổi máy: ${doi}` : kq
+    })
 })
 
 export default router

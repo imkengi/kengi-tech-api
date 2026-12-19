@@ -1,5 +1,6 @@
 import { registryPrisma, getStorePrisma } from '../lib/prisma'
 import { kiemTraThue } from '../lib/taxAudit'
+import { ghiViecNen } from '../lib/viecNen'
 
 /**
  * SOÁT THUẾ TỰ ĐỘNG HẰNG THÁNG.
@@ -134,7 +135,7 @@ export function startTaxAuditCron(): void {
         if (lastRunMonth === thang) return
         if (now.getUTCDate() === RUN_DAY && now.getUTCHours() >= RUN_HOUR_UTC) {
             lastRunMonth = thang
-            runSoat()
+            void ghiViecNen('soat-thue-thang', runSoat)
         }
     }, 30 * 60 * 1000)
 }

@@ -20,7 +20,7 @@ import { existsSync, readFileSync } from 'fs'
 import { join } from 'path'
 import { chonClientDeThai } from './thaiClientNhanRoi'
 import { moTaLoi } from './gomLoi'
-import { ghiMatKetNoiCsdl, ghiCsdlTotLai } from './trangThaiCsdl'
+import { ghiMatKetNoiCsdl, ghiCsdlTotLai, batDauTruyVan, xongTruyVan } from './trangThaiCsdl'
 
 const POOL_SIZE = parseInt(process.env.PRISMA_POOL_SIZE || '3', 10)
 const POOL_TIMEOUT = parseInt(process.env.PRISMA_POOL_TIMEOUT || '10', 10)
@@ -73,27 +73,32 @@ function bocThuLai<T extends { $extends: (x: any) => any }>(goc: T): T {
         name: 'thuLaiKhiMatKetNoi',
         query: {
             async $allOperations({ args, query }: any) {
-                let cuoi: any
-                for (let lan = 0; lan <= CHO_THU_LAI_MS.length; lan++) {
-                    try {
-                        const kq = await query(args)
-                        ghiCsdlTotLai()
-                        return kq
-                    } catch (e: any) {
-                        if (!laLoiMatKetNoi(e)) {
-                            if (laLoiHetChoPool(e)) ghiMatKetNoiCsdl()
-                            throw e
+                batDauTruyVan()
+                try {
+                    let cuoi: any
+                    for (let lan = 0; lan <= CHO_THU_LAI_MS.length; lan++) {
+                        try {
+                            const kq = await query(args)
+                            ghiCsdlTotLai()
+                            return kq
+                        } catch (e: any) {
+                            if (!laLoiMatKetNoi(e)) {
+                                if (laLoiHetChoPool(e)) ghiMatKetNoiCsdl()
+                                throw e
+                            }
+                            cuoi = e
+                            if (lan === CHO_THU_LAI_MS.length) break
+                            soLanThuLai++
+                            await new Promise(r => setTimeout(r, CHO_THU_LAI_MS[lan]))
                         }
-                        cuoi = e
-                        if (lan === CHO_THU_LAI_MS.length) break
-                        soLanThuLai++
-                        await new Promise(r => setTimeout(r, CHO_THU_LAI_MS[lan]))
                     }
+                    soLanThuLaiThatBai++
+                    // Thử lại hết vẫn không tới được ⇒ lịch nền ngắn nghỉ một lúc (lib/trangThaiCsdl, 17/11/2026).
+                    ghiMatKetNoiCsdl()
+                    throw cuoi
+                } finally {
+                    xongTruyVan()
                 }
-                soLanThuLaiThatBai++
-                // Thử lại hết vẫn không tới được ⇒ lịch nền ngắn nghỉ một lúc (lib/trangThaiCsdl, 17/11/2026).
-                ghiMatKetNoiCsdl()
-                throw cuoi
             },
         },
     }) as unknown as T
@@ -310,6 +315,9 @@ if (NHAN_ROI_MS > 0) {
  * truy vấn bằng mã máy. GET /api/admin/do-bo-nho đọc mấy số này. */
 let soClientDaTao = 0
 let soClientDaThai = 0
+
+/** Bao nhiêu lượt chạy dài đang giữ client cửa hàng (giuClient) trên máy này. */
+const soLuotGiuClient = () => [...branchClients.values()].reduce((t, c) => t + c.dangBan, 0)
 
 function thongKeClientStore() {
     const nay = Date.now()
@@ -623,6 +631,7 @@ export {
     laLoiMatKetNoi,
     bocThuLai,          // bộ kiểm chứng scripts/check-hang-cho-proxy.ts gọi thẳng với client giả
     thongKeClientStore,
+    soLuotGiuClient,
     getStorePrisma,
     branchIdToSchema,
     createBranchSchema,

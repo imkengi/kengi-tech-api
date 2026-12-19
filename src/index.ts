@@ -110,6 +110,7 @@ import { startAutoSync, stopAutoSync, choAutoSyncXong } from './cron/autoSync'
 import { startHanThanhToanCron } from './cron/hanThanhToanCron'
 import { startNhacBangChungTikTokCron } from './cron/nhacBangChungTikTokCron'
 import { batCoDangTat } from './lib/choXong'
+import { doiMay } from './lib/doiMay'
 import { batDauRequest, xongRequest } from './lib/trangThaiCsdl'
 import { startFlashSaleScheduler } from './cron/flashSaleScheduler'
 import { startEInvoiceQueueCron } from './cron/einvoiceQueue'
@@ -1695,6 +1696,10 @@ if (!process.env.PASSENGER_BASE_URI) {
                 startTaxDeadlineCron()
                 startReconcileCron()
                 startWeeklyBriefCron()
+                // Máy mới có tới được Tino không (mỗi máy một địa chỉ ra mạng khác nhau). Tới được thì làm luôn đơn Shopee máy trước để lại.
+                doiMay.lucBat()
+                    .then(async duong => { if (duong === 'thong') await (await import('./services/gomTinShopee')).nhipGomShopee() })
+                    .catch(e => console.warn('[Đường Tino] lúc máy bật:', e?.message || e))
             })
         })
 

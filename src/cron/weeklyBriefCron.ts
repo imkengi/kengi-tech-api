@@ -1,6 +1,7 @@
 import { registryPrisma, getStorePrisma } from '../lib/prisma'
 import { duBaoDongTien } from '../lib/cashForecast'
 import { keHoachDatHang } from '../lib/reorderPlan'
+import { ghiViecNen } from '../lib/viecNen'
 
 /**
  * BẢN TIN ĐẦU TUẦN — sáng thứ Hai 08:00 giờ VN.
@@ -274,7 +275,7 @@ export function startWeeklyBriefCron(): void {
         if (vn.getUTCDay() !== THU_HAI) return
         if (new Date().getUTCHours() < RUN_HOUR_UTC) return
         lastRunWeek = tuanMa
-        runBanTin()
+        void ghiViecNen('ban-tin-tuan', runBanTin)
     }, 60 * 60 * 1000)
 }
 

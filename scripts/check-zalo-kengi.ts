@@ -20,7 +20,8 @@ import { ZaloApiError } from 'zca-js'
 import {
     kichThuocAnh, bamCookie, laLoiZalo, laLoiTamThoi, layApi, docTrangThai, kiemTraPhien, guiTinNhom, giuPhien, LoiPhienZalo,
 } from '../src/lib/zaloKengi'
-import { chonKenhGui, guiTiepCuaHang, guiQuaKenh, taiAnhGui, guiMotNhom, phanLoaiLoiMang } from '../src/lib/zaloGui'
+import { chonKenhGui, guiTiepCuaHang, guiQuaKenh, taiAnhGui, guiMotNhom } from '../src/lib/zaloGui'
+import { phanLoaiLoiMang } from '../src/lib/loiMang'
 
 let dat = 0, hong = 0
 function ok(ten: string, dk: boolean, thucTe?: any) {

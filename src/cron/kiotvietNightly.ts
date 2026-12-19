@@ -1,6 +1,7 @@
 import { registryPrisma, getStorePrisma, giuClient } from '../lib/prisma'
 import { runSync } from '../services/kiotvietRunner'
 import { errMsg } from '../lib/errorResponse'
+import { ghiViecNen } from '../lib/viecNen'
 
 /**
  * CRON ĐÊM KIOTVIET — 00:00 VN (28/08/2026, chủ shop: "làm cron 12h đêm đồng bộ
@@ -166,7 +167,7 @@ export function startKiotVietNightlyCron(): void {
             || (now.getUTCHours() === RUN_HOUR_UTC && now.getUTCMinutes() >= RUN_MINUTE)
         if (denGio) {
             lastRunDate = today
-            void runAll()
+            void ghiViecNen('kiotviet-dem', runAll)
         }
     }, 10 * 60_000)
 }

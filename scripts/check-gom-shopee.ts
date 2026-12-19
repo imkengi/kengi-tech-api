@@ -422,6 +422,27 @@ async function main() {
         ca('A21c không đơn nào phải chờ quá 2,5 giây', dong.every(d => d.tt === 'xong' && d.xong! - d.nhan <= 2_500), Math.max(...dong.map(d => d.xong! - d.nhan)))
         ca('A21d gian khác có đơn lẻ giữa đợt ⇒ không bị nhịp của gian kia giữ lại', (le as Dong | null)!.xong! - (le as Dong | null)!.nhan <= 1_100, le)
     }
+    {
+        // A22. máy đang chờ yên để nhường chỗ cho máy khác (lib/doiMay.ts): lượt gom không được giữ chân nó
+        const { doiMay } = await import('../src/lib/doiMay')
+        const goc = doiMay.sapNghi
+        const a = sanKhau()
+        a.sk.them({ don: 'D1' })
+        doiMay.sapNghi = () => true
+        const kq = await a.dh.chay(chayGomShopee(a.pt))
+        ca('A22 máy sắp nghỉ ⇒ không mở lượt gom, tin nằm nguyên chờ máy khác', kq === 'may-sap-nghi' && a.khoa.cacLan === 0 && a.sk.tt(a.dong[0]!) === 'cho:0', { kq, tt: a.dong.map(a.sk.tt) })
+        doiMay.sapNghi = goc
+        const b = sanKhau()
+        b.sk.them({ don: 'D1' })
+        // tin về không ngớt: mỗi nửa giây một đơn, suốt năm phút
+        for (let i = 1; i <= 600; i++) b.sk.sau(i * 500, () => { b.sk.them({ don: `E${i}` }) })
+        b.sk.sau(10_000, () => { doiMay.sapNghi = () => true })
+        const tu = b.dh.nay
+        const kq2 = await b.dh.chay(chayGomShopee(b.pt))
+        doiMay.sapNghi = goc
+        ca('A22b đang gom giữa đợt dồn thì máy sắp nghỉ ⇒ làm nốt rồi dừng trong vài giây, trả khoá, không bỏ dở tin nào', kq2 === 'may-sap-nghi' && b.dh.nay - tu < 14_000
+            && b.khoa.chu === null && b.dong.every(d => d.tt !== 'dang') && b.dong.some(d => d.tt === 'cho'), { kq2, s: (b.dh.nay - tu) / 1000 })
+    }
     moLog()
 
     // ═══ B. ketLuanTin ═══

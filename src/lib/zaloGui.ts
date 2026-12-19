@@ -24,6 +24,7 @@
 
 import { registryPrisma, getStorePrisma } from './prisma'
 import { nhanDangAnh } from './anhSanPham'
+import { phanLoaiLoiMang } from './loiMang'
 import { docTrangThai, guiTinNhom, giuPhien, kichThuocAnh, type AnhGui, type KetQuaGuiZalo } from './zaloKengi'
 import { soanTin, docTuyChonCacDot, dotChuaToiGio, type TuyChonTin } from './zaloTuyChon'
 import { chupNoDauNgay } from './zaloGiaoDichNgay'
@@ -124,28 +125,7 @@ export function kiemUrlN8n(url: string): string | null {
 }
 
 /**
- * Mã lỗi mạng mà lời gọi CHẮC CHẮN CHƯA TỚI máy n8n — chưa bắt tay xong TCP (tường lửa bỏ rơi gói = hết 10 giây
- * chờ kết nối, cổng từ chối, không phân giải được tên miền, không có đường mạng). Gửi lại những lỗi này KHÔNG thể
- * làm khách nhận tin hai lần. ECONNRESET / UND_ERR_SOCKET ("other side closed") KHÔNG thuộc nhóm này: kết nối đã
- * mở, lệnh có thể đã tới n8n rồi mới đứt.
- */
-const MA_CHUA_TOI = new Set(['UND_ERR_CONNECT_TIMEOUT', 'ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH', 'EADDRNOTAVAIL'])
-
-/** "fetch failed" của Node ⇒ mã thật trong cause (AggregateError khi thử nhiều địa chỉ: mọi lần đều phải chưa tới) */
-export function phanLoaiLoiMang(e: any): { ma: string | null; chuaToi: boolean } {
-    const c = e?.cause
-    if (!c || typeof c !== 'object') return { ma: null, chuaToi: false }
-    if (Array.isArray(c.errors) && c.errors.length) {
-        const ma = c.errors.map((x: any) => String(x?.code || '?'))
-        // ETIMEDOUT trong AggregateError = từng địa chỉ hết hạn KẾT NỐI (net.connect thử lần lượt), chưa gửi gì
-        return { ma: [...new Set(ma)].join('+'), chuaToi: ma.every((m: string) => MA_CHUA_TOI.has(m) || m === 'ETIMEDOUT') }
-    }
-    const ma = c.code ? String(c.code) : null
-    return { ma, chuaToi: !!ma && (MA_CHUA_TOI.has(ma) || (ma === 'ETIMEDOUT' && c.syscall === 'connect')) }
-}
-
-/**
- * `chuaToi` = chắc chắn lệnh CHƯA tới n8n (xem MA_CHUA_TOI) ⇒ hàng đợi được thử lại thưa dần cả mấy giờ.
+ * `chuaToi` = chắc chắn lệnh CHƯA tới n8n (lib/loiMang.ts): gửi lại KHÔNG thể làm khách nhận tin hai lần ⇒ hàng đợi được thử lại thưa dần cả mấy giờ.
  * 08/12/2026 15:46–15:57: một hoá đơn thử 6 lần (hai đợt) đều "fetch failed" khi Tino chặn chập chờn từ 07:41 tới
  * 16:05 — câu lỗi chỉ ghi "n8n: fetch failed", hàng đợi bỏ cuộc sau 3 phút, chủ shop phải tự bấm Gửi lại.
  */

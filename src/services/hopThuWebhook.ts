@@ -35,7 +35,7 @@
 import crypto from 'crypto'
 import registryPrisma, { laLoiMatKetNoi } from '../lib/prisma'
 import { moTaLoi } from '../lib/gomLoi'
-import { laLoiNgatMachProxy, proxyCircuitOpen, proxyDangQuaTai } from '../lib/proxyBreaker'
+import { laLoiNgatMachProxy, laLoiChuaNoiDuoc, proxyCircuitOpen, proxyDangQuaTai } from '../lib/proxyBreaker'
 import { BANG_KHOA, damBaoBangKhoa } from '../lib/khoaViecNen'
 
 /** 'shopee-video' = push của APP Shopee Video (Set Push riêng, khoá riêng — lib/pushShopeeVideo.ts, 11/10/2026)
@@ -90,6 +90,8 @@ const BANG = '"public"."WebhookInbox"'
  * trả lại lượt thử; chờ quá 24 giờ mới bỏ cuộc cho người soi (AutoSync vẫn vớt đơn). */
 const HOAN_NGAT_MACH_GIAY = 120
 const TRAN_HOAN_NGAT_MACH_MS = 24 * 3600_000
+/** Câu trong ghi chú của tin bị hoãn vì chưa gửi được gì sang sàn — keoTinHoanVeNgay tìm theo câu này. */
+const DAU_HOAN = 'hoãn, không tính lượt'
 
 /** Quyết định cho một tin vừa hỏng vì ngắt mạch proxy (hàm thuần — bộ kiểm chứng gọi thẳng). */
 export function xuLyTinNgatMach(nhanLucMs: number, bayGio = Date.now()): { loai: 'hong' } | { loai: 'cho'; sauGiay: number } {
@@ -215,14 +217,18 @@ export function ketLuanTin(tin: Pick<TinPush, 'nhanLuc' | 'soLanThu'>, kq: KetQu
         return { trangThai: 'cho', sauGiay: Math.max(1, Math.round(kq.sauGiay)), ghiChu: kq.lyDo, traLuot: true }
     }
     const moTa = moTaLoi(kq.loi)
-    if (laLoiNgatMachProxy(kq.loi)) {
+    /* "Chưa nối được" (19/12/2026) cùng loại với ngắt mạch: mọi lượt gọi đều hỏng TRƯỚC khi gửi. Máy bị Tino chặn gặp lỗi này vài lượt đầu
+     * rồi ngắt mạch mới mở; bản cũ tính đó là những lần thử hỏng nên đơn bị đẩy sang lịch thử lại thưa dần. */
+    const chuaNoi = laLoiChuaNoiDuoc(kq.loi)
+    if (chuaNoi || laLoiNgatMachProxy(kq.loi)) {
+        const viSao = chuaNoi ? 'chưa nối được' : 'proxy đang ngắt mạch'
         const qd = xuLyTinNgatMach(tin.nhanLuc.getTime(), bayGio)
         return qd.loai === 'hong'
             ? {
-                trangThai: 'hong', ghiChu: `proxy ngắt mạch quá 24 giờ — ${moTa}`,
-                bao: { muc: 'error', cau: `❌ BỎ CUỘC: proxy ngắt mạch quá 24 giờ (cron sync còn vớt): ${moTa}` },
+                trangThai: 'hong', ghiChu: `${viSao} quá 24 giờ — ${moTa}`,
+                bao: { muc: 'error', cau: `❌ BỎ CUỘC: ${viSao} quá 24 giờ (cron sync còn vớt): ${moTa}` },
             }
-            : { trangThai: 'cho', sauGiay: qd.sauGiay, ghiChu: `proxy đang ngắt mạch — hoãn, không tính lượt: ${moTa}`, traLuot: true }
+            : { trangThai: 'cho', sauGiay: qd.sauGiay, ghiChu: `${viSao} — ${DAU_HOAN}: ${moTa}`, traLuot: true }
     }
     if (tin.soLanThu >= SO_LAN_TOI_DA) {
         return {
@@ -329,6 +335,13 @@ export async function ghiKetLuanLo(ds: Array<{ id: string; kl: KetLuan }>): Prom
         await ghiKetLuan(n.ids, n.kl)
         if (n.kl.bao) console[n.kl.bao.muc](`[Hộp thư webhook] shopee ${n.ids.length} tin (${n.ids.slice(0, 5).join(', ')}${n.ids.length > 5 ? '…' : ''}) ${n.kl.bao.cau}`)
     }
+}
+
+/** Máy bị Tino chặn sắp nhường chỗ cho máy khác (lib/doiMay.ts): tin nó đã hoãn vì chưa gửi được thì tới hạn ngay. Trả số tin. */
+export async function keoTinHoanVeNgay(): Promise<number> {
+    await damBaoBang()
+    return registryPrisma.$executeRawUnsafe(
+        `UPDATE ${BANG} SET "henLuc" = now() WHERE "trangThai" = 'cho' AND "henLuc" > now() AND "ghiChu" LIKE '%${DAU_HOAN}%'`)
 }
 
 /** Đầu mỗi lượt gom (đã giữ khoá): tin lượt trước bỏ dở ⇒ trả về hàng đợi. Trả số tin đã gỡ. */
@@ -664,6 +677,15 @@ export async function tuKiemHopThu(): Promise<{ ok: boolean; buoc: Array<{ buoc:
                 ghi('gom: gỡ tin bỏ dở', soGo >= 1 && ['loi', 'dang', 'bo'].includes(r3?.trangThai), { soGo, ...r3 })
             }
             ghi('gom: câu dò của nhịp mỗi phút', typeof (await conTinGomBoVo()) === 'boolean')
+            // Tin hoãn vì chưa gửi được ⇒ kéo về tới hạn ngay; tin hoãn vì lý do khác đứng yên. Tin thật đang hoãn cùng lý do: chỉ chạy sớm hơn.
+            if (cuaMinh.length === 2) {
+                await registryPrisma.$executeRawUnsafe(
+                    `UPDATE ${BANG} SET "trangThai" = 'cho', "henLuc" = now() + interval '1 hour',
+                        "ghiChu" = CASE WHEN "id" = $1::bigint THEN 'tự kiểm — ${DAU_HOAN}' ELSE 'tự kiểm: hoãn' END WHERE "id" = ANY($2::bigint[])`, g1.id, [g1.id, g2.id])
+                const soKeo = await keoTinHoanVeNgay()
+                const [r4, r5] = [await docDong(g1.id), await docDong(g2.id)]
+                ghi('gom: kéo tin hoãn về ngay', soKeo >= 1 && !(r4?.trangThai === 'cho' && r4?.henSauGiay > 1) && r5?.henSauGiay > 3000, { soKeo, r4, r5 })
+            }
         }
     } catch (e) {
         ghi('LỖI giữa chừng', false, moTaLoi(e))

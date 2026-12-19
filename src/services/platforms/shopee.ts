@@ -1,5 +1,5 @@
 import { PlatformService, PlatformCredentials, PlatformOrder, PlatformOrderItem, PlatformProduct, TokenResponse, DanhMucSan } from './base'
-import { proxyCircuitOpen, proxyCircuitError, noteProxySuccess, noteProxyFailure, goiQuaProxy, docHetPhanHoi } from '../../lib/proxyBreaker'
+import { proxyCircuitOpen, proxyCircuitError, noteProxySuccess, noteProxyFailure, goiQuaProxy, docHetPhanHoi, loiHetLuotGoi } from '../../lib/proxyBreaker'
 import { moTaLoi } from '../../lib/gomLoi'
 import { hoiKep } from '../../lib/hoiKep'
 import { guiJsonKemBase64, CHO_BASE64 } from '../../lib/khoiVideo'
@@ -219,7 +219,7 @@ export class ShopeeService extends PlatformService {
             })
             : attempt())
 
-        let lastErr: any
+        const cacLoi: any[] = []
         for (let i = 0; i < soLan; i++) {
             try {
                 const res = await motLan()
@@ -229,7 +229,7 @@ export class ShopeeService extends PlatformService {
                 // Ngắt mạch mở trong lúc xếp hàng: lệnh CHƯA gửi — ném nguyên (giữ chuaGui), không thử lại,
                 // không đếm là proxy hỏng thêm lần nữa.
                 if (e?.ngatMachProxy === true) throw e
-                lastErr = e
+                cacLoi.push(e)
                 const timedOut = e?.name === 'AbortError'
                 // Đợi tăng dần: proxy nghẽn vì bị bắn dồn thì thử lại ngay chỉ làm nghẽn thêm.
                 if (i < soLan - 1) {
@@ -239,11 +239,7 @@ export class ShopeeService extends PlatformService {
             }
         }
         if (proxy) noteProxyFailure()
-        const where = proxy ? `proxy ${proxy}` : 'Shopee trực tiếp'
-        throw new Error(
-            `Gọi ${where} thất bại sau ${soLan} lần` +
-            `${lastErr?.name === 'AbortError' ? ` (quá ${hanMs / 1000}s)` : ''}: ${lastErr?.message || lastErr}`
-        )
+        throw loiHetLuotGoi(proxy ? `proxy ${proxy}` : 'Shopee trực tiếp', cacLoi, hanMs)
     }
 
     protected async httpGet(url: string, _headers?: Record<string, string>, hanMs?: number, kepSauMs?: number): Promise<any> {

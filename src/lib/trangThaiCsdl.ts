@@ -24,6 +24,9 @@ const nghiMs = () => Math.max(10_000, parseInt(process.env.CSDL_NGHI_MS || '', 1
 let lanMatCuoi = 0
 let soLanMat = 0
 let dangPhucVu = 0
+let phucVuLuc = 0
+let dangTruyVan = 0
+let truyVanLuc = 0
 
 /** Hỏng kết nối CSDL lần CUỐI (đã thử lại hết) — gọi từ bocThuLai. */
 export function ghiMatKetNoiCsdl(bayGio = Date.now()): void {
@@ -44,11 +47,27 @@ export function csdlVuaMatKetNoi(bayGio = Date.now()): boolean {
  * khi có ít nhất MỘT request đang xử lý ⇒ đếm = 0 nghĩa là việc nền đang chạy chay không CPU. */
 export function batDauRequest(): void {
     dangPhucVu++
+    phucVuLuc = Date.now()
 }
 
 export function xongRequest(): void {
     if (dangPhucVu > 0) dangPhucVu--
+    phucVuLuc = Date.now()
 }
+
+/* Câu lệnh CSDL đang chạy, đếm ở lib/prisma.bocThuLai. Cùng với số yêu cầu đang mở, lib/mayDangBan.ts dùng để biết máy có đang dở
+ * việc gì không. `luc` = lần cuối có một cái bắt đầu / kết thúc. */
+export function batDauTruyVan(): void {
+    dangTruyVan++
+}
+
+export function xongTruyVan(): void {
+    if (dangTruyVan > 0) dangTruyVan--
+    truyVanLuc = Date.now()
+}
+
+export const yeuCauDangMo = () => ({ so: dangPhucVu, luc: phucVuLuc })
+export const truyVanDangChay = () => ({ so: dangTruyVan, luc: truyVanLuc })
 
 /** Lịch nền nên bỏ lượt này không. */
 export function nenNghiLichNen(bayGio = Date.now()): boolean {
@@ -65,9 +84,7 @@ export function thongKeTrangThaiCsdl() {
     }
 }
 
-/** Chỉ cho bộ kiểm chứng (scripts/check-hang-cho-proxy.ts). */
+/** Chỉ cho bộ kiểm chứng (scripts/check-hang-cho-proxy.ts, check-doi-may.ts). */
 export function _datLaiTrangThaiCsdl(): void {
-    lanMatCuoi = 0
-    soLanMat = 0
-    dangPhucVu = 0
+    lanMatCuoi = soLanMat = dangPhucVu = phucVuLuc = dangTruyVan = truyVanLuc = 0
 }

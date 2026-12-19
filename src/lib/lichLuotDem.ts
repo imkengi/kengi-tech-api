@@ -20,6 +20,7 @@
  */
 import { coHan } from './coHan'
 import { moTaLoi } from './gomLoi'
+import { ghiViecNen } from './viecNen'
 
 const PHUT = 60_000
 /** Lượt không đổi bước lâu chừng này là kẹt. Phải dài hơn mọi hạn bên trong lượt (einvoiceQueue › HAN_LUOT_DEM). */
@@ -249,7 +250,7 @@ export function taoLichDem(c: CauHinhLichDem) {
         const luot = new TheoDoiLuot(++soLuot, ngay, dongHo)
         dangChay = luot
         console.log(`${c.ten} lượt #${luot.so} (đêm ${ngay}) bắt đầu${chi ? ` — chạy lại: ${chi.map(x => x.name).join(', ')}` : ''}`)
-        chayLuot(luot, chi).catch(e => {
+        ghiViecNen(c.ten, () => chayLuot(luot, chi)).catch(e => {
             // chayLuot tự bắt hết; tới được đây là lỗi lập trình — vẫn không được để cờ kẹt lại
             console.error(`${c.ten} Fatal:`, moTaLoi(e))
             if (dangChay === luot) dangChay = null

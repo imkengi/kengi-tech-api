@@ -30,6 +30,7 @@ import { registryPrisma, getStorePrisma, giuClient } from '../lib/prisma'
 import { giatMotViec, dangMotViec } from '../services/mktDangBai'
 import { chonLuotCanLamMoi, keoSoLieu, danhDauHong } from '../services/mktSoLieu'
 import { dangTat } from '../lib/choXong'
+import { ghiViecNen } from '../lib/viecNen'
 import { moTaLoi } from '../lib/gomLoi'
 
 const NHIP_MS = 60_000
@@ -112,7 +113,7 @@ export async function nhipMktTuNgoai(): Promise<'xong' | 'dang-chay'> {
 
 export function startMktWorker(): void {
     if (hen) return
-    hen = setInterval(() => { void motLuot() }, NHIP_MS)
+    hen = setInterval(() => { void ghiViecNen('mkt-worker', motLuot) }, NHIP_MS)
     /* `unref()` để hẹn giờ không giữ tiến trình sống — thiếu nó thì container
      * không thoát được lúc Cloud Run thu hồi, và bị giết bằng SIGKILL. */
     if (typeof hen.unref === 'function') hen.unref()

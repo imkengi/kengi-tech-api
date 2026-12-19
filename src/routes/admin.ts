@@ -13,6 +13,7 @@ import { invalidateStoreStatus } from '../lib/storeStatusCache'
 import { thongKeHopThu, tuKiemHopThu, chayLaiPushHong } from '../services/hopThuWebhook'
 import { thongKeGom } from '../services/gomTinShopee'
 import { xemKhoaViec } from '../lib/khoaViecNen'
+import { doiMay } from '../lib/doiMay'
 import { moTaLoi } from '../lib/gomLoi'
 import { apLocTon, lapBaoCaoTonKho } from '../lib/tonKho'
 import { canhWebhookKiotViet } from '../cron/kiotvietWebhookWatchdog'
@@ -14995,12 +14996,22 @@ router.post('/thu-tao-schema', async (req: Request, res: Response) => {
  * client.daTao leo nhanh = client cửa hàng bị mở đi mở lại. */
 /* HỘP THƯ WEBHOOK SÀN (13/09/2026) — xem services/hopThuWebhook.ts.
  * GET  /do-hop-thu-webhook          : 24 h theo trạng thái, thời gian xử lý, dòng đang chờ, lỗi gần đây; lượt gom push Shopee
- *                                     (đếm từ lúc bản máy TRẢ LỜI khởi động) + khoá việc nền đang giữ
+ *                                     (đếm từ lúc bản máy TRẢ LỜI khởi động) + khoá việc nền đang giữ + đường tới Tino của máy đó
+ * POST /doi-may                     : máy nhận được yêu cầu này tự nghỉ lúc yên, Cloud Run bật máy khác (lib/doiMay.ts). Thoát thật thì
+ *                                     yêu cầu này đứt (503); trả lời được nghĩa là CHƯA đổi, kèm lý do
  * POST /thu-hop-thu-webhook         : chạy dòng GIẢ qua mọi câu SQL trên DB thật rồi xoá (chạy ngay sau deploy)
  * POST /hop-thu-webhook/chay-lai-hong {platform?} : đưa push đã bỏ cuộc về hàng đợi (sau khi chữa nguyên nhân) */
 router.get('/do-hop-thu-webhook', async (_req: Request, res: Response) => {
     try {
-        res.json({ success: true, data: { ...(await thongKeHopThu()), gomShopee: thongKeGom(), khoaViecNen: await xemKhoaViec() } })
+        res.json({ success: true, data: { ...(await thongKeHopThu()), gomShopee: thongKeGom(), khoaViecNen: await xemKhoaViec(), doiMay: doiMay.trangThai() } })
+    } catch (e: any) {
+        res.status(500).json({ success: false, error: moTaLoi(e) })
+    }
+})
+
+router.post('/doi-may', async (_req: Request, res: Response) => {
+    try {
+        res.status(409).json({ success: false, error: `Chưa đổi máy: ${await doiMay.theoLenh('/api/admin/doi-may')}` })
     } catch (e: any) {
         res.status(500).json({ success: false, error: moTaLoi(e) })
     }

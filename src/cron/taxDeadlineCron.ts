@@ -1,5 +1,6 @@
 import { registryPrisma, getStorePrisma } from '../lib/prisma'
 import { suyHoSoThue, gieoLichNghiaVu, locMocCanNhac } from '../lib/taxCalendarStore'
+import { ghiViecNen } from '../lib/viecNen'
 
 /**
  * NHẮC HẠN NỘP THUẾ — chạy hằng ngày 08:00 giờ VN.
@@ -125,7 +126,7 @@ export function startTaxDeadlineCron(): void {
         if (lastRunDay === ngay) return
         if (now.getUTCHours() >= RUN_HOUR_UTC) {
             lastRunDay = ngay
-            runNhac()
+            void ghiViecNen('nhac-han-thue', runNhac)
         }
     }, 30 * 60 * 1000)
 }

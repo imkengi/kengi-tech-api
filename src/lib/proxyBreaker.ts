@@ -20,6 +20,8 @@
  * chỉ nghĩa là thử lại sớm hơn, không gây hại.
  */
 
+import { phanLoaiLoiMang } from './loiMang'
+
 const FAIL_THRESHOLD = 5          // số lần hỏng liên tiếp thì mở mạch
 const COOLDOWN_MS = 2 * 60_000    // nghỉ 2 phút rồi cho thử lại
 
@@ -63,6 +65,25 @@ export function laLoiNgatMachProxy(e: any): boolean {
     return s.includes(DAU_NGAT_MACH) || s.includes(DAU_QUA_TAI)
 }
 
+const DAU_CHUA_NOI = 'chưa nối được tới bên kia, lệnh chưa gửi'
+
+/**
+ * Lỗi cuối của một lời gọi sàn đã thử hết các lượt. MỌI lượt đều chưa nối được thì nói thẳng ra (cờ `chuaNoiDuoc` + câu chữ): hộp thư
+ * webhook hẹn lại mà không tính là một lần thử (19/12/2026). Cờ này KHÔNG phải ngắt mạch (proxy hỏng thật, vẫn đếm) và cũng không phải
+ * `chuaGui`: các lệnh ghi giữ nguyên cách xử "không rõ" của chúng.
+ */
+export function loiHetLuotGoi(noi: string, cacLoi: any[], hanMs: number): Error {
+    const cuoi = cacLoi[cacLoi.length - 1]
+    const chuaNoi = cacLoi.length > 0 && cacLoi.every(e => phanLoaiLoiMang(e).chuaToi)
+    return Object.assign(new Error(
+        `Gọi ${noi} thất bại sau ${cacLoi.length} lần` +
+        `${cuoi?.name === 'AbortError' ? ` (quá ${hanMs / 1000}s)` : ''}${chuaNoi ? ` — ${DAU_CHUA_NOI}` : ''}: ${cuoi?.message || cuoi}`
+    ), chuaNoi ? { chuaNoiDuoc: true } : {})
+}
+
+/** Cả lỗi đã bị tầng trên bọc lại thành chuỗi khác (mất cờ) cũng nhận ra. */
+export const laLoiChuaNoiDuoc = (e: any): boolean => !!e && (e.chuaNoiDuoc === true || String(e.message ?? e).includes(DAU_CHUA_NOI))
+
 export function noteProxySuccess(): void {
     if (consecutiveFailures > 0) {
         console.log(`[Proxy] kết nối lại được sau ${consecutiveFailures} lần hỏng — đóng ngắt mạch`)
@@ -80,6 +101,15 @@ export function noteProxyFailure(): void {
             `nghỉ ${COOLDOWN_MS / 1000}s. Gọi tiếp lúc này chỉ đốt thời gian và có thể kéo dài thời gian bị chặn.`
         )
     }
+}
+
+/** Số lời gọi hỏng liên tiếp tới giờ (0 = lời gọi gần nhất được) — lib/doiMay.ts thấy khác 0 thì đo lại đường tới Tino. */
+export const soLanProxyHong = () => consecutiveFailures
+
+/** Đã đo chắc là máy này không tới được proxy (lib/doiMay.ts) ⇒ ngắt mạch ngay, khỏi chờ đủ 5 lời gọi mỗi cái treo 33 giây. */
+export function moNgatMachNgay(): void {
+    consecutiveFailures = Math.max(consecutiveFailures, FAIL_THRESHOLD)
+    openedAt = Date.now()
 }
 
 /* ─── HÀNG CHỜ GỌI PROXY (17/11/2026) ─────────────────────────────────────────
