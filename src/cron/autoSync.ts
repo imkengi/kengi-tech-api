@@ -1021,17 +1021,19 @@ export function startAutoSync() {
     setTimeout(() => {
         // Dọn đơn cũ + dọn video đóng hàng quá 45 ngày chung nhịp 24h.
         // Video cleanup tự bọc lỗi từng store — không cho nó làm đổ cleanup đơn.
-        const runAllCleanup = () => {
-            runCleanup()
+        // Chờ cả ba xong mới coi là hết lượt: máy đang dọn dở thì không tự nghỉ (lib/doiMay.ts)
+        const runAllCleanup = async () => {
+            const don = runCleanup()
             /* ĐỐI CHIẾU NỢ KHÁCH VỚI KIOTVIET mỗi 24h — lưới an toàn cho lamTuoiNoKhach.
              * 18/08/2026: 39/593 khách HUTI kẹt debt=0 trong khi KV nói > 0 (857,7 triệu).
              * Chạy nền, tự bọc lỗi từng cửa hàng, không được làm đổ cleanup. */
-            import('./doiChieuNoKiotViet')
+            const no = import('./doiChieuNoKiotViet')
                 .then(m => m.runDoiChieuNoKiotViet())
                 .catch(e => console.error('[DoiChieuNoKV] không chạy được:', e?.message || e))
-            import('./driveVideoCleanup')
+            const video = import('./driveVideoCleanup')
                 .then(m => m.runDriveVideoCleanup())
                 .catch(e => console.error('[VideoCleanup] không chạy được:', e?.message || e))
+            await Promise.all([don, no, video])
         }
         const chayDon = () => chayNeuLanhDao('auto-cleanup', 60 * 60_000, runAllCleanup)
         chayDon()
