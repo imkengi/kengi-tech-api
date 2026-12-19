@@ -1997,6 +1997,25 @@ export interface KetQuaMaChanHoaDon {
     phieu: KetQuaPhieu[]
 }
 
+/** Lượt đêm TRÊN GIẤY theo cấu hình HĐĐT `extra`, CHỈ ĐỌC. `dong` = dòng hàng đợi đã đọc theo id phiếu (số tiền nằm ở đó). */
+async function luotDemTrenGiay(prisma: any, extra: any, now: Date) {
+    const moc = mocQuetDem(extra, now)
+    const { autoFrom, autoFromMii, sweepFrom } = moc
+    const dong = new Map<string, any>()
+    const luot = await chayLuotDem<any>({
+        docTrang: async (offset, limit) => {
+            const trang = await findInvoiceQueue(prisma, { from: sweepFrom, to: now, limit, offset, miiTu: autoFromMii })
+            for (const r of trang) dong.set(String(r.id), r)
+            return trang
+        },
+        docChotTon: ds => docChotTonDem(prisma, ds),
+        docChoDuyet: ids => docPhieuChoDuyet(prisma, ids),
+        khiChoDuyetHong: 'nem',
+        // Không truocKhiLoc (hỏi Shopee sẽ phải GHI lên phiếu), không xuat ⇒ mô phỏng: qua chốt = NCC phát hành được.
+    }, { autoFrom, autoFromMii })
+    return { ...moc, luot, dong }
+}
+
 /**
  * MÃ ĐANG CHẶN HOÁ ĐƠN — chạy lại lượt tự xuất 20:30 TRÊN GIẤY, CHỈ ĐỌC.
  *
@@ -2023,16 +2042,8 @@ export async function maChanHoaDon(prisma: any, opts: { now?: Date } = {}): Prom
     const nhaCungCap = config.provider ? String(config.provider) : null
     if (!getProvider(String(config.provider || '').toLowerCase())) return { ...rong, trangThai: 'ncc-khong-ho-tro', nhaCungCap }
 
-    const extra = parseConfigExtra(config)
-    const { autoFrom, autoFromMii, sweepFrom } = mocQuetDem(extra, now)
+    const { autoFrom, sweepFrom, luot } = await luotDemTrenGiay(prisma, parseConfigExtra(config), now)
     const tuXuatBat = !!autoFrom && !Number.isNaN(autoFrom.getTime())
-    const luot = await chayLuotDem<any>({
-        docTrang: (offset, limit) => findInvoiceQueue(prisma, { from: sweepFrom, to: now, limit, offset, miiTu: autoFromMii }),
-        docChotTon: ds => docChotTonDem(prisma, ds),
-        docChoDuyet: ids => docPhieuChoDuyet(prisma, ids),
-        khiChoDuyetHong: 'nem',
-        // Không truocKhiLoc (hỏi Shopee sẽ phải GHI lên phiếu), không xuat ⇒ mô phỏng: qua chốt = NCC phát hành được.
-    }, { autoFrom, autoFromMii })
     const dem = demKetQua(luot.ketQua)
     const cauTran = moTaChamTran(luot)
     return {
@@ -2122,6 +2133,63 @@ export async function miiChoXuatTheoNgay(prisma: any, den: Date = new Date()): P
                 COUNT(*) FILTER (WHERE ${bt.tien} IS NULL)::int AS "chuaBietTien",
                 COUNT(*) FILTER (WHERE ${bt.traHang})::int AS "traHang"
          ${queueFrom(tu, null)} AND ${LA_MII} GROUP BY 1 ORDER BY 1`, DELIVERED_STATUSES, tu, den, RETURN_STATUSES)
+}
+
+/** Cộng các ngày giao từ `tu` ('YYYY-MM-DD') trở đi — cùng phép cộng với khung «Tự xuất cho đơn Shopee MII» trên web. */
+export function congNgayMii(ds: NgayMiiChoXuat[], tu: string) {
+    const cong = ds.filter(d => d.ngay >= tu).reduce((s, d) => ({
+        soDon: s.soDon + Number(d.doiSoat), tongTien: s.tongTien + Number(d.tienDoiSoat),
+        chuaCoGia: s.chuaCoGia + Number(d.phieu) - Number(d.doiSoat), traHang: s.traHang + Number(d.traHang),
+    }), { soDon: 0, tongTien: 0, chuaCoGia: 0, traHang: 0 })
+    // Số đem đi hỏi chủ shop và so lại lúc bật là SỐ ĐỒNG — phần lẻ do cộng số thực không được làm con số đã gật thành «khác»
+    return { ...cong, tongTien: Math.round(cong.tongTien) }
+}
+
+/** Công tắc tự xuất của đơn MII + đơn chờ hoá đơn theo ngày giao + bảng đối soát (nguồn đơn giá). Chỉ đọc. */
+export async function tinhTrangTuXuatMii(prisma: any) {
+    const moc = mocTuXuatMii(parseConfigExtra(await getActiveConfig(prisma, { nemLoi: true })))
+    const ngay = await miiChoXuatTheoNgay(prisma)
+    const { tomTatDoiSoat } = await import('../services/doiSoatMii')
+    return { bat: !!moc, tu: moc ? moc.toISOString() : null, ngay, doiSoat: await tomTatDoiSoat(prisma) }
+}
+
+/** 0h giờ VN của ngày bắt đầu tự xuất ('YYYY-MM-DD'); sai khuôn hoặc chưa tới ⇒ null. */
+export function mocTuNgayVN(ngay: string): Date | null {
+    const d = /^\d{4}-\d{2}-\d{2}$/.test(ngay) ? new Date(`${ngay}T00:00:00+07:00`) : null
+    return d && !Number.isNaN(d.getTime()) && d.getTime() <= Date.now() ? d : null
+}
+
+/** Bật (từ mốc giao hàng `moc`) hoặc tắt (null) tự xuất của đơn MII. Công tắc RIÊNG, không đụng công tắc của đơn sàn khác. */
+export async function datTuXuatMii(prisma: any, moc: Date | null): Promise<{ autoIssueMii: boolean; autoIssueMiiSince: string | null } | null> {
+    const config = await getActiveConfig(prisma, { nemLoi: true })
+    if (!config) return null
+    const extra = parseConfigExtra(config)
+    extra.autoIssueMii = !!moc
+    if (moc) extra.autoIssueMiiSince = moc.toISOString()
+    await prisma.eInvoiceConfig.update({ where: { id: config.id }, data: { extra: JSON.stringify(extra) } })
+    return { autoIssueMii: !!moc, autoIssueMiiSince: moc ? moc.toISOString() : null }
+}
+
+/** Nếu tự xuất của đơn MII bật từ `moc` thì LƯỢT ĐÊM KẾ TIẾP ra những tờ nào — lượt đêm trên giấy, CHỈ ĐỌC. Đơn sàn khác đứng chung
+ *  hàng và trừ chung tồn kho thuế, nên đơn MII đủ tồn khi đứng một mình vẫn có thể phải chờ. null = chưa cấu hình nhà cung cấp. */
+export async function xemTruocTuXuatMii(prisma: any, moc: Date, now: Date = new Date()) {
+    const config = await getActiveConfig(prisma, { nemLoi: true })
+    if (!config) return null
+    const { luot, dong } = await luotDemTrenGiay(prisma, { ...parseConfigExtra(config), autoIssueMii: true, autoIssueMiiSince: moc.toISOString() }, now)
+    // Phiếu khách đã gửi thông tin mà CHƯA lên bảng đối soát đứng sẵn trong hàng, nhưng đường xuất sẽ chừa lại — không tính là ra hoá đơn
+    const mii = luot.ketQua.filter(k => laPhieuMii(k.receiptNumber) && !dong.get(k.id)?.choDoiSoat)
+    const gop = (loai: string) => {
+        const ds = mii.filter(k => k.ketQua === loai)
+        return { soDon: ds.length, tien: ds.reduce((s, k) => s + (Number(dong.get(k.id)?.total) || 0), 0) }
+    }
+    return {
+        raHoaDon: gop('qua'),
+        thieuChungTu: { ...gop('chan'), ma: gomMaChan(mii, luot.phieu, luot.tonSau).map(m => ({ sku: m.sku, soDon: m.soPhieu })) },
+        /** Đơn sàn khác cùng ra lượt đó. */
+        sanKhac: luot.ketQua.filter(k => k.ketQua === 'qua' && !laPhieuMii(k.receiptNumber)).length,
+        /** Phiếu mọi sàn chưa được xét vì lượt đủ trần gọi nhà cung cấp — đêm sau tiếp. */
+        chuaToiLuot: luot.soChuaToiLuot,
+    }
 }
 
 // GET /einvoice/queue — hàng đợi + thống kê (tổng/theo sàn/theo ngày) + phân trang.
@@ -2671,11 +2739,7 @@ router.put('/queue/auto', einvoiceAuth, requireRole('admin', 'manager', 'superad
 router.get('/queue/mii', einvoiceAuth, requirePermission('einvoice.view'), async (req: AuthRequest, res: Response) => {
     try {
         await ensureTables(req)
-        const prisma = req.storePrisma! as any
-        const moc = mocTuXuatMii(parseConfigExtra(await getActiveConfig(prisma, { nemLoi: true })))
-        const ngay = await miiChoXuatTheoNgay(prisma)
-        const { tomTatDoiSoat } = await import('../services/doiSoatMii')
-        res.json({ success: true, data: { bat: !!moc, tu: moc ? moc.toISOString() : null, ngay, doiSoat: await tomTatDoiSoat(prisma) } })
+        res.json({ success: true, data: await tinhTrangTuXuatMii(req.storePrisma! as any) })
     } catch (err: any) {
         console.error('[EInvoiceQueue route]', err?.message || err)
         res.status(500).json({ success: false, error: errMsg(err) })
@@ -2706,23 +2770,13 @@ router.put('/queue/mii/doi-soat', einvoiceAuth, requireRole('admin', 'manager', 
 router.put('/queue/auto-mii', einvoiceAuth, requireRole('admin', 'manager', 'superadmin'), async (req: AuthRequest, res: Response) => {
     try {
         await ensureTables(req)
-        const prisma = req.storePrisma! as any
         const bat = req.body?.enabled === true
         const tuNgay = String(req.body?.from ?? '').trim()
-        let moc = new Date()
-        if (bat && tuNgay) {
-            moc = new Date(`${tuNgay}T00:00:00+07:00`)
-            if (!/^\d{4}-\d{2}-\d{2}$/.test(tuNgay) || Number.isNaN(moc.getTime()) || moc.getTime() > Date.now()) {
-                return res.status(400).json({ success: false, error: 'Ngày bắt đầu không hợp lệ — cần một ngày đã qua, dạng 2026-12-18' })
-            }
-        }
-        const config = await getActiveConfig(prisma, { nemLoi: true })
-        if (!config) return res.status(400).json({ success: false, error: 'Chưa cấu hình NCC hóa đơn — vào Cài đặt hoá đơn điện tử trước' })
-        const extra = parseConfigExtra(config)
-        extra.autoIssueMii = bat
-        if (bat) extra.autoIssueMiiSince = moc.toISOString()
-        await prisma.eInvoiceConfig.update({ where: { id: config.id }, data: { extra: JSON.stringify(extra) } })
-        res.json({ success: true, data: { autoIssueMii: bat, autoIssueMiiSince: bat ? extra.autoIssueMiiSince : null } })
+        const moc = !bat ? null : tuNgay ? mocTuNgayVN(tuNgay) : new Date()
+        if (bat && !moc) return res.status(400).json({ success: false, error: 'Ngày bắt đầu không hợp lệ — cần một ngày đã qua, dạng 2026-12-18' })
+        const data = await datTuXuatMii(req.storePrisma! as any, moc)
+        if (!data) return res.status(400).json({ success: false, error: 'Chưa cấu hình NCC hóa đơn — vào Cài đặt hoá đơn điện tử trước' })
+        res.json({ success: true, data })
     } catch (err: any) {
         console.error('[EInvoiceQueue route]', err?.message || err)
         res.status(500).json({ success: false, error: errMsg(err) })

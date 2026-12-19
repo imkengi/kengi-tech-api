@@ -4,12 +4,14 @@
  * Người mua = người mua cuối trên Shopee, đơn giá = cột «Giá bán» của bảng đối soát (luật ở lib/hoaDonMii, đọc ở services/giaKhachMii).
  * Hơn các đường xuất khác ở chỗ: CHẠY THỬ là mặc định — đi hết mọi chốt rồi trả nội dung sẽ gửi, chỉ ghi: true mới xuất — và đối
  * chiếu được số tiền người gọi đưa vào.
+ *
+ * Cuối tệp: công tắc TỰ XUẤT của đơn MII qua /admin/tu-xuat-mii (19/12/2026) — xem trước, và chỉ bật khi đúng con số chủ shop đã gật.
  */
 import type { EInvoiceData } from './einvoice'
 import { maPhieuMii } from '../lib/miiShopee'
 import { mstHopLe } from '../lib/hoaDonKhach'
 import { docHoaDonMii } from './giaKhachMii'
-import { issueInvoiceForTransaction } from '../routes/einvoice'
+import { congNgayMii, datTuXuatMii, issueInvoiceForTransaction, mocTuNgayVN, tinhTrangTuXuatMii, xemTruocTuXuatMii } from '../routes/einvoice'
 
 type SP = any
 
@@ -92,4 +94,27 @@ export async function xuatHoaDonMii(
         kq.hoaDon = hd || { id: r.record.id, status: r.record.status }
     }
     return kq
+}
+
+const LOI_NGAY = 'cần ngày bắt đầu đã qua, dạng 2026-12-18'
+
+/** Bật tự xuất cho đơn MII giao từ ngày `tu` thì ra bao nhiêu hoá đơn, bao nhiêu tiền, đêm kế tiếp ra được bao nhiêu. Chỉ đọc. */
+export async function xemTuXuatMii(sp: SP, tu: string) {
+    const moc = mocTuNgayVN(tu)
+    if (!moc) return { loi: LOI_NGAY }
+    const { ngay, ...tinhTrang } = await tinhTrangTuXuatMii(sp)
+    return { ...tinhTrang, neuBat: { tu, ...congNgayMii(ngay, tu), luotKeTiep: await xemTruocTuXuatMii(sp, moc) } }
+}
+
+/** BẬT tự xuất cho đơn MII giao từ ngày `tu`. soDon + tongTien = con số chủ shop đã gật: số hiện tại khác đi thì KHÔNG bật, trả số hiện
+ *  tại để hỏi lại — hoá đơn đã lên cơ quan thuế không rút lại được. */
+export async function batTuXuatMii(sp: SP, o: { tu: string; soDon: number; tongTien: number }) {
+    const moc = mocTuNgayVN(o.tu)
+    if (!moc) return { ok: false as const, loi: LOI_NGAY }
+    const { soDon, tongTien } = congNgayMii((await tinhTrangTuXuatMii(sp)).ngay, o.tu)
+    if (soDon !== o.soDon || tongTien !== o.tongTien) {
+        return { ok: false as const, lech: { soDon, tongTien }, loi: `số hiện tại là ${soDon} đơn, ${tongTien}đ — khác con số đã gật, chưa bật` }
+    }
+    const kq = await datTuXuatMii(sp, moc)
+    return kq ? { ok: true as const, ...kq, soDon, tongTien } : { ok: false as const, loi: 'cửa hàng chưa cấu hình nhà cung cấp hoá đơn điện tử' }
 }

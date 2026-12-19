@@ -19,6 +19,7 @@
  *     POST /issue, /queue/run theo tick, lượt đêm) phải xuất theo GIÁ KHÁCH TRẢ; chưa đủ điều kiện thì chừa lại kèm lý do —
  *     không bản ghi EInvoice (kể cả ERROR), không gọi NCC, lô chạy tiếp; nháp /from-sale vẫn chặn hẳn. Lượt đêm CHỈ đụng tới
  *     phiếu MII khi công tắc riêng bật (từ mốc của nó) hoặc khách đã gửi thông tin. Phiếu Shopee thường / quầy xuất như cũ.
+ *     Xem trước công tắc (xemTuXuatMii) phải ra ĐÚNG những tờ đêm thật xuất; batTuXuatMii chỉ bật khi đúng con số đã gật.
  *  H. TRẦN = SỐ LẦN GỌI NHÀ CUNG CẤP, không phải số phiếu đầu hàng đợi (17/12/2026): phiếu bị chặn ở đầu
  *     hàng ≥ trần vẫn để phiếu mới xuất được; đủ 300 lần gọi thì dừng và BÁO; hàng đợi dài hơn trần quét thì
  *     BÁO; VNPT hỏng không ăn tồn; chốt tồn của đường xuất chặn giữa lượt ⇒ danh sách thiếu có cấu trúc;
@@ -31,6 +32,7 @@ import express from 'express'
 import type { AddressInfo } from 'net'
 import einvoiceRouter, { maChanHoaDon, issueInvoiceForTransaction, phieuThuocDonMii, LOI_CHAN_HD_MII } from '../src/routes/einvoice'
 import { ghiChuDonMii } from '../src/lib/miiShopee'
+import { batTuXuatMii, xemTuXuatMii } from '../src/services/hoaDonMii'
 import { runQueueForStore } from '../src/cron/einvoiceQueue'
 import { getProvider } from '../src/services/einvoice'
 import {
@@ -80,6 +82,7 @@ type Db = {
 
 const ngayTruoc = (ngay: number, gio = 0) => new Date(Date.now() - ngay * 86400_000 + gio * 3600_000)
 const khoa = (s: unknown) => String(s ?? '').trim().toLowerCase()
+const ngayVN = (d: Date) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Ho_Chi_Minh' }).format(d)
 
 function dbMoi(cauHinh: { provider?: string; extra?: any } | null): Db {
     return {
@@ -211,7 +214,24 @@ function taoPrisma(db: Db, o: { choGhi?: boolean; hong?: string[]; sauDocNhap?: 
                 buyerTaxCode: null, buyerAddress: null, orderDate: t.don.createdAt,
                 deliveredAt: t.don.deliveredAt || t.don.createdAt, orderStatus: 'COMPLETED', platform: t.don.nenTang,
                 hasReturn: t.don.traHang, hasBuyerInfo: t.vatBuyerInfo !== null,
+                choDoiSoat: laMii(t) && tienDoiSoat(t) === null,
             }))
+    }
+    // Đơn MII chưa có hoá đơn gom theo ngày giao (miiChoXuatTheoNgay) — mọi đơn, kể cả chưa lên bảng đối soát
+    const miiTheoNgay = (params: any[]) => {
+        const [, from, to] = params
+        const theo = new Map<string, any>()
+        for (const t of Object.values(db.phieu)) {
+            if (!laMii(t) || !TRANG_THAI_BAN.includes(t.status) || daXuatHd(db, t.id) || ngayDon(t) < from.getTime() || ngayDon(t) > to.getTime()) continue
+            const ngay = ngayVN(new Date(ngayDon(t)))
+            const d = theo.get(ngay) ?? { ngay, phieu: 0, tien: 0, doiSoat: 0, tienDoiSoat: 0, chuaBietTien: 0, traHang: 0 }
+            theo.set(ngay, d)
+            if (t.don.traHang) { d.traHang++; continue }
+            const gia = tienDoiSoat(t)
+            d.phieu++; d.tien += gia ?? t.don.khachTra ?? 0
+            if (gia !== null) { d.doiSoat++; d.tienDoiSoat += gia } else if (t.don.khachTra === undefined) d.chuaBietTien++
+        }
+        return [...theo.values()].sort((a, b) => a.ngay.localeCompare(b.ngay))
     }
     // "Đã bán" = dòng GỐC của phiếu đã có HĐ issued/SENT, COALESCE(NULLIF(baseQuantity,0), quantity)
     const daBan = (keys: string[]) => {
@@ -231,6 +251,8 @@ function taoPrisma(db: Db, o: { choGhi?: boolean; hong?: string[]; sauDocNhap?: 
             dem.sql.push(sql.replace(/\s+/g, ' ').slice(0, 60))
             if (/^\s*(INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|TRUNCATE)\b/i.test(sql)) { ghi(`$queryRawUnsafe ${sql.trim().slice(0, 30)}`); return [] }
             if (sql.includes('JOIN "OnlineOrder" o') && sql.includes('AS "hasBuyerInfo"')) { vo('hangDoi'); return hangDoi(sql, params) }
+            if (sql.includes('JOIN "OnlineOrder" o') && sql.includes('AS "tienDoiSoat"')) { vo('miiTheoNgay'); return miiTheoNgay(params) }
+            if (/to_regclass\('"MiiNguonDoiSoat"'\)/.test(sql)) return [{ co: false }]
             if (sql.includes('"ImportReceiptItem"')) {
                 vo('tonNhap')
                 const kq = theoKhoa(db.nhap, params[0])
@@ -1053,6 +1075,54 @@ async function main() {
                 const r = await dem(extra)
                 // Màn «mã đang chặn» không soát lý do riêng của MII ⇒ phiếu khách đã gửi thông tin mà chưa lên bảng (88) vẫn tính là qua chốt tồn
                 ok(`màn «mã đang chặn» khớp lượt đêm khi ${ten}`, bang(man.phieu.filter(x => x.ketQua === 'qua').map(x => Number(x.id.slice(-2))).filter(x => x !== 88).sort(), r.xuat), { man: man.phieu.map(x => [x.id, x.ketQua]), dem: r.xuat })
+            }
+            // XEM TRƯỚC + BẬT CÓ CHỐT (19/12/2026): chủ shop gật con số nào thì đúng con số đó mới được bật
+            for (const [ten, tonNhap] of [['đủ chứng từ', 50], ['chỉ đủ chứng từ cho 2 phiếu cũ nhất', 2], ['không có chứng từ', 0]] as const) {
+                for (const [cum, san] of [['sàn khác bật', batSan], ['sàn khác tắt', { autoIssueOnDelivery: false }]] as const) {
+                    const tu = ngayVN(ngayTruoc(3)); const moc = new Date(`${tu}T00:00:00+07:00`).toISOString()
+                    const taoDb = (extra: any) => { const db = kichBanMiiDem(extra)(); db.nhap = tonNhap ? [{ sku: 'TEST-M', q: tonNhap }] : []; return db }
+                    const dbXem = taoDb(san); const cauHinhCu = dbXem.config.extra
+                    const xem: any = await xemTuXuatMii(taoPrisma(dbXem).prisma, tu)   // prisma CHỈ ĐỌC: ghi gì cũng ném
+                    const r = await chayDem(taoDb({ ...san, autoIssueMii: true, autoIssueMiiSince: moc }), [], { nghiMs: 0 })
+                    const raMii = r.dem.taoHd.filter(id => ['81', '83', '84', '86', '88'].includes(id.slice(-2))).length
+                    const k = xem.neuBat?.luotKeTiep
+                    ok(`xem trước khi ${ten}, ${cum}: đúng số tờ đêm thật ra (MII và sàn khác), tiền theo bảng đối soát, không ghi gì`,
+                        k?.raHoaDon.soDon === raMii && k.raHoaDon.tien === raMii * 18000 && k.sanKhac === r.dem.taoHd.length - raMii && dbXem.config.extra === cauHinhCu && xem.bat === false,
+                        { xem: k, dem: r.dem.taoHd })
+                    ok(`… đơn thiếu chứng từ nêu đúng số đơn và mã`, k.raHoaDon.soDon + k.thieuChungTu.soDon === 2 && k.thieuChungTu.tien === k.thieuChungTu.soDon * 18000
+                        && bang(k.thieuChungTu.ma, k.thieuChungTu.soDon ? [{ sku: 'TEST-M', soDon: k.thieuChungTu.soDon }] : []), k)
+                }
+            }
+            {
+                const tu7 = ngayVN(ngayTruoc(7)), tu3 = ngayVN(ngayTruoc(3))
+                const xem: any = await xemTuXuatMii(taoPrisma(kichBanMiiDem(batSan)()).prisma, tu7)
+                ok('xem trước: số đơn + tiền chỉ tính đơn đã có đơn giá; đơn chưa lên bảng và đơn trả hàng đếm riêng',
+                    bang([xem.neuBat.soDon, xem.neuBat.tongTien, xem.neuBat.chuaCoGia, xem.neuBat.traHang], [3, 54000, 2, 1]), xem)
+                const dbCu = kichBanMiiDem(batSan)(); const ngayCuNhat = ngayVN(new Date(ngayDon(dbCu.phieu['tx-test-81'])))
+                const dungNgay: any = await xemTuXuatMii(taoPrisma(dbCu).prisma, ngayCuNhat)
+                ok('bật từ đúng ngày giao của đơn cũ nhất ⇒ đơn đó được tính và ra hoá đơn', dungNgay.neuBat.soDon === 3 && dungNgay.neuBat.luotKeTiep.raHoaDon.soDon === 3, dungNgay.neuBat)
+                const thu = async (o: any, doi?: (db: Db) => void, hong: string[] = []) => {
+                    const db = kichBanMiiDem(batSan)(); doi?.(db); const cu = db.config.extra
+                    const p = taoPrisma(db, { choGhi: true, hong })
+                    let kq: any = null
+                    try { kq = await batTuXuatMii(p.prisma, o) } catch { kq = 'nem' }
+                    return { kq, db, doiCauHinh: db.config.extra !== cu, extra: JSON.parse(db.config.extra) }
+                }
+                const dung = await thu({ tu: tu7, soDon: 3, tongTien: 54000 })
+                ok('đúng số đã gật ⇒ bật, mốc = 0h giờ VN ngày đó, công tắc sàn khác giữ nguyên', dung.kq.ok === true && dung.extra.autoIssueMii === true
+                    && dung.extra.autoIssueMiiSince === new Date(`${tu7}T00:00:00+07:00`).toISOString() && dung.extra.autoIssueOnDelivery === true && dung.extra.autoIssueSince === batSan.autoIssueSince, dung)
+                const demSau = await chayDem(dung.db, [], { nghiMs: 0 })
+                ok('… lượt đêm ngay sau đó ra đúng 3 đơn MII đã gật', bang(demSau.dem.taoHd.map(x => Number(x.slice(-2))).sort(), [81, 82, 83, 84, 87]), demSau.dem.taoHd)
+                const lech = [await thu({ tu: tu7, soDon: 2, tongTien: 54000 }), await thu({ tu: tu7, soDon: 3, tongTien: 53999 }), await thu({ tu: tu3, soDon: 3, tongTien: 54000 }),
+                    await thu({ tu: tu7, soDon: 3, tongTien: 54000 }, db => { db.phieu['tx-test-86'].don.doiSoat = 18000 })]
+                ok('lệch số đơn / lệch một đồng / khác ngày / có thêm đơn vừa lên bảng ⇒ KHÔNG bật', lech.every(x => x.kq.ok === false && !x.doiCauHinh), lech.map(x => x.kq))
+                ok('… và trả số hiện tại để hỏi lại', bang(lech.map(x => x.kq.lech), [{ soDon: 3, tongTien: 54000 }, { soDon: 3, tongTien: 54000 }, { soDon: 1, tongTien: 18000 }, { soDon: 4, tongTien: 72000 }]), lech.map(x => x.kq))
+                const sai = [await thu({ tu: '', soDon: 3, tongTien: 54000 }), await thu({ tu: '19/12/2026', soDon: 3, tongTien: 54000 }), await thu({ tu: '2999-01-01', soDon: 0, tongTien: 0 })]
+                ok('thiếu ngày / ngày sai khuôn / ngày chưa tới ⇒ không bật', sai.every(x => x.kq.ok === false && !x.doiCauHinh), sai.map(x => x.kq))
+                const le = await thu({ tu: tu7, soDon: 3, tongTien: 54000 }, db => { db.phieu['tx-test-81'].don.doiSoat = 18000.3 })
+                ok('giá có phần lẻ ⇒ so theo số đồng đã làm tròn, vẫn bật được', le.kq.ok === true && le.kq.tongTien === 54000, le.kq)
+                const hong = await thu({ tu: tu7, soDon: 0, tongTien: 0 }, undefined, ['miiTheoNgay'])
+                ok('đọc hàng đợi HỎNG ⇒ ném, không coi là 0 đơn rồi bật', hong.kq === 'nem' && !hong.doiCauHinh, hong.kq)
             }
             const { prisma } = taoPrisma(kichBanMiiDem({ ...batSan, ...batMii })(), { hong: ['bangMii'] })
             ok('không dò được bảng khiếu nại MII ⇒ NÉM, không coi là «không ai trả hàng»', await maChanHoaDon(prisma).then(() => false, () => true))

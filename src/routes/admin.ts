@@ -15645,6 +15645,44 @@ router.post('/mii-doi-soat', async (req: Request, res: Response) => {
 })
 
 /**
+ * TỰ XUẤT HOÁ ĐƠN CHO ĐƠN SHOPEE MII (19/12/2026, services/hoaDonMii.ts) — POST /admin/tu-xuat-mii, cùng công tắc với web
+ *   { storeCode, tu: 'YYYY-MM-DD' }                  xem, CHỈ ĐỌC: công tắc, bảng đối soát, bật từ ngày giao đó thì bao nhiêu đơn, bao nhiêu
+ *                                                    tiền, lượt đêm kế tiếp ra được bao nhiêu tờ
+ *   { storeCode, tu, bat: true, soDon, tongTien }    BẬT — soDon + tongTien là con số chủ shop đã gật; khác số hiện tại ⇒ 409, không bật
+ *   { storeCode, bat: false }                        tắt
+ */
+router.post('/tu-xuat-mii', async (req: Request, res: Response) => {
+    try {
+        const b = req.body || {}
+        const store = await prisma.store.findFirst({ where: { code: String(b.storeCode || '').trim() }, select: { code: true, schema: true } })
+        if (!store) { res.status(404).json({ success: false, error: 'store?' }); return }
+        const sp: any = getStorePrisma(store.schema)
+        const tu = String(b.tu || '').trim()
+        if (b.bat === false) {
+            const { datTuXuatMii } = await import('./einvoice')
+            const data = await datTuXuatMii(sp, null)
+            if (!data) { res.status(400).json({ success: false, error: 'cửa hàng chưa cấu hình nhà cung cấp hoá đơn điện tử' }); return }
+            console.log(`[HdMii] ${store.code}: tắt tự xuất đơn Shopee MII`)
+            res.json({ success: true, data }); return
+        }
+        const { batTuXuatMii, xemTuXuatMii } = await import('../services/hoaDonMii')
+        if (b.bat === true) {
+            if (!Number.isSafeInteger(b.soDon) || !Number.isSafeInteger(b.tongTien) || b.soDon < 0 || b.tongTien < 0) {
+                res.status(400).json({ success: false, error: 'bật cần soDon và tongTien — con số chủ shop đã gật' }); return
+            }
+            const kq = await batTuXuatMii(sp, { tu, soDon: b.soDon, tongTien: b.tongTien })
+            console.log(`[HdMii] ${store.code}: bật tự xuất đơn Shopee MII từ ${tu} — ${kq.ok ? `đã bật, ${kq.soDon} đơn` : kq.loi}`)
+            res.status(kq.ok ? 200 : 'lech' in kq ? 409 : 400).json({ success: kq.ok, data: kq, ...(kq.ok ? {} : { error: kq.loi }) }); return
+        }
+        const kq = await xemTuXuatMii(sp, tu)
+        if ('loi' in kq) { res.status(400).json({ success: false, error: kq.loi }); return }
+        res.json({ success: true, data: kq })
+    } catch (err: any) {
+        res.status(500).json({ success: false, error: moTaLoi(err) })
+    }
+})
+
+/**
  * DỜI NGÀY BÚT TOÁN CŨ VỀ NGÀY VIỆT NAM CỦA CHỨNG TỪ (04/12/2026, lib/doiNgayButToanCu.ts) — POST /admin/doi-ngay-but-toan-cu
  *   { storeCode } | { storeCodes: [...] } | { tatCa: true }      chạy thử (CHỈ ĐỌC): số bút toán sẽ đổi theo kỳ + nguyên nhân
  *   { storeCode, apply: true, loai: ['hong' | 'utc' | 'ngayTao' | 'phieuSua', …] }   GHI — một cửa hàng, loại phải nêu rõ
