@@ -2317,9 +2317,13 @@ router.get('/queue/receipt/:txId', einvoiceAuth, requirePermission('einvoice.vie
         // trong khi thực tế cần kiểm các thành phần.
         const items = await expandComboItems(prisma, tx.items || [])
         const khHd = hoaDonCuaKhach(tx.customer)   // trường xuất HĐ của khách trước, liên hệ chung sau
-        if (!khHd.mst) warnings.push('Người mua chưa có MÃ SỐ THUẾ — hoá đơn sẽ xuất dạng khách lẻ (không khấu trừ được)')
-        if (!khHd.diaChi && !tx.customerPhone) warnings.push('Thiếu địa chỉ & SĐT người mua')
-        else if (!khHd.diaChi) warnings.push('Thiếu địa chỉ người mua')
+        // Cùng thứ tự với lúc xuất (issueInvoiceForTransaction): thông tin khách khai trên phiếu trước, hồ sơ khách sau
+        let vbi: any = null
+        try { vbi = tx.vatBuyerInfo ? JSON.parse(tx.vatBuyerInfo) : null } catch { }
+        const diaChi = vbi?.address || khHd.diaChi
+        if (!vbi?.taxCode && !khHd.mst) warnings.push('Người mua chưa có MÃ SỐ THUẾ — hoá đơn sẽ xuất dạng khách lẻ (không khấu trừ được)')
+        if (!diaChi && !tx.customerPhone) warnings.push('Thiếu địa chỉ & SĐT người mua')
+        else if (!diaChi) warnings.push('Thiếu địa chỉ người mua')
         // Đủ tồn kho thuế mới xuất được HĐ — báo trước ngay trong drawer
         try {
             const shortages = await taxStockShortages(prisma, items)
@@ -2327,8 +2331,6 @@ router.get('/queue/receipt/:txId', einvoiceAuth, requirePermission('einvoice.vie
                 warnings.push(`THIẾU TỒN KHO THUẾ: ${s.sku} thiếu ${s.thieu} — nhập chứng từ đầu vào trước, nếu không sẽ KHÔNG xuất được HĐ`)
             }
         } catch { /* bảng chưa có ở schema cũ — bỏ qua cảnh báo */ }
-        let vbi: any = null
-        try { vbi = tx.vatBuyerInfo ? JSON.parse(tx.vatBuyerInfo) : null } catch { }
         res.json({
             success: true,
             data: {

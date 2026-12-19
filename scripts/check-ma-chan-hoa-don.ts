@@ -1001,6 +1001,9 @@ async function main() {
                 const xem = async (so: number) => (await gui(`/queue/receipt/tx-test-${so}`, undefined, 'GET')).body?.data
                 const [x89, x90, x84] = [await xem(89), await xem(90), await xem(83)]
                 ok('GET /queue/receipt nhắc kiểm lại rồi bấm Lưu; phiếu không vướng thì không nhắc', x89?.warnings.some((w: string) => /bấm Lưu/.test(w)) && x90?.warnings.some((w: string) => /bấm Lưu/.test(w)) && x90.vatBuyerInfo?.choDuyet === true && !x84?.warnings.some((w: string) => /khách xin/.test(w)), [x89?.warnings, x90?.warnings, x84?.warnings])
+                db.phieu['tx-test-87'].vatBuyerInfo = JSON.stringify({ name: 'Công ty thử 87', taxCode: '0987654321', address: 'Số 87 đường Thử', choDuyet: true })
+                const x87 = await xem(87), thieu = (x: any) => ['MÃ SỐ THUẾ', 'Thiếu địa chỉ'].map(m => !!x?.warnings.some((w: string) => w.includes(m)))
+                ok('GET /queue/receipt: phiếu đã có MST / địa chỉ khách khai thì không báo thiếu, không nói «sẽ xuất dạng khách lẻ»', bang([thieu(x87), thieu(x90), thieu(x89)], [[false, false], [true, false], [true, true]]), [x87?.warnings, x90?.warnings, x89?.warnings])
                 const tay = await gui('/queue/run', { transactionIds: ['tx-test-90'], buyer: { buyerName: 'Công ty người duyệt sửa', buyerAddress: 'Số 90 đường Thử' } })
                 ok('… người xem lại ở màn phiếu rồi bấm xuất ⇒ ra hoá đơn đúng người mua họ đưa', tay.body?.data?.issued === 1 && nccNhan[nccNhan.length - 1]?.buyerName === 'Công ty người duyệt sửa', tay.body)
             }
