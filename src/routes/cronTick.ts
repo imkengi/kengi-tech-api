@@ -174,7 +174,7 @@ router.post('/tick', async (req: Request, res: Response) => {
     const ai = /^kich 200|^dang-chay$|^khong-co-viec$|^may-khac/.test(ra.tacVuAi || '') ? '' : ` · AI: ${String(ra.tacVuAi).slice(0, 160)}`
     const gom = /^khong-co$|^tat$/.test(ra.gomShopee || '') ? '' : ` · gom Shopee: ${String(ra.gomShopee).slice(0, 160)}`
     console.log(`[Nhịp] ${Date.now() - batDau}ms · RAM ${ramDau.cgroupMB ?? ramDau.rssMB}→${ramCuoi.cgroupMB ?? ramCuoi.rssMB}/${ramCuoi.tranMB}MB (rss ${ramCuoi.rssMB}, heap ${ramCuoi.heapMB}, arrayBuffers ${ramCuoi.arrayBuffersMB})${video}${tua}${ai}${gom}`)
-    /* Máy này bị Tino chặn thì tự nghỉ cho Cloud Run bật máy khác (19/12/2026). Phải là bước CUỐI: thoát là hết nhịp. lib/doiMay.ts */
+    /* Máy này bị Tino chặn thì tự đổi máy (19/12/2026). Phải là bước CUỐI: có khi phải tắt máy, tắt là hết nhịp. lib/doiMay.ts */
     const doi = await doiMay.neuBiChan('/api/cron/tick')
     if (doi) ra.doiMay = doi
     res.json({ success: true, data: { ...ra, ms: Date.now() - batDau } })

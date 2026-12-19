@@ -1,13 +1,14 @@
 /**
- * check-doi-may — máy bị Tino chặn thì tự nghỉ cho Cloud Run bật máy khác (19/12/2026).
+ * check-doi-may — máy bị Tino chặn thì tự đổi máy (19/12/2026).
  *
  * Bệnh: có máy Cloud Run bị tường lửa Tino bỏ rơi riêng địa chỉ của nó ⇒ mọi lời gọi Shopee trên máy đó treo rồi hỏng tới khi máy bị
- * thay, đơn về chậm cả chục phút. Thuốc là tự thoát, nên ca nào KHÔNG được thoát cũng quan trọng ngang ca phải thoát.
+ * thay, đơn về chậm cả chục phút. Thuốc là tự ra bản mới, hoặc tắt máy, nên ca nào KHÔNG được làm cũng quan trọng ngang ca phải làm.
  *
  *  A. Đo đường (lib/duongTino.ts) bằng cổng thật trên máy này; bảng kết luận.
  *  B. Máy đang bận gì (lib/mayDangBan.ts): yêu cầu, câu lệnh CSDL, lượt giữ client, việc nền, lời gọi ra ngoài.
- *  C. Quyết định (lib/doiMay.ts) với đồng hồ giả: phải thoát / không được thoát / trả lượt / đo lại.
+ *  C. Quyết định (lib/doiMay.ts) với đồng hồ giả, cách dự phòng: phải tắt máy / không được tắt / trả lượt / đo lại.
  *  D. Trần số lần đổi trên CSDL giả.
+ *  G. Quyết định, cách chính: ra bản mới. Lệnh gửi Cloud Run (lib/banMoi.ts) qua máy chủ giả trên máy này.
  *  E. Lỗi "chưa nối được": nhận đúng loại, hẹn lại 2 phút không ăn lượt; Shopee và Lazada cùng một câu lỗi.
  *  F. Nối dây.
  *
@@ -17,6 +18,7 @@ import fs from 'fs'
 import http from 'http'
 import net from 'net'
 import path from 'path'
+import type { KetQuaRaBan } from '../src/lib/banMoi'
 import type { PhuThuocDoiMay } from '../src/lib/doiMay'
 import type { DuongRa, KetQuaNoi } from '../src/lib/duongTino'
 
@@ -44,6 +46,7 @@ async function main() {
     const tt = await import('../src/lib/trangThaiCsdl')
     const { ghiViecNen } = await import('../src/lib/viecNen')
     const dm = await import('../src/lib/doiMay')
+    const { raBanMoi } = await import('../src/lib/banMoi')
     const pb = await import('../src/lib/proxyBreaker')
     const { bocThuLai, giuClient } = await import('../src/lib/prisma')
     const { chayNeuLanhDao } = await import('../src/lib/leaderLock')
@@ -114,6 +117,9 @@ async function main() {
         const nha = giuClient('branch_kiem')
         const luc2 = viec(); nha()
         ca('B7 lượt dài đang giữ client cửa hàng ⇒ bận', luc2 === '1 lượt dài đang giữ CSDL' && viec() === '')
+        tt.batDauRequest(); const nha2 = giuClient('branch_kiem')
+        const b7 = await ghiViecNen('viec-nen', async () => ban.mayDangBan()); nha2(); tt.xongRequest()
+        ca('B7b việc nền tách riêng khỏi yêu cầu đang mở', b7.viecNen.join() === 'viec-nen,1 lượt dài đang giữ CSDL' && b7.viec.length === 3 && ban.mayDangBan().viecNen.length === 0, b7)
 
         let xongNen!: () => void
         const nen = chayNeuLanhDao('viec-thu', 1_000, () => new Promise<void>(r => { xongNen = r }))
@@ -156,19 +162,21 @@ async function main() {
     const TOT: DuongRa = { tino: noi(true), doiChung: [noi(true), noi(true)] }
     const CHAN: DuongRa = { tino: noi(false), doiChung: [noi(false), noi(true)] }
     const MAT_MANG: DuongRa = { tino: noi(false), doiChung: [noi(false), noi(false)] }
-    /** Sân khấu: `duong(t)` và `viec(t)` trả tình hình ở giây thứ t kể từ đầu ca. */
-    function san(o: { duong?: (t: number) => DuongRa; viec?: (t: number) => string[]; yen?: (t: number) => number } & Partial<PhuThuocDoiMay> = {}) {
+    /** Sân khấu: `duong(t)`, `viec(t)`, `nen(t)` (việc nền) trả tình hình ở giây thứ t kể từ đầu ca. `raBan` không khai = không có quyền ra
+     *  bản mới ⇒ cả mục C đi đường dự phòng. */
+    function san(o: { duong?: (t: number) => DuongRa; viec?: (t: number) => string[]; nen?: (t: number) => string[]; yen?: (t: number) => number; raBan?: (lan: number) => KetQuaRaBan } & Partial<PhuThuocDoiMay> = {}) {
         while (pb.soLanProxyHong()) pb.noteProxySuccess()
         const goc = 1_000_000_000
         let nay = goc
-        const s = { do: 0, doRieng: 0, thoat: [] as number[], keo: [] as number[], xin: 0, tra: 0, viec: [] as string[], t: () => (nay - goc) / 1000, qua: (giay: number) => { nay += giay * 1000 } }
-        const { duong: dg = () => CHAN, viec = () => [], yen = () => 60_000, ...thay } = o
+        const s = { do: 0, doRieng: 0, thoat: [] as number[], keo: [] as number[], ra: [] as number[], xin: 0, tra: 0, t: () => (nay - goc) / 1000, qua: (giay: number) => { nay += giay * 1000 } }
+        const { duong: dg = () => CHAN, viec = () => [], nen = () => [], yen = () => 60_000, raBan = () => ({ kq: 'khong-duoc', chiTiet: 'HTTP 403' }), ...thay } = o
         const pt: PhuThuocDoiMay = {
             dungDuoc: () => true, bat: () => true,
             xem: async () => { s.do++; const d = dg(s.t()); if (!d.tino.thong) nay += 5_000; return d },
             noiTino: async () => { s.doRieng++; return dg(s.t()).tino.thong },
             ipRa: async () => '192.0.2.9',
-            ban: () => ({ viec: viec(s.t()), yenMs: yen(s.t()) }),
+            ban: () => { const n = nen(s.t()); return { viec: [...n, ...viec(s.t())], viecNen: n, yenMs: yen(s.t()) } },
+            raBanMoi: async () => { s.ra.push(s.t()); const r = raBan(s.ra.length); if (r.kq === 'xong') nay += 18_000; await new Promise(x => setImmediate(x)); return r },
             xinLuot: async () => { s.xin++; return { lan: 1, tra: async () => { s.tra++ } } },
             keoTinHoan: async () => { s.keo.push(s.t()); return 2 },
             dangTat: () => false, thoat: () => { s.thoat.push(s.t()) }, tuoiMs: () => 600_000, bayGio: () => nay,
@@ -193,7 +201,7 @@ async function main() {
         let moLucThoat = false
         const { s: s2, may: may2 } = san({ thoat: () => { moLucThoat = pb.proxyCircuitOpen(); s2.thoat.push(s2.t()) } })
         const kq = await may2.neuBiChan(DUONG)
-        ca('C3 bị chặn ba lần đo liền, máy yên ⇒ thoát đúng một lần, đã xin lượt, kéo tin hoãn về trước khi thoát', kq !== '' && s2.do === 3 && s2.xin === 1 && s2.thoat.length === 1 && s2.keo.length === 1 && s2.keo[0]! <= s2.thoat[0]!, { kq, ...s2 })
+        ca('C3 bị chặn ba lần đo liền, không ra bản mới được, máy yên ⇒ thoát đúng một lần, đã xin lượt, kéo tin hoãn về trước khi thoát', kq !== '' && s2.do === 3 && s2.xin === 1 && s2.ra.length === 1 && s2.thoat.length === 1 && s2.keo.length === 2 && s2.keo[1]! <= s2.thoat[0]!, { kq, ...s2 })
         ca('C3b ngắt mạch đã mở lúc thoát (đơn tới giữa chừng không treo)', moLucThoat)
         ca('C3c nhanh: đo 3 lần rồi thoát ngay khi yên, dưới 20 giây', s2.thoat[0]! < 20, s2.thoat)
         const dau = await may.lucBat()
@@ -209,21 +217,14 @@ async function main() {
             const kq = await may.neuBiChan(DUONG)
             ca(ten, s.thoat.length === 0 && doi(s, kq, may), { kq, ...s })
         }
-        await thuKhong('C6 có người dùng suốt 90 giây ⇒ không thoát, trả lượt, nói vì sao', { viec: () => ['1 yêu cầu đang mở'] }, (s, kq) => s.tra === 1 && /90 giây vẫn bận \(1 yêu cầu đang mở\)/.test(kq) && s.t() < 130 && s.keo.length === 0)
+        await thuKhong('C6 có người dùng suốt 90 giây ⇒ không thoát, trả lượt, nói vì sao', { viec: () => ['1 yêu cầu đang mở'] }, (s, kq) => s.tra === 1 && /90 giây vẫn bận \(1 yêu cầu đang mở\)/.test(kq) && s.t() < 130)
         await thuKhong('C7 việc nối việc, không lúc nào yên đủ lâu ⇒ không thoát', { yen: () => 100 }, (s, kq) => s.tra === 1 && /vẫn bận/.test(kq))
         await thuKhong('C8 nơi đối chứng cũng không tới ⇒ chưa kết luận, không ngắt mạch', { duong: () => MAT_MANG }, (s, kq) => s.do === 1 && s.xin === 0 && /chưa kết luận/.test(kq) && !pb.proxyCircuitOpen())
         await thuKhong('C9 chập chờn: lần đo thứ hai lại thông ⇒ coi như thông', { duong: t => (t < 3 ? CHAN : TOT) }, (s, kq) => s.do === 2 && s.xin === 0 && kq === '' && !pb.proxyCircuitOpen())
         await thuKhong('C10 đang chờ yên thì Tino thông lại ⇒ thôi đổi, đóng ngắt mạch, trả lượt', { duong: t => (t < 40 ? CHAN : TOT), viec: () => ['1 yêu cầu đang mở'] }, (s, kq) => s.tra === 1 && /thông lại/.test(kq) && !pb.proxyCircuitOpen() && s.t() < 60)
-        await thuKhong('C11 hết lượt của cả dịch vụ ⇒ giữ nguyên máy, ngắt mạch vẫn mở', { xinLuot: async () => null }, (_s, kq) => /đã đổi 4 lần trong 3 giờ/.test(kq) && pb.proxyCircuitOpen())
-        await thuKhong('C12 máy vừa bật chưa đủ 30 giây ⇒ nhịp sau, chưa xin lượt', { tuoiMs: () => 20_000 }, (s, kq) => s.xin === 0 && /vừa bật/.test(kq))
-        for (const [lan, tuoi, doi] of [[2, 31, true], [3, 31, false], [4, 299, false], [4, 301, true]] as const) {
-            const r: Awaited<ReturnType<PhuThuocDoiMay['xinLuot']>> = { lan, tra: async () => { daTra++ } }
-            let daTra = 0
-            const { s, may } = san({ tuoiMs: () => tuoi * 1000, xinLuot: async () => r })
-            const kq = await may.neuBiChan(DUONG)
-            ca(`C12b lượt ${lan}, máy chạy ${tuoi} giây ⇒ ${doi ? 'đổi' : 'chờ đủ 5 phút, trả lượt'}`, doi ? s.thoat.length === 1 : !s.thoat.length && daTra === 1 && /chờ máy chạy đủ 5 phút/.test(kq), { kq, daTra })
-        }
-        await thuKhong('C13 công tắc tắt ⇒ không thoát nhưng vẫn ngắt mạch', { bat: () => false }, (s, kq) => s.xin === 0 && /DOI_MAY_KHI_BI_CHAN/.test(kq) && pb.proxyCircuitOpen())
+        await thuKhong('C11 hết lượt của cả dịch vụ ⇒ giữ nguyên máy, không ra bản mới, ngắt mạch vẫn mở', { xinLuot: async () => 'đã đổi đủ' }, (s, kq) => /giữ nguyên máy vì đã đổi đủ/.test(kq) && s.ra.length === 0 && pb.proxyCircuitOpen())
+        await thuKhong('C12 máy vừa bật chưa đủ 30 giây ⇒ nhịp sau, chưa xin lượt', { tuoiMs: () => 20_000 }, (s, kq) => s.xin === 0 && s.ra.length === 0 && /vừa bật/.test(kq))
+        await thuKhong('C13 công tắc tắt ⇒ không thoát, không ra bản mới nhưng vẫn ngắt mạch', { bat: () => false }, (s, kq) => s.xin === 0 && s.ra.length === 0 && /DOI_MAY_KHI_BI_CHAN/.test(kq) && pb.proxyCircuitOpen())
         await thuKhong('C14 không chạy trên Cloud Run / không dùng proxy ⇒ không đo gì', { dungDuoc: () => false }, (s, kq) => s.do === 0 && kq === '')
         await thuKhong('C15 máy đang tắt (SIGTERM) ⇒ không đo gì', { dangTat: () => true }, (s, kq) => s.do === 0 && kq === '')
         await thuKhong('C16 đo mà ném lỗi ⇒ nuốt, báo lại', { xem: async () => { throw new Error('hỏng máy đo') } }, (_s, kq) => /lượt này hỏng: .*hỏng máy đo/.test(kq))
@@ -243,7 +244,7 @@ async function main() {
         // Có người bấm đúng lúc đang kéo tin hoãn về: phải chờ tiếp, không thoát vào mặt họ
         let bam = false
         const { s, may } = san({ keoTinHoan: async () => { s.keo.push(s.t()); bam = s.keo.length === 1; return 0 }, viec: () => (bam ? ['1 yêu cầu đang mở'] : []), yen: () => 60_000 })
-        const p = may.neuBiChan(DUONG)
+        const p = may.theoLenh(DUONG, true)
         for (let i = 0; i < 40 && s.keo.length < 1; i++) await new Promise(r => setImmediate(r))
         for (let i = 0; i < 10; i++) await new Promise(r => setImmediate(r))
         const giua = s.thoat.length; bam = false
@@ -267,21 +268,22 @@ async function main() {
         const b = await hai.may.neuBiChan('/api/cron/xa-tin-shopee')
         const c = await hai.may.theoLenh('/api/admin/doi-may')
         await a
-        ca('C21 hai yêu cầu cùng thấy bị chặn ⇒ một lượt làm, lượt kia về ngay', b === '' && /đang có lượt đo khác/.test(c) && hai.s.xin === 1 && hai.s.thoat.length === 1, [b, c, hai.s])
+        ca('C21 hai yêu cầu cùng thấy bị chặn ⇒ một lượt làm, lượt kia về ngay', b === '' && !c.doi && /đang có lượt đo khác/.test(c.cau) && hai.s.xin === 1 && hai.s.thoat.length === 1, [b, c, hai.s])
     }
     {
         const trangThai: boolean[] = []
         const { s, may } = san({ duong: () => TOT, viec: t => { trangThai.push(may.sapNghi()); return t < 5 ? ['1 yêu cầu đang mở'] : [] } })
-        const kq = await may.theoLenh('/api/admin/doi-may')
-        ca('C22 quản trị bảo đổi: không xét bị chặn, không tính lượt, vẫn chờ yên', kq === 'đã thoát' && s.thoat.length === 1 && s.thoat[0]! >= 5 && s.xin === 0 && s.do === 0, s)
+        const kq = await may.theoLenh('/api/admin/doi-may', true)
+        ca('C22 quản trị bảo tắt máy: không xét bị chặn, không tính lượt, không ra bản mới, vẫn chờ yên', kq.cau === 'đã thoát' && s.ra.length === 0 && s.thoat.length === 1 && s.thoat[0]! >= 5 && s.xin === 0 && s.do === 0, s)
         ca('C23 đang chờ thì báo "sắp nghỉ" cho lượt gom, xong thì thôi', trangThai.length > 0 && trangThai.every(Boolean) && !may.sapNghi())
         const ngoai = san({ dungDuoc: () => false })
-        ca('C23b máy lập trình (không phải Cloud Run) ⇒ lệnh đổi máy không tắt gì', /không chạy trên Cloud Run/.test(await ngoai.may.theoLenh('/api/admin/doi-may')) && !ngoai.s.thoat.length)
-        const ban2 = san({ viec: () => ['soat-thue-thang'] })
-        ca('C24 quản trị bảo đổi mà máy bận ⇒ trả lý do', /vẫn bận \(soat-thue-thang\)/.test(await ban2.may.theoLenh('/api/admin/doi-may')) && !ban2.s.thoat.length)
+        const lenhNgoai = [await ngoai.may.theoLenh('/api/admin/doi-may'), await ngoai.may.theoLenh('/api/admin/doi-may', true)]
+        ca('C23b máy lập trình (không phải Cloud Run) ⇒ lệnh đổi máy không làm gì', lenhNgoai.every(k => !k.doi && /không chạy trên Cloud Run/.test(k.cau)) && !ngoai.s.thoat.length && !ngoai.s.ra.length)
+        const ban2 = san({ nen: () => ['soat-thue-thang'] })
+        ca('C24 quản trị bảo tắt mà máy bận ⇒ trả lý do', /vẫn bận \(soat-thue-thang\)/.test((await ban2.may.theoLenh('/api/admin/doi-may', true)).cau) && !ban2.s.thoat.length)
     }
     {
-        const { s, may } = san({ xinLuot: async () => null })
+        const { s, may } = san({ xinLuot: async () => 'đã đổi đủ' })
         const truoc = nhatKy.length
         for (let i = 0; i < 5; i++) { await may.neuBiChan(DUONG); s.qua(60) }
         const lan1 = nhatKy.slice(truoc).filter(c => /giữ nguyên máy/.test(c)).length
@@ -298,15 +300,117 @@ async function main() {
             async $executeRawUnsafe(sql: string, ...v: any[]) { if (/CREATE TABLE/.test(sql)) return 0; const r = bang.get(v[0]); if (r && r.chu === v[1]) r.hetHan = nay; return 1 },
             async $queryRawUnsafe(_sql: string, ...v: any[]) { const r = bang.get(v[0]); if (r && r.hetHan > nay) return []; bang.set(v[0], { chu: v[1], hetHan: nay + v[2] }); return [{ chu: v[1] }] },
         }
-        const xin = async () => dm.xinLuotDoiMay(db)
-        const l = [await xin(), await xin(), await xin(), await xin(), await xin()]
-        ca('D1 cả dịch vụ bốn lượt, lượt thứ năm bị từ chối', l.map(x => x?.lan ?? null).join() === '1,2,3,4,', l.map(x => x?.lan))
-        await l[1]!.tra()
-        ca('D2 chờ mà không đổi được thì trả lượt ⇒ người sau dùng lại', (await xin())?.lan === 2)
-        nay = 3 * 3600_000 - 1
-        const con = await xin(); nay += 1
-        ca('D3 lượt tự hết sau 3 giờ', con === null && (await xin())?.lan === 1)
+        const PHUT = 60_000
+        /** Xin ở phút thứ mấy ⇒ số lượt, hoặc lý do bị từ chối */
+        const xin = async (phut: number) => { nay = phut * PHUT; const r = await dm.xinLuotDoiMay(db); return typeof r === 'string' ? r : r.lan }
+        const dau = await dm.xinLuotDoiMay(db)
+        const ngay = await xin(1)
+        ca('D1 hai lần đổi cách nhau hơn một phút: máy khác của bản cũ xin ngay sau đó thì bị từ chối', typeof dau !== 'string' && dau.lan === 1 && /vừa có máy được đổi/.test(String(ngay)), [dau, ngay])
+        if (typeof dau !== 'string') await dau.tra()
+        ca('D2 chờ mà không đổi được thì trả lượt ⇒ người sau dùng lại được ngay', (await xin(1)) === 1)
+        const l = [await xin(3), await xin(5), await xin(7), await xin(9), await xin(9.5), await xin(30)]
+        ca('D3 bốn lượt liền tay, lượt thứ năm bị từ chối kèm lý do', l.slice(0, 3).join() === '2,3,4' && l.slice(3).every(x => /đã đổi 4 lần mà vẫn vậy, 30 phút/.test(String(x))), l)
+        const sau = [await xin(38), await xin(40), await xin(69), await xin(179), await xin(181), await xin(184)]
+        ca('D4 sau đó nửa giờ một lượt, đủ 3 giờ thì ba lượt đầu có lại', /^4,đã đổi.*,4,4,1,2$/.test(sau.join()), sau)
     }
+
+    // ═══ G. CÁCH CHÍNH: RA BẢN MỚI ═══
+    imLog()
+    const XONG = (): KetQuaRaBan => ({ kq: 'xong', chiTiet: 'ban-2' })
+    {
+        const nghiLuc: boolean[] = []
+        const { s, may } = san({ raBan: () => { nghiLuc.push(may.sapNghi()); return XONG() }, viec: t => (t < 45 ? ['3 yêu cầu đang mở'] : []) })
+        const kq = await may.neuBiChan(DUONG)
+        ca('G1 bị chặn, đang có người dùng ⇒ ra bản mới NGAY, không chờ họ, không tắt máy, lượt đã tính', /đã ra bản ban-2/.test(kq) && s.ra.length === 1 && s.ra[0]! < 20 && s.thoat.length === 0 && s.xin === 1 && s.tra === 0, { kq, ...s })
+        ca('G1b kéo tin hoãn về trước khi ra bản; lượt gom trên máy này thôi nhận việc trong lúc đó, xong thì nhận lại', s.keo.length === 1 && s.keo[0]! <= s.ra[0]! && nghiLuc.join() === 'true' && !may.sapNghi())
+        ca('G1c ra bản xong còn giữ yêu cầu mở tới khi việc dở trên máy này xong', s.t() >= 45 && s.t() < 46, s.t())
+        ca('G1d nhật ký nói rõ bản nào, vì sao', nhatKy.some(c => /đã ra bản ban-2 thay máy này: bị Tino chặn.*lượt 1\/4/.test(c)))
+        const [n, tt2] = [s.do, may.trangThai()]
+        s.qua(60); const nhip2 = await may.neuBiChan(DUONG)
+        ca('G2 nhịp sau lỡ còn vào máy này trong lúc khách đang sang ⇒ không đo, không đổi nữa', nhip2 === '' && s.do === n && s.ra.length === 1 && tt2.banMoi?.ten === 'ban-2')
+        s.qua(180); await may.neuBiChan(DUONG)
+        ca('G3 quá 3 phút mà khách vẫn vào máy này (traffic đang ghim) ⇒ tắt máy, không ra thêm bản', s.ra.length === 1 && s.thoat.length === 1, s)
+    }
+    {
+        const { s, may } = san({ raBan: XONG, viec: () => ['1 yêu cầu đang mở'] })
+        await may.neuBiChan(DUONG)
+        ca('G4 việc dở không bao giờ xong ⇒ chỉ giữ yêu cầu thêm 30 giây', s.ra.length === 1 && s.t() - s.ra[0]! > 45 && s.t() - s.ra[0]! < 50, [s.ra, s.t()])
+        const nen = san({ raBan: XONG, nen: t => (t < 60 ? ['xuat-hoa-don-dem'] : []) })
+        await nen.may.neuBiChan(DUONG)
+        ca('G5 việc nền đang chạy ⇒ chờ nó xong mới ra bản', nen.s.ra.length === 1 && nen.s.ra[0]! >= 60 && nen.s.ra[0]! < 61, nen.s)
+        const mai = san({ raBan: XONG, nen: () => ['xuat-hoa-don-dem'] })
+        const kq = await mai.may.neuBiChan(DUONG)
+        ca('G6 việc nền chưa xong sau 90 giây ⇒ thôi, trả lượt, nói việc gì; không ra bản, không tắt máy', /90 giây vẫn bận \(xuat-hoa-don-dem\)/.test(kq) && !mai.s.ra.length && !mai.s.thoat.length && mai.s.tra === 1, { kq, ...mai.s })
+        const lai = san({ raBan: XONG, duong: t => (t < 40 ? CHAN : TOT), nen: () => ['xuat-hoa-don-dem'] })
+        ca('G7 đang chờ việc nền thì Tino thông lại ⇒ thôi đổi, đóng ngắt mạch, trả lượt', /thông lại/.test(await lai.may.neuBiChan(DUONG)) && !lai.s.ra.length && lai.s.tra === 1 && !pb.proxyCircuitOpen())
+        let tat = false
+        const sig = san({ raBan: XONG, nen: t => { if (t > 25) tat = true; return ['x'] }, dangTat: () => tat })
+        ca('G8 SIGTERM tới lúc đang chờ ⇒ dừng ngay', /đang tắt/.test(await sig.may.neuBiChan(DUONG)) && !sig.s.ra.length && sig.s.t() < 30)
+    }
+    {
+        const { s, may } = san({ raBan: lan => (lan === 1 ? { kq: 'ban-ron', chiTiet: 'HTTP 409' } : XONG()) })
+        const kq = await may.neuBiChan(DUONG)
+        const [traLan1, thoat1] = [s.tra, s.thoat.length]
+        s.qua(60); await may.neuBiChan(DUONG)
+        ca('G9 Cloud Run đang bận ⇒ trả lượt, không tắt máy, nhịp sau thử lại', /HTTP 409/.test(kq) && traLan1 === 1 && thoat1 === 0 && s.ra.length === 2 && s.tra === 1 && s.thoat.length === 0, { kq, ...s })
+        const hu = san({ raBan: () => ({ kq: 'khong-len', chiTiet: 'không mở được cổng' }) })
+        const kq2 = await hu.may.neuBiChan(DUONG)
+        ca('G10 bản mới không lên được ⇒ giữ máy đang chạy, vẫn tính một lượt', /không mở được cổng/.test(kq2) && hu.s.tra === 0 && hu.s.thoat.length === 0 && !hu.may.trangThai().banMoi, { kq2, ...hu.s })
+        const cam = san()
+        await cam.may.neuBiChan(DUONG); cam.s.qua(60); await cam.may.neuBiChan(DUONG)
+        ca('G11 không có quyền ⇒ tắt máy ngay trong lượt đó; lần sau khỏi hỏi lại', cam.s.ra.length === 1 && cam.s.thoat.length === 2 && cam.s.xin === 2 && cam.may.trangThai().chiTatDuoc, cam.s)
+    }
+    {
+        const { s, may } = san({ duong: () => TOT, raBan: XONG })
+        const kq = await may.theoLenh('/api/admin/doi-may')
+        ca('G12 quản trị bảo đổi: ra bản mới, không xét bị chặn, không tính lượt', kq.doi && /ban-2/.test(kq.cau) && s.ra.length === 1 && s.xin === 0 && s.do === 0 && !s.thoat.length, { kq, ...s })
+        const ban2 = san({ raBan: XONG, nen: () => ['soat-thue-thang'] })
+        const k2 = await ban2.may.theoLenh('/api/admin/doi-may')
+        ca('G13 quản trị bảo đổi mà việc nền chưa xong ⇒ trả lý do', !k2.doi && /vẫn bận \(soat-thue-thang\)/.test(k2.cau) && !ban2.s.ra.length)
+    }
+    {
+        // Lệnh thật gửi đi, qua một Cloud Run giả trên máy này
+        type Goi = { cach: string; duong: string; than: string; dau: http.IncomingHttpHeaders }
+        const nhan: Goi[] = []
+        let kich: (g: Goi, lanHoi: number) => [number, unknown] | 'cat' = () => [500, {}]
+        let hoi = 0
+        const may = http.createServer((q, r) => {
+            let than = ''
+            q.on('data', d => { than += d }).on('end', () => {
+                const g = { cach: q.method!, duong: q.url!, than, dau: q.headers }
+                nhan.push(g)
+                if (/operations/.test(g.duong)) hoi++
+                const k = kich(g, hoi)
+                if (k === 'cat') return void q.socket.destroy()
+                r.statusCode = k[0]; r.end(typeof k[1] === 'string' ? k[1] : JSON.stringify(k[1]))
+            })
+        })
+        const goc = `http://127.0.0.1:${await nghe(may)}`
+        const VIEC = { name: 'projects/so-1/locations/vung-a/operations/viec-1' }, DICH_VU = { latestReadyRevision: 'projects/so-1/locations/vung-a/services/dich-vu/revisions/dich-vu-00002-abc' }
+        const meta = (g: Goi): [number, unknown] | null => (/\/token$/.test(g.duong) ? [200, { access_token: 'KHOA-BI-MAT' }] : /\/region$/.test(g.duong) ? [200, 'projects/so-1/regions/vung-a\n'] : null)
+        const chay = async (k: typeof kich, hanMs = 2_000) => { nhan.length = 0; hoi = 0; kich = k; return raBanMoi({ meta: goc, api: goc, hanMs, hoiMs: 10 }) }
+        process.env.K_SERVICE = 'dich-vu'
+        const kqs: KetQuaRaBan[] = []
+        const xong = await chay((g, lan) => meta(g) ?? (g.cach === 'PATCH' ? [200, VIEC] : lan === 1 ? [200, VIEC] : lan === 2 ? [503, {}] : lan === 3 ? 'cat' : [200, { ...VIEC, done: true, response: DICH_VU }]))
+        const va = nhan.filter(g => g.cach === 'PATCH'), u = new URL(va[0]?.duong || '/', goc)
+        ca('G14 ra bản: gửi đúng một lệnh, chờ tới khi xong (hỏi hụt thì hỏi lại), trả tên bản', xong.kq === 'xong' && xong.chiTiet === 'dich-vu-00002-abc' && va.length === 1 && hoi === 4, { xong, hoi, va: va.length })
+        ca('G15 lệnh chỉ ghi hai trường nhãn và bảo ra bản mới, không đụng cấu hình', u.pathname === '/v2/projects/so-1/locations/vung-a/services/dich-vu' && u.searchParams.get('updateMask') === 'client,clientVersion' && u.searchParams.get('forceNewRevision') === 'true' && [...u.searchParams].length === 2 && Object.keys(JSON.parse(va[0]!.than)).join() === 'client,clientVersion', va[0]?.duong)
+        ca('G16 hỏi khoá đúng cách, gửi khoá đúng chỗ', nhan.filter(g => /computeMetadata/.test(g.duong)).every(g => g.dau['metadata-flavor'] === 'Google' && !g.dau.authorization) && nhan.filter(g => /^\/v2\//.test(g.duong)).every(g => g.dau.authorization === 'Bearer KHOA-BI-MAT'))
+        const ma = async (m: number) => { const r = await chay(g => meta(g) ?? [m, { error: { message: `lỗi ${m}` } }]); kqs.push(r); return r.kq }
+        ca('G17 bị từ chối: không có quyền / không thấy dịch vụ ⇒ thử nữa vô ích; đang bận ⇒ lát nữa thử lại', [await ma(403), await ma(404), await ma(409), await ma(429), await ma(503)].join() === 'khong-duoc,khong-duoc,ban-ron,ban-ron,ban-ron', kqs)
+        kqs.push(await chay(g => meta(g) ?? (g.cach === 'PATCH' ? [200, VIEC] : [200, { ...VIEC, done: true, error: { code: 9, message: 'bản mới không mở cổng' } }])))
+        kqs.push(await chay(g => meta(g) ?? [200, VIEC], 60))
+        kqs.push(await chay(g => meta(g) ?? 'cat'))
+        ca('G18 bản mới hỏng / chờ quá hạn / đứt giữa lệnh (không rõ đã tạo chưa) ⇒ coi là không lên, không tắt máy theo', kqs.slice(-3).every(k => k.kq === 'khong-len') && /không mở cổng/.test(kqs.at(-3)!.chiTiet) && /chưa lên/.test(kqs.at(-2)!.chiTiet) && /không rõ/.test(kqs.at(-1)!.chiTiet), kqs.slice(-3))
+        kqs.push(await chay(() => [404, 'x']))
+        const coVa = nhan.some(g => g.cach === 'PATCH')
+        delete process.env.K_SERVICE
+        kqs.push(await chay(g => meta(g) ?? [200, VIEC]))
+        ca('G19 không hỏi được khoá hay không biết tên dịch vụ ⇒ không gửi lệnh nào', kqs.slice(-2).every(k => k.kq === 'khong-duoc') && !coVa && !nhan.some(g => g.cach === 'PATCH'), kqs.slice(-2))
+        ca('G20 khoá không bao giờ lọt vào câu báo hay nhật ký', !JSON.stringify([kqs, nhatKy]).includes('KHOA-BI-MAT'))
+        may.close(); may.closeAllConnections()
+    }
+    while (pb.soLanProxyHong()) pb.noteProxySuccess()
 
     // ═══ E. "CHƯA NỐI ĐƯỢC" ═══
     const loiNoi = () => Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('Connect Timeout Error'), { code: 'UND_ERR_CONNECT_TIMEOUT' }) })
@@ -359,6 +463,7 @@ async function main() {
             return /setInterval\(/.test(s) && !/chayNeuLanhDao|taoLichDem|ghiViecNen/.test(s)
         })
         ca('F5 mọi lịch nền đều ghi tên việc đang chạy', thieu.length === 0, thieu)
+        ca('F6 lệnh đổi tay: mặc định ra bản mới, chỉ tắt máy khi nói rõ', /doiMay\.theoLenh\('\/api\/admin\/doi-may', req\.query\.cach === 'tat-may'\)/.test(doc('src/routes/admin.ts')))
     }
 
     console.log(`\n${dat}/${dat + hong} ca đạt`)

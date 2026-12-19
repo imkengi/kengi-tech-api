@@ -1,5 +1,5 @@
 /**
- * MÁY NÀY ĐANG BẬN GÌ (19/12/2026) — lib/doiMay.ts hỏi trước khi tắt máy. Gồm mọi thứ mà tắt ngang là dở việc: yêu cầu đang mở, việc nền
+ * MÁY NÀY ĐANG BẬN GÌ (19/12/2026) — lib/doiMay.ts hỏi trước khi đổi máy. Gồm mọi thứ mà tắt ngang là dở việc: yêu cầu đang mở, việc nền
  * (cron, lượt xuất hoá đơn đêm…), câu lệnh CSDL đang chạy, lời gọi ra ngoài còn chờ trả lời (vd AI đang soạn tin sau khi đã đáp webhook).
  */
 import dc from 'diagnostics_channel'
@@ -32,6 +32,8 @@ export const soLoiGoiDaThay = () => tongGoi
 export interface MayBan {
     /** Những gì đang chạy; [] = rảnh */
     viec: string[]
+    /** Riêng việc nền (có sẵn trong `viec`): không gắn với yêu cầu nào đang mở, khách sang máy khác hết là nó đứng giữa chừng */
+    viecNen: string[]
     /** Đã yên được bao lâu, tính từ lúc việc cuối cùng xong */
     yenMs: number
 }
@@ -41,10 +43,11 @@ export function mayDangBan(duongRieng: string | null = null, bayGio = Date.now()
     const yc = yeuCauDangMo(), tv = truyVanDangChay(), nen = viecNenDangChay(), giu = soLuotGiuClient()
     const soYeuCau = yc.so - (duongRieng ? 1 : 0)
     const goi = [...dangGoi.values()].filter(g => g.duong !== duongRieng && conCho(g, bayGio)).length
-    const viec = [...nen.ten]
+    const viecNen = [...nen.ten]
+    if (giu) viecNen.push(`${giu} lượt dài đang giữ CSDL`)
+    const viec = [...viecNen]
     if (soYeuCau > 0) viec.push(`${soYeuCau} yêu cầu đang mở`)
-    if (giu) viec.push(`${giu} lượt dài đang giữ CSDL`)
     if (tv.so) viec.push(`${tv.so} câu lệnh CSDL`)
     if (goi) viec.push(`${goi} lời gọi ra ngoài`)
-    return { viec, yenMs: bayGio - Math.max(yc.luc, tv.luc, nen.xongCuoi, goiXongLuc) }
+    return { viec, viecNen, yenMs: bayGio - Math.max(yc.luc, tv.luc, nen.xongCuoi, goiXongLuc) }
 }
