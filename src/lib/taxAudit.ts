@@ -16,6 +16,7 @@
 
 import { mocChuaXong } from './taxCalendar'
 import { giamTruThangToiDa } from './giamTruGiaCanh'
+import { lechVoiToKhai, tongChenhMii } from './chenhHoaDonMii'
 import { nguongChiuThueHKD, canCuNguongHKD, cachTinhTncnHKD, laHoKinhDoanh as laHoKinhDoanhLoaiHinh } from './luatThueHKD'
 
 export type MucRuiRo = 'cao' | 'vua' | 'thap'
@@ -375,18 +376,22 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
 
     // ── Số liệu trên HÓA ĐƠN ĐIỆN TỬ đã phát hành ────────────────────────────
     let dtHoaDon = 0
+    /** Phần nằm trong dtHoaDon mà sổ ghi khác giá (đơn Shopee MII — lib/chenhHoaDonMii): trừ ra khi so hoá đơn với sổ / phiếu bán. */
+    let mii = { chenh: 0, cau: '' }
     let soHdHuy = 0, soHdTong = 0
     try {
         const hds = (await layHoaDon()) || []
         soHdTong = hds.length
+        const hieuLuc: any[] = []
         for (const h of hds) {
             const st = String(h.status || '').toUpperCase()
             if (st === 'CANCELLED' || st === 'REPLACED') { soHdHuy++; continue }
             if (st === 'DRAFT' || st === 'ERROR') continue
-            const loai = String(h.invoiceType || 'SALE').toUpperCase()
-            dtHoaDon += (loai === 'RETURN' ? -1 : 1) * (h.totalBeforeVat || 0)
+            hieuLuc.push(h)
         }
-        dtHoaDon = Math.round(dtHoaDon)
+        const tienCua = (h: any) => (String(h.invoiceType || 'SALE').toUpperCase() === 'RETURN' ? -1 : 1) * (h.totalBeforeVat || 0)
+        dtHoaDon = Math.round(hieuLuc.reduce((s: number, h: any) => s + tienCua(h), 0))
+        mii = await tongChenhMii(prisma, hieuLuc, tienCua)
 
         // Hóa đơn hủy/thay thế nhiều bất thường
         if (soHdTong >= 20 && soHdHuy / soHdTong >= 0.1) canhBao.push({
@@ -401,7 +406,7 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
 
     // ── 1. Đối chiếu ba nguồn doanh thu ──────────────────────────────────────
     if (coToKhai && dtToKhai !== null && !soChuaGhiDoanhThu) {
-        const lech = dtSo - dtToKhai
+        const lech = lechVoiToKhai(dtSo, dtToKhai, mii.chenh)
         if (Math.abs(lech) >= NGUONG_LECH_BO_QUA) canhBao.push({
             code: 'dt-so-vs-tokhai', muc: Math.abs(lech) > Math.max(dtToKhai, 1) * 0.02 ? 'cao' : 'vua',
             tieuDe: 'Doanh thu trên sổ lệch với tờ khai GTGT',
@@ -501,9 +506,9 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
          * đơn theo Điều 90 gắn với từng lần bán, không gắn với việc đã ghi sổ
          * hay chưa. Không nêu ra thì cửa hàng có sổ trống lại không thấy phần
          * phơi nhiễm hoá đơn ở đâu cả, vì phép so kia đã bị chặn. */
-        const chenhHoaDon = (dtThucTe ?? 0) - dtHoaDon
+        const chenhHoaDon = (dtThucTe ?? 0) - (dtHoaDon - mii.chenh)
         const cauHoaDon = (dtThucTe ?? 0) > 0 && chenhHoaDon > NGUONG_LECH_BO_QUA
-            ? ` Đối chiếu có nghĩa ở đây là hóa đơn với DOANH THU THẬT: phiếu bán trong kỳ cộng lại ${vnd(dtThucTe as number)} ₫, hóa đơn đã phát hành ${vnd(dtHoaDon)} ₫ — còn ${vnd(chenhHoaDon)} ₫ chưa có hóa đơn. Nghĩa vụ lập hóa đơn gắn với từng lần bán, không phụ thuộc việc đã ghi sổ hay chưa.`
+            ? ` Đối chiếu có nghĩa ở đây là hóa đơn với DOANH THU THẬT: phiếu bán trong kỳ cộng lại ${vnd(dtThucTe as number)} ₫, hóa đơn đã phát hành ${vnd(dtHoaDon)} ₫ — còn ${vnd(chenhHoaDon)} ₫ chưa có hóa đơn. Nghĩa vụ lập hóa đơn gắn với từng lần bán, không phụ thuộc việc đã ghi sổ hay chưa.${mii.cau}`
             : ''
         canhBao.push({
             code: 'chua-ghi-so-doanh-thu', muc: 'vua',
@@ -516,11 +521,11 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
     }
 
     if (!soChuaGhiDoanhThu && (dtHoaDon > 0 || dtSo > 0)) {
-        const lech = dtSo - dtHoaDon
+        const lech = dtSo - (dtHoaDon - mii.chenh)
         if (Math.abs(lech) >= Math.max(NGUONG_LECH_BO_QUA, dtSo * 0.01)) canhBao.push({
             code: 'dt-so-vs-hoadon', muc: Math.abs(lech) > Math.max(dtSo, 1) * 0.05 ? 'cao' : 'vua',
             tieuDe: 'Doanh thu trên sổ lệch với hóa đơn điện tử đã phát hành',
-            chiTiet: `Sổ ghi ${vnd(dtSo)} ₫, tổng hóa đơn đã phát hành (trừ hóa đơn trả lại) là ${vnd(dtHoaDon)} ₫ — lệch ${vnd(Math.abs(lech))} ₫.`,
+            chiTiet: `Sổ ghi ${vnd(dtSo)} ₫, tổng hóa đơn đã phát hành (trừ hóa đơn trả lại) là ${vnd(dtHoaDon)} ₫ — lệch ${vnd(Math.abs(lech))} ₫.${mii.cau}`,
             canCu: 'Điều 90 Luật Quản lý thuế 38/2019 và Điều 4 NĐ 123/2020 — bán hàng phải lập hóa đơn, kể cả khi khách không lấy.',
             canLam: lech > 0
                 ? 'Sổ nhiều hơn hóa đơn: có doanh thu chưa xuất hóa đơn — rà lại các đơn bán lẻ không lấy hóa đơn và xuất bù (hoặc lập hóa đơn tổng hợp theo quy định).'

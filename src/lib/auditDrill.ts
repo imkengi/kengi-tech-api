@@ -16,6 +16,7 @@
  */
 
 import { giamTruThangToiDa } from './giamTruGiaCanh'
+import { lechVoiToKhai, tongChenhMii } from './chenhHoaDonMii'
 import { laHoKinhDoanh } from './luatThueHKD'
 
 export type MucSanSang = 'an-toan' | 'can-chuan-bi' | 'nguy-hiem' | 'khong-du-lieu'
@@ -141,9 +142,13 @@ export async function moPhongThanhTra(
     const ps511 = du(butToan, '511'), ps521 = du(butToan, '521')
     const dtSo = r0(ps511.co - ps511.no - (ps521.no - ps521.co))
     const dtToKhai = toKhai ? r0(toKhai.ct29) : null
-    const dtHoaDon = r0(hoaDon
-        .filter(h => ['SIGNED', 'SENT'].includes(String(h.status)) && h.invoiceType !== 'RETURN')
-        .reduce((s, h) => s + (h.totalBeforeVat || 0), 0))
+    const hdBan = hoaDon.filter(h => ['SIGNED', 'SENT'].includes(String(h.status)) && h.invoiceType !== 'RETURN')
+    const dtHoaDon = r0(hdBan.reduce((s, h) => s + (h.totalBeforeVat || 0), 0))
+    /* Đơn Shopee MII: hóa đơn ghi giá người mua trả, sổ ghi tiền S-Retail trả (lib/chenhHoaDonMii). Không phải lệch, nhưng đoàn nhìn
+     * thấy ngay tổng hóa đơn cao hơn sổ ⇒ phải có sẵn câu giải thích và bảng đối soát để chìa ra. */
+    const mii = await tongChenhMii(prisma, hdBan, h => h.totalBeforeVat || 0)
+    const lechHoaDon = Math.abs(dtSo - (dtHoaDon - mii.chenh))
+    const lechToKhai = dtToKhai === null ? 0 : Math.abs(lechVoiToKhai(dtSo, dtToKhai, mii.chenh))
 
     /* SỔ TRỐNG KHÔNG PHẢI LỆCH.
      *
@@ -154,31 +159,33 @@ export async function moPhongThanhTra(
      * lệch không tồn tại. Nói thẳng là chưa đối chiếu được. */
     const soChuaGhiDoanhThu = ps511.co === 0 && ps511.no === 0
     const baNguonKhop = dtToKhai !== null
-        && Math.abs(dtSo - dtToKhai) < 1000 && Math.abs(dtSo - dtHoaDon) < 1000
+        && lechToKhai < 1000 && lechHoaDon < 1000
 
     them({
         ma: 'dt-khop',
         nhom: NHOM_DT,
         cauHoi: 'Doanh thu trên sổ kế toán, trên tờ khai và trên hóa đơn điện tử có khớp nhau không?',
         vaSao: 'Đây luôn là câu đầu tiên. Ba nguồn lệch nhau là đoàn có cớ ấn định doanh thu theo Điều 50 Luật Quản lý thuế.',
-        traLoi: soChuaGhiDoanhThu
+        traLoi: (soChuaGhiDoanhThu
             ? `Sổ kế toán chưa có bút toán doanh thu nào (TK 511 không phát sinh) nên CHƯA đối chiếu được ba nguồn. Hóa đơn điện tử ${vnd(dtHoaDon)}đ${dtToKhai === null ? '' : `, tờ khai [29] ${vnd(dtToKhai)}đ`}. Đây không phải là lệch — hộ kinh doanh không bắt buộc ghi sổ kép, doanh nghiệp thì có thể chưa chạy ghi sổ.`
             : dtToKhai === null
                 ? `Sổ ghi ${vnd(dtSo)}đ, hóa đơn điện tử ${vnd(dtHoaDon)}đ. CHƯA có tờ khai kỳ ${maKy} trong hệ thống để đối chiếu.`
                 : `Sổ ${vnd(dtSo)}đ · tờ khai [29] ${vnd(dtToKhai)}đ · hóa đơn ${vnd(dtHoaDon)}đ.` +
                 (baNguonKhop
                     ? ' Ba nguồn khớp nhau.'
-                    : ` Lệch so với tờ khai ${vnd(Math.abs(dtSo - dtToKhai))}đ, lệch so với hóa đơn ${vnd(Math.abs(dtSo - dtHoaDon))}đ.`),
+                    : ` Lệch so với tờ khai ${vnd(lechToKhai)}đ, lệch so với hóa đơn ${vnd(lechHoaDon)}đ.`)) + mii.cau,
         muc: soChuaGhiDoanhThu ? 'khong-du-lieu'
             : dtToKhai === null ? 'khong-du-lieu'
-                : baNguonKhop ? 'an-toan' : 'nguy-hiem',
-        chungTu: ['Sổ cái TK 511', 'Tờ khai 01/GTGT kỳ ' + maKy, 'Bảng kê hóa đơn bán ra'],
+                : !baNguonKhop ? 'nguy-hiem' : mii.chenh ? 'can-chuan-bi' : 'an-toan',
+        chungTu: ['Sổ cái TK 511', 'Tờ khai 01/GTGT kỳ ' + maKy, 'Bảng kê hóa đơn bán ra', ...(mii.chenh ? ['Bảng đối soát S-Retail của kỳ'] : [])],
         canLam: soChuaGhiDoanhThu
             ? 'Hộ kinh doanh: nhập sổ doanh thu ở Thuế → S2b - Doanh Thu. Doanh nghiệp: chạy ghi sổ tự động ở Kế Toán → Đối Chiếu Sổ Sách cho kỳ này rồi soát lại — có sổ mới đối chiếu được.'
             : dtToKhai === null ? `Lập tờ khai kỳ ${maKy} rồi soát lại.`
                 : !baNguonKhop
                     ? 'Tìm nguyên nhân lệch từng khoản và chuẩn bị bản giải trình có số liệu đối chiếu, trước khi đoàn tự kết luận.'
-                    : undefined,
+                    : mii.chenh
+                        ? 'In sẵn bảng đối soát S-Retail: cột «Giá bán» là giá trên hóa đơn, cột «Giá trị còn lại» là tiền ghi sổ, phần chênh là phí dịch vụ và thuế S-Retail đã giữ lại.'
+                        : undefined,
         soLieu: { so: dtSo, toKhai: dtToKhai, hoaDon: dtHoaDon },
     })
 

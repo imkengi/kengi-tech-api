@@ -35,6 +35,7 @@ const rongNeuChuaCoBang = (e: any): any[] => {
 import { tienThueDaNop, dieuKienButToanNopThue, ghiChuNguonDaNop } from '../lib/taxPaidLedger'
 import { PIT_FORM_TYPE, pitSummary, parsePitNotes, docQuyetToanTncn, tinhQuyetToanTuBangLuong, type PitEmployeeBreakdown } from '../lib/quyetToanTncn'
 import { giamTruThang, mucGiamTruGiaCanh } from '../lib/giamTruGiaCanh'
+import { docChenhMii } from '../lib/chenhHoaDonMii'
 import { docLichNghiaVu, soDuThuePhaiNop } from '../lib/lichNghiaVuThue'
 
 const router = Router()
@@ -466,7 +467,7 @@ async function calculate01GTGT(prisma: any, req: any, periodType: string, year: 
                 status: { in: ['SIGNED', 'SENT'] },
             },
         },
-        select: { vatRate: true, vatAmount: true, amount: true, eInvoice: { select: { invoiceType: true } } },
+        select: { vatRate: true, vatAmount: true, amount: true, eInvoice: { select: { id: true, invoiceType: true, transactionId: true, totalAmount: true } } },
     }).catch(() => { loiDocHoaDon = true; return [] })
 
     /* Đọc hỏng thì rơi về phiếu bán hàng — ĐÚNG cách xử lý, nhưng phải nói ra: nhìn nhãn nguồn,
@@ -474,11 +475,17 @@ async function calculate01GTGT(prisma: any, req: any, periodType: string, year: 
      * đơn điện tử", trong khi hai tình huống đó đòi hai hành động khác hẳn nhau (20/08/2026). */
     if (dongHoaDon.length > 0) {
         nguonDoanhThu = 'hóa đơn điện tử đã phát hành'
+        /* Đơn Shopee MII: hoá đơn ghi giá người mua trả, cao hơn phiếu trên sổ (lib/chenhHoaDonMii). Không trừ phần chênh ở phép tính
+         * «còn bán chưa có hoá đơn» bên dưới thì nó lấp mất đúng chừng ấy doanh thu phải khai. Đọc hỏng thì ném, như phiếu bán ở trên. */
+        const toHoaDon = [...new Map(dongHoaDon.filter(d => d.eInvoice).map(d => [d.eInvoice.id, d.eInvoice])).values()]
+        const mii = await docChenhMii(prisma, toHoaDon)
+        let chenhMii = 0
         for (const d of dongHoaDon) {
             // Hóa đơn trả lại / điều chỉnh giảm phải TRỪ khỏi doanh thu kỳ
             const dau = d.eInvoice?.invoiceType === 'RETURN' ? -1 : 1
             const tien = dau * (d.amount || 0)
             const thue = dau * (d.vatAmount || 0)
+            chenhMii += dau * mii.cua(d.eInvoice || {}, d.amount)
             const r = Number(d.vatRate) || 0
             if (r === 5) { ct23 += tien; ct24 += thue }
             else if (r === 8) { ct25 += tien; ct26 += thue }
@@ -503,7 +510,7 @@ async function calculate01GTGT(prisma: any, req: any, periodType: string, year: 
          * Nên: hóa đơn cho phần tách thuế suất, cộng thêm phần bán chưa có hóa
          * đơn vào dòng thuế suất mặc định của cửa hàng. */
         const dtHoaDon = ct21 + ct22 + ct23 + ct25 + ct27
-        const conThieu = Math.round(totalSalesSubtotal - dtHoaDon)
+        const conThieu = Math.round(totalSalesSubtotal - (dtHoaDon - chenhMii))
         if (conThieu > 1000) {
             const thueThieu = Math.round(conThieu * defaultRate / 100)
             if (defaultRate === 0) ct22 += conThieu

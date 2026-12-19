@@ -25,6 +25,8 @@
  * toàn bộ phần thuế, và họ sẽ tắt luôn cảnh báo thật ở lần sau.
  */
 
+import { cauChenhMii, docChenhMii, KHONG_CHENH_MII } from './chenhHoaDonMii'
+
 /** Kỳ đối chiếu. `from`/`to` là YYYY-MM-DD (bao gồm cả ngày `to`). */
 export interface KyDoiChieu {
     from: string
@@ -91,6 +93,8 @@ export interface ChieuHoaDon {
     /** Hoá đơn phát hành HỎNG — chưa tính vào phần đã xuất, phải nói ra. */
     soLoi: number
     tienLoi: number
+    /** Nằm trong `tongCoThue`: phần giá hoá đơn Shopee MII cao hơn giá trên sổ (lib/chenhHoaDonMii), KHÔNG tính vào lệch. */
+    chenhMii: number
 }
 
 export interface ChieuDongTien {
@@ -325,6 +329,13 @@ export async function doiChieuBaChieu(
     const tongCoThue = conHieuLuc.reduce((s: number, h: any) => s + dauCua(h) * (Number(h.totalAmount) || 0), 0)
     const tongThue = conHieuLuc.reduce((s: number, h: any) => s + dauCua(h) * (Number(h.vatAmount) || 0), 0)
 
+    /* Đơn Shopee MII: hoá đơn ghi giá người mua trả, sổ ghi tiền S-Retail trả ⇒ quy tờ hoá đơn về giá trên sổ rồi mới so. */
+    const mii = await thu('transaction.mii', thieu, () => docChenhMii(prisma, conHieuLuc), KHONG_CHENH_MII)
+    const tienTheoSo = (h: any) => dauCua(h) * ((Number(h.totalAmount) || 0) - mii.cua(h, Number(h.totalAmount)))
+    const hoaDonTheoSo = lam(conHieuLuc.reduce((s: number, h: any) => s + tienTheoSo(h), 0))
+    const chenhMii = lam(tongCoThue) - hoaDonTheoSo
+    if (chenhMii) ghiChu.push(cauChenhMii(chenhMii))
+
     /* Kỳ nằm trước tờ phát hành được đầu tiên → KHÔNG kết luận được, dùng chính
      * cờ `duocKetLuan` sẵn có thay vì thêm cờ mới: mọi nơi tiêu thụ kết quả
      * (bảng quét admin, giao diện) đều đã tôn trọng cờ này và sẽ hiện "—" kèm lý
@@ -345,6 +356,7 @@ export async function doiChieuBaChieu(
         soDieuChinh: dieuChinh.length,
         soLoi: loi.length,
         tienLoi: lam(tienLoi),
+        chenhMii,
     }
 
     // ---- Chiều 3: dòng tiền ngân hàng ----------------------------------
@@ -390,11 +402,11 @@ export async function doiChieuBaChieu(
     }
 
     // ---- Lệch sổ ↔ hoá đơn ---------------------------------------------
-    const chuaXuat = lam(soSach.tong - hoaDon.tongCoThue)
+    const chuaXuat = lam(soSach.tong - hoaDonTheoSo)
     const lech = {
         chuaXuatHoaDon: Math.max(0, chuaXuat),
         hoaDonVuotSo: Math.max(0, -chuaXuat),
-        tyLeXuatHoaDon: soSach.tong > 0 ? Math.round((hoaDon.tongCoThue / soSach.tong) * 1000) / 10 : null,
+        tyLeXuatHoaDon: soSach.tong > 0 ? Math.round((hoaDonTheoSo / soSach.tong) * 1000) / 10 : null,
     }
 
     // ---- Lệch theo từng ngày -------------------------------------------
@@ -410,7 +422,7 @@ export async function doiChieuBaChieu(
      * người dùng không biết tin con số nào. */
     for (const t of giaoDich) cong(ngayVN(t.transactionDate || t.createdAt), 'so', Number(t.total) || 0)
     for (const o of sanChuaCoPhieu) cong(ngayVN(o.createdAt), 'so', Number(o.total) || 0)
-    for (const h of conHieuLuc) cong(String(h.invoiceDate || ''), 'hd', dauCua(h) * (Number(h.totalAmount) || 0))
+    for (const h of conHieuLuc) cong(String(h.invoiceDate || ''), 'hd', tienTheoSo(h))
 
     const theoNgay: NgayLech[] = Array.from(bangNgay.entries())
         .map(([ngay, v]) => ({ ngay, soSach: lam(v.so), hoaDon: lam(v.hd), lech: lam(v.so - v.hd) }))
@@ -483,7 +495,7 @@ export async function doiChieuBaChieu(
             ma: 'chua-xuat-hoa-don',
             muc: tyLe < 50 ? 'cao' : tyLe < 90 ? 'vua' : 'thap',
             tieuDe: `Còn ${lam(lech.chuaXuatHoaDon).toLocaleString('vi-VN')}đ doanh thu chưa có hoá đơn`,
-            vaSao: `Sổ bán hàng ghi ${soSach.tong.toLocaleString('vi-VN')}đ nhưng hoá đơn đã phát hành chỉ ${hoaDon.tongCoThue.toLocaleString('vi-VN')}đ (đạt ${tyLe}%). Phần chênh là các lần bán chưa lập hoá đơn.`,
+            vaSao: `Sổ bán hàng ghi ${soSach.tong.toLocaleString('vi-VN')}đ nhưng hoá đơn đã phát hành chỉ ${hoaDonTheoSo.toLocaleString('vi-VN')}đ${chenhMii ? ' (đơn Shopee MII tính theo giá trên sổ)' : ''}, đạt ${tyLe}%. Phần chênh là các lần bán chưa lập hoá đơn.`,
             canCu: 'Điều 90 Luật Quản lý thuế 38/2019 và Điều 4 NĐ 123/2020: người bán phải lập hoá đơn cho mọi lần bán, kể cả bán lẻ giá trị nhỏ. Không lập hoá đơn bị phạt theo Điều 24 NĐ 125/2020, kèm truy thu GTGT phần doanh thu bỏ sót.',
             canLam: 'Xuất bù hoá đơn cho các chứng từ ở danh sách bên dưới, hoặc bật hoá đơn tự động khi bán để kỳ sau không phát sinh tiếp.',
             soTien: lech.chuaXuatHoaDon,

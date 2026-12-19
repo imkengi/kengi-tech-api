@@ -50,6 +50,13 @@ const khopTrangThai = (giaTri: any, dieuKien: any) => {
     return giaTri === dieuKien
 }
 
+/** Trả đúng những cột được chọn, như Prisma thật: mã nguồn đọc cột quên select thì ca thử phải đỏ. */
+const chonCot = (ds: any[], select?: Record<string, any>) =>
+    select ? ds.map(r => Object.fromEntries(Object.keys(select).filter(c => select[c]).map(c => [c, r[c]]))) : ds
+/** Hai điều kiện riêng của phép đọc phiếu Shopee MII (lib/chenhHoaDonMii). */
+const khopPhieu = (t: any, w: any) =>
+    (!w?.id?.in || w.id.in.includes(t.id)) && (!w?.receiptNumber?.startsWith || String(t.receiptNumber ?? '').startsWith(w.receiptNumber.startsWith))
+
 function fakePrisma(k: Kho, loi?: Record<string, boolean>) {
     const trongNgay = (v: any, w: any) => {
         if (!w) return true
@@ -69,8 +76,9 @@ function fakePrisma(k: Kho, loi?: Record<string, boolean>) {
 
     return {
         transaction: {
-            findMany: async ({ where }: any) => {
+            findMany: async ({ where, select }: any) => {
                 no('transaction')
+                if (where?.receiptNumber?.startsWith) no('transaction.mii')
                 /* Lib lọc theo NGÀY BÁN bằng dạng OR:
                  *   [{ transactionDate: range }, { transactionDate: null, createdAt: range }]
                  * Prisma giả phải theo đúng hình dạng đó — nếu chỉ nhìn
@@ -83,8 +91,8 @@ function fakePrisma(k: Kho, loi?: Record<string, boolean>) {
                         ? (t.transactionDate ?? null) === null && trongNgay(t.createdAt, dk.createdAt)
                         : t.transactionDate != null && trongNgay(t.transactionDate, dk.transactionDate))
                 }
-                return (k.transactions || []).filter(t =>
-                    khopNgay(t) && khopTrangThai(t.status, where?.status))
+                return chonCot((k.transactions || []).filter(t =>
+                    khopNgay(t) && khopTrangThai(t.status, where?.status) && khopPhieu(t, where)), select)
             },
         },
         onlineOrder: {
@@ -96,9 +104,9 @@ function fakePrisma(k: Kho, loi?: Record<string, boolean>) {
             },
         },
         eInvoice: {
-            findMany: async ({ where }: any) => {
+            findMany: async ({ where, select }: any) => {
                 no('eInvoice')
-                return (k.invoices || []).filter(h => trongChuoi(String(h.invoiceDate || ''), where?.invoiceDate))
+                return chonCot((k.invoices || []).filter(h => trongChuoi(String(h.invoiceDate || ''), where?.invoiceDate)), select)
             },
             /* Tờ hoá đơn bán ra SỚM NHẤT của cả cửa hàng, không giới hạn kỳ —
              * dùng để biết cửa hàng bắt đầu phát hành trong phần mềm từ bao giờ. */
@@ -510,6 +518,79 @@ async function main() {
             r.ruiRo.some(x => x.ma === 'chua-xuat-hoa-don'), r.ruiRo.map(x => x.ma))
         ok('… và không kèm cảnh báo "chưa có lịch sử hoá đơn"',
             !r.ruiRo.some(x => x.ma === 'chua-co-lich-su-hoa-don'))
+    }
+
+    /* Đơn Shopee MII: hoá đơn lập cho người mua cuối (giá họ trả), phiếu trong sổ ghi tiền S-Retail trả ⇒ hoá đơn luôn cao hơn sổ. */
+    console.log('\n▶ Đơn Shopee MII — hoá đơn ghi giá người mua trả, sổ ghi tiền S-Retail trả\n')
+    const mii = (n: number, tien: number, them: any = {}) => gd(n, tien, '2026-07-10', { receiptNumber: 'ONLINE-MII-TEST' + n, channel: 'online', ...them })
+    {
+        const r = await doiChieuBaChieu(fakePrisma({
+            transactions: [gd(1, 1_000_000), mii(2, 600_000)],
+            invoices: [hd('M1', 1_000_000, { transactionId: 'T1' }), hd('M2', 900_000, { transactionId: 'T2' })],
+        }), KY)
+        ok('MII đã xuất đủ ⇒ không kêu «hoá đơn vượt sổ», lệch 0, tỷ lệ 100%',
+            r.lech.hoaDonVuotSo === 0 && r.lech.chuaXuatHoaDon === 0 && r.lech.tyLeXuatHoaDon === 100 && !r.ruiRo.some(x => /hoa-don/.test(x.ma)),
+            { lech: r.lech, ruiRo: r.ruiRo.map(x => x.ma) })
+        ok('… tổng hoá đơn đã phát hành vẫn là số THẬT trên hoá đơn, phần chênh nêu riêng',
+            r.hoaDon.tongCoThue === 1_900_000 && r.hoaDon.chenhMii === 300_000, r.hoaDon)
+        ok('… và có câu nói rõ phần chênh 300.000đ', r.ghiChu.some(g => /Shopee MII/.test(g) && g.includes('300.000')), r.ghiChu)
+        ok('… bảng theo ngày cũng không báo lệch', r.theoNgay.every(n => n.lech === 0), r.theoNgay)
+    }
+    {
+        const r = await doiChieuBaChieu(fakePrisma({
+            transactions: [gd(1, 400_000), mii(2, 600_000)],
+            invoices: [hd('M2', 900_000, { transactionId: 'T2' })],
+        }), KY)
+        ok('phần chênh MII KHÔNG được lấp mất 400.000đ bán thật chưa có hoá đơn',
+            r.lech.chuaXuatHoaDon === 400_000 && r.ruiRo.some(x => x.ma === 'chua-xuat-hoa-don'), { lech: r.lech, ruiRo: r.ruiRo.map(x => x.ma) })
+        const cau = r.ruiRo.find(x => x.ma === 'chua-xuat-hoa-don')?.vaSao || ''
+        ok('… câu giải thích cộng trừ được: 1.000.000 − 600.000 = 400.000, có nói là theo giá trên sổ',
+            cau.includes('1.000.000đ') && cau.includes('600.000đ') && /Shopee MII tính theo giá trên sổ/.test(cau), cau)
+    }
+    {
+        const r = await doiChieuBaChieu(fakePrisma({
+            transactions: [gd(1, 1_000_000), mii(2, 600_000)],
+            invoices: [hd('M1', 1_000_000, { transactionId: 'T1' }), hd('M2', 400_000, { transactionId: 'T2' })],
+        }), KY)
+        ok('hoá đơn MII THẤP hơn phiếu 200.000đ ⇒ vẫn báo thiếu, không san bằng', r.lech.chuaXuatHoaDon === 200_000 && r.hoaDon.chenhMii === 0, r.lech)
+    }
+    {
+        const r = await doiChieuBaChieu(fakePrisma({
+            transactions: [gd(1, 1_000_000), mii(2, 600_000)],
+            invoices: [hd('M1', 5_000_000, { transactionId: 'T1' }), hd('M2', 900_000, { transactionId: 'T2' })],
+        }), KY)
+        ok('phiếu thường có hoá đơn cao hơn 4 triệu ⇒ vẫn kêu «hoá đơn vượt sổ» đúng 4 triệu',
+            r.lech.hoaDonVuotSo === 4_000_000 && r.ruiRo.some(x => x.ma === 'hoa-don-vuot-so'), r.lech)
+    }
+    {
+        const r = await doiChieuBaChieu(fakePrisma({
+            transactions: [gd(1, 1_000_000), mii(2, 600_000)],
+            invoices: [
+                hd('M1', 1_000_000, { transactionId: 'T1' }), hd('M2', 900_000, { transactionId: 'T2' }),
+                hd('M3', 900_000, { transactionId: 'T2', invoiceType: 'RETURN' }),
+                hd('M4', 900_000, { transactionId: 'T2', status: 'CANCELLED' }),
+            ],
+        }), KY)
+        ok('tờ trả lại của đơn MII đi theo giá của tờ bán ⇒ bán rồi trả hết thì phần chênh về 0',
+            r.hoaDon.chenhMii === 0 && r.hoaDon.tongCoThue === 1_000_000 && r.lech.chuaXuatHoaDon === 600_000, { hd: r.hoaDon, lech: r.lech })
+        const motPhan = await doiChieuBaChieu(fakePrisma({
+            transactions: [mii(2, 600_000)],
+            invoices: [hd('M2', 900_000, { transactionId: 'T2' }), hd('M3', 450_000, { transactionId: 'T2', invoiceType: 'RETURN' })],
+        }), KY)
+        ok('… trả một nửa ⇒ phần chênh còn một nửa (150.000đ)', motPhan.hoaDon.chenhMii === 150_000, motPhan.hoaDon)
+        const le = await doiChieuBaChieu(fakePrisma({
+            transactions: [gd(1, 1_000_000), mii(2, 600_000)],
+            invoices: [hd('M1', 1_000_000, { transactionId: 'T1' }), hd('M3', 900_000, { transactionId: 'T2', invoiceType: 'RETURN' })],
+        }), KY)
+        ok('… tờ bán nằm ở kỳ trước ⇒ tờ trả lại tự tính theo phiếu của nó (−900.000 thành −600.000 trên sổ)', le.hoaDon.chenhMii === -300_000, le.hoaDon)
+    }
+    {
+        const k = { transactions: [gd(1, 1_000_000), mii(2, 0)], invoices: [hd('M1', 1_000_000, { transactionId: 'T1' }), hd('M2', 900_000, { transactionId: 'T2' })] }
+        const r = await doiChieuBaChieu(fakePrisma(k), KY)
+        ok('phiếu MII 0đ là phiếu hỏng ⇒ không coi là chênh giá, vẫn kêu', r.lech.hoaDonVuotSo === 900_000, r.lech)
+        const hongDoc = await doiChieuBaChieu(fakePrisma({ ...k, transactions: [gd(1, 1_000_000), mii(2, 600_000)] }, { 'transaction.mii': true }), KY)
+        ok('đọc phiếu MII hỏng ⇒ ghi vào danh sách chưa đọc được (cron tháng sẽ im), không lặng lẽ coi là 0',
+            hongDoc.thieu.some(t => t.startsWith('transaction.mii')) && hongDoc.ghiChu.some(g => /chưa đọc được/.test(g)), hongDoc.thieu)
     }
 
     console.log(`\n${dat}/${dat + hong} ca đạt`)

@@ -30,6 +30,13 @@ interface Kho {
     payrollPeriods: any[]; payrollEntries: any[]
 }
 
+/** Trả đúng những cột được chọn, như Prisma thật: mã nguồn đọc cột quên select thì ca thử phải đỏ. */
+const chonCot = (ds: any[], select?: Record<string, any>) =>
+    select ? ds.map(r => Object.fromEntries(Object.keys(select).filter(c => select[c]).map(c => [c, r[c]]))) : ds
+/** Hai điều kiện riêng của phép đọc phiếu Shopee MII (lib/chenhHoaDonMii). */
+const khopPhieu = (t: any, w: any) =>
+    (!w?.id?.in || w.id.in.includes(t.id)) && (!w?.receiptNumber?.startsWith || String(t.receiptNumber ?? '').startsWith(w.receiptNumber.startsWith))
+
 function fakePrisma(k: Kho) {
     const chuoi = (v: string, w: any) => {
         if (!w) return true
@@ -47,8 +54,8 @@ function fakePrisma(k: Kho) {
     }
     return {
         journalEntry: { findMany: async ({ where }: any = {}) => k.journal.filter(e => chuoi(e.date, where?.date)) },
-        eInvoice: { findMany: async ({ where }: any = {}) => k.invoices.filter(i => chuoi(i.invoiceDate, where?.invoiceDate)) },
-        transaction: { findMany: async ({ where }: any = {}) => k.transactions.filter(t => ngay(t.createdAt, where?.createdAt)) },
+        eInvoice: { findMany: async ({ where, select }: any = {}) => chonCot(k.invoices.filter(i => chuoi(i.invoiceDate, where?.invoiceDate)), select) },
+        transaction: { findMany: async ({ where, select }: any = {}) => chonCot(k.transactions.filter(t => ngay(t.createdAt, where?.createdAt) && khopPhieu(t, where)), select) },
         expense: { findMany: async ({ where }: any = {}) => k.expenses.filter(e => ngay(e.date, where?.date)) },
         importReceipt: { findMany: async ({ where }: any = {}) => k.imports.filter(i => ngay(i.createdAt, where?.createdAt)) },
         product: {
@@ -371,6 +378,29 @@ async function main() {
         const c = r.cauHoi.find((x: any) => x.ma === 'hd-thoi-diem')
         ok('lập hoá đơn dồn cuối tháng thì VẪN bị bắt',
             !!c && c.muc !== 'an-toan', [c?.muc, c?.traLoi])
+    }
+
+    console.log('\n▸ Đơn Shopee MII: hóa đơn ghi giá người mua trả, sổ ghi tiền S-Retail trả')
+    {
+        const kho = (toKhai: number, banThem = 0) => {
+            const k = khoSach()
+            k.transactions.push({ id: 'm1', receiptNumber: 'ONLINE-MII-TEST1', total: 5_500_000, channel: 'online', createdAt: new Date('2026-08-06') })
+            k.invoices.push({ invoiceNumber: '2', invoiceSymbol: '1C26TAA', invoiceDate: '2026-08-12', status: 'SENT', invoiceType: 'SALE', transactionId: 'm1', totalBeforeVat: 7_500_000, totalAmount: 8_250_000 })
+            k.journal.push({ date: '2026-08-06', debitAccount: '131', creditAccount: '511', amount: 5_000_000 + banThem })
+            k.declaration = { ...k.declaration, ct29: toKhai }
+            return k
+        }
+        const hoi = async (k: Kho) => tim((await moPhongThanhTra(fakePrisma(k), KY)).cauHoi, 'dt-khop')
+        for (const [cach, toKhai] of [['theo hóa đơn', 107_500_000], ['theo sổ', 105_000_000]] as const) {
+            const c = await hoi(kho(toKhai))
+            ok(`tờ khai lập ${cach}: khớp, nhưng ở mức CẦN CHUẨN BỊ vì đoàn thấy hóa đơn cao hơn sổ`, c.muc === 'can-chuan-bi' && /Ba nguồn khớp nhau/.test(c.traLoi), [c.muc, c.traLoi])
+            ok('… câu trả lời nói rõ phần chênh 2.500.000đ, có bảng đối soát để chìa ra và việc cần làm',
+                /Shopee MII.*2\.500\.000đ/.test(c.traLoi) && c.chungTu.some(x => /S-Retail/.test(x)) && /Giá bán/.test(c.canLam || ''), [c.traLoi, c.chungTu, c.canLam])
+        }
+        const thieu = await hoi(kho(107_500_000, 2_500_000))
+        ok('bán 2,5tr không hóa đơn: phần chênh MII không được làm ba nguồn «khớp»', thieu.muc === 'nguy-hiem' && /lệch so với hóa đơn 2\.500\.000đ/.test(thieu.traLoi), [thieu.muc, thieu.traLoi])
+        const khong = await hoi(khoSach())
+        ok('cửa hàng không bán MII: câu trả lời giữ nguyên, không nhắc tới MII', khong.muc === 'an-toan' && !/MII|S-Retail/.test(JSON.stringify(khong)), khong)
     }
 
     console.log(`\n${dat}/${dat + hong} ca đạt`)

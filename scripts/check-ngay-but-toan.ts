@@ -362,6 +362,7 @@ function khopDk(v: any, dk: any): boolean {
         else if (op === 'notIn') { if ((x as any[]).includes(v)) return false }
         else if (op === 'not') { if (v === x) return false }
         else if (op === 'contains') { if (!String(v ?? '').includes(String(x))) return false }
+        else if (op === 'startsWith') { if (!String(v ?? '').startsWith(String(x))) return false }
         else if (['gte', 'gt', 'lte', 'lt'].includes(op)) { if (!soKhoang(v, op, x)) return false }
         else throw new Error(`prisma giả chưa hiểu toán tử ${op}`)
     }
@@ -498,6 +499,30 @@ async function kiemKyThue() {
         const { d } = await lap({ periodType: 'month', year: 2027, month: 1 })
         ca('01/GTGT T01/2027: qua năm — hoá đơn 31/12/2026 không lọt vào tháng 1 năm sau',
             d.ct25 === 0 && d.ct26 === 0 && d.ct27 === 4_000_000 && d.ct28 === 400_000 && d.nguonDoanhThu === 'hóa đơn điện tử đã phát hành', tt(d))
+    }
+    {
+        /* Đơn Shopee MII: hoá đơn ghi giá người mua trả (1.500.000), phiếu ghi tiền S-Retail trả (1.000.000). Cùng kỳ còn 500.000 bán quầy chưa
+         * có hoá đơn. Trừ thẳng tổng phiếu − tổng hoá đơn thì ra 0, tức khai thiếu đúng 500.000. */
+        const khoMii = () => ({
+            ...cuaHang('company'),
+            transaction: bangGia([
+                { ...ban('m1', 1_000_000, '2026-12-05T03:00:00Z', null), receiptNumber: 'ONLINE-MII-TEST1' },
+                { ...ban('q1', 500_000, '2026-12-06T03:00:00Z', null), receiptNumber: 'HD-THU-1' },
+            ]),
+            eInvoiceItem: { findMany: async ({ select }: any) => [{ vatRate: 10, amount: 1_500_000, vatAmount: 150_000, eInvoice: theoSelect({ id: 'h1', invoiceType: 'SALE', transactionId: 'm1', totalAmount: 1_650_000 }, select.eInvoice.select) }] },
+        })
+        const theoSelect = (r: Dong, select: Dong) => Object.fromEntries(Object.entries(r).filter(([c]) => select[c]))
+        const than = { body: { taxCode: '0000000000', companyName: 'Cửa hàng thử', businessType: 'company', periodType: 'month', year: 2026, month: 12 } }
+        const r = await goi('post', '/declarations', khoMii(), than), d = r.than?.data || {}
+        ca('01/GTGT có đơn Shopee MII: hoá đơn 1.500.000 + 500.000 bán chưa hoá đơn ⇒ [27] = 2.000.000, phần chênh giá MII không lấp mất',
+            r.ma === 201 && d.ct27 === 2_000_000 && d.ct28 === 200_000 && String(d.nguonDoanhThu).includes('500.000đ doanh thu chưa xuất hóa đơn'), `${r.ma} ${r.than?.error || tt(d)}`)
+        const hong: any = khoMii(), goc = hong.transaction.findMany
+        hong.transaction.findMany = async (a: any) => { if (a?.where?.receiptNumber) throw new Error('mất kết nối'); return goc(a) }
+        const im = console.error
+        console.error = () => {}
+        const r2 = await goi('post', '/declarations', hong, than)
+        console.error = im
+        ca('… không đọc được phiếu MII ⇒ báo lỗi, KHÔNG lưu tờ khai thiếu doanh thu', r2.ma === 500 && hong.taxDeclaration.rows.length === 0, `${r2.ma} ${hong.taxDeclaration.rows.length}`)
     }
     {
         const { ma, d, loi } = await lap({ periodType: 'month', year: 2026, month: 12 }, 'household')

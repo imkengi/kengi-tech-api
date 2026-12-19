@@ -43,6 +43,13 @@ interface Kho {
     hkdRevenue: any[]
 }
 
+/** Trả đúng những cột được chọn, như Prisma thật: mã nguồn đọc cột quên select thì ca thử phải đỏ. */
+const chonCot = (ds: any[], select?: Record<string, any>) =>
+    select ? ds.map(r => Object.fromEntries(Object.keys(select).filter(c => select[c]).map(c => [c, r[c]]))) : ds
+/** Hai điều kiện riêng của phép đọc phiếu Shopee MII (lib/chenhHoaDonMii). */
+const khopPhieu = (t: any, w: any) =>
+    (!w?.id?.in || w.id.in.includes(t.id)) && (!w?.receiptNumber?.startsWith || String(t.receiptNumber ?? '').startsWith(w.receiptNumber.startsWith))
+
 function fakePrisma(k: Kho) {
     const chuoi = (v: string, w: any) => {
         if (!w) return true
@@ -65,7 +72,7 @@ function fakePrisma(k: Kho) {
             findFirst: async ({ where }: any = {}) => k.declarations.find(d => d.period === where?.period) ?? null,
             findMany: async () => k.declarations,
         },
-        eInvoice: { findMany: async ({ where }: any = {}) => k.invoices.filter(i => chuoi(i.invoiceDate, where?.invoiceDate)) },
+        eInvoice: { findMany: async ({ where, select }: any = {}) => chonCot(k.invoices.filter(i => chuoi(i.invoiceDate, where?.invoiceDate)), select) },
         expense: { findMany: async ({ where }: any = {}) => k.expenses.filter(e => ngay(e.date, where?.date)) },
         importReceipt: {
             findFirst: async () => {
@@ -86,7 +93,7 @@ function fakePrisma(k: Kho) {
                     new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime())
                 return ds[0] ?? null
             },
-            findMany: async ({ where }: any = {}) => k.transactions.filter(t => ngay(t.createdAt, where?.createdAt)),
+            findMany: async ({ where, select }: any = {}) => chonCot(k.transactions.filter(t => ngay(t.createdAt, where?.createdAt) && khopPhieu(t, where)), select),
             // Dùng cho đường lùi khi sổ doanh thu HKD nhập tay còn rỗng
             aggregate: async ({ where }: any = {}) => ({
                 _sum: {
@@ -1209,6 +1216,51 @@ async function main() {
         kiemTra('Sổ có ghi doanh thu mà lệch hoá đơn thì vẫn kêu',
             co(h, 'dt-so-vs-hoadon'), JSON.stringify(lay(h, 'dt-so-vs-hoadon')?.tienRuiRo))
         kiemTra('… và không kèm cảnh báo "chưa ghi sổ"', !co(h, 'chua-ghi-so-doanh-thu'))
+    }
+
+    // ── 41b'. Đơn Shopee MII: hoá đơn ghi giá người mua trả, sổ ghi tiền S-Retail trả ──
+    /* Phiếu 5tr trên sổ, hoá đơn 7,5tr (chưa thuế): chênh 2,5tr là phí dịch vụ và thuế S-Retail giữ lại, không phải sổ thiếu hay hoá đơn khống. */
+    const khoMii = (toKhai: number) => {
+        const k = khoSach() as any
+        k.journal.push({ date: '2026-08-06', debitAccount: '131', creditAccount: '511', amount: 5_000_000 })
+        k.transactions = [{ id: 'm1', receiptNumber: 'ONLINE-MII-TEST1', total: 5_500_000, tax: 500_000, status: 'completed', createdAt: new Date('2026-08-06T03:00:00Z'), items: [] }]
+        k.invoices.push({ invoiceDate: '2026-08-12', invoiceType: 'SALE', status: 'SENT', transactionId: 'm1', totalBeforeVat: 7_500_000, vatAmount: 750_000, totalAmount: 8_250_000 })
+        k.declarations = k.declarations.map((d: any) => d.period === '2026-08' ? { ...d, ct29: toKhai } : d)
+        return k
+    }
+    {
+        const theoHoaDon = await kiemTraThue(fakePrisma(khoMii(107_500_000)), KY)
+        kiemTra('MII đã xuất đủ hoá đơn ⇒ không kêu sổ lệch hoá đơn', !co(theoHoaDon, 'dt-so-vs-hoadon'), lay(theoHoaDon, 'dt-so-vs-hoadon')?.chiTiet)
+        kiemTra('… tờ khai lập theo hoá đơn (107,5tr) ⇒ không kêu sổ lệch tờ khai', !co(theoHoaDon, 'dt-so-vs-tokhai'), lay(theoHoaDon, 'dt-so-vs-tokhai')?.chiTiet)
+        const theoSo = await kiemTraThue(fakePrisma(khoMii(105_000_000)), KY)
+        kiemTra('… tờ khai lập theo sổ (105tr) ⇒ cũng không kêu', !co(theoSo, 'dt-so-vs-tokhai'), lay(theoSo, 'dt-so-vs-tokhai')?.chiTiet)
+        const bo = await kiemTraThue(fakePrisma(khoMii(100_000_000)), KY)
+        kiemTra('… tờ khai bỏ hẳn đơn MII ⇒ vẫn kêu lệch 5tr', lay(bo, 'dt-so-vs-tokhai')?.tienRuiRo === 5_000_000, JSON.stringify(lay(bo, 'dt-so-vs-tokhai')?.tienRuiRo))
+    }
+    {
+        const k = khoMii(107_500_000)
+        k.journal.push({ date: '2026-08-07', debitAccount: '111', creditAccount: '511', amount: 2_500_000 })
+        const h = await kiemTraThue(fakePrisma(k), KY)
+        const c = lay(h, 'dt-so-vs-hoadon')
+        kiemTra('Bán 2,5tr không hoá đơn KHÔNG được phần chênh MII lấp mất', c?.tienRuiRo === 2_500_000, JSON.stringify(c?.tienRuiRo))
+        kiemTra('… và câu cảnh báo nói rõ phần chênh của đơn MII', /Shopee MII.*2\.500\.000đ/.test(c?.chiTiet || ''), c?.chiTiet)
+        const p = fakePrisma(khoMii(107_500_000)) as any, goc = p.transaction.findMany
+        p.transaction.findMany = async (a: any) => { if (a?.where?.receiptNumber) throw new Error('mất kết nối'); return goc(a) }
+        const hong = lay(await kiemTraThue(p, KY), 'dt-so-vs-hoadon')
+        kiemTra('Không đọc được phiếu MII ⇒ cảnh báo nói là chưa đọc được, không khẳng định lệch thật', /Chưa đọc được giá trên sổ của các đơn Shopee MII/.test(hong?.chiTiet || ''), hong?.chiTiet)
+    }
+    {
+        // Hộ kinh doanh không ghi sổ kép: so hoá đơn với phiếu bán
+        const k = khoSach() as any
+        k.settings = { businessType: 'individual' }
+        k.journal = k.journal.filter((b: any) => b.debitAccount !== '511' && b.creditAccount !== '511')
+        k.declarations = []
+        const phieu = (id: string, so: string, total: number) => ({ id, receiptNumber: so, total, tax: 0, status: 'completed', createdAt: new Date('2026-08-06T03:00:00Z'), items: [] })
+        k.transactions = [phieu('t9', 'HD9', 10_000_000), phieu('m1', 'ONLINE-MII-TEST1', 5_000_000)]
+        k.invoices = [{ invoiceDate: '2026-08-12', invoiceType: 'SALE', status: 'SENT', transactionId: 'm1', totalBeforeVat: 7_500_000, vatAmount: 0, totalAmount: 7_500_000 }]
+        const c = lay(await kiemTraThue(fakePrisma(k), KY), 'chua-ghi-so-doanh-thu')
+        kiemTra('Hộ kinh doanh: phần bán chưa có hoá đơn là 10tr, không bị phần chênh MII ăn bớt còn 7,5tr',
+            /còn 10\.000\.000 ₫ chưa có hóa đơn/.test(c?.chiTiet || '') && /Shopee MII.*2\.500\.000đ/.test(c?.chiTiet || ''), c?.chiTiet)
     }
 
     // ── 41c. Lịch sử nhập hàng ngắn hơn lịch sử bán ────────────────────────
