@@ -1,6 +1,6 @@
 import { Router, Request, Response, text } from 'express'
 import crypto from 'crypto'
-import registryPrisma, { getStorePrisma } from '../lib/prisma'
+import registryPrisma, { getStorePrisma, giuClient } from '../lib/prisma'
 import { ShopeeService } from '../services/platforms/shopee'
 import { TikTokService } from '../services/platforms/tiktok'
 import { convertOnlineOrderToTransaction, lienKetHangDon } from '../services/orderSync'
@@ -15,8 +15,10 @@ import { tuTraLoiShopee, phuThuocTuTraLoiThat } from '../lib/tuTraLoiShopee'
 import { tuTraLoiTikTok, phuThuocTuTraLoiTikTokThat } from '../lib/tuTraLoiTikTok'
 import { soanGoiYChoSan } from './chatbot'
 import { processComment } from '../services/fanpageAutoReply'
-import { nhanPush, dangKyBoXuLyPush, xongPush, boPush, hoanPush } from '../services/hopThuWebhook'
+import { nhanPush, dangKyBoXuLyPush, xongPush, boPush, hoanPush, gomTinShopeeBat, MA_PUSH_DON_SHOPEE } from '../services/hopThuWebhook'
 import type { TinPush, KetQuaPush } from '../services/hopThuWebhook'
+import { nhanPushDon, demTinKhongDung, dangKyGianShopee, type GianShopee, type MaVanDonMoi, type TuPush } from '../services/gomTinShopee'
+import type { PlatformOrder } from '../services/platforms/base'
 import { giuKhoa, traKhoa } from '../lib/leaderLock'
 import { xuLyPushShopeeVideo } from '../lib/pushShopeeVideo'
 import { nhanCallbackMisa, xuLyCallbackMisa } from '../lib/misaCallback'
@@ -124,6 +126,14 @@ router.post('/shopee', async (req: Request, res: Response) => {
         return
     }
 
+    /* LOẠI PUSH KHÔNG DÙNG (19/12/2026): chừng 1/5 số push là loại hệ thống không xử lý (đổi giá, đổi tồn trên sàn…). Trước đây
+     * vẫn ghi hộp thư rồi mới bỏ; nay nhận rồi thôi, chỉ đếm. */
+    if (!MA_PUSH_NHAN.has(Number(pushCode))) {
+        demTinKhongDung()
+        res.status(200).end()
+        return
+    }
+
     const rawBody: Buffer | undefined = (req as any).rawBody
     const signature = String(req.header('authorization') || req.header('x-shopee-signature') || '').trim()
     const pushUrl = process.env.SHOPEE_WEBHOOK_URL ||
@@ -131,93 +141,74 @@ router.post('/shopee', async (req: Request, res: Response) => {
 
     console.log(`[Shopee Webhook] code=${pushCode} shop=${String(body.shop_id)} data=${JSON.stringify(body.data || {}).substring(0, 300)}`)
 
-    await nhanPush(
+    /* Push mang mã ĐƠN: ghi rồi trả lời ngay, lượt gom hỏi Shopee theo lô (services/gomTinShopee.ts, 19/12/2026).
+     * Chat (10) và phiếu trả (29) không hỏi chi tiết đơn ⇒ vẫn xử lý từng tin như cũ. */
+    const nhan = gomTinShopeeBat() && MA_PUSH_DON_SHOPEE.includes(Number(pushCode)) ? nhanPushDon : nhanPush
+    await nhan(
         { platform: 'shopee', body, rawBody, signature, pushUrl },
         () => { res.status(200).end() },
         () => { res.status(503).end() },
     )
 })
 
-/** Xử lý một push Shopee lấy từ hộp thư. Ném = lỗi tạm thời → hộp thư thử lại. */
-async function xuLyPushShopee(tin: TinPush): Promise<KetQuaPush> {
-    const body = tin.body || {}
-    const shopId = String(body.shop_id)
-    const pushCode = body.code
-    const data = body.data || {}
+/* MÃ PUSH NHẬN (12/09/2026, chủ shop: "ráng sửa webhook nhận đầy đủ nhất có thể
+ * để không phải phụ thuộc sync cron"). Đếm 7 ngày log prod TRƯỚC khi mở, kèm
+ * payload thật của từng mã:
+ *   3  trạng thái đơn                                        308 lượt
+ *   30 fulfillment_status, LOGISTICS_DELIVERY_DONE + giờ     237 — GIỜ NHẬN HÀNG
+ *   47 changed_fields logistics_channel_id / ship_by_date    117 — đổi ĐVVC, hạn bàn giao
+ *   4  mã vận đơn                                             85
+ *   29 return_status + return_sn                              32 — PHIẾU TRẢ HÀNG
+ *   15 kiện hàng status READY                                 22
+ *   10 chat                                                   13
+ * Trước đó chỉ nhận 3, 4, 10: ba loại còn lại rơi vào log "bỏ qua" rồi phải chờ
+ * cron 30' vớt, riêng phiếu trả chờ tới lượt quét trả hàng. */
+const MA_PUSH_NHAN = new Set([3, 4, 10, 15, 29, 30, 47])
 
-    const rawBody = tin.rawBody
-    const signature = tin.signature
-    const pushUrl = tin.pushUrl
-
-    if (tin.soLanThu > 1) {
-        console.log(`[Shopee Webhook] (thử lại lần ${tin.soLanThu}, tin ${tin.id}) code=${pushCode} shop=${shopId} đơn=${data.ordersn || data.order_sn || ''}`)
-    }
-    /* MÃ PUSH NHẬN (12/09/2026, chủ shop: "ráng sửa webhook nhận đầy đủ nhất có thể
-     * để không phải phụ thuộc sync cron"). Đếm 7 ngày log prod TRƯỚC khi mở, kèm
-     * payload thật của từng mã:
-     *   3  trạng thái đơn                                        308 lượt
-     *   30 fulfillment_status, LOGISTICS_DELIVERY_DONE + giờ     237 — GIỜ NHẬN HÀNG
-     *   47 changed_fields logistics_channel_id / ship_by_date    117 — đổi ĐVVC, hạn bàn giao
-     *   4  mã vận đơn                                             85
-     *   29 return_status + return_sn                              32 — PHIẾU TRẢ HÀNG
-     *   15 kiện hàng status READY                                 22
-     *   10 chat                                                   13
-     * Trước đó chỉ nhận 3, 4, 10: ba loại còn lại rơi vào log "bỏ qua" rồi phải chờ
-     * cron 30' vớt, riêng phiếu trả chờ tới lượt quét trả hàng. */
-    const MA_PUSH_NHAN = new Set([3, 4, 10, 15, 29, 30, 47])
-    if (!MA_PUSH_NHAN.has(Number(pushCode))) {
-        console.log(`[Shopee Webhook] Bỏ qua push code ${pushCode} (nhận ${[...MA_PUSH_NHAN].join(', ')})`)
-        return boPush(`mã push ${pushCode} không nhận`)
-    }
-
-    const orderSn = data.ordersn || data.order_sn
-    if (!orderSn && pushCode !== 10) {
-        console.log(`[Shopee Webhook] No ordersn in data`)
-        return boPush('push không có ordersn')
-    }
-
-    /* ── Dò kênh theo shop_id (17/11/2026, lib/timKenhWebhook): GỘP lượt dò — push cùng shop chờ chung một lượt —,
-     * MỘT truy vấn qua client registry thay cho mở client từng cửa hàng, đệm riêng 6 giờ. Trước đây bản máy vừa bật
-     * giữa đợt dồn để ~100 push cùng tự dò 12 cửa hàng ⇒ 689 "Too many database connections" trong 25 giây (16/11 07:03).
-     * Đọc hỏng (pool đầy, mất kết nối) thì NÉM để hộp thư thử lại — không đọc được ≠ không có kênh. */
+/* ── Dò kênh theo shop_id (17/11/2026, lib/timKenhWebhook): GỘP lượt dò — push cùng shop chờ chung một lượt —,
+ * MỘT truy vấn qua client registry thay cho mở client từng cửa hàng, đệm riêng 6 giờ. Trước đây bản máy vừa bật
+ * giữa đợt dồn để ~100 push cùng tự dò 12 cửa hàng ⇒ 689 "Too many database connections" trong 25 giây (16/11 07:03).
+ * Đọc hỏng (pool đầy, mất kết nối) thì NÉM để hộp thư thử lại — không đọc được ≠ không có kênh. */
+async function timGianShopee(shopId: string): Promise<{ channel: any; storePrisma: any; schema: string } | null> {
     const tim = await timKenhVaBanGhi('shopee', shopId, schema =>
         getStorePrisma(schema).onlineChannel.findFirst({ where: { platform: 'shopee', shopId } }))
-    if (!tim) {
-        console.log(`[Shopee Webhook] No channel found for shop_id=${shopId}`)
-        return boPush(`không có kênh Shopee nào mang shop_id=${shopId}`)
-    }
-    const channel: any = tim.banGhi
-    const storePrisma: any = getStorePrisma(tim.schema)
-    const resolvedSchema: string | null = tim.schema
+    return tim ? { channel: tim.banGhi, storePrisma: getStorePrisma(tim.schema), schema: tim.schema } : null
+}
 
-    /* ── KIỂM CHỮ KÝ: THỬ NHIỀU KHOÁ (03/09/2026) ────────────────────────
-     *
-     * Shopee ký push bằng "Live Push Partner Key" — bên console nó là ô RIÊNG,
-     * có nút Reset riêng, nên rất có thể KHÁC khoá API đang lưu ở `apiSecret`.
-     * Bản cũ chỉ thử một khoá rồi im lặng bỏ push; chủ shop sẽ thấy "Shopee báo
-     * gửi thành công" mà mã vận đơn không về, không có manh mối nào.
-     *
-     * Ba cửa hàng của mình nằm trên BA app Shopee khác nhau, mỗi app một khoá,
-     * nên KHÔNG dùng được một biến môi trường chung — `SHOPEE_PARTNER_KEY` đặt
-     * vào là hỏng hai shop. Ưu tiên khoá theo TỪNG KÊNH.
-     *
-     * Thử lần lượt và nói rõ khoá nào khớp, để lần sau khỏi mò. */
-    /* 10/09/2026 — thêm khoá của APP VIDEO. Đo 24h: 1.366 push của Kengi Store bị
-     * "chữ ký không khớp" mà vẫn có push cùng đơn qua được — mỗi sự kiện Shopee
-     * đẩy HAI bản, từ HAI app cùng trỏ một URL (app bán hàng + app Shopee Video
-     * uỷ quyền 08/09), mỗi app ký bằng khoá riêng. Bản của app Video bị bỏ; bình
-     * thường vô hại vì bản kia đã lưu — nhưng khi bản kia hỏng giữa chừng (gọi
-     * chi tiết đơn lỗi) thì MẤT LUÔN mã vận đơn, quét đóng gói không ra. */
-    /* Đo sau vá (10:28–10:42 10/09): khoá app Video KHÔNG khớp bản nào (0/58), bản
-     * thứ hai vẫn bị bỏ ⇒ nó ký bằng khoá KHÁC. Một cửa hàng có nhiều gian trên
-     * nhiều app (Kengi Store / Tools / Electric), shop có thể được uỷ quyền cho
-     * hơn một app của cùng chủ ⇒ thử luôn khoá của MỌI kênh Shopee trong cửa
-     * hàng. Vẫn là HMAC kiểm thật, chỉ mở rộng tập khoá của chính chủ shop. */
+const maDonShopee = (tin: TinPush): string => { const d = tin.body?.data || {}; return String(d.ordersn || d.order_sn || '') }
+
+type KhoaKy = { ten: string; key: string }
+
+/* ── KIỂM CHỮ KÝ: THỬ NHIỀU KHOÁ (03/09/2026) ────────────────────────
+ *
+ * Shopee ký push bằng "Live Push Partner Key" — bên console nó là ô RIÊNG,
+ * có nút Reset riêng, nên rất có thể KHÁC khoá API đang lưu ở `apiSecret`.
+ * Bản cũ chỉ thử một khoá rồi im lặng bỏ push; chủ shop sẽ thấy "Shopee báo
+ * gửi thành công" mà mã vận đơn không về, không có manh mối nào.
+ *
+ * Ba cửa hàng của mình nằm trên BA app Shopee khác nhau, mỗi app một khoá,
+ * nên KHÔNG dùng được một biến môi trường chung — `SHOPEE_PARTNER_KEY` đặt
+ * vào là hỏng hai shop. Ưu tiên khoá theo TỪNG KÊNH.
+ *
+ * Thử lần lượt và nói rõ khoá nào khớp, để lần sau khỏi mò. */
+/* 10/09/2026 — thêm khoá của APP VIDEO. Đo 24h: 1.366 push của Kengi Store bị
+ * "chữ ký không khớp" mà vẫn có push cùng đơn qua được — mỗi sự kiện Shopee
+ * đẩy HAI bản, từ HAI app cùng trỏ một URL (app bán hàng + app Shopee Video
+ * uỷ quyền 08/09), mỗi app ký bằng khoá riêng. Bản của app Video bị bỏ; bình
+ * thường vô hại vì bản kia đã lưu — nhưng khi bản kia hỏng giữa chừng (gọi
+ * chi tiết đơn lỗi) thì MẤT LUÔN mã vận đơn, quét đóng gói không ra. */
+/* Đo sau vá (10:28–10:42 10/09): khoá app Video KHÔNG khớp bản nào (0/58), bản
+ * thứ hai vẫn bị bỏ ⇒ nó ký bằng khoá KHÁC. Một cửa hàng có nhiều gian trên
+ * nhiều app (Kengi Store / Tools / Electric), shop có thể được uỷ quyền cho
+ * hơn một app của cùng chủ ⇒ thử luôn khoá của MỌI kênh Shopee trong cửa
+ * hàng. Vẫn là HMAC kiểm thật, chỉ mở rộng tập khoá của chính chủ shop. */
+/* Đọc khoá hỏng thì NÉM cho hộp thư thử lại (19/12/2026): thiếu khoá gian anh em là chữ ký "không khớp" ⇒ bỏ oan push thật. */
+async function khoaKyCuaGian(channel: any, storePrisma: any): Promise<KhoaKy[]> {
     const kenhAnhEm: any[] = await storePrisma.onlineChannel.findMany({
         where: { platform: 'shopee', id: { not: channel.id } },
         select: { name: true, webhookSecret: true, apiSecret: true, videoPartnerKey: true },
-    }).catch(() => [])
-    const ungVienKhoaTho: Array<{ ten: string; key: string }> = [
+    })
+    const ungVienKhoaTho: KhoaKy[] = [
         { ten: 'channel.webhookSecret', key: channel.webhookSecret || '' },
         { ten: 'channel.apiSecret', key: channel.apiSecret || '' },
         { ten: 'channel.videoPartnerKey', key: channel.videoPartnerKey || '' },
@@ -229,20 +220,27 @@ async function xuLyPushShopee(tin: TinPush): Promise<KetQuaPush> {
         ]),
     ].filter(x => !!x.key)
     const daThay = new Set<string>()
-    const ungVienKhoa = ungVienKhoaTho.filter(x => (daThay.has(x.key) ? false : (daThay.add(x.key), true)))
+    return ungVienKhoaTho.filter(x => (daThay.has(x.key) ? false : (daThay.add(x.key), true)))
+}
 
+const daBaoKhoaKhop = new Set<string>()
+/** null = chữ ký đúng; chuỗi = lý do bỏ push. */
+function kiemChuKyShopee(tin: TinPush, channel: any, ungVienKhoa: KhoaKy[]): string | null {
+    const { rawBody, signature, pushUrl } = tin
+    const shopId = String(tin.body?.shop_id)
+    const pushCode = tin.body?.code
     /* 12/11/2026 — ba nhánh dưới từng "xử lý mà KHÔNG kiểm": ai biết shop_id (công khai trên trang gian hàng) bỏ header
      * Authorization là đẩy được push giả (đổi trạng thái đơn, kích đồng bộ). Đo nhật ký 30 ngày (13/10→12/11): 0 lần đi
      * ba nhánh này — push thật của Shopee luôn có chữ ký ⇒ chặn hết, không mất push thật nào. */
     if (ungVienKhoa.length === 0) {
         console.warn(`[Shopee Webhook] Kênh ${channel.name} chưa có khoá nào để kiểm chữ ký (shop_id=${shopId}) — BỎ push`)
-        return boPush(`kênh ${channel.name} chưa có khoá kiểm chữ ký`)
+        return `kênh ${channel.name} chưa có khoá kiểm chữ ký`
     } else if (!signature) {
         console.warn(`[Shopee Webhook] Không có header Authorization (shop_id=${shopId}) — BỎ push`)
-        return boPush('push không có chữ ký')
+        return 'push không có chữ ký'
     } else if (!rawBody) {
         console.warn(`[Shopee Webhook] Không đọc được thân thô — BỎ push (không kiểm được chữ ký)`)
-        return boPush('không đọc được thân thô để kiểm chữ ký')
+        return 'không đọc được thân thô để kiểm chữ ký'
     } else {
         /* Thử thêm URL thay thế: Shopee ký theo URL KHAI TRONG CONSOLE, còn ta ghép
          * từ host thật. App khác có thể khai kengi.vn (302 sang api) hay lệch dấu
@@ -277,63 +275,20 @@ async function xuLyPushShopee(tin: TinPush): Promise<KetQuaPush> {
                 `của app này rồi lưu vào webhookSecret của kênh. Nếu URL trên KHÁC chuỗi đã khai bên console ` +
                 `thì đặt biến SHOPEE_WEBHOOK_URL đúng bằng chuỗi đó (Shopee ký theo URL, sai một ký tự là lệch).`,
             )
-            return boPush(`chữ ký không khớp ${ungVienKhoa.length} khoá (bản của app khác?)`)
+            return `chữ ký không khớp ${ungVienKhoa.length} khoá (bản của app khác?)`
         }
-        if (khop.ten !== 'channel.webhookSecret') {
-            // Khớp bằng khoá dự phòng — chạy được, nhưng nên khai đúng chỗ cho rõ ràng
+        if (khop.ten !== 'channel.webhookSecret' && !daBaoKhoaKhop.has(`${channel.id}|${khop.ten}`)) {
+            // Khớp bằng khoá dự phòng — chạy được, nhưng nên khai đúng chỗ cho rõ ràng (mỗi khoá báo một lần là đủ)
+            daBaoKhoaKhop.add(`${channel.id}|${khop.ten}`)
             console.log(`[Shopee Webhook] chữ ký khớp bằng ${khop.ten} @ ${khop.url} (kênh ${channel.name})`)
         }
     }
+    return null
+}
 
-    // ── Code 10: tin nhắn chat mới → đẩy realtime cho FE refresh khung chat ──
-    // (FE đang poll chat; event này cho phép refresh tức thì khi có socket.)
-    if (pushCode === 10) {
-        let content: any = data.content || data
-        if (typeof content === 'string') { try { content = JSON.parse(content) } catch { } }
-        /* Tín hiệu trong DB (24/10/2026, lib/tinHieuChat.ts) — sự kiện publishEvent bên dưới chỉ tới được
-         * trình duyệt nối cùng bản Cloud Run (prod không có Redis). Web hỏi tín hiệu 5 giây/lần rồi mới gọi
-         * Shopee. Ghi hỏng thì NÉM: hộp thư webhook thử lại push này, đừng để tin mới lặng lẽ không báo. */
-        await ghiTinHieuChat(storePrisma, String(channel.id), String(content.conversation_id || '') || null)
-        publishEvent(resolvedSchema || undefined, 'chat:new-platform-message', {
-            platform: 'shopee',
-            channelId: channel.id,
-            channelName: channel.name,
-            conversationId: String(content.conversation_id || ''),
-            messageId: String(content.message_id || ''),
-            fromUserName: content.from_user_name || content.from_user_id || '',
-            messageType: content.message_type || 'text',
-            text: content.content?.text || '',
-        }).catch(() => { })
-        /* Tự trả lời bằng chatbot (24/10/2026, lib/tuTraLoiShopee.ts) — công tắc từng gian, MẶC ĐỊNH TẮT. Chạy NỀN (đợi
-         * gom tin + một lượt AI 5–20 giây), không giữ push trong hộp thư; tuTraLoiShopee không bao giờ ném. */
-        const sch = resolvedSchema || ''
-        void tuTraLoiShopee(channel, content, phuThuocTuTraLoiThat(storePrisma, (cauHoi, lichSu, tenKenh) =>
-            soanGoiYChoSan(storePrisma, sch, '', { name: tenKenh, platform: 'shopee' }, cauHoi, lichSu)))
-        console.log(`[Shopee Webhook] 💬 New chat message → published for channel ${channel.name}`)
-        return xongPush('tin nhắn chat')
-    }
-
-    /* ── Code 29: phiếu trả hàng đổi trạng thái → đồng bộ NGAY ──────────────
-     * Push mang sẵn return_sn + order_sn, nhưng bộ đồng bộ phiếu trả làm việc
-     * theo KHUNG NGÀY (upsert, nắn ngày phiếu, đảo đơn khi hoàn tiền, vá mã vận
-     * đơn trả) nên gọi lại chính nó với khung hẹp 3 ngày, đừng chép tay logic đó
-     * ra đây. Debounce 60s/kênh: Shopee bắn 2–3 push cho một phiếu (return_status
-     * rồi return_solution rồi logistics_status) — đo 7 ngày: 32 push. */
-    if (pushCode === 29) {
-        return xuLyPushPhieuTra(tin, channel, storePrisma, 3,
-            `[Shopee Webhook] 🔄 Phiếu trả ${data.return_sn || ''} (đơn ${orderSn})`)
-    }
-
-    // Create ShopeeService to fetch order detail
-    const shopee = new ShopeeService({
-        apiKey: channel.apiKey,
-        apiSecret: channel.apiSecret,
-        accessToken: channel.accessToken,
-        refreshToken: channel.refreshToken,
-        shopId: channel.shopId,
-    })
-
-    // Fetch full order detail from Shopee
+/** Push nói sẵn gì về đơn, khỏi hỏi Shopee: mã vận đơn (mã 4) và giờ giao xong (mã 30). */
+function tuPushShopee(tin: TinPush): TuPush {
+    const data = tin.body?.data || {}
     /* MÃ VẬN ĐƠN LẤY THẲNG TỪ PUSH (03/09/2026).
      *
      * Push code 4 mang sẵn `tracking_no` trong thân, nhưng bản cũ bỏ qua nó và
@@ -346,33 +301,20 @@ async function xuLyPushShopee(tin: TinPush): Promise<KetQuaPush> {
     /* Push 30 `fulfillment_status=LOGISTICS_DELIVERY_DONE` + `update_time` (giây) = đúng
      * lúc giao thành công. CHỈ nhận mốc này, không nhận mốc khác của code 30
      * (PICKUP_DONE, DELIVERY_FAILED…) kẻo ghi nhầm ngày nhận hàng. */
-    const ngayNhanTuPush = pushCode === 30
+    const ngayNhanTuPush = Number(tin.body?.code) === 30
         && /DELIVERY_DONE/i.test(String((data as any).fulfillment_status || ''))
         && Number((data as any).update_time) > 0
         ? new Date(Number((data as any).update_time) * 1000)
         : null
+    return { maVanDon: maVanDonTuPush, ngayNhan: ngayNhanTuPush }
+}
 
-    const orderDetail = await shopee.getOrderDetail(orderSn)
-    if (!orderDetail) {
-        /* Gọi chi tiết đơn hỏng KHÔNG được kéo theo mất mã vận đơn: push code 4
-         * đã mang sẵn `tracking_no`, ghi ngay cho đơn đang có rồi mới thôi. Đo
-         * 10/09: đơn 260909JP54NHW1 — chi tiết lỗi, mã bị vứt, đơn SHIPPED cả
-         * ngày không có mã, quét đóng gói không ra. */
-        if (maVanDonTuPush) {
-            const co = await storePrisma.onlineOrder.findFirst({
-                where: { externalOrderId: orderSn, channelId: channel.id }, select: { id: true, trackingNumber: true },
-            }).catch(() => null)
-            if (co && co.trackingNumber !== maVanDonTuPush) {
-                await storePrisma.onlineOrder.update({ where: { id: co.id }, data: { trackingNumber: maVanDonTuPush, syncedAt: new Date() } }).catch(() => { })
-                console.log(`[Shopee Webhook] Chi tiết đơn ${orderSn} lỗi nhưng ĐÃ ghi mã vận đơn ${maVanDonTuPush} từ push`)
-            }
-        }
-        /* 13/09/2026: KHÔNG bỏ push nữa — ném để hộp thư thử lại (đo 24 h: 168 push bị
-         * bỏ ở đây). Mã vận đơn đã ghi ở trên thì lần thử lại chỉ cập nhật nốt phần còn lại. */
-        console.log(`[Shopee Webhook] Could not fetch order detail for ${orderSn}`)
-        throw new Error(`Không lấy được chi tiết đơn ${orderSn} từ Shopee`)
-    }
-
+/**
+ * Lưu một đơn vừa hỏi được từ Shopee: tạo / cập nhật, nối hàng với kho, đảo đơn huỷ, xét lãi dự kiến. Dùng chung cho đường
+ * từng tin và lượt gom. `chiDienMaTrong`: mã vận đơn trong push chỉ điền khi đơn chưa có mã (lượt gom đã ghi mã từ trước).
+ */
+async function luuDonShopee(storePrisma: any, channel: any, orderSn: string, orderDetail: PlatformOrder, tuPush: TuPush, chiDienMaTrong = false): Promise<void> {
+    const { maVanDon: maVanDonTuPush, ngayNhan: ngayNhanTuPush } = tuPush
     // Find existing order in DB
     const existing = await storePrisma.onlineOrder.findFirst({
         where: { externalOrderId: orderSn, channelId: channel.id },
@@ -381,6 +323,8 @@ async function xuLyPushShopee(tin: TinPush): Promise<KetQuaPush> {
     let idXetLai: string | null = existing && Date.now() - new Date(existing.createdAt).getTime() < CUA_SO_DON_MOI_MS ? existing.id : null
 
     if (existing) {
+        const maTuPush = chiDienMaTrong && existing.trackingNumber ? '' : maVanDonTuPush
+        const _mvd = maTuPush || orderDetail.trackingNumber
         // Update existing order
         await storePrisma.onlineOrder.update({
             where: { id: existing.id },
@@ -388,7 +332,8 @@ async function xuLyPushShopee(tin: TinPush): Promise<KetQuaPush> {
                 status: orderDetail.status,
                 externalStatus: orderDetail.externalStatus,
                 paymentStatus: orderDetail.paymentStatus,
-                trackingNumber: maVanDonTuPush || orderDetail.trackingNumber || existing.trackingNumber,
+                /* Không có mã mới thì KHÔNG đụng cột này: ghi lại mã cũ vừa đọc là đè mất mã mà push khác vừa ghi xen vào. */
+                ...(_mvd ? { trackingNumber: _mvd } : {}),
                 shippingCarrier: orderDetail.shippingCarrier || existing.shippingCarrier,
                 shippedAt: orderDetail.shippedAt ? new Date(orderDetail.shippedAt) : existing.shippedAt,
                 /* GIỜ NHẬN HÀNG: get_order_detail của Shopee KHÔNG trả giờ giao thành công
@@ -404,9 +349,8 @@ async function xuLyPushShopee(tin: TinPush): Promise<KetQuaPush> {
                 syncedAt: new Date(),
             },
         })
-        const _mvd = maVanDonTuPush || orderDetail.trackingNumber
         console.log(`[Shopee Webhook] ✅ Updated ${orderSn} → status=${orderDetail.status} `
-            + `tracking=${_mvd || 'none'}${maVanDonTuPush ? ' (từ push)' : ''}`)
+            + `tracking=${_mvd || existing.trackingNumber || 'none'}${maTuPush ? ' (từ push)' : ''}`)
 
         /* Liên kết hàng ↔ kho NGAY khi đơn về, không đợi lập phiếu: đơn chờ xác
          * nhận không lập phiếu (09/09) mà trang đóng gói cần mã hàng + ảnh từ
@@ -491,10 +435,148 @@ async function xuLyPushShopee(tin: TinPush): Promise<KetQuaPush> {
     /* LÃI DỰ KIẾN + BÁO ĐỘNG LỖ NGAY (18/11/2026) — đặt CUỐI, sau liên kết hàng ↔ kho (giá vốn cần mã hàng). Đơn mới, hoặc push
      * đổi trạng thái của đơn ≤ 24 giờ mà lần trước chưa xét được (đã xét thì một truy vấn khoá chính). Không bao giờ ném. */
     if (idXetLai) await xetLaiDuKienAnToan(storePrisma, [idXetLai], 'webhook')
+}
 
+/** Xử lý một push Shopee lấy từ hộp thư. Ném = lỗi tạm thời → hộp thư thử lại. */
+async function xuLyPushShopee(tin: TinPush): Promise<KetQuaPush> {
+    const body = tin.body || {}
+    const shopId = String(body.shop_id)
+    const pushCode = body.code
+    const data = body.data || {}
+
+    if (tin.soLanThu > 1) {
+        console.log(`[Shopee Webhook] (thử lại lần ${tin.soLanThu}, tin ${tin.id}) code=${pushCode} shop=${shopId} đơn=${data.ordersn || data.order_sn || ''}`)
+    }
+    if (!MA_PUSH_NHAN.has(Number(pushCode))) {
+        console.log(`[Shopee Webhook] Bỏ qua push code ${pushCode} (nhận ${[...MA_PUSH_NHAN].join(', ')})`)
+        return boPush(`mã push ${pushCode} không nhận`)
+    }
+
+    const orderSn = maDonShopee(tin)
+    if (!orderSn && pushCode !== 10) {
+        console.log(`[Shopee Webhook] No ordersn in data`)
+        return boPush('push không có ordersn')
+    }
+
+    const gian = await timGianShopee(shopId)
+    if (!gian) {
+        console.log(`[Shopee Webhook] No channel found for shop_id=${shopId}`)
+        return boPush(`không có kênh Shopee nào mang shop_id=${shopId}`)
+    }
+    const { channel, storePrisma } = gian
+    const resolvedSchema: string | null = gian.schema
+
+    const saiChuKy = kiemChuKyShopee(tin, channel, await khoaKyCuaGian(channel, storePrisma))
+    if (saiChuKy) return boPush(saiChuKy)
+
+    // ── Code 10: tin nhắn chat mới → đẩy realtime cho FE refresh khung chat ──
+    // (FE đang poll chat; event này cho phép refresh tức thì khi có socket.)
+    if (pushCode === 10) {
+        let content: any = data.content || data
+        if (typeof content === 'string') { try { content = JSON.parse(content) } catch { } }
+        /* Tín hiệu trong DB (24/10/2026, lib/tinHieuChat.ts) — sự kiện publishEvent bên dưới chỉ tới được
+         * trình duyệt nối cùng bản Cloud Run (prod không có Redis). Web hỏi tín hiệu 5 giây/lần rồi mới gọi
+         * Shopee. Ghi hỏng thì NÉM: hộp thư webhook thử lại push này, đừng để tin mới lặng lẽ không báo. */
+        await ghiTinHieuChat(storePrisma, String(channel.id), String(content.conversation_id || '') || null)
+        publishEvent(resolvedSchema || undefined, 'chat:new-platform-message', {
+            platform: 'shopee',
+            channelId: channel.id,
+            channelName: channel.name,
+            conversationId: String(content.conversation_id || ''),
+            messageId: String(content.message_id || ''),
+            fromUserName: content.from_user_name || content.from_user_id || '',
+            messageType: content.message_type || 'text',
+            text: content.content?.text || '',
+        }).catch(() => { })
+        /* Tự trả lời bằng chatbot (24/10/2026, lib/tuTraLoiShopee.ts) — công tắc từng gian, MẶC ĐỊNH TẮT. Chạy NỀN (đợi
+         * gom tin + một lượt AI 5–20 giây), không giữ push trong hộp thư; tuTraLoiShopee không bao giờ ném. */
+        const sch = resolvedSchema || ''
+        void tuTraLoiShopee(channel, content, phuThuocTuTraLoiThat(storePrisma, (cauHoi, lichSu, tenKenh) =>
+            soanGoiYChoSan(storePrisma, sch, '', { name: tenKenh, platform: 'shopee' }, cauHoi, lichSu)))
+        console.log(`[Shopee Webhook] 💬 New chat message → published for channel ${channel.name}`)
+        return xongPush('tin nhắn chat')
+    }
+
+    /* ── Code 29: phiếu trả hàng đổi trạng thái → đồng bộ NGAY ──────────────
+     * Push mang sẵn return_sn + order_sn, nhưng bộ đồng bộ phiếu trả làm việc
+     * theo KHUNG NGÀY (upsert, nắn ngày phiếu, đảo đơn khi hoàn tiền, vá mã vận
+     * đơn trả) nên gọi lại chính nó với khung hẹp 3 ngày, đừng chép tay logic đó
+     * ra đây. Debounce 60s/kênh: Shopee bắn 2–3 push cho một phiếu (return_status
+     * rồi return_solution rồi logistics_status) — đo 7 ngày: 32 push. */
+    if (pushCode === 29) {
+        return xuLyPushPhieuTra(tin, channel, storePrisma, 3,
+            `[Shopee Webhook] 🔄 Phiếu trả ${data.return_sn || ''} (đơn ${orderSn})`)
+    }
+
+    const tuPush = tuPushShopee(tin)
+    const orderDetail = await dichVuShopee(channel).getOrderDetail(orderSn)
+    if (!orderDetail) {
+        /* Gọi chi tiết đơn hỏng KHÔNG được kéo theo mất mã vận đơn: push code 4
+         * đã mang sẵn `tracking_no`, ghi ngay cho đơn đang có rồi mới thôi. Đo
+         * 10/09: đơn 260909JP54NHW1 — chi tiết lỗi, mã bị vứt, đơn SHIPPED cả
+         * ngày không có mã, quét đóng gói không ra. */
+        if (tuPush.maVanDon) {
+            const n = await ghiMaVanDonShopee(storePrisma, channel, [{ maDon: orderSn, maVanDon: tuPush.maVanDon }]).catch(() => 0)
+            if (n) console.log(`[Shopee Webhook] Chi tiết đơn ${orderSn} lỗi nhưng ĐÃ ghi mã vận đơn ${tuPush.maVanDon} từ push`)
+        }
+        /* 13/09/2026: KHÔNG bỏ push nữa — ném để hộp thư thử lại (đo 24 h: 168 push bị
+         * bỏ ở đây). Mã vận đơn đã ghi ở trên thì lần thử lại chỉ cập nhật nốt phần còn lại. */
+        console.log(`[Shopee Webhook] Could not fetch order detail for ${orderSn}`)
+        throw new Error(`Không lấy được chi tiết đơn ${orderSn} từ Shopee`)
+    }
+    await luuDonShopee(storePrisma, channel, orderSn, orderDetail, tuPush)
     return xongPush()
 }
 dangKyBoXuLyPush('shopee', xuLyPushShopee)
+
+const dichVuShopee = (channel: any) => new ShopeeService({
+    apiKey: channel.apiKey,
+    apiSecret: channel.apiSecret,
+    accessToken: channel.accessToken,
+    refreshToken: channel.refreshToken,
+    shopId: channel.shopId,
+})
+
+/** Ghi mã vận đơn của push cho các đơn ĐÃ có. Đơn chưa có thì bỏ qua: lúc lưu đơn sẽ tạo kèm mã. Trả số đơn vừa đổi mã. */
+async function ghiMaVanDonShopee(storePrisma: any, channel: any, ds: MaVanDonMoi[]): Promise<number> {
+    const theoDon = new Map(ds.map(d => [d.maDon, d]))
+    const co: Array<{ id: string; externalOrderId: string; trackingNumber: string | null }> = await storePrisma.onlineOrder.findMany({
+        where: { channelId: channel.id, externalOrderId: { in: [...theoDon.keys()] } },
+        select: { id: true, externalOrderId: true, trackingNumber: true },
+    })
+    let n = 0
+    for (const o of co) {
+        const d = theoDon.get(o.externalOrderId)
+        if (!d || o.trackingNumber === d.maVanDon || (d.chiDienTrong && o.trackingNumber)) continue
+        await storePrisma.onlineOrder.update({ where: { id: o.id }, data: { trackingNumber: d.maVanDon, syncedAt: new Date() } })
+        n++
+    }
+    return n
+}
+
+/** Hạn mỗi lần hỏi lô: bình thường Shopee trả lời trong một, hai giây; treo thì cắt sớm rồi hỏi lại, đừng bắt cả lô chờ 30 giây. */
+const HAN_HOI_LO_MS = 12_000
+
+/** Mở một gian cho lượt gom (services/gomTinShopee.ts) — cùng các hàm với đường từng tin ở trên. */
+async function moGianShopee(shopId: string): Promise<GianShopee | null> {
+    const g = await timGianShopee(shopId)
+    if (!g) return null
+    const { channel, storePrisma, schema } = g
+    const khoa = await khoaKyCuaGian(channel, storePrisma)
+    const shopee = dichVuShopee(channel)
+    return {
+        ten: channel.name,
+        giu: () => giuClient(schema),
+        maDon: maDonShopee,
+        tuPush: tuPushShopee,
+        kiemChuKy: tin => kiemChuKyShopee(tin, channel, khoa),
+        ghiMaVanDon: ds => ghiMaVanDonShopee(storePrisma, channel, ds),
+        hoiDon: ds => shopee.layChiTietNhieuDon(ds, HAN_HOI_LO_MS),
+        loiCuaDon: ShopeeService.laLoiCuaDon,
+        luuDon: (maDon, chiTiet, tuPush) => luuDonShopee(storePrisma, channel, maDon, chiTiet, tuPush, true),
+    }
+}
+dangKyGianShopee(moGianShopee)
 
 /* ═══ PUSH CỦA APP SHOPEE VIDEO — cửa RIÊNG (11/10/2026) ═══════════════════════
  * Chủ shop: "thêm cái set push của đăng video nha". App Video là app RIÊNG trên console,

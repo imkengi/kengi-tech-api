@@ -55,6 +55,8 @@ router.use((req: AuthRequest, res: Response, next) => {
 })
 
 // ─── Bảng (lazy, memo theo schema) ───────────────────────────────────────────
+/** Lịch chạy mỗi 3 phút chỉ tìm đợt đang xếp / đang chạy — vài dòng giữa hơn nghìn đợt đã xong (19/12/2026). /admin/migrate dùng chung câu này. */
+export const SQL_CHI_MUC_FLASH_SALE = `CREATE INDEX IF NOT EXISTS "FlashSalePlan_status_channelId_idx" ON "FlashSalePlan"("status", "channelId")`
 const tableReady = new Set<string>()
 export async function ensureFlashSaleTable(prisma: any): Promise<void> {
     const schema = (prisma as any).__schema || 'default'
@@ -85,6 +87,7 @@ export async function ensureFlashSaleTable(prisma: any): Promise<void> {
     await prisma.$executeRawUnsafe(`ALTER TABLE "FlashSalePlan" ADD COLUMN IF NOT EXISTS "kieuGia" TEXT`)
     /* FLASH SALE TỰ ĐỘNG (15/10/2026, lib/flashSaleTuDong.ts): cấu hình từng gian + cờ trên plan do máy tự xếp. */
     await prisma.$executeRawUnsafe(`ALTER TABLE "FlashSalePlan" ADD COLUMN IF NOT EXISTS "tuDong" BOOLEAN NOT NULL DEFAULT false`)
+    await prisma.$executeRawUnsafe(SQL_CHI_MUC_FLASH_SALE)
     await prisma.$executeRawUnsafe(`
         CREATE TABLE IF NOT EXISTS "FlashSaleTuDong" (
             "channelId" TEXT PRIMARY KEY,

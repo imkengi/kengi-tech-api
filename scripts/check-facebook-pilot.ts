@@ -1013,11 +1013,11 @@ async function main() {
         const cron = fs.readFileSync(path.join(__dirname, '..', 'src', 'cron', 'aiAgentCron.ts'), 'utf8')
         const ham = cron.slice(cron.indexOf('export async function nhipSoatBaiHenFb'), cron.indexOf('export async function quetTuNgoai'))
         dung('13H. nối dây: quetTuNgoai soát bài hẹn TRƯỚC chốt dangChay; nhịp theo tiện ích facebook_pilot, KHÔNG theo hasAiJobs; dò bằng registry rồi mới giữ client cửa hàng',
-            /export async function quetTuNgoai\(\): Promise<boolean> \{[^}]*?await nhipSoatBaiHenFb\(\)[\s\S]*?if \(dangChay\) return false/.test(cron)
+            /export async function quetTuNgoai\(\): Promise<string> \{[^}]*?await nhipSoatBaiHenFb\(\)[\s\S]*?if \(dangChay\) return 'dang-chay'/.test(cron)
             && ham.length > 0 && /includes\(TIEN_ICH_FACEBOOK_PILOT\)/.test(ham) && !/hasAiJobs/.test(ham) && /registryPrisma\.\$queryRawUnsafe\(sqlDemBaiHenSapLen\(/.test(ham)
             && /if \(!laThieuBang\(e\)\) console\.error/.test(ham) && /const nha = giuClient\(store\.schema\)[\s\S]*soatBaiHenSapLen\(getStorePrisma\(store\.schema\)\)[\s\S]*finally \{\s*nha\(\)/.test(ham))
         // setInterval (5 phút) chạy cả đêm nhưng ngoài request bị hãm CPU ⇒ lượt soát nó mở treo, giữ chốt dangSoatFb ⇒ nhịp ngoài 'bo-qua'
-        const quetThan = cron.slice(cron.indexOf('async function quet()'), cron.indexOf('export function startAiAgentCron'))
+        const quetThan = cron.slice(cron.indexOf('async function quet('), cron.indexOf('export function startAiAgentCron'))
         dung('13M. nối dây: quet() (setInterval) chỉ soát bài hẹn khi nhịp ngoài IM ≥ 3 phút; quetTuNgoai đánh dấu nhịp ngoài TRƯỚC khi soát',
             /nhipNgoaiLuc = Date\.now\(\)\s*\n\s*await nhipSoatBaiHenFb\(\)/.test(cron) && (cron.match(/nhipNgoaiLuc = Date\.now\(\)/g) || []).length === 1
             && quetThan.length > 0 && /if \(Date\.now\(\) - nhipNgoaiLuc > 3 \* 60_000\) await nhipSoatBaiHenFb\(\)/.test(quetThan)

@@ -267,6 +267,8 @@ model ProductImage {
   isPrimary Boolean @default(false)
 
   product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@index([productId])
 }
 
 // ─── Customers ─────────────────────────────────────────────────────────────────
@@ -514,6 +516,8 @@ model ImportReceiptItem {
 
   receipt ImportReceipt @relation(fields: [receiptId], references: [id], onDelete: Cascade)
   product Product       @relation(fields: [productId], references: [id])
+
+  @@index([receiptId])
 }
 
 // ─── Promotions ────────────────────────────────────────────────────────────────
@@ -717,6 +721,8 @@ model Notification {
   read      Boolean  @default(false)
   userId    String?
   createdAt DateTime @default(now())
+
+  @@index([createdAt])
 }
 
 // ─── Warranty ──────────────────────────────────────────────────────────────────

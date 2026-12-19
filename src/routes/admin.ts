@@ -11,6 +11,8 @@ import { maHoa, coKhoaVault } from '../lib/maHoaKhoa'
 import { computeOrderProfits } from '../lib/onlineOrderProfit'
 import { invalidateStoreStatus } from '../lib/storeStatusCache'
 import { thongKeHopThu, tuKiemHopThu, chayLaiPushHong } from '../services/hopThuWebhook'
+import { thongKeGom } from '../services/gomTinShopee'
+import { xemKhoaViec } from '../lib/khoaViecNen'
 import { moTaLoi } from '../lib/gomLoi'
 import { apLocTon, lapBaoCaoTonKho } from '../lib/tonKho'
 import { canhWebhookKiotViet } from '../cron/kiotvietWebhookWatchdog'
@@ -26,6 +28,7 @@ import { SQL_TAO_BANG_LAZADA_PILOT } from '../lib/lazadaPilot'
 import { xoaDemTienIch } from '../lib/tienIchCuaHang'
 import { duyetYeuCauNangCap, xemTruocDuyet } from '../lib/duyetNangCap'
 import adminTinhNangRoutes from './adminTinhNang'
+import { SQL_CHI_MUC_FLASH_SALE } from './flashSales'
 import { CHON_NHAN_VIEN_AN_TOAN } from '../lib/nhanVienAnToan'
 import { docThongTinPhapLy, luuThongTinPhapLy, chuanHoaThongTin } from '../lib/thongTinPhapLy'
 import { laLoiTikTokGioiHan } from '../lib/congTaiChinhTikTok'
@@ -3836,6 +3839,7 @@ router.post('/migrate', async (_req: Request, res: Response) => {
                         "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
                         CONSTRAINT "Notification_pkey" PRIMARY KEY ("id")
                     )`)
+                await (sp as any).$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "Notification_createdAt_idx" ON "Notification"("createdAt")`)
 
                 // Doanh thu ghi chép tay của HKD (sổ S2b) — bảng CHƯA từng được tạo
                 // dù route /api/tax/hkd-revenue dùng nó → GET/POST đều 500 (2026-07-25)
@@ -3863,6 +3867,15 @@ router.post('/migrate', async (_req: Request, res: Response) => {
 
                 await (sp as any).$executeRawUnsafe(`CREATE UNIQUE INDEX IF NOT EXISTS "SkuMapping_platformSku_platform_key" ON "SkuMapping"("platformSku", "platform")`)
                 await (sp as any).$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "SkuMapping_productId_idx" ON "SkuMapping"("productId")`)
+
+                /* BỐN BẢNG ĐỌC NHIỀU MÀ CHỈ CÓ KHOÁ CHÍNH (19/12/2026) — mỗi lượt đọc là lật hết bảng, hàng càng nhiều càng chậm.
+                 * Cột theo đúng câu đọc thật: ảnh theo mã hàng, dòng nhập theo phiếu, chuông lấy tin mới nhất (ngay dưới lệnh tạo
+                 * "Notification" ở trên), flash sale lấy đợt đang xếp / đang chạy. "FlashSalePlan" tạo lười nên cửa hàng chưa dùng
+                 * thì chưa có bảng — tạo lúc dùng lần đầu ở routes/flashSales.ts, kèm chỉ mục. */
+                await (sp as any).$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "ProductImage_productId_idx" ON "ProductImage"("productId")`)
+                await (sp as any).$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "ImportReceiptItem_receiptId_idx" ON "ImportReceiptItem"("receiptId")`)
+                const coFlashSale: any[] = await (sp as any).$queryRawUnsafe(`SELECT to_regclass('"FlashSalePlan"') IS NOT NULL AS co`)
+                if (coFlashSale[0]?.co) await (sp as any).$executeRawUnsafe(SQL_CHI_MUC_FLASH_SALE)
 
                 // Log email chào hàng + theo dõi phản hồi (2026-07-12)
                 await (sp as any).$executeRawUnsafe(`
@@ -14981,12 +14994,13 @@ router.post('/thu-tao-schema', async (req: Request, res: Response) => {
  * JS; rss/external leo mà heapUsed đứng = rò ở phần mã máy (bộ máy Prisma);
  * client.daTao leo nhanh = client cửa hàng bị mở đi mở lại. */
 /* HỘP THƯ WEBHOOK SÀN (13/09/2026) — xem services/hopThuWebhook.ts.
- * GET  /do-hop-thu-webhook          : 24 h theo trạng thái, thời gian xử lý, dòng đang chờ, lỗi gần đây
+ * GET  /do-hop-thu-webhook          : 24 h theo trạng thái, thời gian xử lý, dòng đang chờ, lỗi gần đây; lượt gom push Shopee
+ *                                     (đếm từ lúc bản máy TRẢ LỜI khởi động) + khoá việc nền đang giữ
  * POST /thu-hop-thu-webhook         : chạy dòng GIẢ qua mọi câu SQL trên DB thật rồi xoá (chạy ngay sau deploy)
  * POST /hop-thu-webhook/chay-lai-hong {platform?} : đưa push đã bỏ cuộc về hàng đợi (sau khi chữa nguyên nhân) */
 router.get('/do-hop-thu-webhook', async (_req: Request, res: Response) => {
     try {
-        res.json({ success: true, data: await thongKeHopThu() })
+        res.json({ success: true, data: { ...(await thongKeHopThu()), gomShopee: thongKeGom(), khoaViecNen: await xemKhoaViec() } })
     } catch (e: any) {
         res.status(500).json({ success: false, error: moTaLoi(e) })
     }

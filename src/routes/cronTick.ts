@@ -15,33 +15,31 @@
  * được nhịp (việc máy chủ vốn tự làm), không vào được route quản trị.
  */
 import { Router, Request, Response } from 'express'
-import { createHmac, timingSafeEqual } from 'crypto'
 import { nhipMktTuNgoai } from '../cron/mktWorker'
-import { quetTuNgoai } from '../cron/aiAgentCron'
+import { quetTuNgoai, chayTacVuAi } from '../cron/aiAgentCron'
 import { nhacBangChungTuNgoai } from '../cron/nhacBangChungTikTokCron'
 import { chupBoNho } from '../lib/canhBoNho'
+import { khoaNhip, dungKhoaNhip, phucVuYeuCauRieng } from '../lib/yeuCauRieng'
+
+export { khoaNhip }
 
 const router = Router()
 
-export const khoaNhip = (adminKey: string) => createHmac('sha256', adminKey).update('kengi-cron-tick-v1').digest('hex')
-
-function dungKhoa(gui: unknown): boolean {
-    const adminKey = process.env.ADMIN_KEY || ''
-    if (!adminKey || typeof gui !== 'string' || !gui) return false
-    const a = Buffer.from(gui), b = Buffer.from(khoaNhip(adminKey))
-    return a.length === b.length && timingSafeEqual(a, b)
-}
-
 router.post('/tick', async (req: Request, res: Response) => {
-    if (!dungKhoa(req.headers['x-cron-key'])) {
+    if (!dungKhoaNhip(req.headers['x-cron-key'])) {
         res.status(401).json({ success: false, error: 'Sai khoá nhịp' })
         return
     }
     const batDau = Date.now()
     const ramDau = chupBoNho()
     const ra: Record<string, string> = {}
-    /* Đăng bài trước (nhanh, có giờ hẹn), tác vụ AI sau (có thể vài phút). Một phần hỏng
-     * không chặn phần kia. */
+    /* Push đơn Shopee hẹn chạy lại đã tới giờ, hoặc lượt gom trước chết giữa chừng (19/12/2026): một câu SQL, có thì mở yêu cầu
+     * riêng POST /xa-tin-shopee. Bình thường chính cửa nhận push đã mở rồi. services/gomTinShopee.ts */
+    try {
+        const { nhipGomShopee } = await import('../services/gomTinShopee')
+        ra.gomShopee = await nhipGomShopee()
+    } catch (e: any) { ra.gomShopee = 'loi: ' + (e?.message || e) }
+    /* Đăng bài trước (nhanh, có giờ hẹn). Một phần hỏng không chặn phần kia. */
     try { ra.dangBai = await nhipMktTuNgoai() } catch (e: any) { ra.dangBai = 'loi: ' + (e?.message || e) }
     /* Kéo mã hàng mới từ KiotViet lúc 0h (12/10/2026): ngoài 00:00–05:59 giờ VN thì về ngay. Trong cửa sổ
      * chạy NGAY TRONG request này để có CPU — lượt đêm bằng setInterval đo 4–7 tiếng vì bị hãm CPU. */
@@ -49,13 +47,14 @@ router.post('/tick', async (req: Request, res: Response) => {
         const { nhipKeoMaMoi } = await import('../services/kiotvietMaMoi')
         ra.kvMaMoi = await nhipKeoMaMoi()
     } catch (e: any) { ra.kvMaMoi = 'loi: ' + (e?.message || e) }
-    /* Hẹn giờ đăng video lên Shopee Video / TikTok (14/10/2026) — đứng TRƯỚC tác vụ AI (có thể chạy vài
-     * phút) để video lên đúng giờ. Ngân sách 40 giây; video lớn tải qua nhiều nhịp. lib/henGioDangVideo.ts */
+    /* Hẹn giờ đăng video lên Shopee Video / TikTok (14/10/2026). Ngân sách 40 giây; video lớn tải qua nhiều nhịp. lib/henGioDangVideo.ts */
     try {
         const { nhipDangHenGio } = await import('../lib/henGioDangVideo')
         ra.henGioVideo = await nhipDangHenGio(40_000)
     } catch (e: any) { ra.henGioVideo = 'loi: ' + (e?.message || e) }
-    try { ra.tacVuAi = (await quetTuNgoai()) ? 'xong' : 'bo-qua' } catch (e: any) { ra.tacVuAi = 'loi: ' + (e?.message || e) }
+    /* Tác vụ AI: nhịp chỉ MỞ yêu cầu riêng POST /tac-vu-ai rồi đi tiếp (19/12/2026) — trước đây chạy ngay ở đây, năm báo cáo lúc 7 giờ
+     * sáng giữ nhịp 10–15 phút và chặn mọi bước bên dưới. cron/aiAgentCron.ts */
+    try { ra.tacVuAi = await quetTuNgoai() } catch (e: any) { ra.tacVuAi = 'loi: ' + (e?.message || e) }
     /* Flash sale Shopee hàng đợi (15/10/2026): đẩy plan kế tiếp + đóng plan hết giờ mỗi 3 phút. setInterval cũ vẫn chạy bổ
      * sung ban ngày; giành plan trên dòng CSDL nên chạy đôi không đẩy trùng. cron/flashSaleScheduler.ts */
     if (new Date().getUTCMinutes() % 3 === 0) {
@@ -170,7 +169,10 @@ router.post('/tick', async (req: Request, res: Response) => {
     const ramCuoi = chupBoNho()
     const video = ra.henGioVideo && ra.henGioVideo !== 'khong-co-viec' ? ` · video: ${ra.henGioVideo.slice(0, 160)}` : ''
     const tua = ra.tuCatVideo && /^kich|^loi/.test(ra.tuCatVideo) ? ` · tua: ${ra.tuCatVideo.slice(0, 120)}` : ''
-    console.log(`[Nhịp] ${Date.now() - batDau}ms · RAM ${ramDau.cgroupMB ?? ramDau.rssMB}→${ramCuoi.cgroupMB ?? ramCuoi.rssMB}/${ramCuoi.tranMB}MB (rss ${ramCuoi.rssMB}, heap ${ramCuoi.heapMB}, arrayBuffers ${ramCuoi.arrayBuffersMB})${video}${tua}`)
+    // Chỉ nói khi khác thường: không mở được yêu cầu riêng, hoặc nhịp phải vớt tin Shopee
+    const ai = /^kich 200|^dang-chay$|^khong-co-viec$|^may-khac/.test(ra.tacVuAi || '') ? '' : ` · AI: ${String(ra.tacVuAi).slice(0, 160)}`
+    const gom = /^khong-co$|^tat$/.test(ra.gomShopee || '') ? '' : ` · gom Shopee: ${String(ra.gomShopee).slice(0, 160)}`
+    console.log(`[Nhịp] ${Date.now() - batDau}ms · RAM ${ramDau.cgroupMB ?? ramDau.rssMB}→${ramCuoi.cgroupMB ?? ramCuoi.rssMB}/${ramCuoi.tranMB}MB (rss ${ramCuoi.rssMB}, heap ${ramCuoi.heapMB}, arrayBuffers ${ramCuoi.arrayBuffersMB})${video}${tua}${ai}${gom}`)
     res.json({ success: true, data: { ...ra, ms: Date.now() - batDau } })
 })
 
@@ -178,7 +180,7 @@ router.post('/tick', async (req: Request, res: Response) => {
  * (nhịp chỉ đợi tới đó rồi về) nhưng GIỮ yêu cầu tới khi tua xong: Cloud Run chỉ cấp CPU khi đang có yêu cầu
  * (cpu-throttling). Mỗi lượt một video; cả dịch vụ một video một lúc (giữ chỗ trên dòng SanMedia). lib/tuCatVideo.ts */
 router.post('/tu-cat-video', async (req: Request, res: Response) => {
-    if (!dungKhoa(req.headers['x-cron-key'])) {
+    if (!dungKhoaNhip(req.headers['x-cron-key'])) {
         res.status(401).json({ success: false, error: 'Sai khoá nhịp' })
         return
     }
@@ -196,6 +198,17 @@ router.post('/tu-cat-video', async (req: Request, res: Response) => {
         console.log(`[Tự tua video] ${Date.now() - batDau}ms · RAM ${ram.cgroupMB ?? ram.rssMB}/${ram.tranMB}MB · ${kq}`)
     }
     res.end(JSON.stringify({ success: true, data: { kq, ms: Date.now() - batDau } }))
+})
+
+/* HAI YÊU CẦU RIÊNG (19/12/2026), máy chủ tự gọi, cùng khoá nhịp — lib/yeuCauRieng.ts. Mỗi việc có khoá trên CSDL nên gọi chồng thì
+ * lượt sau về ngay. Tác vụ AI: nhịp phút mở. Gom push đơn Shopee: cửa nhận push mở, nhịp phút chỉ vớt phần lỡ. */
+router.post('/tac-vu-ai', async (req: Request, res: Response) => {
+    const r = await phucVuYeuCauRieng(req, res, chayTacVuAi)
+    if (r && !/^(khong-co-viec|dang-chay|may-khac-dang-chay)$/.test(r.kq)) console.log(`[Tác vụ AI] ${r.ms}ms · ${r.kq}`)
+})
+
+router.post('/xa-tin-shopee', async (req: Request, res: Response) => {
+    await phucVuYeuCauRieng(req, res, async () => (await import('../services/gomTinShopee')).chayGomShopee())
 })
 
 export default router

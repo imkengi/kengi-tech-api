@@ -20,6 +20,8 @@ const SHOPEE_API = `${SHOPEE_HOST}/api/v2`
 const INSTANT_CACHE_OK_MS = 6 * 3600 * 1000
 const INSTANT_CACHE_ERR_MS = 30 * 60 * 1000
 const instantChannelCache = new Map<string, { ids: Set<number>; at: number; ttl: number }>()
+/** Lượt đang hỏi get_channel_list của từng shop — đơn dồn về lúc đệm vừa hết hạn thì chờ chung, không mỗi đơn một lời gọi (19/12/2026). */
+const instantChannelDangHoi = new Map<string, Promise<Set<number>>>()
 
 /**
  * Tin chat do GIAN gửi (nhân viên, tự động trả lời, voucher/combo Shopee gửi thay gian…) hay do KHÁCH gửi.
@@ -148,8 +150,10 @@ export class ShopeeService extends PlatformService {
     private static readonly FETCH_RETRIES = 3
 
     /* soLan: số lần thử. Lệnh TẠO (add_item, add_discount) gọi với 1 — đứt mạng sau khi Shopee đã nhận mà
-     * thử lại là tạo TRÙNG; bên gọi tự báo "không rõ" để người kiểm trước. */
-    private async shopeeFetch(url: string, method: 'GET' | 'POST', body?: any, soLan: number = ShopeeService.FETCH_RETRIES): Promise<Response> {
+     * thử lại là tạo TRÙNG; bên gọi tự báo "không rõ" để người kiểm trước. hanMs: hạn của MỖI lần thử. */
+    private async shopeeFetch(
+        url: string, method: 'GET' | 'POST', body?: any, soLan: number = ShopeeService.FETCH_RETRIES, hanMs: number = ShopeeService.FETCH_TIMEOUT_MS,
+    ): Promise<Response> {
         const proxy = process.env.SHOPEE_FORWARD_PROXY
         const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
         // Proxy đang chết → hỏng ngay, đừng để mỗi đơn treo 30s (xem proxyBreaker)
@@ -158,7 +162,7 @@ export class ShopeeService extends PlatformService {
         const attempt = async (): Promise<Response> => {
             if (!proxy) {
                 const ac = new AbortController()
-                const timer = setTimeout(() => ac.abort(), ShopeeService.FETCH_TIMEOUT_MS)
+                const timer = setTimeout(() => ac.abort(), hanMs)
                 try {
                     return await fetch(url, {
                         method,
@@ -175,7 +179,7 @@ export class ShopeeService extends PlatformService {
              * CÓ CHỖ; đọc hết thân trong lúc giữ chỗ (hẹn giờ phủ luôn phần thân). */
             return goiQuaProxy(async () => {
                 const ac = new AbortController()
-                const timer = setTimeout(() => ac.abort(), ShopeeService.FETCH_TIMEOUT_MS)
+                const timer = setTimeout(() => ac.abort(), hanMs)
                 try {
                     const res = await fetch(proxy, {
                         method: 'POST',
@@ -218,12 +222,12 @@ export class ShopeeService extends PlatformService {
         const where = proxy ? `proxy ${proxy}` : 'Shopee trực tiếp'
         throw new Error(
             `Gọi ${where} thất bại sau ${soLan} lần` +
-            `${lastErr?.name === 'AbortError' ? ` (quá ${ShopeeService.FETCH_TIMEOUT_MS / 1000}s)` : ''}: ${lastErr?.message || lastErr}`
+            `${lastErr?.name === 'AbortError' ? ` (quá ${hanMs / 1000}s)` : ''}: ${lastErr?.message || lastErr}`
         )
     }
 
-    protected async httpGet(url: string): Promise<any> {
-        return this.parseResponse(await this.shopeeFetch(url, 'GET'))
+    protected async httpGet(url: string, _headers?: Record<string, string>, hanMs?: number): Promise<any> {
+        return this.parseResponse(await this.shopeeFetch(url, 'GET', undefined, undefined, hanMs))
     }
 
     protected async httpPost(url: string, body: any): Promise<any> {
@@ -550,16 +554,23 @@ export class ShopeeService extends PlatformService {
     }
 
     /** Chi tiết NHIỀU đơn theo mã (≤ 50 / lượt) — cùng phép ánh xạ với fetchOrders. Dùng cho kéo bù đơn cũ (lib/keoBuDonSan.ts). */
-    async layChiTietNhieuDon(orderSns: string[]): Promise<PlatformOrder[]> {
+    async layChiTietNhieuDon(orderSns: string[], hanMs?: number): Promise<PlatformOrder[]> {
         if (!orderSns.length) return []
         if (orderSns.length > 50) throw new Error('layChiTietNhieuDon: tối đa 50 đơn một lượt')
         const url = this.apiUrl('/api/v2/order/get_order_detail') +
             `&order_sn_list=${orderSns.join(',')}` +
             `&response_optional_fields=buyer_user_id,buyer_username,estimated_shipping_fee,recipient_address,actual_shipping_fee,item_list,pay_time,ship_by_date,pickup_done_time,package_list,total_amount,order_chargeable_weight,tracking_no,shipping_carrier`
-        const data = await this.httpGet(url)
-        if (data.error) throw new Error(`Shopee get_order_detail: ${data.error} - ${data.message}`)
-        const instantIds = await this.getInstantChannelIdsSafe()
+        const data = await this.httpGet(url, undefined, hanMs)
+        if (data.error) throw Object.assign(new Error(`Shopee get_order_detail: ${data.error} - ${data.message}`), { maLoiShopee: String(data.error) })
+        const instantIds = await this.getInstantChannelIdsSafe(hanMs)
         return (data.response?.order_list || []).map((d: any) => this.mapOrder(d, instantIds))
+    }
+
+    /** Shopee ĐÃ trả lời và chê dữ liệu của lượt hỏi (vd một mã đơn lạ), không phải hỏng mạng / token / quá nhịp / máy Shopee
+     *  bận ⇒ chia nhỏ lô hỏi lại thì mới có ích. */
+    static laLoiCuaDon(e: any): boolean {
+        const ma = String(e?.maLoiShopee || '')
+        return !!ma && !ShopeeService.isChannelAuthError(ma) && !/limit|frequen|too_many|busy|server|internal|system|timeout|inner/i.test(ma)
     }
 
     async getOrderDetail(externalOrderId: string): Promise<PlatformOrder | null> {
@@ -739,12 +750,21 @@ export class ShopeeService extends PlatformService {
     /** Danh sách logistics_channel_id HỎA TỐC của shop (service_type_identifier
      *  ='instant'). Lỗi API → Set rỗng: đơn chỉ thiếu cờ isInstant tạm thời,
      *  KHÔNG được làm gãy cả lượt sync đơn. */
-    private async getInstantChannelIdsSafe(): Promise<Set<number>> {
+    private async getInstantChannelIdsSafe(hanMs?: number): Promise<Set<number>> {
         const key = String(this.credentials.shopId || '')
         const hit = instantChannelCache.get(key)
         if (hit && Date.now() - hit.at < hit.ttl) return hit.ids
+        const dang = instantChannelDangHoi.get(key)
+        if (dang) return dang
+        const hua = this.hoiKenhHoaToc(key, hit?.ids, hanMs).finally(() => { instantChannelDangHoi.delete(key) })
+        instantChannelDangHoi.set(key, hua)
+        return hua
+    }
+
+    /** Hỏi thật + ghi đệm cho getInstantChannelIdsSafe. Không bao giờ ném. */
+    private async hoiKenhHoaToc(key: string, idsCu?: Set<number>, hanMs?: number): Promise<Set<number>> {
         try {
-            const data = await this.httpGet(this.apiUrl('/api/v2/logistics/get_channel_list'))
+            const data = await this.httpGet(this.apiUrl('/api/v2/logistics/get_channel_list'), undefined, hanMs)
             if (data.error) throw new Error(`${data.error} - ${data.message}`)
             const ids = new Set<number>()
             for (const c of (data.response?.logistics_channel_list || [])) {
@@ -756,7 +776,7 @@ export class ShopeeService extends PlatformService {
             return ids
         } catch (e: any) {
             console.warn(`[Shopee] get_channel_list lỗi (shop ${key}) — tạm bỏ cờ hỏa tốc:`, String(e?.message || e))
-            const ids = hit?.ids || new Set<number>()
+            const ids = idsCu || new Set<number>()
             instantChannelCache.set(key, { ids, at: Date.now(), ttl: INSTANT_CACHE_ERR_MS })
             return ids
         }

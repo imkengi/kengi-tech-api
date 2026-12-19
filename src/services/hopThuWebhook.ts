@@ -27,12 +27,16 @@
  *              dang → loi (hẹn giờ) → dang … → hong (hết lượt)
  *              dang → cho (hoãn có chủ đích, vd đợi lượt quét phiếu trả) → dang
  *
+ *  19/12/2026: push ĐƠN của Shopee (mã 3, 4, 15, 30, 47) không xử lý từng tin tại chỗ nữa — ghi vào đây ở trạng thái
+ *  'cho' rồi trả lời ngay, services/gomTinShopee.ts nhặt theo lô. Các loại khác vẫn đi nhanPush như cũ.
+ *
  *  Nghiệm thu: GET /api/admin/do-hop-thu-webhook.
  * ═══════════════════════════════════════════════════════════════════════════════ */
 import crypto from 'crypto'
 import registryPrisma, { laLoiMatKetNoi } from '../lib/prisma'
 import { moTaLoi } from '../lib/gomLoi'
 import { laLoiNgatMachProxy, proxyCircuitOpen, proxyDangQuaTai } from '../lib/proxyBreaker'
+import { BANG_KHOA, damBaoBangKhoa } from '../lib/khoaViecNen'
 
 /** 'shopee-video' = push của APP Shopee Video (Set Push riêng, khoá riêng — lib/pushShopeeVideo.ts, 11/10/2026)
  *  'misa' = MISA AMIS Kế toán báo kết quả phiếu đã đẩy (lib/misaCallback.ts, 18/12/2026) */
@@ -71,7 +75,7 @@ export function dangKyBoXuLyPush(platform: NenTangPush, f: BoXuLy): void {
 /* Ngân sách xử lý tại chỗ trước khi PHẢI trả lời sàn. Không có con số hạn chờ
  * chính thức của Shopee để dựa vào, nên chọn thấp: 2 s vẫn cho phần lớn push xong
  * tại chỗ (trung vị đo được 1,1–1,5 s, mà đó là số đo lúc CPU đã bị bóp). */
-const NGAN_SACH_MS = Math.max(200, parseInt(process.env.WEBHOOK_NGAN_SACH_MS || '2000', 10))
+export const NGAN_SACH_MS = Math.max(200, parseInt(process.env.WEBHOOK_NGAN_SACH_MS || '2000', 10))
 /* Giãn nhịp thử lại. Lượt 2 sau 30 s; proxy Tino tự ngắt mạch ~110 s nên trượt
  * thì lượt 3 sau 2' là qua. Tổng ~2,7 giờ trước khi bỏ cuộc. */
 const GIAN_NHIP_GIAY = [30, 120, 600, 1800, 7200]
@@ -137,11 +141,8 @@ function damBaoBang(): Promise<void> {
     return bangSan
 }
 
-/** Ghi push vào hộp thư, trạng thái 'dang' (sắp xử lý tại chỗ). null = bản TRÙNG đã có. */
-async function ghiVaoHopThu(p: {
-    platform: NenTangPush; body: any; rawBody?: Buffer; signature: string; pushUrl: string
-}): Promise<TinPush | null> {
-    await damBaoBang()
+/** Các cột dựng từ một push — chung cho cả hai cách ghi (xử lý tại chỗ / để dành cho lượt gom). */
+function dongGhi(p: PushVao): { coThanTho: boolean; than: string; khoaTrung: string; loai: number | null; shopId: string | null } {
     const coThanTho = !!p.rawBody
     const than = coThanTho ? p.rawBody!.toString('utf8') : JSON.stringify(p.body ?? {})
     /* Khoá trùng GỒM CẢ CHỮ KÝ: sàn đẩy lại cùng một lần giao thì thân + chữ ký y
@@ -150,14 +151,19 @@ async function ghiVaoHopThu(p: {
      * nhầm bản không kiểm được chữ ký và vứt bản thật. */
     const khoaTrung = crypto.createHash('sha256').update(`${p.platform}|${p.signature}|${than}`).digest('hex')
     const loai = Number(p.platform === 'misa' ? p.body?.data_type : p.platform.startsWith('shopee') ? p.body?.code : p.body?.type)
-    const shopId = p.body?.shop_id == null ? null : String(p.body.shop_id)
+    return { coThanTho, than, khoaTrung, loai: Number.isFinite(loai) ? loai : null, shopId: p.body?.shop_id == null ? null : String(p.body.shop_id) }
+}
+
+/** Ghi push vào hộp thư, trạng thái 'dang' (sắp xử lý tại chỗ). null = bản TRÙNG đã có. */
+async function ghiVaoHopThu(p: PushVao): Promise<TinPush | null> {
+    await damBaoBang()
+    const d = dongGhi(p)
     const rows: any[] = await registryPrisma.$queryRawUnsafe(
         `INSERT INTO ${BANG} ("platform","loaiPush","shopId","khoaTrung","than","coThanTho","chuKy","pushUrl","trangThai","soLanThu","batDauLuc")
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'dang',1,now())
          ON CONFLICT ("khoaTrung") DO NOTHING
          RETURNING "id"::text AS id, "nhanLuc"`,
-        p.platform, Number.isFinite(loai) ? loai : null, shopId,
-        khoaTrung, than, coThanTho, p.signature || '', p.pushUrl || '',
+        p.platform, d.loai, d.shopId, d.khoaTrung, d.than, d.coThanTho, p.signature || '', p.pushUrl || '',
     )
     if (!rows.length) return null
     return {
@@ -175,60 +181,179 @@ async function capNhat(sql: string, ...thamSo: any[]): Promise<void> {
     }
 }
 
+/** Một tin đi tiếp về đâu sau khi đã xử lý. */
+export interface KetLuan {
+    trangThai: 'xong' | 'bo' | 'cho' | 'loi' | 'hong'
+    ghiChu: string | null
+    /** 'cho' / 'loi': chạy lại sau bao nhiêu giây */
+    sauGiay?: number
+    /** Lượt này KHÔNG ăn vào số lần thử: lượt nhặt (hoặc lúc nhận) đã +1 thì trả lại. */
+    traLuot?: boolean
+    /** Câu log khi có chuyện đáng nói (cứu được ở lần sau, hỏng, bỏ cuộc) */
+    bao?: { muc: 'log' | 'warn' | 'error'; cau: string }
+}
+
+/** Kết luận cho một tin từ kết quả xử lý, hoặc từ lỗi nó ném. MỘT luật cho cả đường từng tin lẫn lượt gom. Hàm thuần. */
+export function ketLuanTin(tin: Pick<TinPush, 'nhanLuc' | 'soLanThu'>, kq: KetQuaPush | { loai: 'nem'; loi: unknown }, bayGio = Date.now()): KetLuan {
+    if (kq.loai === 'xong') {
+        return {
+            trangThai: 'xong', ghiChu: kq.ghiChu ?? (tin.soLanThu > 1 ? `xong ở lần ${tin.soLanThu}` : null),
+            ...(tin.soLanThu > 1 ? { bao: { muc: 'log', cau: `✅ CỨU ĐƯỢC ở lần thử ${tin.soLanThu}` } } : {}),
+        }
+    }
+    if (kq.loai === 'bo') return { trangThai: 'bo', ghiChu: kq.lyDo }
+    if (kq.loai === 'hoan') {
+        // Hoãn mãi quá 3 giờ là có chuyện (lượt quét nền chết liên tục?) → bỏ cuộc cho người soi.
+        if (bayGio - tin.nhanLuc.getTime() > 3 * 3600_000) {
+            return {
+                trangThai: 'hong', ghiChu: `hoãn quá 3 giờ — ${kq.lyDo}`,
+                bao: { muc: 'error', cau: `❌ hoãn quá 3 giờ — bỏ cuộc: ${kq.lyDo}` },
+            }
+        }
+        /* Hoãn có chủ đích KHÔNG ăn vào số lần thử. Không có luật này thì một lượt quét phiếu
+         * trả 6,5 phút đủ đốt hết 6 lượt thử. */
+        return { trangThai: 'cho', sauGiay: Math.max(1, Math.round(kq.sauGiay)), ghiChu: kq.lyDo, traLuot: true }
+    }
+    const moTa = moTaLoi(kq.loi)
+    if (laLoiNgatMachProxy(kq.loi)) {
+        const qd = xuLyTinNgatMach(tin.nhanLuc.getTime(), bayGio)
+        return qd.loai === 'hong'
+            ? {
+                trangThai: 'hong', ghiChu: `proxy ngắt mạch quá 24 giờ — ${moTa}`,
+                bao: { muc: 'error', cau: `❌ BỎ CUỘC: proxy ngắt mạch quá 24 giờ (cron sync còn vớt): ${moTa}` },
+            }
+            : { trangThai: 'cho', sauGiay: qd.sauGiay, ghiChu: `proxy đang ngắt mạch — hoãn, không tính lượt: ${moTa}`, traLuot: true }
+    }
+    if (tin.soLanThu >= SO_LAN_TOI_DA) {
+        return {
+            trangThai: 'hong', ghiChu: `hỏng đủ ${tin.soLanThu} lần — ${moTa}`,
+            bao: { muc: 'error', cau: `❌ BỎ CUỘC sau ${tin.soLanThu} lần (cron sync còn vớt): ${moTa}` },
+        }
+    }
+    const cho = GIAN_NHIP_GIAY[Math.min(Math.max(tin.soLanThu, 1) - 1, GIAN_NHIP_GIAY.length - 1)]!
+    return {
+        trangThai: 'loi', sauGiay: cho, ghiChu: `lần ${tin.soLanThu}: ${moTa}`,
+        bao: { muc: 'warn', cau: `lần ${tin.soLanThu} hỏng — thử lại sau ${cho}s: ${moTa}` },
+    }
+}
+
+/** Ghi một kết luận cho một hay nhiều tin. Ghi hỏng thì dòng nằm lại 'dang' và được nhặt lại sau — không ném. */
+async function ghiKetLuan(ids: string[], kl: KetLuan): Promise<void> {
+    await capNhat(
+        `UPDATE ${BANG}
+            SET "trangThai" = $2, "ghiChu" = $3,
+                "xongLuc"  = CASE WHEN $4::int IS NULL THEN now() ELSE NULL END,
+                "henLuc"   = CASE WHEN $4::int IS NULL THEN "henLuc" ELSE now() + ($4::int * interval '1 second') END,
+                "soLanThu" = CASE WHEN $5::boolean THEN GREATEST("soLanThu" - 1, 0) ELSE "soLanThu" END
+          WHERE "id" = ANY($1::bigint[])`,
+        ids, kl.trangThai, kl.ghiChu == null ? null : kl.ghiChu.slice(0, 2000), kl.sauGiay ?? null, !!kl.traLuot)
+}
+
 /** Chạy một tin tới trạng thái kế tiếp. KHÔNG BAO GIỜ ném. */
 async function chayTin(tin: TinPush): Promise<void> {
     const f = boXuLy.get(tin.platform)
+    let kl: KetLuan
     if (!f) {
-        await capNhat(`UPDATE ${BANG} SET "trangThai"='hong', "xongLuc"=now(), "ghiChu"=$2 WHERE "id"=$1::bigint`,
-            tin.id, `chưa đăng ký bộ xử lý cho ${tin.platform}`)
-        return
+        kl = { trangThai: 'hong', ghiChu: `chưa đăng ký bộ xử lý cho ${tin.platform}` }
+    } else {
+        try { kl = ketLuanTin(tin, await f(tin)) } catch (e) { kl = ketLuanTin(tin, { loai: 'nem', loi: e }) }
     }
-    try {
-        const kq = await f(tin)
-        if (kq.loai === 'xong') {
-            await capNhat(`UPDATE ${BANG} SET "trangThai"='xong', "xongLuc"=now(), "ghiChu"=$2 WHERE "id"=$1::bigint`,
-                tin.id, kq.ghiChu ?? (tin.soLanThu > 1 ? `xong ở lần ${tin.soLanThu}` : null))
-            if (tin.soLanThu > 1) console.log(`[Hộp thư webhook] ✅ ${tin.platform} tin ${tin.id} CỨU ĐƯỢC ở lần thử ${tin.soLanThu}`)
-        } else if (kq.loai === 'bo') {
-            await capNhat(`UPDATE ${BANG} SET "trangThai"='bo', "xongLuc"=now(), "ghiChu"=$2 WHERE "id"=$1::bigint`,
-                tin.id, kq.lyDo)
-        } else if (Date.now() - tin.nhanLuc.getTime() > 3 * 3600_000) {
-            // Hoãn mãi quá 3 giờ là có chuyện (lượt quét nền chết liên tục?) → bỏ cuộc cho người soi.
-            await capNhat(`UPDATE ${BANG} SET "trangThai"='hong', "xongLuc"=now(), "ghiChu"=$2 WHERE "id"=$1::bigint`,
-                tin.id, `hoãn quá 3 giờ — ${kq.lyDo}`.slice(0, 2000))
-            console.error(`[Hộp thư webhook] ❌ ${tin.platform} tin ${tin.id} hoãn quá 3 giờ — bỏ cuộc: ${kq.lyDo}`)
-        } else {
-            /* Hoãn có chủ đích KHÔNG ăn vào số lần thử: lượt nhặt đã +1 thì trả lại. Không
-             * có dòng này thì một lượt quét phiếu trả 6,5 phút đủ đốt hết 6 lượt thử. */
-            await capNhat(`UPDATE ${BANG} SET "trangThai"='cho', "soLanThu"=GREATEST("soLanThu" - 1, 0), "henLuc"=now() + ($2::int * interval '1 second'), "ghiChu"=$3 WHERE "id"=$1::bigint`,
-                tin.id, Math.max(1, Math.round(kq.sauGiay)), kq.lyDo)
+    await ghiKetLuan([tin.id], kl)
+    if (kl.bao) console[kl.bao.muc](`[Hộp thư webhook] ${tin.platform} tin ${tin.id} ${kl.bao.cau}`)
+}
+
+/* ─── PUSH ĐƠN SHOPEE: GHI RỒI ĐỂ DÀNH CHO LƯỢT GOM (19/12/2026) ───────────────
+ * Năm mã này chỉ nói "đơn X vừa đổi", chi tiết phải hỏi lại Shopee. Một sự kiện tới BA lần (ba app cùng trỏ một địa chỉ),
+ * một đơn ra nhiều sự kiện liền nhau ⇒ xử lý từng tin là hỏi Shopee chừng mười lần cho một đơn. Nay ghi 'cho' rồi trả lời
+ * ngay; services/gomTinShopee.ts nhặt theo lô. Câu SQL nằm cả ở đây vì bảng là của hộp thư. */
+export const MA_PUSH_DON_SHOPEE = [3, 4, 15, 30, 47]
+export const KHOA_XA_TIN_SHOPEE = 'xa-tin-shopee'
+const LA_PUSH_DON = `"platform" = 'shopee' AND COALESCE("loaiPush", -1) IN (${MA_PUSH_DON_SHOPEE.join(',')})`
+/** Tin 'dang' quá chừng này mà không ai giữ khoá gom = lượt trước chết giữa chừng. */
+const KET_GOM_PHUT = 4
+
+/** Công tắc: SHOPEE_GOM_TIN=tat ⇒ về đúng đường cũ (xử lý từng tin ngay trong yêu cầu của Shopee). */
+export const gomTinShopeeBat = () => String(process.env.SHOPEE_GOM_TIN || '').trim().toLowerCase() !== 'tat'
+
+type PushVao = { platform: NenTangPush; body: any; rawBody?: Buffer; signature: string; pushUrl: string }
+
+/** Ghi push ở trạng thái 'cho', tới hạn ngay. `dangXa` = đang có lượt gom giữ khoá (khỏi đánh thức). null = bản TRÙNG đã có. */
+export async function ghiChoGom(p: PushVao): Promise<{ id: string; dangXa: boolean } | null> {
+    await damBaoBang()
+    await damBaoBangKhoa()
+    const d = dongGhi(p)
+    const rows: any[] = await registryPrisma.$queryRawUnsafe(
+        `INSERT INTO ${BANG} ("platform","loaiPush","shopId","khoaTrung","than","coThanTho","chuKy","pushUrl","trangThai","soLanThu")
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'cho',0)
+         ON CONFLICT ("khoaTrung") DO NOTHING
+         RETURNING "id"::text AS id, EXISTS (SELECT 1 FROM ${BANG_KHOA} k WHERE k."ten" = $9 AND k."hetHan" > now()) AS "dangXa"`,
+        p.platform, d.loai, d.shopId, d.khoaTrung, d.than, d.coThanTho, p.signature || '', p.pushUrl || '', KHOA_XA_TIN_SHOPEE)
+    return rows.length ? { id: String(rows[0].id), dangXa: !!rows[0].dangXa } : null
+}
+
+/** Tin nhặt theo lô: thêm ghi chú lượt trước (dấu đã ghi mã vận đơn nằm ở đó). */
+export type TinGom = TinPush & { shopId: string; ghiChu: string }
+
+/** Nhặt các push đơn tới hạn, cũ trước. Giành từng dòng (SKIP LOCKED) nên hai lượt chạy chồng cũng không cùng nhặt một tin. */
+export async function nhatLoGom(toiDa = 300): Promise<TinGom[]> {
+    const rows: any[] = await registryPrisma.$queryRawUnsafe(
+        `UPDATE ${BANG} w
+            SET "trangThai" = 'dang', "batDauLuc" = now(), "soLanThu" = w."soLanThu" + 1
+          WHERE w."id" IN (
+                SELECT "id" FROM ${BANG}
+                 WHERE ${LA_PUSH_DON} AND "trangThai" IN ('cho','loi') AND "henLuc" <= now()
+                 ORDER BY "id" LIMIT $1::int FOR UPDATE SKIP LOCKED)
+      RETURNING w."id"::text AS id, w."shopId", w."than", w."coThanTho", w."chuKy", w."pushUrl", w."nhanLuc", w."soLanThu", w."ghiChu"`,
+        toiDa)
+    return rows.sort((a, b) => Number(a.id) - Number(b.id)).map(r => {
+        let body: any = {}
+        try { body = JSON.parse(r.than) } catch { /* thân hỏng → không có mã đơn → bị bỏ kèm lý do */ }
+        return {
+            id: String(r.id), platform: 'shopee' as const, body, rawBody: r.coThanTho ? Buffer.from(r.than, 'utf8') : undefined,
+            signature: r.chuKy || '', pushUrl: r.pushUrl || '', nhanLuc: new Date(r.nhanLuc), soLanThu: Number(r.soLanThu),
+            shopId: String(r.shopId ?? ''), ghiChu: String(r.ghiChu || ''),
         }
-    } catch (e) {
-        const moTa = moTaLoi(e)
-        if (laLoiNgatMachProxy(e)) {
-            const qd = xuLyTinNgatMach(tin.nhanLuc.getTime())
-            if (qd.loai === 'hong') {
-                await capNhat(`UPDATE ${BANG} SET "trangThai"='hong', "xongLuc"=now(), "ghiChu"=$2 WHERE "id"=$1::bigint`,
-                    tin.id, `proxy ngắt mạch quá 24 giờ — ${moTa}`.slice(0, 2000))
-                console.error(`[Hộp thư webhook] ❌ ${tin.platform} tin ${tin.id} BỎ CUỘC: proxy ngắt mạch quá 24 giờ (cron sync còn vớt): ${moTa}`)
-            } else {
-                // Lượt nhặt (hoặc lúc nhận) đã +1 thì trả lại — y như 'hoan' ở trên.
-                await capNhat(`UPDATE ${BANG} SET "trangThai"='cho', "soLanThu"=GREATEST("soLanThu" - 1, 0), "henLuc"=now() + ($2::int * interval '1 second'), "ghiChu"=$3 WHERE "id"=$1::bigint`,
-                    tin.id, qd.sauGiay, `proxy đang ngắt mạch — hoãn, không tính lượt: ${moTa}`.slice(0, 2000))
-            }
-            return
-        }
-        if (tin.soLanThu >= SO_LAN_TOI_DA) {
-            await capNhat(`UPDATE ${BANG} SET "trangThai"='hong', "xongLuc"=now(), "ghiChu"=$2 WHERE "id"=$1::bigint`,
-                tin.id, `hỏng đủ ${tin.soLanThu} lần — ${moTa}`.slice(0, 2000))
-            console.error(`[Hộp thư webhook] ❌ ${tin.platform} tin ${tin.id} BỎ CUỘC sau ${tin.soLanThu} lần (cron sync còn vớt): ${moTa}`)
-        } else {
-            const cho = GIAN_NHIP_GIAY[Math.min(tin.soLanThu - 1, GIAN_NHIP_GIAY.length - 1)]
-            await capNhat(`UPDATE ${BANG} SET "trangThai"='loi', "henLuc"=now() + ($2::int * interval '1 second'), "ghiChu"=$3 WHERE "id"=$1::bigint`,
-                tin.id, cho, `lần ${tin.soLanThu}: ${moTa}`.slice(0, 2000))
-            console.warn(`[Hộp thư webhook] ${tin.platform} tin ${tin.id} lần ${tin.soLanThu} hỏng — thử lại sau ${cho}s: ${moTa}`)
-        }
+    })
+}
+
+/** Ghi kết luận cho nhiều tin: gộp các tin cùng kết luận vào một câu lệnh. */
+export async function ghiKetLuanLo(ds: Array<{ id: string; kl: KetLuan }>): Promise<void> {
+    const nhom = new Map<string, { ids: string[]; kl: KetLuan }>()
+    for (const { id, kl } of ds) {
+        const k = JSON.stringify([kl.trangThai, kl.ghiChu, kl.sauGiay ?? null, !!kl.traLuot])
+        const n = nhom.get(k)
+        if (n) n.ids.push(id)
+        else nhom.set(k, { ids: [id], kl })
     }
+    for (const n of nhom.values()) {
+        await ghiKetLuan(n.ids, n.kl)
+        if (n.kl.bao) console[n.kl.bao.muc](`[Hộp thư webhook] shopee ${n.ids.length} tin (${n.ids.slice(0, 5).join(', ')}${n.ids.length > 5 ? '…' : ''}) ${n.kl.bao.cau}`)
+    }
+}
+
+/** Đầu mỗi lượt gom (đã giữ khoá): tin lượt trước bỏ dở ⇒ trả về hàng đợi. Trả số tin đã gỡ. */
+export async function goTinGomKet(): Promise<number> {
+    return registryPrisma.$executeRawUnsafe(
+        `UPDATE ${BANG}
+            SET "trangThai" = CASE WHEN "soLanThu" >= $1 THEN 'hong' ELSE 'loi' END, "henLuc" = now(),
+                "xongLuc" = CASE WHEN "soLanThu" >= $1 THEN now() ELSE NULL END,
+                "ghiChu" = left(COALESCE("ghiChu" || ' | ', '') || 'lượt gom trước bỏ dở quá ${KET_GOM_PHUT} phút', 2000)
+          WHERE ${LA_PUSH_DON} AND "trangThai" = 'dang' AND "batDauLuc" < now() - interval '${KET_GOM_PHUT} minutes'`,
+        SO_LAN_TOI_DA)
+}
+
+/** Có push đơn nào tới hạn (hoặc bị bỏ dở) mà KHÔNG có lượt gom nào đang giữ khoá không — một câu, dùng ở nhịp mỗi phút. */
+export async function conTinGomBoVo(): Promise<boolean> {
+    await damBaoBang()
+    await damBaoBangKhoa()
+    const r: any[] = await registryPrisma.$queryRawUnsafe(
+        `SELECT NOT EXISTS (SELECT 1 FROM ${BANG_KHOA} WHERE "ten" = $1 AND "hetHan" > now())
+            AND EXISTS (SELECT 1 FROM ${BANG}
+                         WHERE ${LA_PUSH_DON}
+                           AND (("trangThai" IN ('cho','loi') AND "henLuc" <= now())
+                             OR ("trangThai" = 'dang' AND "batDauLuc" < now() - interval '${KET_GOM_PHUT} minutes'))) AS co`,
+        KHOA_XA_TIN_SHOPEE)
+    return !!r[0]?.co
 }
 
 /**
@@ -236,7 +361,7 @@ async function chayTin(tin: TinPush): Promise<void> {
  * `traLoi200` phải là lời đáp sàn đòi (Shopee: 200 thân rỗng; TikTok: JSON).
  */
 export async function nhanPush(
-    p: { platform: NenTangPush; body: any; rawBody?: Buffer; signature: string; pushUrl: string },
+    p: PushVao,
     traLoi200: () => void,
     traLoi503: () => void,
 ): Promise<void> {
@@ -333,6 +458,7 @@ export async function quetHopThu(tuyChon: { epDon?: boolean; chiNenTang?: NenTan
                      WHERE "trangThai" IN ('cho','loi') AND "henLuc" <= now()
                        AND ($1::text IS NULL OR "platform" = $1::text)
                        AND NOT ($2::boolean AND "platform" IN (${NEN_TANG_QUA_PROXY.map(p => `'${p}'`).join(',')}))
+                       AND NOT ($3::boolean AND ${LA_PUSH_DON} AND "henLuc" > now() - interval '3 minutes')
                      ORDER BY "henLuc" ASC
                      LIMIT 1
                      FOR UPDATE SKIP LOCKED)
@@ -342,6 +468,8 @@ export async function quetHopThu(tuyChon: { epDon?: boolean; chiNenTang?: NenTan
             // này đang đầy / vừa từ chối (19/11/2026) ⇒ cũng để yên push qua proxy: nhặt ra chỉ để bị từ chối rồi hoãn,
             // mỗi vòng hai câu ghi CSDL mà không tiến được gì.
             proxyCircuitOpen() || proxyDangQuaTai(),
+            // Push đơn Shopee là phần của lượt gom; quá hạn 3 phút vẫn chưa ai nhặt (không đánh thức được lượt gom) thì làm ở đây.
+            gomTinShopeeBat(),
         )
         if (!rows.length) break
         const r = rows[0]
@@ -426,7 +554,9 @@ export async function thongKeHopThu(): Promise<any> {
  * Máy dev không có Postgres, mà SQL hộp thư sai là mọi push đổ về 503. Hàm này
  * chạy DÒNG GIẢ qua mọi câu SQL rồi xoá chúng: POST /api/admin/thu-hop-thu-webhook.
  * Dòng Shopee giả mang mã push 999999 → bộ xử lý THẬT trả 'bo' trước khi đụng cửa
- * hàng nào. Các bước còn lại dùng nền tảng giả 'tu-kiem' có bộ xử lý giả. */
+ * hàng nào. Các bước còn lại dùng nền tảng giả 'tu-kiem' có bộ xử lý giả.
+ * Các câu SQL của lượt gom (19/12/2026) chạy trên dòng Shopee giả shop_id = 0: lượt gom THẬT có nhặt trúng thì cũng chỉ bỏ
+ * vì không cửa hàng nào mang mã đó. */
 export async function tuKiemHopThu(): Promise<{ ok: boolean; buoc: Array<{ buoc: string; ok: boolean; chiTiet?: any }> }> {
     const buoc: Array<{ buoc: string; ok: boolean; chiTiet?: any }> = []
     const ghi = (ten: string, ok: boolean, chiTiet?: any) => { buoc.push({ buoc: ten, ok, chiTiet }) }
@@ -500,6 +630,41 @@ export async function tuKiemHopThu(): Promise<{ ok: boolean; buoc: Array<{ buoc:
 
         const tk = await thongKeHopThu()
         ghi('câu thống kê', Array.isArray(tk.theoTrangThai) && Array.isArray(tk.thoiGian))
+
+        // ── Lượt gom push đơn Shopee: ghi 'cho' → nhặt lô → ghi kết luận theo nhóm → gỡ tin bỏ dở
+        const gomGia = async (n: number) => {
+            const body = { code: 3, shop_id: 0, data: { ordersn: `TUKIEM${n}` }, tuKiem: ma }
+            const r = await ghiChoGom({ platform: 'shopee', body, rawBody: Buffer.from(JSON.stringify(body), 'utf8'), signature: `${ma}-gom${n}`, pushUrl: 'tu-kiem' })
+            if (r) idGia.push(r.id)
+            return r
+        }
+        const g1 = await gomGia(1), g2 = await gomGia(2)
+        ghi("gom: INSERT 'cho'", !!g1 && !!g2, { dangXa: g1?.dangXa })
+        ghi('gom: bản trùng bị chặn', (await gomGia(1)) === null)
+        if (g1 && g2) {
+            // Chỉ nhặt đúng hai dòng giả: đẩy giờ hẹn của mọi dòng giả về trước, còn tin thật đang chờ thì trả lại nguyên vẹn ở dưới
+            const nhat = await nhatLoGom(300)
+            const cuaMinh = nhat.filter(t => t.id === g1.id || t.id === g2.id)
+            const tinThat = nhat.filter(t => t.id !== g1.id && t.id !== g2.id)
+            await ghiKetLuanLo(tinThat.map(t => ({ id: t.id, kl: { trangThai: 'cho', sauGiay: 1, ghiChu: t.ghiChu || null, traLuot: true } })))
+            // Lượt gom thật chạy cùng lúc có thể nhặt trước (và bỏ vì shop_id = 0) — cũng là câu SQL chạy đúng
+            const bo = (await Promise.all([g1.id, g2.id].map(docDong))).filter(r => r?.trangThai === 'bo').length
+            ghi('gom: nhặt lô', cuaMinh.length + bo === 2 && cuaMinh.every(t => t.soLanThu === 1 && t.shopId === '0' && !!t.rawBody), { nhat: cuaMinh.length, luotKhacNhat: bo, traLaiTinThat: tinThat.length })
+            if (cuaMinh.length === 2) {
+                await ghiKetLuanLo([
+                    { id: g1.id, kl: { trangThai: 'loi', sauGiay: 30, ghiChu: 'tự kiểm: hẹn lại' } },
+                    { id: g2.id, kl: { trangThai: 'cho', sauGiay: 600, ghiChu: 'tự kiểm: hoãn', traLuot: true } },
+                ])
+                const [r1, r2] = [await docDong(g1.id), await docDong(g2.id)]
+                ghi("gom: ghi kết luận theo nhóm ('loi' ăn lượt, 'cho' trả lượt)", r1?.trangThai === 'loi' && Number(r1?.soLanThu) === 1 && r1?.henSauGiay > 20
+                    && r2?.trangThai === 'cho' && Number(r2?.soLanThu) === 0 && r2?.henSauGiay > 500, { r1, r2 })
+                await registryPrisma.$executeRawUnsafe(`UPDATE ${BANG} SET "trangThai" = 'dang', "batDauLuc" = now() - interval '1 hour' WHERE "id" = $1::bigint`, g1.id)
+                const soGo = await goTinGomKet()
+                const r3 = await docDong(g1.id)
+                ghi('gom: gỡ tin bỏ dở', soGo >= 1 && ['loi', 'dang', 'bo'].includes(r3?.trangThai), { soGo, ...r3 })
+            }
+            ghi('gom: câu dò của nhịp mỗi phút', typeof (await conTinGomBoVo()) === 'boolean')
+        }
     } catch (e) {
         ghi('LỖI giữa chừng', false, moTaLoi(e))
     } finally {

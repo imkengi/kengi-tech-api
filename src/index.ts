@@ -188,6 +188,10 @@ app.use(cors({
         callback(null, !origin || allowedOrigins.includes(origin))
     },
     credentials: true,
+    /* Trình duyệt NHỚ câu trả lời của lượt hỏi trước (OPTIONS) trong 2 giờ — mức cao nhất Chrome chịu nhớ (19/12/2026).
+     * Không khai thì Chrome chỉ nhớ 5 giây ⇒ mở một trang là phần lớn lời gọi API thành HAI yêu cầu. Đổi danh sách origin /
+     * header thì trang đang mở biết muộn nhất sau 2 giờ. */
+    maxAge: 7200,
 }))
 
 app.use(express.json({

@@ -12,6 +12,9 @@
 
 import { registryPrisma, getStorePrisma, giuClient } from '../lib/prisma'
 import { chayNeuLanhDao } from '../lib/leaderLock'
+import { giuKhoaViec, type KhoaViec } from '../lib/khoaViecNen'
+import { kichYeuCauRieng, tuGoiDuoc } from '../lib/yeuCauRieng'
+import { dangTat } from '../lib/choXong'
 import { chayAgent, LoiGeminiHetTien } from '../services/aiAgentRunner'
 import { TOOLS } from '../routes/mcp'
 import { tinhLanChayKe, SYSTEM_PROMPT_TU_DONG } from '../services/aiAgentSchedule'
@@ -28,6 +31,8 @@ import { moTaLoi } from '../lib/gomLoi'
 
 const CHU_KY = 5 * 60 * 1000            // quét mỗi 5 phút
 const TRAN_JOB_MOI_LUOT = 5             // tối đa 5 job/store mỗi lượt, tránh nghẽn
+/** Thôi mở việc MỚI sau chừng này; phần còn lại yêu cầu của phút sau làm. Việc cuối còn 10 phút trước khi Cloud Run cắt ở 15. */
+const NGAN_SACH_LUOT_MS = 5 * 60_000
 
 /* Gemini QUÁ TẢI TẠM THỜI (30/09/2026 đã gặp 503 "high demand") mà cứ hẹn lượt kế theo
  * lịch thì job "mỗi sáng 7:00" mất trắng cả ngày. Hẹn lại sau 15 phút, tối đa 6 lần LIÊN
@@ -230,17 +235,49 @@ export async function nhipSoatBaiHenFb(): Promise<string> {
 
 /** Nhịp do Cloud Scheduler gọi qua POST /api/cron/tick (routes/cronTick.ts) — chạy TRONG
  *  request nên có CPU. Lượt đang chạy dở trên bản máy này thì bỏ qua. */
-export async function quetTuNgoai(): Promise<boolean> {
+export async function quetTuNgoai(): Promise<string> {
     // soát bài hẹn Facebook Pilot TRƯỚC chốt dangChay — lượt quet() dài không được chặn bước rút bài sắp lên (09/11/2026)
     nhipNgoaiLuc = Date.now()
     await nhipSoatBaiHenFb().catch((e: any) => console.error('[FacebookPilot] soát bài hẹn:', e?.message || e))
-    if (dangChay) return false
-    return chayNeuLanhDao('ai-agent', CHU_KY - 30_000, quet)
+    if (dangChay) return 'dang-chay'
+    return moTacVuAi()
 }
 
-async function quet(): Promise<void> {
-    if (dangChay) return          // lượt trước chưa xong (job có thể chạy lâu) → bỏ lượt này
+/* ── TÁCH TÁC VỤ AI KHỎI NHỊP MỖI PHÚT (19/12/2026) ──
+ * Cloud Scheduler KHÔNG chạy chồng nhịp: năm báo cáo AI lúc 7 giờ sáng chạy ngay trong nhịp thì nhịp đó mở 10–15 phút, mọi bước
+ * đứng sau (video hẹn giờ, flash sale, Zalo, MISA…) và các nhịp phút sau đều phải chờ, quá 15 phút còn bị Cloud Run cắt ngang. Nay
+ * nhịp chỉ GỌI một yêu cầu riêng POST /api/cron/tac-vu-ai rồi đi tiếp (cùng cách tự tua video, lib/yeuCauRieng.ts). Cả dịch vụ một
+ * lượt một lúc nhờ khoá trên CSDL: không có Redis thì chayNeuLanhDao không chặn được hai bản máy cùng chạy. */
+const KHOA_TAC_VU_AI = 'tac-vu-ai'
+let kichHongLienTiep = 0
+
+async function moTacVuAi(): Promise<string> {
+    if (!tuGoiDuoc()) return chayTacVuAi()            // máy lập trình: chạy tại chỗ như trước
+    const kq = await kichYeuCauRieng('tac-vu-ai')
+    kichHongLienTiep = kq.trangThai === 'hong' ? kichHongLienTiep + 1 : 0
+    if (kichHongLienTiep < 3) return kq.cau           // hỏng lẻ thì phút sau kích lại; hỏng mãi thì thà chậm nhịp còn hơn AI không chạy
+    console.error(`[AiAgentCron] ${kichHongLienTiep} lần liền không mở được yêu cầu riêng (${kq.cau}) — chạy ngay trong nhịp`)
+    return chayTacVuAi()
+}
+
+/** Chạy việc AI tới hạn; hết ngân sách giờ thì dừng giữa chừng, phút sau có lượt khác làm tiếp. NÉM khi không đọc được CSDL. */
+export async function chayTacVuAi(): Promise<string> {
+    if (dangChay) return 'dang-chay'                  // lượt trước chưa xong (job có thể chạy lâu) → bỏ lượt này
     dangChay = true
+    let khoa: KhoaViec | null = null
+    try {
+        khoa = await giuKhoaViec(KHOA_TAC_VU_AI, { hanMs: 90_000, nhipMs: 20_000 })
+        if (!khoa) return 'may-khac-dang-chay'
+        const k = khoa, han = Date.now() + NGAN_SACH_LUOT_MS
+        return await quet(() => dangTat() || !k.conGiu() || Date.now() > han)
+    } finally {
+        await khoa?.tra()
+        dangChay = false
+    }
+}
+
+async function quet(hetGio: () => boolean): Promise<string> {
+    let soViec = 0
     try {
         // lưới phụ khi nhịp ngoài im ≥ 3 phút (Cloud Scheduler hụt) — nhịp ngoài còn sống thì để nó lo (xem khối chú thích nhipSoatBaiHenFb)
         if (Date.now() - nhipNgoaiLuc > 3 * 60_000) await nhipSoatBaiHenFb().catch((e: any) => console.error('[FacebookPilot] soát bài hẹn:', e?.message || e))
@@ -248,6 +285,7 @@ async function quet(): Promise<void> {
             where: { status: 'active', hasAiJobs: true } as any,
         }) as any[]
         for (const store of stores) {
+            if (hetGio()) break
             try {
                 const sp = getStorePrisma(store.schema)
                 const jobs = await sp.aiAgentJob.findMany({
@@ -256,7 +294,9 @@ async function quet(): Promise<void> {
                     take: TRAN_JOB_MOI_LUOT,
                 })
                 for (const job of jobs) {
+                    if (hetGio()) break                      // chưa giành thì job vẫn tới hạn — phút sau làm tiếp
                     if (!await gianhJob(sp, job)) continue   // bản máy khác vừa giành — không chạy đúp
+                    soViec++
                     console.log(`[AiAgentCron] ▶ ${store.code}/${job.name}`)
                     const r = await chayMotJob(sp, job, store.code, 'cron')
                     console.log(`[AiAgentCron] ✔ ${store.code}/${job.name} → ${r.status}`)
@@ -271,7 +311,7 @@ async function quet(): Promise<void> {
              * CHỈ cửa hàng được quản trị bật tiện ích shopee_pilot (lib/tienIchCuaHang): tắt ở admin là lịch thôi
              * chạy, cấu hình lịch vẫn giữ nguyên để bật lại là chạy tiếp. addOns có sẵn trên dòng registry vừa đọc.
              * Cửa hàng không dùng Pilot: một truy vấn hỏng-êm, không tạo bảng hộ. */
-            if (docTienIch(store.addOns).includes(TIEN_ICH_SHOPEE_PILOT)) {
+            if (!hetGio() && docTienIch(store.addOns).includes(TIEN_ICH_SHOPEE_PILOT)) {
                 // giữ client suốt lượt (03/11/2026: chu kỳ giờ tự đồng bộ danh mục + chạy mọi gian — có thể vài phút; lý do xem giuClient)
                 const nha = giuClient(store.schema)
                 try {
@@ -286,7 +326,7 @@ async function quet(): Promise<void> {
             /* FACEBOOK PILOT theo lịch (02/11/2026) — cùng luật: chỉ cửa hàng được quản trị bật facebook_pilot.
              * Giữ client suốt lượt (FB-21, 10/11/2026): chu kỳ đọc Facebook (bài, bình luận, bài hẹn) xen truy vấn kho — chờ Graph lâu
              * thì bộ thải client nhàn rỗi có thể đóng client giữa lượt, như các Pilot khác (lý do xem giuClient). */
-            if (docTienIch(store.addOns).includes(TIEN_ICH_FACEBOOK_PILOT)) {
+            if (!hetGio() && docTienIch(store.addOns).includes(TIEN_ICH_FACEBOOK_PILOT)) {
                 const nha = giuClient(store.schema)
                 try {
                     const kq = await chayTheoLichFb(getStorePrisma(store.schema))
@@ -299,7 +339,7 @@ async function quet(): Promise<void> {
             }
             /* ADS PILOT theo lịch (05/11/2026) — quảng cáo trong Facebook Pilot, cùng tiện ích facebook_pilot; lịch TẮT mặc định.
              * Giữ client suốt lượt: chu kỳ đọc Facebook (chiến dịch, số liệu, bài) xen truy vấn kho — có thể vài chục giây. */
-            if (docTienIch(store.addOns).includes(TIEN_ICH_FACEBOOK_PILOT)) {
+            if (!hetGio() && docTienIch(store.addOns).includes(TIEN_ICH_FACEBOOK_PILOT)) {
                 const nha = giuClient(store.schema)
                 try {
                     const kq = await chayTheoLichAds(getStorePrisma(store.schema))
@@ -311,7 +351,7 @@ async function quet(): Promise<void> {
                 }
             }
             /* TIKTOK PILOT theo lịch (02/11/2026) — cùng luật: chỉ cửa hàng được quản trị bật tiktok_pilot. */
-            if (docTienIch(store.addOns).includes(TIEN_ICH_TIKTOK_PILOT)) {
+            if (!hetGio() && docTienIch(store.addOns).includes(TIEN_ICH_TIKTOK_PILOT)) {
                 const nha = giuClient(store.schema)
                 try {
                     const kq = await chayTheoLichTikTok(getStorePrisma(store.schema))
@@ -323,7 +363,7 @@ async function quet(): Promise<void> {
                 }
             }
             /* LAZADA PILOT theo lịch (14/11/2026) — cùng luật: chỉ cửa hàng được quản trị bật lazada_pilot. */
-            if (docTienIch(store.addOns).includes(TIEN_ICH_LAZADA_PILOT)) {
+            if (!hetGio() && docTienIch(store.addOns).includes(TIEN_ICH_LAZADA_PILOT)) {
                 const nha = giuClient(store.schema)
                 try {
                     const kq = await chayTheoLichLazada(getStorePrisma(store.schema))
@@ -337,7 +377,7 @@ async function quet(): Promise<void> {
             /* NHÂN VIÊN AI theo lịch (16/12/2026) — trang /dashboard-nhan-vien-ai, lib/nhanVienAi.ts. Lịch TẮT mặc định; bật lịch thì
              * bật cờ hasAiJobs. MỘT nhân viên tới hạn mỗi lượt mỗi cửa hàng (một lượt AI 30–120 giây, nhịp 5 phút đủ cho cả phòng trong
              * buổi sáng). Cửa hàng chưa từng mở trang ⇒ một truy vấn to_regclass, không tạo bảng hộ. Giữ client suốt lượt (lý do xem giuClient). */
-            {
+            if (!hetGio()) {
                 const nha = giuClient(store.schema)
                 try {
                     const kq = await chayNhanVienAiTheoLich(getStorePrisma(store.schema), store.code, { tienIch: docTienIch(store.addOns) })
@@ -351,9 +391,9 @@ async function quet(): Promise<void> {
         }
     } catch (e: any) {
         console.error('[AiAgentCron] Fatal:', e?.message)
-    } finally {
-        dangChay = false
+        return `loi: ${moTaLoi(e)}`
     }
+    return `${soViec ? `${soViec} tác vụ` : 'khong-co-viec'}${hetGio() ? ' · hết giờ lượt này, phút sau làm tiếp' : ''}`
 }
 
 export function startAiAgentCron(): void {
@@ -362,7 +402,11 @@ export function startAiAgentCron(): void {
     // Trễ 90s để không đụng đợt khởi động cùng các cron khác
     // Chỉ một bản chạy mỗi nhịp — job AI có nextRunAt riêng nên chạy trùng trên
     // 2–3 bản là nguy cơ chạy job đúp, ngoài chuyện đốt kết nối (19/08/2026)
-    const chay = () => chayNeuLanhDao('ai-agent', CHU_KY - 30_000, quet)
+    const chay = () => chayNeuLanhDao('ai-agent', CHU_KY - 30_000, async () => {
+        // Nhịp ngoài còn sống thì chính nó mở lượt mỗi phút; đồng hồ trong máy chỉ là lưới khi Cloud Scheduler im (và cho máy lập trình)
+        if (tuGoiDuoc() && Date.now() - nhipNgoaiLuc < 3 * 60_000) return
+        await moTacVuAi().catch(e => console.error(`[AiAgentCron] ${moTaLoi(e)}`))
+    })
     setTimeout(() => { chay(); timer = setInterval(chay, CHU_KY) }, 90_000)
 }
 
