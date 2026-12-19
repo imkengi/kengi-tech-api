@@ -120,6 +120,8 @@ async function main() {
         tt.batDauRequest(); const nha2 = giuClient('branch_kiem')
         const b7 = await ghiViecNen('viec-nen', async () => ban.mayDangBan()); nha2(); tt.xongRequest()
         ca('B7b việc nền tách riêng khỏi yêu cầu đang mở', b7.viecNen.join() === 'viec-nen,1 lượt dài đang giữ CSDL' && b7.viec.length === 3 && ban.mayDangBan().viecNen.length === 0, b7)
+        const dem = await ghiViecNen('xuat-dem', () => ghiViecNen('viec-nen', () => ban.mayDangBan()), { khongCat: true })
+        ca('B7c việc không được cắt có dấu riêng, xong thì hết dấu', dem.khongCat.join() === 'xuat-dem' && dem.viecNen.length === 2 && b7.khongCat.length === 0 && ban.mayDangBan().khongCat.length === 0, dem)
 
         let xongNen!: () => void
         const nen = chayNeuLanhDao('viec-thu', 1_000, () => new Promise<void>(r => { xongNen = r }))
@@ -162,20 +164,20 @@ async function main() {
     const TOT: DuongRa = { tino: noi(true), doiChung: [noi(true), noi(true)] }
     const CHAN: DuongRa = { tino: noi(false), doiChung: [noi(false), noi(true)] }
     const MAT_MANG: DuongRa = { tino: noi(false), doiChung: [noi(false), noi(false)] }
-    /** Sân khấu: `duong(t)`, `viec(t)`, `nen(t)` (việc nền) trả tình hình ở giây thứ t kể từ đầu ca. `raBan` không khai = không có quyền ra
+    /** Sân khấu: `duong(t)`, `viec(t)`, `nen(t)` (việc nền), `dem(t)` (việc nền không được cắt) trả tình hình ở giây thứ t kể từ đầu ca. `raBan` không khai = không có quyền ra
      *  bản mới ⇒ cả mục C đi đường dự phòng. */
-    function san(o: { duong?: (t: number) => DuongRa; viec?: (t: number) => string[]; nen?: (t: number) => string[]; yen?: (t: number) => number; raBan?: (lan: number) => KetQuaRaBan } & Partial<PhuThuocDoiMay> = {}) {
+    function san(o: { duong?: (t: number) => DuongRa; viec?: (t: number) => string[]; nen?: (t: number) => string[]; dem?: (t: number) => string[]; yen?: (t: number) => number; raBan?: (lan: number) => KetQuaRaBan } & Partial<PhuThuocDoiMay> = {}) {
         while (pb.soLanProxyHong()) pb.noteProxySuccess()
         const goc = 1_000_000_000
         let nay = goc
         const s = { do: 0, doRieng: 0, thoat: [] as number[], keo: [] as number[], ra: [] as number[], xin: 0, tra: 0, t: () => (nay - goc) / 1000, qua: (giay: number) => { nay += giay * 1000 } }
-        const { duong: dg = () => CHAN, viec = () => [], nen = () => [], yen = () => 60_000, raBan = () => ({ kq: 'khong-duoc', chiTiet: 'HTTP 403' }), ...thay } = o
+        const { duong: dg = () => CHAN, viec = () => [], nen = () => [], dem = () => [], yen = () => 60_000, raBan = () => ({ kq: 'khong-duoc', chiTiet: 'HTTP 403' }), ...thay } = o
         const pt: PhuThuocDoiMay = {
             dungDuoc: () => true, bat: () => true,
             xem: async () => { s.do++; const d = dg(s.t()); if (!d.tino.thong) nay += 5_000; return d },
             noiTino: async () => { s.doRieng++; return dg(s.t()).tino.thong },
             ipRa: async () => '192.0.2.9',
-            ban: () => { const n = nen(s.t()); return { viec: [...n, ...viec(s.t())], viecNen: n, yenMs: yen(s.t()) } },
+            ban: () => { const k = dem(s.t()), n = [...nen(s.t()), ...k]; return { viec: [...n, ...viec(s.t())], viecNen: n, khongCat: k, yenMs: yen(s.t()) } },
             raBanMoi: async () => { s.ra.push(s.t()); const r = raBan(s.ra.length); if (r.kq === 'xong') nay += 18_000; await new Promise(x => setImmediate(x)); return r },
             xinLuot: async () => { s.xin++; return { lan: 1, tra: async () => { s.tra++ } } },
             keoTinHoan: async () => { s.keo.push(s.t()); return 2 },
@@ -335,13 +337,19 @@ async function main() {
         const { s, may } = san({ raBan: XONG, viec: () => ['1 yêu cầu đang mở'] })
         await may.neuBiChan(DUONG)
         ca('G4 việc dở không bao giờ xong ⇒ chỉ giữ yêu cầu thêm 30 giây', s.ra.length === 1 && s.t() - s.ra[0]! > 45 && s.t() - s.ra[0]! < 50, [s.ra, s.t()])
-        const nen = san({ raBan: XONG, nen: t => (t < 60 ? ['xuat-hoa-don-dem'] : []) })
+        const nen = san({ raBan: XONG, nen: t => (t < 35 ? ['auto-sync'] : []) })
         await nen.may.neuBiChan(DUONG)
-        ca('G5 việc nền đang chạy ⇒ chờ nó xong mới ra bản', nen.s.ra.length === 1 && nen.s.ra[0]! >= 60 && nen.s.ra[0]! < 61, nen.s)
-        const mai = san({ raBan: XONG, nen: () => ['xuat-hoa-don-dem'] })
-        const kq = await mai.may.neuBiChan(DUONG)
-        ca('G6 việc nền chưa xong sau 90 giây ⇒ thôi, trả lượt, nói việc gì; không ra bản, không tắt máy', /90 giây vẫn bận \(xuat-hoa-don-dem\)/.test(kq) && !mai.s.ra.length && !mai.s.thoat.length && mai.s.tra === 1, { kq, ...mai.s })
-        const lai = san({ raBan: XONG, duong: t => (t < 40 ? CHAN : TOT), nen: () => ['xuat-hoa-don-dem'] })
+        ca('G5 việc nền sắp xong ⇒ chờ nó xong rồi mới ra bản', nen.s.ra.length === 1 && nen.s.ra[0]! >= 35 && nen.s.ra[0]! < 36, nen.s)
+        const mai = san({ raBan: XONG, nen: () => ['auto-sync'] }), tu = nhatKy.length
+        const kqMai = await mai.may.neuBiChan(DUONG)
+        ca('G5b việc nền chạy mãi (hoặc treo) ⇒ chỉ chờ nửa phút rồi vẫn ra bản, nhật ký ghi việc nào còn dở', /đã ra bản/.test(kqMai) && mai.s.ra.length === 1 && mai.s.ra[0]! > 40 && mai.s.ra[0]! < 50 && mai.s.tra === 0 && nhatKy.slice(tu).some(c => /việc nền còn dở: auto-sync/.test(c)), { kqMai, ...mai.s })
+        const hd = san({ raBan: XONG, nen: () => ['auto-sync'], dem: () => ['xuat-hoa-don-dem'] })
+        const kq = await hd.may.neuBiChan(DUONG)
+        ca('G6 đang xuất hoá đơn đêm ⇒ KHÔNG ra bản, không tắt máy, trả lượt, nói việc gì', /30 giây vẫn bận \(xuat-hoa-don-dem\)/.test(kq) && !hd.s.ra.length && !hd.s.thoat.length && hd.s.tra === 1, { kq, ...hd.s })
+        const tiep = san({ raBan: XONG, dem: t => (t < 30 ? ['xuat-hoa-don-dem'] : []) })
+        await tiep.may.neuBiChan(DUONG)
+        ca('G6b lượt xuất đêm vừa xong ⇒ ra bản ngay', tiep.s.ra.length === 1 && tiep.s.ra[0]! >= 30 && tiep.s.ra[0]! < 31, tiep.s)
+        const lai = san({ raBan: XONG, duong: t => (t < 25 ? CHAN : TOT), nen: () => ['auto-sync'] })
         ca('G7 đang chờ việc nền thì Tino thông lại ⇒ thôi đổi, đóng ngắt mạch, trả lượt', /thông lại/.test(await lai.may.neuBiChan(DUONG)) && !lai.s.ra.length && lai.s.tra === 1 && !pb.proxyCircuitOpen())
         let tat = false
         const sig = san({ raBan: XONG, nen: t => { if (t > 25) tat = true; return ['x'] }, dangTat: () => tat })
@@ -364,9 +372,11 @@ async function main() {
         const { s, may } = san({ duong: () => TOT, raBan: XONG })
         const kq = await may.theoLenh('/api/admin/doi-may')
         ca('G12 quản trị bảo đổi: ra bản mới, không xét bị chặn, không tính lượt', kq.doi && /ban-2/.test(kq.cau) && s.ra.length === 1 && s.xin === 0 && s.do === 0 && !s.thoat.length, { kq, ...s })
-        const ban2 = san({ raBan: XONG, nen: () => ['soat-thue-thang'] })
+        const ban2 = san({ raBan: XONG, dem: () => ['xuat-hoa-don-dem'] })
         const k2 = await ban2.may.theoLenh('/api/admin/doi-may')
-        ca('G13 quản trị bảo đổi mà việc nền chưa xong ⇒ trả lý do', !k2.doi && /vẫn bận \(soat-thue-thang\)/.test(k2.cau) && !ban2.s.ra.length)
+        ca('G13 quản trị bảo đổi lúc đang xuất hoá đơn đêm ⇒ không đổi, trả lý do', !k2.doi && /vẫn bận \(xuat-hoa-don-dem\)/.test(k2.cau) && !ban2.s.ra.length)
+        const ban3 = san({ raBan: XONG, nen: () => ['auto-sync'] })
+        ca('G13b quản trị bảo đổi lúc việc nền khác đang chạy ⇒ chờ nửa phút rồi đổi', (await ban3.may.theoLenh('/api/admin/doi-may')).doi && ban3.s.ra.length === 1)
     }
     {
         // Lệnh thật gửi đi, qua một Cloud Run giả trên máy này
@@ -463,6 +473,7 @@ async function main() {
             return /setInterval\(/.test(s) && !/chayNeuLanhDao|taoLichDem|ghiViecNen/.test(s)
         })
         ca('F5 mọi lịch nền đều ghi tên việc đang chạy', thieu.length === 0, thieu)
+        ca('F7 lượt xuất hoá đơn đêm có dấu không được cắt', /ghiViecNen\(c\.ten, \(\) => chayLuot\(luot, chi\), \{ khongCat: true \}\)/.test(doc('src/lib/lichLuotDem.ts')))
         ca('F6 lệnh đổi tay: mặc định ra bản mới, chỉ tắt máy khi nói rõ', /doiMay\.theoLenh\('\/api\/admin\/doi-may', req\.query\.cach === 'tat-may'\)/.test(doc('src/routes/admin.ts')))
     }
 

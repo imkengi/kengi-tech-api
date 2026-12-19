@@ -250,7 +250,7 @@ export function taoLichDem(c: CauHinhLichDem) {
         const luot = new TheoDoiLuot(++soLuot, ngay, dongHo)
         dangChay = luot
         console.log(`${c.ten} lượt #${luot.so} (đêm ${ngay}) bắt đầu${chi ? ` — chạy lại: ${chi.map(x => x.name).join(', ')}` : ''}`)
-        ghiViecNen(c.ten, () => chayLuot(luot, chi)).catch(e => {
+        ghiViecNen(c.ten, () => chayLuot(luot, chi), { khongCat: true }).catch(e => {
             // chayLuot tự bắt hết; tới được đây là lỗi lập trình — vẫn không được để cờ kẹt lại
             console.error(`${c.ten} Fatal:`, moTaLoi(e))
             if (dangChay === luot) dangChay = null

@@ -34,6 +34,8 @@ export interface MayBan {
     viec: string[]
     /** Riêng việc nền (có sẵn trong `viec`): không gắn với yêu cầu nào đang mở, khách sang máy khác hết là nó đứng giữa chừng */
     viecNen: string[]
+    /** Việc nền không được cắt ngang (có sẵn trong `viecNen`) */
+    khongCat: string[]
     /** Đã yên được bao lâu, tính từ lúc việc cuối cùng xong */
     yenMs: number
 }
@@ -49,5 +51,5 @@ export function mayDangBan(duongRieng: string | null = null, bayGio = Date.now()
     if (soYeuCau > 0) viec.push(`${soYeuCau} yêu cầu đang mở`)
     if (tv.so) viec.push(`${tv.so} câu lệnh CSDL`)
     if (goi) viec.push(`${goi} lời gọi ra ngoài`)
-    return { viec, viecNen, yenMs: bayGio - Math.max(yc.luc, tv.luc, nen.xongCuoi, goiXongLuc) }
+    return { viec, viecNen, khongCat: nen.khongCat, yenMs: bayGio - Math.max(yc.luc, tv.luc, nen.xongCuoi, goiXongLuc) }
 }

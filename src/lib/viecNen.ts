@@ -3,18 +3,21 @@
  * lib/lichLuotDem đã tự ghi; lịch nào tự hẹn giờ lấy thì bọc lượt chạy bằng ghiViecNen.
  */
 const dang = new Map<string, number>()
+/** Việc mà cắt ngang là hỏng thật, không chạy lại cho đúng được: xuất hoá đơn điện tử mà nhà cung cấp đã phát hành, sổ chưa kịp ghi */
+const khongCat = new Set<string>()
 let xongCuoi = 0
 
-export async function ghiViecNen<T>(ten: string, viec: () => Promise<T> | T): Promise<T> {
+export async function ghiViecNen<T>(ten: string, viec: () => Promise<T> | T, o: { khongCat?: boolean } = {}): Promise<T> {
     dang.set(ten, (dang.get(ten) ?? 0) + 1)
+    if (o.khongCat) khongCat.add(ten)
     try {
         return await viec()
     } finally {
         const con = (dang.get(ten) ?? 1) - 1
         if (con > 0) dang.set(ten, con)
-        else dang.delete(ten)
+        else { dang.delete(ten); khongCat.delete(ten) }
         xongCuoi = Date.now()
     }
 }
 
-export const viecNenDangChay = () => ({ ten: [...dang.keys()], xongCuoi })
+export const viecNenDangChay = () => ({ ten: [...dang.keys()], khongCat: [...khongCat], xongCuoi })

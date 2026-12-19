@@ -5,7 +5,8 @@
  * gọi được Shopee / Lazada câu nào cho tới khi bị thay, trong khi máy khác vẫn chạy. Địa chỉ không đổi được, chỉ đổi được máy.
  *
  *  - Chỉ đổi khi đo BA lần liền thấy riêng đường tới Tino bị bỏ rơi, nơi khác vẫn tới (lib/duongTino.ts).
- *  - Cách chính: ra một bản mới y hệt (lib/banMoi.ts). Không ai phải chờ, chỉ cần đợi việc nền trên máy này xong.
+ *  - Cách chính: ra một bản mới y hệt (lib/banMoi.ts). Không ai phải chờ. Việc nền trên máy này được đợi nửa phút, quá nữa thì bị cắt như
+ *    ở mọi lần deploy; riêng lượt xuất hoá đơn đêm thì không cắt, xong mới đổi.
  *  - Dự phòng, khi không ra bản mới được, hoặc ra rồi mà khách vẫn vào máy này (traffic đang ghim): tắt máy lúc không ai dùng. Kém hơn: ai
  *    bấm đúng lúc đó phải chờ máy mới lên, và máy thay trong cùng một bản hay quay lại đúng những địa chỉ cũ.
  *  - Làm BÊN TRONG một yêu cầu của chính máy chủ (nhịp mỗi phút, lượt gom tin Shopee): có CPU để đo và chờ, và nếu phải tắt máy thì yêu cầu
@@ -36,7 +37,10 @@ const GIAN_MS = 75_000
 const TUOI_TOI_THIEU_MS = 30_000
 /** Ra bản mới rồi thì khách phải sang hết trong chừng này. Quá đó mà máy này vẫn nhận nhịp ⇒ bản mới không nhận khách. */
 const KHACH_SANG_MS = 3 * 60_000
-const CHO_TOI_DA_MS = 90_000
+/** Đợi việc nền trước khi ra bản mới. Ngắn: chúng chạy lại được, còn máy bị chặn thì đơn nào cũng đang đứng */
+const CHO_VIEC_NEN_MS = 30_000
+/** Đợi lúc yên để tắt máy: cắt ngang tại chỗ, nên phải xong hết mới được tắt */
+const CHO_YEN_MS = 90_000
 const LAM_NOT_MS = 30_000
 /** Phải yên chừng này mới tắt máy. Chờ càng lâu càng bớt kén: máy bị chặn thì đơn nào cũng đang đứng. */
 const canYenMs = (daChoMs: number) => (daChoMs < 30_000 ? 1_500 : daChoMs < 60_000 ? 800 : 300)
@@ -70,7 +74,7 @@ export interface PhuThuocDoiMay {
 interface KetCuc { kq: 'xong' | 'thoi' | 'khong-len'; cau: string }
 
 const moTaNoi = (k: KetQuaNoi) => `${k.host} ${k.thong ? `${k.ms} ms` : `✗ ${k.buoc}: ${k.loi}`}`
-const vanBan = (viec: string): string => `chờ ${CHO_TOI_DA_MS / 1000} giây vẫn bận (${viec})`
+const vanBan = (viec: string, hanMs: number): string => `chờ ${hanMs / 1000} giây vẫn bận (${viec})`
 
 export function taoDoiMay(pt: PhuThuocDoiMay) {
     /** Đã đo ra kết luận ít nhất một lần từ lúc máy bật */
@@ -116,16 +120,16 @@ export function taoDoiMay(pt: PhuThuocDoiMay) {
         }
     }
 
-    /** Chờ tới lúc không còn gì vướng ('' = hết vướng). Trả '' = được làm, khác '' = lý do thôi. Hạn chờ tính từ `tu`. */
-    async function choLuc(duongRieng: string, viChan: boolean, tu: number, vuong: (b: MayBan, daChoMs: number) => string): Promise<string> {
+    /** Chờ tới lúc không còn gì vướng ('' = hết vướng). Trả '' = được làm, khác '' = lý do thôi. Hạn chờ tính từ `tu`; quá hạn thì chỉ còn
+     *  `quaHan` giữ lại được. */
+    async function choLuc(duongRieng: string, viChan: boolean, tu: number, hanMs: number, vuong: (b: MayBan, daChoMs: number) => string, quaHan = vuong): Promise<string> {
         let doLuc = pt.bayGio(), dangDo = false, daThong = false
         for (;;) {
             if (pt.dangTat()) return 'máy chủ đang tắt'
             if (daThong) return THONG_LAI
-            const daCho = pt.bayGio() - tu
-            const v = vuong(pt.ban(duongRieng), daCho)
-            if (!v) return ''
-            if (daCho >= CHO_TOI_DA_MS) return vanBan(v)
+            const daCho = pt.bayGio() - tu, ban = pt.ban(duongRieng)
+            if (!vuong(ban, daCho)) return ''
+            if (daCho >= hanMs) { const con = quaHan(ban, daCho); return con && vanBan(con, hanMs) }
             if (viChan && !dangDo && pt.bayGio() - doLuc >= DO_LAI_MS) {
                 dangDo = true
                 doLuc = pt.bayGio()
@@ -137,13 +141,13 @@ export function taoDoiMay(pt: PhuThuocDoiMay) {
 
     const keoTin = () => pt.keoTinHoan().catch(e => { console.warn(`[Đổi máy] chưa kéo được đơn đang hẹn lại: ${moTaLoi(e)}`); return 0 })
 
-    /** Ra bản mới thay máy này. Yêu cầu đang mở không phải chờ (máy này còn sống để trả lời nốt), việc nền thì phải xong đã: khách sang hết
+    /** Ra bản mới thay máy này. Yêu cầu đang mở không phải chờ (máy này còn sống để trả lời nốt); việc nền thì đợi một chút, vì khách sang hết
      *  là máy này hết CPU. Trả null = cách này không dùng được. */
     async function raBan(duongRieng: string, viChan: boolean, lyDo: string): Promise<KetCuc | null> {
         const tu = pt.bayGio()
         sapNghi = true   // lượt gom thôi nhận việc: tin đang chờ để dành cho máy của bản mới
         try {
-            const khong = await choLuc(duongRieng, viChan, tu, b => b.viecNen.join(', '))
+            const khong = await choLuc(duongRieng, viChan, tu, CHO_VIEC_NEN_MS, b => b.viecNen.join(', '), b => b.khongCat.join(', '))
             if (khong) return { kq: 'thoi', cau: khong }
             const don = await keoTin()
             const r = await pt.raBanMoi()
@@ -154,7 +158,8 @@ export function taoDoiMay(pt: PhuThuocDoiMay) {
             }
             if (r.kq !== 'xong') return { kq: r.kq === 'ban-ron' ? 'thoi' : 'khong-len', cau: `bản mới chưa lên: ${r.chiTiet}` }
             banMoi = { ten: r.chiTiet, luc: pt.bayGio() }
-            console.warn(`[Đổi máy] đã ra bản ${r.chiTiet} thay máy này: ${lyDo} · ${((banMoi.luc - tu) / 1000).toFixed(1)}s${don ? ` · ${don} tin hẹn lại được làm ngay` : ''}`)
+            const conDo = pt.ban(duongRieng).viecNen.join(', ')
+            console.warn(`[Đổi máy] đã ra bản ${r.chiTiet} thay máy này: ${lyDo} · ${((banMoi.luc - tu) / 1000).toFixed(1)}s${don ? ` · ${don} tin hẹn lại được làm ngay` : ''}${conDo && ` · việc nền còn dở: ${conDo}`}`)
         } finally { sapNghi = false }
         // Yêu cầu này còn mở thì máy này còn CPU để làm nốt việc dở
         for (const het = pt.bayGio() + LAM_NOT_MS; pt.ban(duongRieng).viec.length && pt.bayGio() < het && !pt.dangTat();) await pt.ngu(200)
@@ -167,7 +172,7 @@ export function taoDoiMay(pt: PhuThuocDoiMay) {
         sapNghi = true
         try {
             for (;;) {
-                const khong = await choLuc(duongRieng, viChan, tu, (b, daCho) => b.viec.join(', ') || (b.yenMs < canYenMs(daCho) ? 'việc nối việc' : ''))
+                const khong = await choLuc(duongRieng, viChan, tu, CHO_YEN_MS, (b, daCho) => b.viec.join(', ') || (b.yenMs < canYenMs(daCho) ? 'việc nối việc' : ''))
                 if (khong) return khong
                 const don = await keoTin()
                 // Câu lệnh vừa rồi mất vài chục mili giây: có người vừa bấm thì chờ tiếp
@@ -176,7 +181,7 @@ export function taoDoiMay(pt: PhuThuocDoiMay) {
                     pt.thoat()
                     return 'đã thoát'
                 }
-                if (pt.bayGio() - tu >= CHO_TOI_DA_MS) return vanBan('việc nối việc')
+                if (pt.bayGio() - tu >= CHO_YEN_MS) return vanBan('việc nối việc', CHO_YEN_MS)
                 await pt.ngu(200)
             }
         } finally { sapNghi = false }
