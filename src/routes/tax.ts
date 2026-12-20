@@ -6,7 +6,6 @@ import { ipNguoiGoi } from '../lib/ipNguoiGoi'
 import { authMiddleware, getBranchFilter, AuthRequest, getBranchId } from '../middleware/auth'
 import { requireRole } from '../middleware/roleMiddleware'
 import { requirePermission, coQuyen } from '../middleware/permissionMiddleware'
-import { chayTheoDot } from '../lib/poolGuard'
 import { docTheoLo, xepTheoNgayChungTu, tinhSoS2c, soLuongGoc, docPhiSanTheoMaDon, maDonCuaPhieu, phiSanKy, type PhiSanCuaKy, theoNgayChungTu, sqlNgayChungTuTrongKy, CHON_PHIEU_S2C, CHON_PHIEU_S2D, CHON_PHIEU_TON, CHON_HANG_DONG_NHAP } from '../lib/soHoKinhDoanh'
 import { createJournalEntriesForTransaction, AUTO_JOURNAL_REF_TYPES, PLATFORM_AR, tienGiamGiaPhieu } from '../lib/autoJournal'
 import { postImportReceiptJournal, postExpenseJournal, postReturnJournal, postReturnCashOut } from '../lib/autoJournalPurchase'
@@ -14,8 +13,10 @@ import { TRANG_THAI_TRA_VAO_SO, canButToanChiTien, cachChiTienCuaPhieuTra } from
 import { COA_SEED, accountName } from '../lib/chartOfAccounts'
 import { enforcePeriodLock, assertNotLocked } from '../lib/periodLock'
 import { ngayVN, ngayButToan, ngayVNCuaMoc, mocNgayLoc } from '../lib/vnTime'
-import { tinhB01, tinhB02, tinhB03, tinhLaiLo, laKetChuyen, duNo } from '../lib/baoCaoTaiChinh'
+import { tinhB01, tinhB02, tinhB03, tinhLuuChuyenTien, tinhLaiLo, laKetChuyen, duNo } from '../lib/baoCaoTaiChinh'
 import { docTndn, chiTieuTndn, dongChiTieuTndn } from '../lib/toKhaiTndn'
+import { tongHopNam, phanTichNam, doPhuSo } from '../lib/laiLoNam'
+import { kyKetChuyen, duKienKetChuyen, ghiKetChuyen } from '../lib/ketChuyen'
 import { giaiTrinhKhaiBoSung } from '../lib/amendmentExplain'
 import { ganTienChoMoc, type MocNghiaVu } from '../lib/taxCalendar'
 import { nguongChiuThueHKD } from '../lib/taxAudit'
@@ -1423,87 +1424,22 @@ router.post('/vat-amendment/:id/submit', authMiddleware, KHAI_GTGT, async (req: 
 //  ACCOUNTING MODULE — Wave 1+2 Routes
 // ═══════════════════════════════════════════════════════════════════════════════
 
-// ── GET /api/tax/summary?year=2026 (Dashboard KPI — Enhanced) ───────────────
+// ── GET /api/tax/summary?year=2026 — thẻ số ở Quản Lý Thuế và Báo Cáo Thuế › Tổng Quan ──
+/* Lãi lấy từ sổ (lib/laiLoNam), KHÔNG trừ bảng Expense: bảng đó có cả tiền trả nợ nhà cung cấp, phiếu chờ duyệt và phiếu đã huỷ.
+ * Doanh thu theo phiếu bán cắt kỳ theo NGÀY CHỨNG TỪ, như tờ khai. */
 router.get('/summary', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
-        const prisma = req.storePrisma!
         const year = Number(req.query.year) || new Date().getFullYear()
-        const start = new Date(year, 0, 1), end = new Date(year, 11, 31, 23, 59, 59, 999)
-        const prevStart = new Date(year - 1, 0, 1), prevEnd = new Date(year - 1, 11, 31, 23, 59, 59, 999)
-
-        // Current year data
-        /* Kỳ theo NGÀY CHỨNG TỪ (theoNgayChungTu) như tờ khai; phiếu nhập CHỈ phiếu đã nhập xong — `not: 'draft'` cũ
-         * đếm cả phiếu đã huỷ vào giá vốn dự phòng. */
-        const [txs, expenses, prevTxs, prevExpenses, imports] = await chayTheoDot([
-            () => prisma.transaction.findMany({ where: { status: { in: ['completed', 'partial'] }, ...theoNgayChungTu({ gte: start, lte: end }) }, select: { total: true, tax: true, subtotal: true, discount: true }, }),
-            () => prisma.expense.findMany({ where: { date: { gte: start, lte: end } }, select: { amount: true } }),
-            () => prisma.transaction.findMany({ where: { status: { in: ['completed', 'partial'] }, ...theoNgayChungTu({ gte: prevStart, lte: prevEnd }) }, select: { total: true } }).catch(() => []),
-            () => prisma.expense.findMany({ where: { date: { gte: prevStart, lte: prevEnd } }, select: { amount: true } }).catch(() => []),
-            () => prisma.importReceipt.findMany({ where: { status: 'completed', ...theoNgayChungTu({ gte: start, lte: end }) }, select: { totalCost: true } }).catch(() => []),
-        ])
-
-        let journalEntries: any[] = []
-        let prevJournalEntries: any[] = []
-        try { journalEntries = await prisma.journalEntry.findMany({ where: { date: { gte: year + '-01-01', lte: year + '-12-31' } } }) } catch (_) { }
-        try {
-            prevJournalEntries = await prisma.journalEntry.findMany({
-                where: { date: { gte: (year - 1) + '-01-01', lte: (year - 1) + '-12-31' }, OR: [{ creditAccount: { startsWith: '511' } }, { debitAccount: { startsWith: '511' } }] },
-                select: { debitAccount: true, creditAccount: true, amount: true },
-            })
-        } catch (_) { }
-
-        // Doanh thu & giá vốn lấy TỪ SỔ NHẬT KÝ (đồng nhất với Kết Quả Kinh Doanh B02):
-        // DT = net credit TK 511, giá vốn = net debit TK 632. KHÔNG dùng Transaction
-        // (thiếu doanh thu đơn online ghi thẳng sổ) hay ImportReceipt (tiền nhập hàng
-        // ≠ giá vốn hàng bán). Fallback về cách cũ khi store chưa hạch toán sổ.
-        const netCredit = (entries: any[], prefix: string) => entries.reduce((s: number, j: any) =>
-            s + ((j.creditAccount?.startsWith(prefix) ? j.amount : 0) - (j.debitAccount?.startsWith(prefix) ? j.amount : 0)), 0)
-        const netDebit = (entries: any[], prefix: string) => entries.reduce((s: number, j: any) =>
-            s + ((j.debitAccount?.startsWith(prefix) ? j.amount : 0) - (j.creditAccount?.startsWith(prefix) ? j.amount : 0)), 0)
-
-        const revFromJournal = netCredit(journalEntries, '511')
-        const cogsFromJournal = netDebit(journalEntries, '632')
-        const totalRevenue = revFromJournal > 0 ? revFromJournal : txs.reduce((s, t) => s + (t.subtotal || t.total || 0), 0)
-        const totalCOGS = cogsFromJournal > 0 ? cogsFromJournal : imports.reduce((s: number, i: any) => s + (i.totalCost || 0), 0)
-        const totalTax = txs.reduce((s, t) => s + (t.tax || 0), 0)
-        const totalExpenses = expenses.reduce((s, e) => s + (e.amount || 0), 0)
-        const grossProfit = totalRevenue - totalCOGS
-        const netProfit = grossProfit - totalExpenses
-        const totalDiscount = txs.reduce((s, t) => s + ((t as any).discount || 0), 0)
-
-        // Previous year for trend comparison (cùng cơ sở với doanh thu kỳ này)
-        const prevRevenue = revFromJournal > 0 ? netCredit(prevJournalEntries, '511') : prevTxs.reduce((s: number, t: any) => s + (t.total || 0), 0)
-        const prevExpenseTotal = prevExpenses.reduce((s: number, e: any) => s + (e.amount || 0), 0)
-
-        // Journal aggregates
-        const jDebit = journalEntries.reduce((s, j) => s + j.amount, 0)
-        const jCredit = jDebit  // double-entry: always balanced per entry
-
-        // Monthly breakdown for chart
-        const monthlyRevenue = Array.from({ length: 12 }, (_, m) => {
-            const mTxs = txs.filter((t: any) => {
-                // We don't have createdAt in select, use index-based estimation
-                return true
-            })
-            return 0
-        })
-
-        res.json({
-            success: true, data: {
-                totalRevenue, totalTax, totalExpenses, totalCOGS, totalDiscount,
-                grossProfit, netProfit,
-                journalCount: journalEntries.length,
-                totalDebit: jDebit, totalCredit: jCredit,
-                isBalanced: true,
-                txCount: txs.length,
-                expenseCount: expenses.length,
-                importCount: imports.length,
-                // Trends (vs previous year)
-                revenueTrend: prevRevenue > 0 ? ((totalRevenue - prevRevenue) / prevRevenue * 100) : null,
-                expenseTrend: prevExpenseTotal > 0 ? ((totalExpenses - prevExpenseTotal) / prevExpenseTotal * 100) : null,
-            }
-        })
+        res.json({ success: true, data: await tongHopNam(req.storePrisma!, year) })
     } catch (err) { console.error('GET /summary error:', err); res.status(500).json({ success: false, error: 'Internal server error' }) }
+})
+
+// ── GET /api/tax/ledger-coverage?year=2026 — sổ đã ghi đủ phiếu bán chưa, cả năm và từng quý ──
+router.get('/ledger-coverage', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
+    try {
+        const year = Number(req.query.year) || new Date().getFullYear()
+        res.json({ success: true, data: await doPhuSo(req.storePrisma!, year) })
+    } catch (err) { console.error('GET /ledger-coverage error:', err); res.status(500).json({ success: false, error: 'Internal server error' }) }
 })
 
 // ── JOURNAL ENTRIES CRUD ────────────────────────────────────────────────────
@@ -2659,81 +2595,11 @@ router.get('/payroll-accounting', authMiddleware, XEM_LUONG_THUE, async (req: Au
 
 // ── REVENUE ANALYSIS (Phân Tích Thu Chi) ────────────────────────────────────
 
-// GET /api/tax/revenue-analysis?year=2026
+// GET /api/tax/revenue-analysis?year=2026 — cùng cơ sở với /summary (lib/laiLoNam), thêm từng tháng
 router.get('/revenue-analysis', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
-        const prisma = req.storePrisma!
         const year = Number(req.query.year) || new Date().getFullYear()
-        const start = new Date(year, 0, 1), end = new Date(year, 11, 31, 23, 59, 59, 999)
-
-        const [txs, expenses, imports] = await Promise.all([
-            prisma.transaction.findMany({ where: { status: { in: ['completed', 'partial'] }, createdAt: { gte: start, lte: end } }, select: { total: true, subtotal: true, tax: true, discount: true, createdAt: true } }),
-            prisma.expense.findMany({ where: { date: { gte: start, lte: end } }, select: { amount: true, category: true, date: true } }),
-            /* Loại phiếu ĐÃ HUỶ khỏi giá vốn: câu này trước đây không lọc `status` gì cả, nên phiếu
-             * nhập `cancelled` (mua rồi huỷ — chưa từng phát sinh chi phí) vẫn bị cộng vào giá vốn,
-             * làm lợi nhuận của báo cáo này thấp hơn thật.
-             * CỐ Ý CHỈ loại 'cancelled', KHÔNG lọc `status: 'completed'` như vài chỗ khác trong file:
-             * `status` mặc định là **'draft'**, cửa hàng nào không bấm hoàn tất thì lọc chặt sẽ đưa
-             * giá vốn về 0 — sai nặng hơn nhiều so với cái đang sửa. Việc thống nhất quy ước giữa
-             * ba chỗ (ở đây · dòng 321 `completed` · dòng 2597 `not: 'draft'`) là quyết định nghiệp
-             * vụ, đã ghi ra để chủ shop chọn. (21/08/2026) */
-            prisma.importReceipt.findMany({ where: { status: { not: 'cancelled' }, createdAt: { gte: start, lte: end } }, select: { totalCost: true, createdAt: true } }),
-        ])
-
-        const netRevenue = txs.reduce((s, t) => s + (t.total || 0), 0)
-        const cogs = imports.reduce((s, i) => s + (i.totalCost || 0), 0)
-        const grossProfit = netRevenue - cogs
-        const grossMargin = netRevenue > 0 ? (grossProfit / netRevenue) * 100 : 0
-        const totalExpenses = expenses.reduce((s, e) => s + (e.amount || 0), 0)
-        const netProfit = grossProfit - totalExpenses
-        const netMargin = netRevenue > 0 ? (netProfit / netRevenue) * 100 : 0
-        const taxDue = txs.reduce((s, t) => s + (t.tax || 0), 0)
-
-        // Monthly breakdown
-        const monthlyMap: Record<string, { revenue: number; cogs: number; expenses: number }> = {}
-        for (let m = 1; m <= 12; m++) monthlyMap[`T${m}`] = { revenue: 0, cogs: 0, expenses: 0 }
-        txs.forEach(t => { const m = new Date(t.createdAt).getMonth() + 1; monthlyMap[`T${m}`].revenue += t.total || 0 })
-        imports.forEach(i => { const m = new Date(i.createdAt).getMonth() + 1; monthlyMap[`T${m}`].cogs += i.totalCost || 0 })
-        expenses.forEach(e => { const m = new Date(e.date).getMonth() + 1; monthlyMap[`T${m}`].expenses += e.amount || 0 })
-        const monthly = Object.entries(monthlyMap).map(([month, d]) => ({
-            month, revenue: d.revenue, cogs: d.cogs, netProfit: d.revenue - d.cogs - d.expenses,
-        }))
-
-        // Cost breakdown by category
-        const catMap: Record<string, number> = {}
-        expenses.forEach(e => { catMap[e.category] = (catMap[e.category] || 0) + (e.amount || 0) })
-        const totalCost = cogs + totalExpenses
-        const costBreakdown = [
-            { category: 'Giá vốn hàng bán', amount: cogs, percentage: totalCost > 0 ? (cogs / totalCost) * 100 : 0 },
-            ...Object.entries(catMap).map(([category, amount]) => ({
-                category, amount, percentage: totalCost > 0 ? (amount / totalCost) * 100 : 0,
-            })),
-        ].filter(c => c.amount > 0)
-
-        // Cash flow (simplified)
-        const cashFlow = monthly.map(m => ({
-            month: m.month,
-            inflow: m.revenue,
-            outflow: m.cogs + (monthlyMap[m.month]?.expenses || 0),
-        }))
-
-        // P&L Summary
-        const plSummary = [
-            { label: 'Doanh thu bán hàng', amount: netRevenue, level: 0, isTotal: false },
-            { label: 'Giá vốn hàng bán', amount: -cogs, level: 1, isTotal: false },
-            { label: 'Lợi nhuận gộp', amount: grossProfit, level: 0, isTotal: true },
-            ...Object.entries(catMap).map(([cat, amt]) => ({ label: cat, amount: -amt, level: 1, isTotal: false })),
-            { label: 'Tổng chi phí hoạt động', amount: -totalExpenses, level: 0, isTotal: true },
-            { label: 'Thuế GTGT', amount: -taxDue, level: 1, isTotal: false },
-            { label: 'Lợi nhuận ròng', amount: netProfit, level: 0, isTotal: true },
-        ]
-
-        res.json({
-            success: true, data: {
-                kpis: { netRevenue, cogs, grossProfit, grossMargin, totalExpenses, netProfit, netMargin, taxDue, ebitda: netProfit + taxDue },
-                monthly, costBreakdown, cashFlow, plSummary,
-            }
-        })
+        res.json({ success: true, data: await phanTichNam(req.storePrisma!, year) })
     } catch (err) { console.error('GET /revenue-analysis error:', err); res.status(500).json({ success: false, error: 'Internal server error' }) }
 })
 
@@ -3142,203 +3008,28 @@ router.delete('/auto-journal', authMiddleware, SUA_BUT_TOAN, async (req: AuthReq
 
 // ─── CLOSING ENTRIES (Kết chuyển cuối kỳ TK911) ──────────────────────────────
 
-interface ClosingPlanItem {
-    description: string
-    debitAccount: string
-    debitAccountName: string
-    creditAccount: string
-    creditAccountName: string
-    amount: number
-}
+// Lập bút và ghi bút ở lib/ketChuyen, CHUNG với Kế Toán › Khoá sổ. Màn này không kèm bước bù trừ thuế GTGT.
 
-// Account map for closing: code → { name, normalBalance: 'credit' | 'debit' }
-// Revenue/income accounts (credit balance) close TO TK911 via Nợ X / Có 911
-// Expense/cost accounts (debit balance) close TO TK911 via Nợ 911 / Có X
-const CLOSING_ACCOUNTS: { code: string; name: string; type: 'revenue' | 'expense' }[] = [
-    { code: '511', name: 'Doanh thu bán hàng & CCDV', type: 'revenue' },
-    { code: '515', name: 'DT hoạt động tài chính', type: 'revenue' },
-    { code: '711', name: 'Thu nhập khác', type: 'revenue' },
-    { code: '632', name: 'Giá vốn hàng bán', type: 'expense' },
-    { code: '635', name: 'Chi phí tài chính', type: 'expense' },
-    { code: '641', name: 'Chi phí bán hàng', type: 'expense' },
-    { code: '642', name: 'Chi phí QLDN', type: 'expense' },
-    { code: '811', name: 'Chi phí khác', type: 'expense' },
-    { code: '821', name: 'Chi phí thuế TNDN', type: 'expense' },
-]
-
-/**
- * Compute closing plan from journal entries for a period.
- * For each P&L account, balance = sum(credit) - sum(debit) for revenue,
- * sum(debit) - sum(credit) for expenses. Then build the 8 transfer entries
- * + one result-transfer to TK421.
- *
- * `accountCode` may be a sub-account (e.g. '5111') — we match by prefix.
- */
-function buildClosingPlan(entries: { debitAccount: string; creditAccount: string; amount: number }[], periodLabel: string): ClosingPlanItem[] {
-    const plan: ClosingPlanItem[] = []
-
-    let totalRevenue = 0 // credits to 911
-    let totalExpense = 0 // debits from 911
-
-    for (const acc of CLOSING_ACCOUNTS) {
-        // Sum debit and credit for entries touching this account (or its sub-accounts)
-        let debitSum = 0
-        let creditSum = 0
-        for (const e of entries) {
-            if (e.debitAccount === acc.code || e.debitAccount?.startsWith(acc.code)) debitSum += e.amount
-            if (e.creditAccount === acc.code || e.creditAccount?.startsWith(acc.code)) creditSum += e.amount
-        }
-        // Net balance to close
-        const balance = acc.type === 'revenue' ? creditSum - debitSum : debitSum - creditSum
-        if (balance <= 0) continue // nothing to close (or contra-balance — skip)
-
-        if (acc.type === 'revenue') {
-            // Nợ TKxxx / Có 911
-            plan.push({
-                description: `Kết chuyển ${acc.name} ${periodLabel}`,
-                debitAccount: acc.code, debitAccountName: acc.name,
-                creditAccount: '911', creditAccountName: 'Xác định KQKD',
-                amount: balance,
-            })
-            totalRevenue += balance
-        } else {
-            // Nợ 911 / Có TKxxx
-            plan.push({
-                description: `Kết chuyển ${acc.name} ${periodLabel}`,
-                debitAccount: '911', debitAccountName: 'Xác định KQKD',
-                creditAccount: acc.code, creditAccountName: acc.name,
-                amount: balance,
-            })
-            totalExpense += balance
-        }
-    }
-
-    // Result transfer to TK421 (Lợi nhuận chưa phân phối)
-    const profit = totalRevenue - totalExpense
-    if (profit > 0) {
-        plan.push({
-            description: `Kết chuyển lãi ${periodLabel} sang TK421`,
-            debitAccount: '911', debitAccountName: 'Xác định KQKD',
-            creditAccount: '421', creditAccountName: 'LNST chưa phân phối',
-            amount: profit,
-        })
-    } else if (profit < 0) {
-        plan.push({
-            description: `Kết chuyển lỗ ${periodLabel} sang TK421`,
-            debitAccount: '421', debitAccountName: 'LNST chưa phân phối',
-            creditAccount: '911', creditAccountName: 'Xác định KQKD',
-            amount: -profit,
-        })
-    }
-
-    return plan
-}
-
-// GET /api/tax/closing-entries/preview?year=2026&month=3
-// Returns the planned closing entries without persisting them.
+// GET /api/tax/closing-entries/preview?year=2026&month=3 — xem trước, không ghi gì. `chan` = lý do kỳ này không kết chuyển được
 router.get('/closing-entries/preview', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
-        const prisma = req.storePrisma!
-        const year = Number(req.query.year) || new Date().getFullYear()
-        const month = req.query.month ? Number(req.query.month) : undefined
-        const dateGte = month ? `${year}-${String(month).padStart(2, '0')}-01` : `${year}-01-01`
-        const dateEnd = month ? `${year}-${String(month).padStart(2, '0')}-31` : `${year}-12-31`
-        const periodLabel = month ? `T${month}/${year}` : `năm ${year}`
-
-        const entries = await prisma.journalEntry.findMany({
-            where: { date: { gte: dateGte, lte: dateEnd } },
-            select: { debitAccount: true, creditAccount: true, amount: true },
-        })
-
-        const plan = buildClosingPlan(entries, periodLabel)
-        const totalDebit = plan.reduce((s, p) => s + p.amount, 0)
-        res.json({ success: true, data: { plan, periodLabel, totalDebit, totalCredit: totalDebit } })
+        const ky = kyKetChuyen(Number(req.query.year) || new Date().getFullYear(), req.query.month ? Number(req.query.month) : undefined)
+        const { plan, chan } = await duKienKetChuyen(req.storePrisma!, ky)
+        const tong = plan.reduce((s, b) => s + b.amount, 0)
+        res.json({ success: true, data: { plan, periodLabel: ky.nhan, totalDebit: tong, totalCredit: tong, chan } })
     } catch (err) {
         console.error('GET /closing-entries/preview error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })
     }
 })
 
-// POST /api/tax/closing-entries?year=2026&month=3
-// Calculates and creates period-end closing entries (kết chuyển cuối kỳ TK911).
+// POST /api/tax/closing-entries?year=2026&month=3 — ghi bút kết chuyển TK 911 của tháng hoặc cả năm
 router.post('/closing-entries', authMiddleware, TAO_BUT_TOAN, async (req: AuthRequest, res: Response) => {
     try {
-        const prisma = req.storePrisma!
-        const year = Number(req.query.year) || new Date().getFullYear()
-        const month = req.query.month ? Number(req.query.month) : undefined
-        const dateGte = month ? `${year}-${String(month).padStart(2, '0')}-01` : `${year}-01-01`
-        const dateEnd = month ? `${year}-${String(month).padStart(2, '0')}-31` : `${year}-12-31`
-        const periodLabel = month ? `T${month}/${year}` : `năm ${year}`
-        // Closing entry date = last day of period
-        const closingDate = month
-            ? new Date(Date.UTC(year, month, 0)).toISOString().slice(0, 10)
-            : `${year}-12-31`
-
-        const entries = await prisma.journalEntry.findMany({
-            where: { date: { gte: dateGte, lte: dateEnd } },
-            /* Phải lấy CẢ hai cột tên: bên dưới gom số dư theo tài khoản có đọc
-             * `e.debitAccountName` / `e.creditAccountName`. Thiếu trong `select` thì chúng ra
-             * `undefined`, rơi vào `bal.name || code` và bảng kết chuyển hiện MÃ thay cho TÊN
-             * tài khoản ("511" thay vì "Doanh thu bán hàng") — sai lặng, vì có đường lùi che. */
-            select: { debitAccount: true, debitAccountName: true, creditAccount: true, creditAccountName: true, amount: true, reference: true, referenceType: true },
-        })
-
-        // Idempotency: refuse to re-run if closing entries already exist for this period
-        const closingRef = month ? `CLOSE-${year}-${String(month).padStart(2, '0')}` : `CLOSE-${year}`
-        const existing = entries.filter(e => e.referenceType === 'closing' && e.reference?.startsWith(closingRef))
-        if (existing.length > 0) {
-            return res.status(409).json({
-                success: false,
-                error: `Đã có ${existing.length} bút toán kết chuyển cho kỳ ${periodLabel}. Xóa bút toán cũ trước khi tạo lại.`,
-            })
-        }
-
-        const plan = buildClosingPlan(entries, periodLabel)
-        if (plan.length === 0) {
-            return res.status(400).json({ success: false, error: `Không có số dư nào để kết chuyển trong kỳ ${periodLabel}` })
-        }
-
-        const branchId = (req as any).branchId || null
-        const userId = (req as any).userId || null
-        /* KẾT CHUYỂN PHẢI ĐƯỢC ĂN CẢ HOẶC KHÔNG GÌ (21/08/2026).
-         *
-         * Bản cũ tạo từng bút toán một, **nuốt lỗi từng cái** (`catch { console.error }`) rồi vẫn
-         * trả `success: true` kèm `totalCreated` = số nào ghi được. Hỏng ở bút toán thứ 3/5 thì:
-         *   · 4 bút toán đã nằm trong sổ, 1 bút toán không → **sổ kết chuyển DỞ DANG**;
-         *   · API vẫn báo 201 thành công, không ai biết;
-         *   · chạy lại thì **chốt chống trùng ở trên chặn bằng 409** ("đã có 4 bút toán kết chuyển")
-         *     ⇒ kỳ kế toán mắc kẹt, phải tự tay xoá 4 bút toán kia mới làm lại được.
-         * Nay gói cả lượt vào MỘT transaction: hỏng thì không có bút toán nào được ghi, chốt 409
-         * không kích hoạt, bấm lại là chạy sạch. Vài bút toán nên giữ kết nối rất ngắn (pool = 1). */
-        const created: any[] = await prisma.$transaction(async (tx) => {
-            const ra: any[] = []
-            for (let i = 0; i < plan.length; i++) {
-                const p = plan[i]!
-                ra.push(await tx.journalEntry.create({
-                    data: {
-                        date: closingDate,
-                        description: p.description,
-                        debitAccount: p.debitAccount, debitAccountName: p.debitAccountName,
-                        creditAccount: p.creditAccount, creditAccountName: p.creditAccountName,
-                        amount: p.amount,
-                        reference: `${closingRef}-${String(i + 1).padStart(2, '0')}`,
-                        referenceType: 'closing',
-                        branchId, createdBy: userId,
-                    },
-                }))
-            }
-            return ra
-        })
-
-        res.status(201).json({
-            success: true,
-            data: {
-                created,
-                periodLabel,
-                totalCreated: created.length,
-                totalAmount: created.reduce((s, c) => s + (c.amount || 0), 0),
-            },
-        })
+        const ky = kyKetChuyen(Number(req.query.year) || new Date().getFullYear(), req.query.month ? Number(req.query.month) : undefined)
+        const kq = await ghiKetChuyen(req.storePrisma!, ky, { branchId: getBranchId(req) || null, userId: req.user?.userId || null })
+        if (!kq.ok) return res.status(kq.ma).json({ success: false, error: kq.loi })
+        res.status(201).json({ success: true, data: kq.data })
     } catch (err) {
         console.error('POST /closing-entries error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })
@@ -5768,7 +5459,8 @@ router.post('/cit-declaration', authMiddleware, KHAI_TNDN, async (req: AuthReque
 })
 
 // GET /api/tax/cit-declaration/appendix/pl01-1?year=&quarter=
-// PL01-1: chi tiết doanh thu — nhóm theo danh mục sản phẩm (Category)
+// PL01-1: doanh thu theo nhóm hàng, lấy từ PHIẾU BÁN (chưa VAT). Sổ không ghi nhóm hàng, nên trả kèm doanh thu thuần trên sổ ([01] của
+// tờ khai) và phần chênh: chênh lớn là còn phiếu bán chưa vào sổ, hoặc có hàng trả / bút điều chỉnh trong quý.
 router.get('/cit-declaration/appendix/pl01-1', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
@@ -5777,50 +5469,44 @@ router.get('/cit-declaration/appendix/pl01-1', authMiddleware, XEM_THUE, async (
         if (!quarter || quarter < 1 || quarter > 4) {
             return res.status(400).json({ success: false, error: 'quarter phải từ 1 đến 4' })
         }
-        const { txStart, txEnd } = citQuarterRange(year, quarter)
+        const { txStart, txEnd, dateGte, dateLte } = citQuarterRange(year, quarter)
         const bf = getBranchFilter(req as any)
 
         const txs = await prisma.transaction.findMany({
-            where: {
-                status: { in: ['completed', 'partial'] },
-                ...bf,
-                OR: [
-                    { transactionDate: { gte: txStart, lte: txEnd } },
-                    { transactionDate: null, createdAt: { gte: txStart, lte: txEnd } },
-                ],
-            },
-            include: {
-                items: { include: { product: { include: { category: true } } } },
+            where: { status: { in: ['completed', 'partial'] }, ...bf, ...theoNgayChungTu({ gte: txStart, lte: txEnd }) },
+            // Chỉ lấy cột cần: cả quý là hàng chục nghìn dòng hàng, kéo theo nguyên bản ghi sản phẩm (mô tả, ảnh) là nặng máy
+            select: {
+                total: true, tax: true,
+                items: { select: { quantity: true, unitPrice: true, discount: true, lineTotal: true, product: { select: { category: { select: { id: true, name: true } } } } } },
             },
         })
 
-        // Aggregate by category
-        const byCategory: Record<string, { categoryId: string; categoryName: string; quantity: number; revenue: number; discount: number; netRevenue: number; itemCount: number }> = {}
-        let totalQuantity = 0, totalRevenue = 0, totalDiscount = 0
+        const theoNhom = new Map<string, { categoryId: string; categoryName: string; quantity: number; revenue: number; discount: number; netRevenue: number; itemCount: number }>()
+        let doanhThuPhieu = 0
         for (const tx of txs) {
-            for (const it of (tx.items || [])) {
+            doanhThuPhieu += (tx.total || 0) - (tx.tax || 0)
+            for (const it of tx.items || []) {
                 const cat = it.product?.category
                 const key = cat?.id || 'other'
-                const name = cat?.name || 'Khác'
-                if (!byCategory[key]) byCategory[key] = { categoryId: key, categoryName: name, quantity: 0, revenue: 0, discount: 0, netRevenue: 0, itemCount: 0 }
-                const gross = (it.unitPrice || 0) * (it.quantity || 0)
-                const disc = it.discount || 0
-                const net = it.lineTotal || (gross - disc)
-                byCategory[key].quantity += it.quantity || 0
-                byCategory[key].revenue += gross
-                byCategory[key].discount += disc
-                byCategory[key].netRevenue += net
-                byCategory[key].itemCount += 1
-                totalQuantity += it.quantity || 0
-                totalRevenue += gross
-                totalDiscount += disc
+                const r = theoNhom.get(key) ?? { categoryId: key, categoryName: cat?.name || 'Khác', quantity: 0, revenue: 0, discount: 0, netRevenue: 0, itemCount: 0 }
+                r.quantity += it.quantity || 0
+                r.revenue += (it.unitPrice || 0) * (it.quantity || 0)
+                r.discount += it.discount || 0
+                r.netRevenue += it.lineTotal || 0
+                r.itemCount += 1
+                theoNhom.set(key, r)
             }
         }
+        const rows = [...theoNhom.values()].sort((a, b) => b.netRevenue - a.netRevenue).map((r, i) => ({ stt: i + 1, ...r }))
 
-        const rows = Object.values(byCategory)
-            .sort((a, b) => b.netRevenue - a.netRevenue)
-            .map((r, i) => ({ stt: i + 1, ...r }))
-        const totalNetRevenue = totalRevenue - totalDiscount
+        // Giảm giá / phụ thu tính trên CẢ phiếu không thuộc nhóm hàng nào: để riêng một dòng cho tổng khớp tiền phiếu
+        const total = Math.round(doanhThuPhieu)
+        const lines = rows.map(r => ({ code: String(r.stt), label: r.categoryName, amount: Math.round(r.netRevenue) }))
+        const tinhTrenPhieu = total - lines.reduce((s, l) => s + l.amount, 0)
+        if (tinhTrenPhieu) lines.push({ code: '', label: 'Giảm giá, phụ thu tính trên cả phiếu', amount: tinhTrenPhieu })
+
+        // Tờ khai lấy sổ của CẢ công ty; người chỉ xem một chi nhánh thì hai số không so được với nhau
+        const ledgerRevenue = Object.keys(bf).length ? null : (await docTndn(prisma, dateGte, dateLte)).salesRevenue
 
         res.json({
             success: true,
@@ -5828,8 +5514,15 @@ router.get('/cit-declaration/appendix/pl01-1', authMiddleware, XEM_THUE, async (
                 year, quarter, period: citPeriodKey(year, quarter),
                 appendix: 'PL01-1',
                 title: 'Phụ lục PL01-1: Chi tiết doanh thu theo nhóm hàng',
+                lines, total, ledgerRevenue, difference: ledgerRevenue === null ? null : total - ledgerRevenue,
                 rows,
-                summary: { totalQuantity, totalRevenue, totalDiscount, totalNetRevenue, transactionCount: txs.length },
+                summary: {
+                    totalQuantity: rows.reduce((s, r) => s + r.quantity, 0),
+                    totalRevenue: rows.reduce((s, r) => s + r.revenue, 0),
+                    totalDiscount: rows.reduce((s, r) => s + r.discount, 0),
+                    totalNetRevenue: total,
+                    transactionCount: txs.length,
+                },
             },
         })
     } catch (err) {
@@ -5894,6 +5587,7 @@ router.get('/cit-declaration/appendix/pl01-2', authMiddleware, XEM_THUE, async (
                 year, quarter, period: citPeriodKey(year, quarter),
                 appendix: 'PL01-2',
                 title: 'Phụ lục PL01-2: Chi tiết chi phí theo tài khoản',
+                lines: rows.map(r => ({ code: r.accountCode, label: r.accountName, amount: r.amount })), total: totalExpenses,
                 rows,
                 summary: { totalExpenses, entryCount: entries.length },
             },
@@ -6411,40 +6105,7 @@ router.post('/adjustment-invoices/:id/approve', authMiddleware, SUA_THUE, async 
 //  SPRINT 3: B03-DN Cash Flow Statement + Chart of Accounts + Multi-currency
 // =============================================================================
 
-// --- B03-DN Cash Flow Statement (TT200/2014, indirect method) ----------------
-
-type CashFlowEntry = { debitAccount: string; creditAccount: string; amount: number }
-
-function startsWithAny(s: string | null | undefined, prefixes: string[]) {
-    if (!s) return false
-    return prefixes.some(p => s.startsWith(p))
-}
-
-function sumDebitsTo(entries: CashFlowEntry[], prefixes: string[]): number {
-    return entries
-        .filter(e => startsWithAny(e.debitAccount, prefixes))
-        .reduce((s, e) => s + (e.amount || 0), 0)
-}
-
-function sumCreditsTo(entries: CashFlowEntry[], prefixes: string[]): number {
-    return entries
-        .filter(e => startsWithAny(e.creditAccount, prefixes))
-        .reduce((s, e) => s + (e.amount || 0), 0)
-}
-
-function netDebitChange(entries: CashFlowEntry[], prefixes: string[]): number {
-    return sumDebitsTo(entries, prefixes) - sumCreditsTo(entries, prefixes)
-}
-
-function netCreditChange(entries: CashFlowEntry[], prefixes: string[]): number {
-    return sumCreditsTo(entries, prefixes) - sumDebitsTo(entries, prefixes)
-}
-
-/** Tiền đã chi cho một tài khoản (Nợ TK / Có 111|112), trừ bút đảo của chính khoản chi đó (Nợ 111|112 / Có TK). */
-function netCashPaid(entries: CashFlowEntry[], account: string): number {
-    const withCash = entries.filter(e => startsWithAny(e.debitAccount, ['111', '112']) || startsWithAny(e.creditAccount, ['111', '112']))
-    return netDebitChange(withCash, [account])
-}
+// --- B03-DN Cash Flow Statement (TT200/2014, phương pháp TRỰC TIẾP) ------------
 
 function cashFlowDateRange(year: number, month?: number) {
     if (month) {
@@ -6456,104 +6117,53 @@ function cashFlowDateRange(year: number, month?: number) {
     return { startDate: `${year}-01-01`, endDate: `${year}-12-31` }
 }
 
+/**
+ * Web (normaliseCashFlowStatement) lấy MÃ SỐ từ khoá `ctNN_…` rồi ghép vào khuôn B03-DN trực tiếp ⇒ số NN ở đây phải đúng mã dòng của
+ * khuôn đó. Phép xếp dòng nằm ở lib/baoCaoTaiChinh, chung với màn Kế Toán. Đọc sổ hỏng thì NÉM để route trả 500, không hiện 0đ.
+ */
 async function computeCashFlow(prisma: any, year: number, month?: number) {
     const { startDate, endDate } = cashFlowDateRange(year, month)
-
-    // Đọc sổ hỏng thì NÉM (route trả 500). Bản cũ nuốt thành sổ rỗng nên mất kết nối là cả báo cáo hiện 0đ như số thật.
-    const periodEntries: CashFlowEntry[] = await prisma.journalEntry.findMany({
-        where: { date: { gte: startDate, lte: endDate } },
-        select: { debitAccount: true, creditAccount: true, amount: true },
-    })
-    const openingEntries: CashFlowEntry[] = await prisma.journalEntry.findMany({
-        where: { date: { lt: startDate } },
-        select: { debitAccount: true, creditAccount: true, amount: true },
-    })
-
-    /* Phương pháp gián tiếp: lãi THUẦN ± biến động thuần của công nợ, tồn kho. Lãi mà cộng gộp thì phiếu đã huỷ vẫn nằm trong [01]
-     * trong khi công nợ và tồn kho của nó đã triệt tiêu ⇒ dòng tiền thừa ra đúng phần lãi đó (sửa 20/12/2026). */
-    const kq = tinhLaiLo(periodEntries)
-    const ct01 = kq.loiNhuanTruocThue
-
-    // Nợ 214 / Có 211|213 là xoá sổ tài sản lúc thanh lý, không phải đảo khấu hao
-    const ct02 = netCreditChange(periodEntries.filter(e => !startsWithAny(e.creditAccount, ['211', '212', '213', '217'])), ['214'])
-    const ct03 = netCreditChange(periodEntries, ['229'])
-    const ct04 = netCreditChange(periodEntries, ['413'])
-    const ct05 = 0
-    const ct06 = kq.chiPhiTaiChinh - kq.doanhThuTaiChinh
-
-    const ct08 = ct01 + ct02 + ct03 + ct04 + ct05 + ct06
-
-    /* Nhóm tài khoản theo hướng dẫn lập mã 09, 10, 11 của B03-DN (TT 200). Bản cũ chỉ đọc 131, 331 và 152/155/156: thuế GTGT, lương,
-     * phải thu và phải trả khác (138, 338) rơi khỏi báo cáo nên tiền cuối kỳ [70] không khớp sổ quỹ. */
-    const deltaReceivables = netDebitChange(periodEntries, ['131', '133', '136', '138', '141', '244'])
-    const ct09 = -deltaReceivables
-    const deltaInventory = netDebitChange(periodEntries, ['15'])
-    const ct10 = -deltaInventory
-    // Trừ 3334: thuế TNDN tính trên lãi không nằm trong [01], còn phần đã nộp có dòng riêng [15]
-    const deltaPayables = netCreditChange(periodEntries, ['331', '333', '334', '335', '336', '338']) - netCreditChange(periodEntries, ['3334'])
-    const ct11 = deltaPayables
-    const deltaPrepaid = netDebitChange(periodEntries, ['142', '242'])
-    const ct12 = -deltaPrepaid
-
-    const ct14 = -netCashPaid(periodEntries, '635')
-    const ct15 = -netCashPaid(periodEntries, '3334')
-
-    const ct20 = ct08 + ct09 + ct10 + ct11 + ct12 + ct14 + ct15
-
-    const ct21 = -periodEntries
-        .filter(e => startsWithAny(e.debitAccount, ['211', '213']) && startsWithAny(e.creditAccount, ['111', '112']))
-        .reduce((s, e) => s + (e.amount || 0), 0)
-    const ct22 = periodEntries
-        .filter(e => startsWithAny(e.creditAccount, ['211', '213']) && startsWithAny(e.debitAccount, ['111', '112']))
-        .reduce((s, e) => s + (e.amount || 0), 0)
-    const ct30 = ct21 + ct22
-
-    const ct33 = periodEntries
-        .filter(e => e.creditAccount?.startsWith('341') && startsWithAny(e.debitAccount, ['111', '112']))
-        .reduce((s, e) => s + (e.amount || 0), 0)
-    const ct34 = -periodEntries
-        .filter(e => e.debitAccount?.startsWith('341') && startsWithAny(e.creditAccount, ['111', '112']))
-        .reduce((s, e) => s + (e.amount || 0), 0)
-    const ct36 = -netCashPaid(periodEntries, '421')
-    const ct40 = ct33 + ct34 + ct36
-
-    const ct50 = ct20 + ct30 + ct40
-    const ct60 = netDebitChange(openingEntries, ['111', '112'])
-    const ct70 = ct60 + ct50
+    const b = await tinhLuuChuyenTien(prisma, { tu: startDate, den: endDate })
+    if (!b.docDuoc) throw new Error('Không đọc được sổ nhật ký, chưa lập được báo cáo lưu chuyển tiền')
+    const s = b.dong
 
     return {
         period: month ? `T${String(month).padStart(2, '0')}/${year}` : `Y${year}`,
         startDate, endDate,
+        method: 'direct',
         operating: {
-            ct01_profitBeforeTax: ct01,
-            ct02_depreciation: ct02,
-            ct03_provisions: ct03,
-            ct04_fxGainLoss: ct04,
-            ct05_investmentGainLoss: ct05,
-            ct06_interestExpense: ct06,
-            ct08_profitBeforeWCChanges: ct08,
-            ct09_deltaReceivables: ct09,
-            ct10_deltaInventory: ct10,
-            ct11_deltaPayables: ct11,
-            ct12_deltaPrepaid: ct12,
-            ct14_interestPaid: ct14,
-            ct15_citPaid: ct15,
-            ct20_netCashOperating: ct20,
+            ct01_receiptsFromCustomers: s['01'],
+            ct02_paidToSuppliers: s['02'],
+            ct03_paidToEmployees: s['03'],
+            ct04_interestPaid: s['04'],
+            ct05_citPaid: s['05'],
+            ct06_otherReceipts: s['06'],
+            ct07_otherPayments: s['07'],
+            ct20_netCashOperating: b.thuanHDKD,
         },
         investing: {
-            ct21_acquireFixedAssets: ct21,
-            ct22_disposeFixedAssets: ct22,
-            ct30_netCashInvesting: ct30,
+            ct21_acquireFixedAssets: s['21'],
+            ct22_disposeFixedAssets: s['22'],
+            ct23_loansGranted: s['23'],
+            ct24_loansCollected: s['24'],
+            ct25_equityInvested: s['25'],
+            ct26_equityRecovered: s['26'],
+            ct27_interestDividendsReceived: s['27'],
+            ct30_netCashInvesting: b.thuanDauTu,
         },
         financing: {
-            ct33_borrowingsReceived: ct33,
-            ct34_borrowingsRepaid: ct34,
-            ct36_dividendsPaid: ct36,
-            ct40_netCashFinancing: ct40,
+            ct31_capitalReceived: s['31'],
+            ct32_capitalReturned: s['32'],
+            ct33_borrowingsReceived: s['33'],
+            ct34_borrowingsRepaid: s['34'],
+            ct35_financeLeasePaid: s['35'],
+            ct36_dividendsPaid: s['36'],
+            ct40_netCashFinancing: b.thuanTaiChinh,
         },
-        ct50_netCashChange: ct50,
-        ct60_openingCash: ct60,
-        ct70_closingCash: ct70,
+        ct50_netCashChange: b.thuanTrongKy,
+        ct60_openingCash: b.tienDauKy,
+        ct61_fxEffect: s['61'],
+        ct70_closingCash: b.tienCuoiKy,
     }
 }
 

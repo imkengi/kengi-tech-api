@@ -65,7 +65,8 @@ async function docSo(prisma: any, where: any): Promise<LatSo> {
             },
         })
         return { dong: Array.isArray(dong) ? dong : [], docDuoc: true }
-    } catch {
+    } catch (e: any) {
+        console.error('[baoCaoTaiChinh] KHÔNG đọc được sổ nhật ký:', e?.message || e)
         return RONG
     }
 }
@@ -312,19 +313,25 @@ export interface KetQuaB02 {
  * Bút toán KẾT CHUYỂN cuối kỳ: đưa số dư TK 5–8 về 0 để khoá sổ, KHÔNG phải doanh thu hay chi phí phát sinh. Cộng lẫn vào thì
  * kỳ nào đã khoá sổ, doanh thu / chi phí / lãi thuần của kỳ đó đều ra 0.
  *   · một vế là 911: Nợ 511 / Có 911 · Nợ 911 / Có 632 · Nợ 911 / Có 421…
- *   · Nợ 511 / Có 521: đưa giảm trừ doanh thu về 511 trước khi đẩy sang 911 (routes/accounting.ts). Chứng từ bán và trả hàng
- *     luôn ghi 521 đối ứng 111|112|131, nên cặp này không lẫn với bút đảo VOID-DISC-.
+ *   · Nợ 511 / Có 521: đưa giảm trừ doanh thu về 511 trước khi đẩy sang 911 (lib/ketChuyen); kỳ có giảm trừ ÂM (đảo chiết khấu
+ *     của kỳ trước nhiều hơn chiết khấu trong kỳ) thì chiều ngược lại Nợ 521 / Có 511. Chứng từ bán và trả hàng luôn ghi 521
+ *     đối ứng 111|112|131, nên hai cặp này không lẫn với bút chiết khấu hay bút đảo VOID-DISC-.
  * Nhận theo TÀI KHOẢN chứ không theo referenceType 'closing': bút kết chuyển gõ tay ở Sổ Nhật Ký mang nhãn khác.
  * CHỈ dùng cho báo cáo lãi lỗ. B01 phải GIỮ các bút này — chính chúng đưa lãi sang 421.
  */
 export function laKetChuyen(e: { debitAccount?: string | null; creditAccount?: string | null }): boolean {
     const no = e.debitAccount || '', co = e.creditAccount || ''
-    return no.startsWith('911') || co.startsWith('911') || (no.startsWith('511') && co.startsWith('521'))
+    return no.startsWith('911') || co.startsWith('911')
+        || (no.startsWith('511') && co.startsWith('521')) || (no.startsWith('521') && co.startsWith('511'))
 }
 
+/** Bút khấu trừ thuế GTGT cuối kỳ (Nợ 3331 / Có 133): bù số đầu vào với số đầu ra, không phải thuế phát sinh thêm hay giảm đi. */
+export const laBuTruGtgt = (e: { debitAccount?: string | null; creditAccount?: string | null }): boolean =>
+    (e.debitAccount || '').startsWith('3331') && (e.creditAccount || '').startsWith('133')
+
 /**
- * LÃI / LỖ CỦA MỘT KỲ — MỘT phép tính cho mọi nơi (20/12/2026): B02, tờ khai và tạm tính TNDN (lib/toKhaiTndn), lưu chuyển tiền
- * gián tiếp và tổng hợp năm (routes/tax), tạm nộp TNDN quý (lib/lichNghiaVuThue), quyết toán TNDN có điều chỉnh (lib/citAdjustment).
+ * LÃI / LỖ CỦA MỘT KỲ — MỘT phép tính cho mọi nơi (20/12/2026): B02, tờ khai và tạm tính TNDN (lib/toKhaiTndn), Quản Lý Thuế và
+ * Phân Tích DT (lib/laiLoNam), tạm nộp TNDN quý (lib/lichNghiaVuThue), quyết toán TNDN có điều chỉnh (lib/citAdjustment).
  *
  * Số THUẦN từng tài khoản: phát sinh trừ bút đảo (VOID-, REV-) và bút điều chỉnh (ADJ-), trừ TK 521, bỏ bút kết chuyển. Trước đó
  * mỗi nơi tự cộng một kiểu: routes/tax cộng GỘP bên Có của doanh thu và bên Nợ của chi phí nên phiếu đã huỷ vẫn nằm trong lãi
@@ -380,7 +387,7 @@ export async function tinhB02(
     const kyNay = tinhLaiLo(nay.dong)
     // Bỏ bút kết chuyển như trên: khoá sổ đẩy 622 sang 911 thì số dư về 0, cảnh báo bên dưới tắt oan
     const chiPhiNhanCong622 = Math.round(duNo(nay.dong.filter(e => !laKetChuyen(e)), '622'))
-    const vatDauRa = Math.round(duCo(nay.dong, '3331'))
+    const vatDauRa = Math.round(duCo(nay.dong.filter(e => !laBuTruGtgt(e)), '3331'))
 
     const canhBao: string[] = []
     if (!nay.docDuoc) {
@@ -404,18 +411,173 @@ export async function tinhB02(
 
 /* ═══════════════════════════════════════════════════════════════════════════
  *  B03 — Lưu chuyển tiền tệ (phương pháp trực tiếp)
+ *
+ *  MỘT bảng xếp dòng tiền cho bốn nơi (20/12/2026): tab B03-DN của Báo Cáo Thuế và trang Lưu Chuyển Tiền Tệ
+ *  (/api/tax/cash-flow-statement, đủ mã số), màn Kế Toán (/api/reports/cash-flow), /api/tax/cash-flow và trợ lý AI (gom nhóm).
+ *  Trước đó tab B03-DN vẽ khuôn TRỰC TIẾP mà máy chủ trả số GIÁN TIẾP: dòng [01] «Tiền thu từ bán hàng» in ra LÃI, [02] «Tiền trả
+ *  người bán» in ra khấu hao; tiền đối ứng 515, 411, 128, 22x, 244, 344… không vào dòng nào nên [70] lệch sổ quỹ.
  * ═══════════════════════════════════════════════════════════════════════════ */
 
-const LA_TIEN = (ma: string) => !!ma && (ma.startsWith('111') || ma.startsWith('112'))
+const TAI_KHOAN_TIEN = ['111', '112', '113'] as const
+const LA_TIEN = (ma: string | null | undefined) => !!ma && TAI_KHOAN_TIEN.some(t => ma.startsWith(t))
+
+export const MA_B03 = {
+    kinhDoanh: ['01', '02', '03', '04', '05', '06', '07'],
+    dauTu: ['21', '22', '23', '24', '25', '26', '27'],
+    taiChinh: ['31', '32', '33', '34', '35', '36'],
+} as const
+type MaKinhDoanh = (typeof MA_B03)['kinhDoanh'][number]
+type MaDauTu = (typeof MA_B03)['dauTu'][number]
+type MaTaiChinh = (typeof MA_B03)['taiChinh'][number]
+/** Mã số dòng chi tiết của mẫu B03-DN; '61' = ảnh hưởng thay đổi tỷ giá. */
+export type MaB03 = MaKinhDoanh | MaDauTu | MaTaiChinh | '61'
+
+/** Tiền VÀO (Nợ 11x / Có `doiUng`) thuộc dòng nào. Mã lạ rơi vào [06]: không khoản tiền nào được biến mất khỏi báo cáo. */
+function dongTienVao(doiUng: string): MaB03 {
+    const la = (...ma: string[]) => ma.some(m => doiUng.startsWith(m))
+    if (la('511', '512', '521', '131', '3331', '121')) return '01'
+    if (la('515')) return '27'                       // lãi tiền gửi, cổ tức được chia
+    if (la('211', '212', '213', '217', '241')) return '22'
+    if (la('128', '171')) return '24'
+    if (la('221', '222', '228')) return '26'
+    if (la('411', '419')) return '31'
+    if (la('341', '343')) return '33'
+    if (la('413')) return '61'
+    return '06'
+}
+
+/** Tiền RA (Nợ `doiUng` / Có 11x) thuộc dòng nào. `thueKhac`: thuế không phải TNDN — mẫu xếp vào [07], màn Kế Toán cần tách riêng. */
+function dongTienRa(doiUng: string, traLaiKhach: boolean): { ma: MaB03; thueKhac?: boolean } {
+    const la = (...ma: string[]) => ma.some(m => doiUng.startsWith(m))
+    if (la('511', '512', '521', '131') || traLaiKhach) return { ma: '01' } // hoàn tiền cho khách: giảm tiền thu bán hàng
+    if (la('334', '622', '6411')) return { ma: '03' } // Kengi ghi phiếu chi lương vào 6411 (TK_CHI_PHI)
+    if (la('331', '15', '611', '621', '623', '627', '632', '641', '642', '133', '142', '242', '121')) return { ma: '02' }
+    if (la('635')) return { ma: '04' }
+    if (la('3334', '821')) return { ma: '05' }
+    if (la('333')) return { ma: '07', thueKhac: true }
+    if (la('515')) return { ma: '27' }
+    if (la('211', '212', '213', '217', '241')) return { ma: '21' }
+    if (la('128', '171')) return { ma: '23' }
+    if (la('221', '222', '228')) return { ma: '25' }
+    if (la('411', '419')) return { ma: '32' }
+    if (la('3412')) return { ma: '35' }
+    if (la('341', '343')) return { ma: '34' }
+    if (la('421')) return { ma: '36' }
+    if (la('413')) return { ma: '61' }
+    return { ma: '07' }
+}
+
+/** Bút đảo của hệ thống (VOID- tại quầy, REV- đơn sàn): cùng chứng từ gốc, chỉ đổi chỗ Nợ/Có. Đảo của bút đảo thì trở lại chiều gốc. */
+function laButDao(reference: string | null | undefined): boolean {
+    const dau = /^(?:(?:VOID|REV)-)+/.exec(String(reference || ''))
+    return !!dau && (dau[0].match(/-/g)!.length % 2 === 1)
+}
+
+export type DongSoQuy = DongSo & { reference?: string | null }
+
+/**
+ * Một bút toán tiền thuộc dòng B03-DN nào, bao nhiêu (tiền ra là số âm). null = không phải dòng tiền của doanh nghiệp: không có vế tiền,
+ * hoặc chuyển qua lại giữa quỹ, ngân hàng và tiền đang chuyển.
+ * Bút ĐẢO được xếp vào đúng dòng của bút GỐC với dấu ngược: huỷ một phiếu chi là bớt tiền trả người bán, không phải «tiền thu khác».
+ */
+export function xepDongTien(e: DongSoQuy): { ma: MaB03; soTien: number; thueKhac: boolean } | null {
+    if (LA_TIEN(e.debitAccount) === LA_TIEN(e.creditAccount)) return null
+    const dao = laButDao(e.reference)
+    const no = dao ? e.creditAccount : e.debitAccount
+    const co = dao ? e.debitAccount : e.creditAccount
+    const dau = dao ? -1 : 1
+    const tien = Number(e.amount) || 0
+    if (LA_TIEN(no)) return { ma: dongTienVao(String(co || '')), soTien: dau * tien, thueKhac: false }
+    const traLaiKhach = String(no || '').startsWith('3331') && /RETVAT-/.test(String(e.reference || ''))
+    const { ma, thueKhac } = dongTienRa(String(no || ''), traLaiKhach)
+    return { ma, soTien: -dau * tien, thueKhac: !!thueKhac }
+}
+
+/** Sổ quỹ của một khoảng ngày: chỉ bút có vế tiền, đủ cột để xếp dòng. */
+async function docSoQuy(prisma: any, date: Record<string, string>): Promise<{ dong: DongSoQuy[]; docDuoc: boolean }> {
+    try {
+        const dong = await prisma.journalEntry.findMany({
+            where: { date, OR: TAI_KHOAN_TIEN.flatMap(t => [{ debitAccount: { startsWith: t } }, { creditAccount: { startsWith: t } }]) },
+            select: { debitAccount: true, creditAccount: true, amount: true, reference: true },
+        })
+        return { dong: Array.isArray(dong) ? dong : [], docDuoc: true }
+    } catch (e: any) {
+        console.error('[baoCaoTaiChinh] KHÔNG đọc được sổ quỹ để lập lưu chuyển tiền:', e?.message || e)
+        return { dong: [], docDuoc: false }
+    }
+}
+
+const bienDongTien = (dong: DongSoQuy[]) =>
+    dong.reduce((s, e) => s + (LA_TIEN(e.debitAccount) ? e.amount || 0 : 0) - (LA_TIEN(e.creditAccount) ? e.amount || 0 : 0), 0)
+
+export interface LuuChuyenTien {
+    tu: string
+    den: string
+    /** số tiền từng mã số, làm tròn đồng; tiền ra là số âm */
+    dong: Record<MaB03, number>
+    /** phần của [07] là nộp thuế không phải TNDN (GTGT, TNCN, môn bài) — số âm */
+    nopThueKhac: number
+    thuanHDKD: number       // [20]
+    thuanDauTu: number      // [30]
+    thuanTaiChinh: number   // [40]
+    thuanTrongKy: number    // [50]
+    tienDauKy: number       // [60]
+    tienCuoiKy: number      // [70] = 50 + 60 + 61
+    /** [50] + [61] trừ biến động thật của quỹ + ngân hàng; khác 0 (quá sai số làm tròn) là có bút chưa xếp được */
+    lechSoDu: number
+    khopSoDu: boolean
+    canhBao: string[]
+    /** false = KHÔNG đọc được sổ (kỳ này hoặc số đầu kỳ) */
+    docDuoc: boolean
+}
+
+/** Lưu chuyển tiền tệ một kỳ theo mẫu B03-DN, phương pháp trực tiếp. Làm tròn TỪNG dòng rồi mới cộng, nên mặt báo cáo cộng khớp. */
+export async function tinhLuuChuyenTien(prisma: any, opts: { tu: string; den: string }): Promise<LuuChuyenTien> {
+    // TUẦN TỰ: pool prod = 1 kết nối
+    const trongKy = await docSoQuy(prisma, { gte: opts.tu, lte: opts.den })
+    const truocKy = await docSoQuy(prisma, { lt: opts.tu })
+    const docDuoc = trongKy.docDuoc && truocKy.docDuoc
+
+    const tho = Object.fromEntries([...Object.values(MA_B03).flat(), '61'].map(ma => [ma, 0])) as Record<MaB03, number>
+    let nopThueKhac = 0, soButTien = 0
+    for (const e of trongKy.dong) {
+        const x = xepDongTien(e)
+        if (!x) continue
+        soButTien++
+        tho[x.ma] += x.soTien
+        if (x.thueKhac) nopThueKhac += x.soTien
+    }
+    const dong = Object.fromEntries(Object.entries(tho).map(([ma, v]) => [ma, Math.round(v) || 0])) as Record<MaB03, number>
+    const cong = (ds: readonly MaB03[]) => ds.reduce((s, ma) => s + dong[ma], 0)
+
+    const thuanHDKD = cong(MA_B03.kinhDoanh), thuanDauTu = cong(MA_B03.dauTu), thuanTaiChinh = cong(MA_B03.taiChinh)
+    const thuanTrongKy = thuanHDKD + thuanDauTu + thuanTaiChinh
+    const tienDauKy = Math.round(bienDongTien(truocKy.dong)) || 0
+
+    /* Phép thử tự soát: các dòng cộng lại phải bằng biến động số dư tiền trong kỳ. Cho lệch tối đa nửa đồng mỗi dòng vì làm tròn. */
+    const lechSoDu = Math.round(thuanTrongKy + dong['61'] - bienDongTien(trongKy.dong)) || 0
+    const khopSoDu = Math.abs(lechSoDu) <= Object.keys(dong).length / 2
+
+    const canhBao: string[] = []
+    if (!docDuoc) canhBao.push('KHÔNG đọc được sổ nhật ký — số 0 ở đây không có nghĩa là không có dòng tiền.')
+    if (!khopSoDu) canhBao.push(`Lưu chuyển thuần lệch ${Math.abs(lechSoDu).toLocaleString('vi-VN')}đ so với biến động số dư tiền trong kỳ — có bút toán tiền chưa xếp được nhóm.`)
+
+    return {
+        tu: opts.tu, den: opts.den, dong, nopThueKhac: Math.round(nopThueKhac) || 0,
+        thuanHDKD, thuanDauTu, thuanTaiChinh, thuanTrongKy,
+        tienDauKy, tienCuoiKy: tienDauKy + thuanTrongKy + dong['61'],
+        lechSoDu, khopSoDu, canhBao, docDuoc,
+    }
+}
 
 export interface KetQuaB03 {
     tu: string
     den: string
-    thuTuBanHang: number       // Có 511/512/131/3331 → tiền
-    traNguoiBan: number        // tiền → Nợ 331/152/153/156/611/632/641/642/635 (số âm)
-    traNguoiLaoDong: number    // tiền → Nợ 334 (số âm)
-    nopThue: number            // tiền → Nợ 333 (số âm)
-    khacHDKD: number           // phần còn lại của hoạt động kinh doanh
+    thuTuBanHang: number       // [01], đã trừ tiền hoàn cho khách và phiếu huỷ
+    traNguoiBan: number        // [02] (số âm)
+    traNguoiLaoDong: number    // [03] (số âm)
+    nopThue: number            // [05] + thuế khác trong [07] (số âm)
+    khacHDKD: number           // phần còn lại của hoạt động kinh doanh: lãi vay, thu khác, chi khác
     thuanHDKD: number
     thuanDauTu: number
     thuanTaiChinh: number
@@ -429,76 +591,21 @@ export interface KetQuaB03 {
     docDuoc: boolean
 }
 
+/** Bản gom nhóm cho màn Kế Toán và trợ lý AI — cùng các dòng của tinhLuuChuyenTien. */
 export async function tinhB03(
     prisma: any,
     opts: { tu: string; den: string },
 ): Promise<KetQuaB03> {
-    const trongKy = await docSo(prisma, { date: { gte: opts.tu, lte: opts.den } })
-    const truocKy = await docSo(prisma, { date: { lt: opts.tu } })
-
-    let thuTuBanHang = 0, traNguoiBan = 0, traNguoiLaoDong = 0, nopThue = 0
-    let khacHDKD = 0, thuanDauTu = 0, thuanTaiChinh = 0
-
-    for (const e of trongKy.dong) {
-        const noTien = LA_TIEN(e.debitAccount)
-        const coTien = LA_TIEN(e.creditAccount)
-        // Chuyển quỹ ↔ ngân hàng không phải dòng tiền của doanh nghiệp
-        if (noTien === coTien) continue
-
-        if (noTien) {
-            const c = e.creditAccount
-            if (c.startsWith('511') || c.startsWith('512') || c.startsWith('131') || c.startsWith('3331')) thuTuBanHang += e.amount
-            else if (c.startsWith('341') || c.startsWith('411')) thuanTaiChinh += e.amount
-            else if (c.startsWith('2')) thuanDauTu += e.amount
-            /* Mọi khoản còn lại PHẢI rơi vào đây, không được bỏ qua: bản cũ ở
-             * tax.ts thiếu nhánh cuối nên thu/chi lạ (tạm ứng 141, phải thu khác
-             * 138…) rụng khỏi báo cáo, và lưu chuyển thuần không khớp số dư. */
-            else khacHDKD += e.amount
-        } else {
-            const n = e.debitAccount
-            if (n.startsWith('334')) traNguoiLaoDong -= e.amount
-            else if (n.startsWith('333')) nopThue -= e.amount
-            else if (n.startsWith('331') || n.startsWith('152') || n.startsWith('153')
-                || n.startsWith('156') || n.startsWith('611') || n.startsWith('632')
-                || n.startsWith('641') || n.startsWith('642') || n.startsWith('635')) traNguoiBan -= e.amount
-            else if (n.startsWith('2')) thuanDauTu -= e.amount
-            else if (n.startsWith('341') || n.startsWith('411')) thuanTaiChinh -= e.amount
-            else khacHDKD -= e.amount
-        }
-    }
-
-    const thuanHDKD = thuTuBanHang + traNguoiBan + traNguoiLaoDong + nopThue + khacHDKD
-    const thuanTrongKy = thuanHDKD + thuanDauTu + thuanTaiChinh
-
-    let tienDauKy = 0
-    for (const e of truocKy.dong) {
-        if (LA_TIEN(e.debitAccount)) tienDauKy += e.amount
-        if (LA_TIEN(e.creditAccount)) tienDauKy -= e.amount
-    }
-    const tienCuoiKy = tienDauKy + thuanTrongKy
-
-    /* Phép thử tự soát: lưu chuyển thuần phải bằng biến động số dư tiền trong kỳ.
-     * Lệch nghĩa là có bút toán tiền chưa được xếp nhóm — nói ra, đừng giấu. */
-    let bienDongThuc = 0
-    for (const e of trongKy.dong) {
-        if (LA_TIEN(e.debitAccount)) bienDongThuc += e.amount
-        if (LA_TIEN(e.creditAccount)) bienDongThuc -= e.amount
-    }
-    const lechSoDu = Math.round(thuanTrongKy - bienDongThuc)
-    const khopSoDu = Math.abs(lechSoDu) < 1
-
-    const canhBao: string[] = []
-    if (!trongKy.docDuoc) canhBao.push('KHÔNG đọc được sổ nhật ký — số 0 ở đây không có nghĩa là không có dòng tiền.')
-    if (!khopSoDu) canhBao.push(`Lưu chuyển thuần lệch ${Math.abs(lechSoDu).toLocaleString('vi-VN')}đ so với biến động số dư tiền trong kỳ — có bút toán tiền chưa xếp được nhóm.`)
-
-    const r = Math.round
+    const b = await tinhLuuChuyenTien(prisma, opts)
+    const nopThue = b.dong['05'] + b.nopThueKhac
+    const daNeu = b.dong['01'] + b.dong['02'] + b.dong['03'] + nopThue
     return {
-        tu: opts.tu, den: opts.den,
-        thuTuBanHang: r(thuTuBanHang), traNguoiBan: r(traNguoiBan),
-        traNguoiLaoDong: r(traNguoiLaoDong), nopThue: r(nopThue), khacHDKD: r(khacHDKD),
-        thuanHDKD: r(thuanHDKD), thuanDauTu: r(thuanDauTu), thuanTaiChinh: r(thuanTaiChinh),
-        thuanTrongKy: r(thuanTrongKy), tienDauKy: r(tienDauKy), tienCuoiKy: r(tienCuoiKy),
-        khopSoDu, lechSoDu, canhBao,
-        docDuoc: trongKy.docDuoc,
+        tu: b.tu, den: b.den,
+        thuTuBanHang: b.dong['01'], traNguoiBan: b.dong['02'], traNguoiLaoDong: b.dong['03'], nopThue,
+        khacHDKD: b.thuanHDKD - daNeu,
+        thuanHDKD: b.thuanHDKD, thuanDauTu: b.thuanDauTu, thuanTaiChinh: b.thuanTaiChinh,
+        thuanTrongKy: b.thuanTrongKy, tienDauKy: b.tienDauKy, tienCuoiKy: b.tienCuoiKy,
+        khopSoDu: b.khopSoDu, lechSoDu: b.lechSoDu, canhBao: b.canhBao,
+        docDuoc: b.docDuoc,
     }
 }

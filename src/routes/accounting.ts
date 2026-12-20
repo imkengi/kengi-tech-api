@@ -16,129 +16,13 @@ import { requireRole } from '../middleware/roleMiddleware'
 import { errMsg } from '../lib/errorResponse'
 import { getCurrentLock } from '../lib/periodLock'
 import { accountName, classifyAccount } from '../lib/chartOfAccounts'
+import { kyKetChuyen, duKienKetChuyen, ghiKetChuyen } from '../lib/ketChuyen'
 
 const router = Router()
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 const pad2 = (n: number) => String(n).padStart(2, '0')
-
-// Resolve a period (year + optional month/quarter) to an inclusive date range.
-function periodRange(year: number, month?: number, quarter?: number): { gte: string; lte: string; label: string; closingDate: string } {
-    if (month) {
-        const last = new Date(year, month, 0).getDate()
-        return { gte: `${year}-${pad2(month)}-01`, lte: `${year}-${pad2(month)}-${pad2(last)}`, label: `T${month}/${year}`, closingDate: `${year}-${pad2(month)}-${pad2(last)}` }
-    }
-    if (quarter) {
-        const startM = (quarter - 1) * 3 + 1
-        const endM = startM + 2
-        const last = new Date(year, endM, 0).getDate()
-        return { gte: `${year}-${pad2(startM)}-01`, lte: `${year}-${pad2(endM)}-${pad2(last)}`, label: `Quý ${quarter}/${year}`, closingDate: `${year}-${pad2(endM)}-${pad2(last)}` }
-    }
-    return { gte: `${year}-01-01`, lte: `${year}-12-31`, label: `năm ${year}`, closingDate: `${year}-12-31` }
-}
-
-interface PlanItem {
-    description: string
-    debitAccount: string; debitAccountName: string
-    creditAccount: string; creditAccountName: string
-    amount: number
-}
-
-// P&L accounts that close to TK911 (kept inline so this module is self-contained).
-// 03/12/2026: thêm 622/623/627 (nhân công, máy thi công, sản xuất chung — tax.ts ghi 622/627) — bản cũ không kết
-// chuyển nên chi phí đó không vào 911, lãi bị thổi lên. TK 521 (giảm trừ doanh thu) kết chuyển riêng sang 511 trước.
-const PL_CLOSING: { code: string; type: 'revenue' | 'expense' }[] = [
-    { code: '511', type: 'revenue' }, { code: '515', type: 'revenue' }, { code: '711', type: 'revenue' },
-    { code: '622', type: 'expense' }, { code: '623', type: 'expense' }, { code: '627', type: 'expense' },
-    { code: '632', type: 'expense' }, { code: '635', type: 'expense' }, { code: '641', type: 'expense' },
-    { code: '642', type: 'expense' }, { code: '811', type: 'expense' }, { code: '821', type: 'expense' },
-]
-
-// Build the full period-end closing plan: P&L -> 911, 911 -> 421, and VAT offset 133 <-> 3331.
-function buildClosingPlan(entries: { debitAccount: string; creditAccount: string; amount: number }[], label: string): PlanItem[] {
-    const plan: PlanItem[] = []
-    let totalRevenue = 0
-    let totalExpense = 0
-
-    /* Giảm trừ doanh thu (521: chiết khấu, giảm giá, HÀNG BÁN BỊ TRẢ LẠI 5212) — TT200 kết chuyển sang 511 TRƯỚC,
-     * rồi mới kết chuyển doanh thu THUẦN sang 911. Bản cũ bỏ quên 521: 911 nhận doanh thu GỘP, lãi bị thổi lên
-     * đúng bằng tiền giảm giá + hàng trả, và 521 còn treo số dư sau khoá sổ. */
-    let giamTru = 0
-    for (const e of entries) {
-        if (e.debitAccount?.startsWith('521')) giamTru += e.amount
-        if (e.creditAccount?.startsWith('521')) giamTru -= e.amount
-    }
-    if (giamTru > 0) {
-        plan.push({
-            description: `Kết chuyển các khoản giảm trừ doanh thu ${label}`,
-            debitAccount: '511', debitAccountName: accountName('511'),
-            creditAccount: '521', creditAccountName: accountName('521'), amount: giamTru,
-        })
-    }
-
-    for (const acc of PL_CLOSING) {
-        let debitSum = 0, creditSum = 0
-        for (const e of entries) {
-            if (e.debitAccount === acc.code || e.debitAccount?.startsWith(acc.code)) debitSum += e.amount
-            if (e.creditAccount === acc.code || e.creditAccount?.startsWith(acc.code)) creditSum += e.amount
-        }
-        if (acc.code === '511' && giamTru > 0) debitSum += giamTru // bút 511/521 ngay trên chưa nằm trong `entries`
-        const balance = acc.type === 'revenue' ? creditSum - debitSum : debitSum - creditSum
-        if (balance <= 0) continue
-        if (acc.type === 'revenue') {
-            plan.push({
-                description: `Kết chuyển ${accountName(acc.code)} ${label}`,
-                debitAccount: acc.code, debitAccountName: accountName(acc.code),
-                creditAccount: '911', creditAccountName: accountName('911'), amount: balance,
-            })
-            totalRevenue += balance
-        } else {
-            plan.push({
-                description: `Kết chuyển ${accountName(acc.code)} ${label}`,
-                debitAccount: '911', debitAccountName: accountName('911'),
-                creditAccount: acc.code, creditAccountName: accountName(acc.code), amount: balance,
-            })
-            totalExpense += balance
-        }
-    }
-
-    // Result transfer 911 -> 421
-    const profit = totalRevenue - totalExpense
-    if (profit > 0) {
-        plan.push({
-            description: `Kết chuyển lãi ${label} sang TK421`,
-            debitAccount: '911', debitAccountName: accountName('911'),
-            creditAccount: '421', creditAccountName: accountName('421'), amount: profit,
-        })
-    } else if (profit < 0) {
-        plan.push({
-            description: `Kết chuyển lỗ ${label} sang TK421`,
-            debitAccount: '421', debitAccountName: accountName('421'),
-            creditAccount: '911', creditAccountName: accountName('911'), amount: -profit,
-        })
-    }
-
-    // VAT offset: 133 (input, debit) <-> 3331 (output, credit). Offset the smaller of the two.
-    let input133 = 0, output3331 = 0
-    for (const e of entries) {
-        if (e.debitAccount === '133' || e.debitAccount?.startsWith('133')) input133 += e.amount
-        if (e.creditAccount === '133' || e.creditAccount?.startsWith('133')) input133 -= e.amount
-        if (e.creditAccount === '3331' || e.creditAccount?.startsWith('3331')) output3331 += e.amount
-        if (e.debitAccount === '3331' || e.debitAccount?.startsWith('3331')) output3331 -= e.amount
-    }
-    const vatOffset = Math.min(Math.max(input133, 0), Math.max(output3331, 0))
-    if (vatOffset > 0) {
-        // Nợ 3331 / Có 133 — khấu trừ thuế GTGT
-        plan.push({
-            description: `Kết chuyển khấu trừ thuế GTGT ${label}`,
-            debitAccount: '3331', debitAccountName: accountName('3331'),
-            creditAccount: '133', creditAccountName: accountName('133'), amount: vatOffset,
-        })
-    }
-
-    return plan
-}
 
 // ─── Period Lock ─────────────────────────────────────────────────────────────
 
@@ -175,8 +59,7 @@ router.post('/lock-period', authMiddleware, requireRole('admin', 'manager', 'sup
 
         // Derive lockDate (= last day of period) from year/month/quarter when not given explicitly.
         if (!lockDate && body.year) {
-            const r = periodRange(Number(body.year), body.month ? Number(body.month) : undefined, body.quarter ? Number(body.quarter) : undefined)
-            lockDate = r.closingDate
+            lockDate = kyKetChuyen(Number(body.year), body.month ? Number(body.month) : undefined, body.quarter ? Number(body.quarter) : undefined).den
             periodType = body.month ? 'month' : body.quarter ? 'quarter' : 'year'
         }
         if (!lockDate || !/^\d{4}-\d{2}-\d{2}$/.test(lockDate)) {
@@ -243,87 +126,30 @@ router.post('/unlock-period', authMiddleware, requireRole('owner', 'admin', 'sup
 })
 
 // ─── Period-End Closing ──────────────────────────────────────────────────────
+// Lập bút và ghi bút ở lib/ketChuyen, CHUNG với Thuế › Kết Chuyển. Màn này kèm bút khấu trừ thuế GTGT (Nợ 3331 / Có 133).
 
-function closingRefFor(year: number, month?: number, quarter?: number): string {
-    if (month) return `CLOSE-${year}-${pad2(month)}`
-    if (quarter) return `CLOSE-${year}-Q${quarter}`
-    return `CLOSE-${year}`
-}
+const kyTuYeuCau = (q: any) => kyKetChuyen(Number(q?.year) || new Date().getFullYear(), q?.month ? Number(q.month) : undefined, q?.quarter ? Number(q.quarter) : undefined)
 
-// GET /api/accounting/close-period/preview?year=&month=&quarter=
+// GET /api/accounting/close-period/preview?year=&month=&quarter= — xem trước, không ghi gì. `chan` = lý do kỳ này không kết chuyển được
 router.get('/close-period/preview', authMiddleware, async (req: AuthRequest, res: Response) => {
     try {
-        const prisma: any = req.storePrisma!
-        const year = Number(req.query.year) || new Date().getFullYear()
-        const month = req.query.month ? Number(req.query.month) : undefined
-        const quarter = req.query.quarter ? Number(req.query.quarter) : undefined
-        const { gte, lte, label } = periodRange(year, month, quarter)
-        const entries = await prisma.journalEntry.findMany({
-            where: { date: { gte, lte } },
-            select: { debitAccount: true, creditAccount: true, amount: true },
-        })
-        const plan = buildClosingPlan(entries, label)
-        const total = plan.reduce((s, p) => s + p.amount, 0)
-        res.json({ success: true, data: { plan, periodLabel: label, totalDebit: total, totalCredit: total } })
+        const ky = kyTuYeuCau(req.query)
+        const { plan, chan } = await duKienKetChuyen(req.storePrisma!, ky, { buVat: true })
+        const tong = plan.reduce((s, b) => s + b.amount, 0)
+        res.json({ success: true, data: { plan, periodLabel: ky.nhan, totalDebit: tong, totalCredit: tong, chan } })
     } catch (err: any) {
         console.error('GET /accounting/close-period/preview error:', err)
         res.status(500).json({ success: false, error: errMsg(err) })
     }
 })
 
-// POST /api/accounting/close-period?year=&month=&quarter=
+// POST /api/accounting/close-period?year=&month=&quarter= (nhận cả trong body)
 router.post('/close-period', authMiddleware, requireRole('admin', 'manager', 'superadmin'), async (req: AuthRequest, res: Response) => {
     try {
-        const prisma: any = req.storePrisma!
-        const year = Number(req.query.year ?? req.body?.year) || new Date().getFullYear()
-        const month = (req.query.month ?? req.body?.month) ? Number(req.query.month ?? req.body?.month) : undefined
-        const quarter = (req.query.quarter ?? req.body?.quarter) ? Number(req.query.quarter ?? req.body?.quarter) : undefined
-        const { gte, lte, label, closingDate } = periodRange(year, month, quarter)
-
-        const entries = await prisma.journalEntry.findMany({
-            where: { date: { gte, lte } },
-            select: { debitAccount: true, creditAccount: true, amount: true, reference: true, referenceType: true },
-        })
-
-        const closingRef = closingRefFor(year, month, quarter)
-        const already = entries.filter((e: any) => e.referenceType === 'closing' && e.reference?.startsWith(closingRef))
-        if (already.length > 0) {
-            return res.status(409).json({
-                success: false,
-                error: `Đã có ${already.length} bút toán kết chuyển cho kỳ ${label}. Xóa bút toán cũ trước khi tạo lại.`,
-            })
-        }
-
-        const plan = buildClosingPlan(entries, label)
-        if (plan.length === 0) {
-            return res.status(400).json({ success: false, error: `Không có số dư nào để kết chuyển trong kỳ ${label}` })
-        }
-
-        const branchId = getBranchId(req) || null
-        const userId = req.user?.userId || null
-        const created: any[] = []
-        for (let i = 0; i < plan.length; i++) {
-            const p = plan[i]!
-            try {
-                const entry = await prisma.journalEntry.create({
-                    data: {
-                        date: closingDate, description: p.description,
-                        debitAccount: p.debitAccount, debitAccountName: p.debitAccountName,
-                        creditAccount: p.creditAccount, creditAccountName: p.creditAccountName,
-                        amount: p.amount,
-                        reference: `${closingRef}-${pad2(i + 1)}`,
-                        referenceType: 'closing', branchId, createdBy: userId,
-                    },
-                })
-                created.push(entry)
-            } catch (e) {
-                console.error('Failed to create closing entry', p, e)
-            }
-        }
-        res.status(201).json({
-            success: true,
-            data: { created, periodLabel: label, totalCreated: created.length, totalAmount: created.reduce((s, c) => s + (c.amount || 0), 0) },
-        })
+        const ky = kyTuYeuCau({ ...req.body, ...req.query })
+        const kq = await ghiKetChuyen(req.storePrisma!, ky, { buVat: true, branchId: getBranchId(req) || null, userId: req.user?.userId || null })
+        if (!kq.ok) return res.status(kq.ma).json({ success: false, error: kq.loi })
+        res.status(201).json({ success: true, data: kq.data })
     } catch (err: any) {
         console.error('POST /accounting/close-period error:', err)
         res.status(500).json({ success: false, error: errMsg(err) })

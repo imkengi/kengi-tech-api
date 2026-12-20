@@ -14,6 +14,7 @@
  *  3. Ngưỡng luật để thành hằng số có chú thích — luật đổi thì sửa một chỗ.
  */
 
+import { laBuTruGtgt } from './baoCaoTaiChinh'
 import { mocChuaXong } from './taxCalendar'
 import { giamTruThangToiDa } from './giamTruGiaCanh'
 import { lechVoiToKhai, tongChenhMii } from './chenhHoaDonMii'
@@ -309,8 +310,9 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
         })
     const ps511 = phatSinh(butToan, '511')
     const ps521 = phatSinh(butToan, '521')     // giảm trừ doanh thu (hàng bán bị trả lại)
-    const ps3331 = phatSinh(butToan, '3331')
-    const ps133 = phatSinh(butToan, '133')
+    const butThueGtgt = butToan.filter(e => !laBuTruGtgt(e))
+    const ps3331 = phatSinh(butThueGtgt, '3331')
+    const ps133 = phatSinh(butThueGtgt, '133')
     // Doanh thu thuần trên sổ = phát sinh Có 511 − các khoản giảm trừ 521
     const dtSo = Math.round(ps511.co - ps511.no - (ps521.no - ps521.co))
     /* Sổ kế toán TRỐNG khác hẳn "không có doanh thu" — xem khối giải thích dài

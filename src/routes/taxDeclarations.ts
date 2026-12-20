@@ -281,16 +281,7 @@ ${ctieuXml}
 </HSoThueDTu>`
 }
 
-// GET-equivalent figure builders reused inside the XML export.
-async function vatFigures(prisma: any, gte: string, lte: string) {
-    const entries: Entry[] = await prisma.journalEntry.findMany({
-        where: { date: { gte, lte } }, select: { debitAccount: true, creditAccount: true, amount: true },
-    }).catch(() => [])
-    const outputVat = sideSum(entries, '3331', 'credit') - sideSum(entries, '3331', 'debit')
-    const inputVat = sideSum(entries, '133', 'debit') - sideSum(entries, '133', 'credit')
-    return { outputVat, inputVat, vatPayable: outputVat - inputVat }
-}
-
+// Số trên XML lấy ĐÚNG hàm của trang tờ khai, đọc hỏng thì để lỗi nổi lên (500): tải về một tệp ghi 0đ vì mất kết nối còn tệ hơn báo lỗi.
 // POST /api/tax/export-xml  { type: 'vat'|'cit'|'pit', year, month?, quarter? }
 router.post('/export-xml', authMiddleware, XUAT_XML, async (req: AuthRequest, res: Response) => {
     try {
@@ -302,7 +293,7 @@ router.post('/export-xml', authMiddleware, XUAT_XML, async (req: AuthRequest, re
         }
 
         const p = resolvePeriod(body)
-        const store = await prisma.storeSettings.findFirst().catch(() => null)
+        const store = await prisma.storeSettings.findFirst({ select: { name: true, taxCode: true, address: true } })
         const now = new Date()
         const ngayLap = `${pad2(now.getDate())}/${pad2(now.getMonth() + 1)}/${now.getFullYear()}`
 
@@ -311,12 +302,12 @@ router.post('/export-xml', authMiddleware, XUAT_XML, async (req: AuthRequest, re
         if (type === 'vat') {
             maTKhai = '01/GTGT'
             tenTKhai = 'Tờ khai thuế giá trị gia tăng'
-            const f = await vatFigures(prisma, p.gte, p.lte)
-            ctieu = `      <ct35>${num(f.outputVat)}</ct35>
-      <ct25>${num(f.inputVat)}</ct25>
-      <ct36>${num(f.outputVat - f.inputVat)}</ct36>
-      <ct40>${num(Math.max(f.vatPayable, 0))}</ct40>
-      <ct43>${num(Math.max(-f.vatPayable, 0))}</ct43>`
+            const f = await tinhToKhaiGtgt(prisma, body)
+            ctieu = `      <ct35>${f.outputVat}</ct35>
+      <ct25>${f.inputVat}</ct25>
+      <ct36>${f.outputVat - f.inputVat}</ct36>
+      <ct40>${f.vatPayable}</ct40>
+      <ct43>${f.vatCarryForward}</ct43>`
         } else if (type === 'cit') {
             maTKhai = '03/TNDN'
             tenTKhai = 'Tờ khai quyết toán thuế thu nhập doanh nghiệp'
@@ -333,7 +324,7 @@ router.post('/export-xml', authMiddleware, XUAT_XML, async (req: AuthRequest, re
             // PIT withholding (TK 3335) collected in the period.
             const entries: Entry[] = await prisma.journalEntry.findMany({
                 where: { date: { gte: p.gte, lte: p.lte } }, select: { debitAccount: true, creditAccount: true, amount: true },
-            }).catch(() => [])
+            })
             const pitWithheld = sideSum(entries, '3335', 'credit') - sideSum(entries, '3335', 'debit')
             ctieu = `      <ct21>${num(pitWithheld)}</ct21>
       <ct30>${num(Math.max(pitWithheld, 0))}</ct30>`

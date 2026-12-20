@@ -4,6 +4,8 @@
 //  và công cụ AI tax_vat_return (routes/mcpTaxTools) dùng CHUNG một hàm.
 // ─────────────────────────────────────────────────────────────────────────────
 
+import { laBuTruGtgt } from './baoCaoTaiChinh'
+
 export const pad2 = (n: number) => String(n).padStart(2, '0')
 
 // ─── Period helpers ──────────────────────────────────────────────────────────
@@ -57,10 +59,11 @@ export async function tinhToKhaiGtgt(prisma: any, q: any) {
     const p = resolvePeriod(q)
     // Đọc sổ hỏng thì NÉM (route trả 500, AI báo chưa đọc được) — bản cũ nuốt thành [] nên
     // tờ khai hiện "phải nộp 0đ" như thật (cùng họ lỗi "đọc hỏng ≠ bằng 0", 20/08/2026).
-    const entries: Entry[] = await prisma.journalEntry.findMany({
+    // Bỏ bút khấu trừ cuối kỳ (Nợ 3331 / Có 133): khoá sổ ở màn Kế Toán xong thì thuế đầu ra và đầu vào trên tờ khai phải giữ nguyên.
+    const entries: Entry[] = (await prisma.journalEntry.findMany({
         where: { date: { gte: p.gte, lte: p.lte } },
         select: { debitAccount: true, creditAccount: true, amount: true },
-    })
+    })).filter((e: Entry) => !laBuTruGtgt(e))
 
     // VAT output = Có 3331 (net of any reversals on the debit side).
     const outputVat = sideSum(entries, '3331', 'credit') - sideSum(entries, '3331', 'debit')
