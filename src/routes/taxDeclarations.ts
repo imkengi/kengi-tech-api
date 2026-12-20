@@ -4,8 +4,8 @@
 //    GET  /api/tax/vat-return         Tờ khai GTGT 01/GTGT (auto từ TK 3331 / 133)
 //    GET  /api/tax/vat-purchase-list  Bảng kê mua vào 01-2/GTGT
 //    GET  /api/tax/vat-sales-list     Bảng kê bán ra 01-1/GTGT
-//    GET  /api/tax/cit-return         Tờ khai TNDN 03/TNDN (cả năm)
-//    GET  /api/tax/cit-quarterly      Tạm tính TNDN quý
+//    GET  /api/tax/cit-return         Tờ khai TNDN 03/TNDN (cả năm, hoặc một quý nếu có ?quarter=)
+//    GET  /api/tax/cit-quarterly      Tạm tính TNDN quý + đủ bốn quý của năm
 //    POST /api/tax/export-xml         Xuất XML tờ khai (HTKK/Mtax — QĐ 1450/QĐ-TCT)
 //
 //  Mounted after tax.ts at the same /api/tax prefix; none of these paths exist
@@ -18,6 +18,7 @@ import { authMiddleware, AuthRequest, getBranchFilter } from '../middleware/auth
 import { requirePermission } from '../middleware/permissionMiddleware'
 import { errMsg } from '../lib/errorResponse'
 import { pad2, resolvePeriod, sideSum, tinhToKhaiGtgt, type Entry } from '../lib/toKhaiGtgt'
+import { docTndn, docTndnBonQuy } from '../lib/toKhaiTndn'
 
 const router = Router()
 
@@ -25,9 +26,6 @@ const router = Router()
  * «Tờ Khai GTGT» / «Thuế TNDN»); POST /export-xml chỉ DỰNG tệp, không ghi gì ⇒ tax.view hoặc quyền lẻ «Xuất XML». */
 const XEM_THUE = requirePermission('tax.view')
 const XUAT_XML = requirePermission('tax.view', 'tax.export_xml')
-
-const CIT_RATE = 0.20 // Thuế suất TNDN phổ thông 20%
-
 
 // Default VAT rate (%) from the store's tax config, falling back to 10%.
 async function defaultVatRate(prisma: any, req: AuthRequest): Promise<number> {
@@ -175,68 +173,37 @@ router.get('/vat-sales-list', authMiddleware, XEM_THUE, async (req: AuthRequest,
 //  03/TNDN — Tờ khai thuế thu nhập doanh nghiệp
 // ═════════════════════════════════════════════════════════════════════════════
 
-// Compute revenue / deductible expenses / taxable income from a period's ledger.
-function computeCit(entries: Entry[]) {
-    const net = (prefix: string, side: 'debit' | 'credit') =>
-        side === 'credit'
-            ? sideSum(entries, prefix, 'credit') - sideSum(entries, prefix, 'debit')
-            : sideSum(entries, prefix, 'debit') - sideSum(entries, prefix, 'credit')
+/* Phép tính nằm ở lib/toKhaiTndn, CHUNG với tab «03/TNDN» (/api/tax/cit-declaration*). Đọc sổ hỏng thì hàm đó NÉM ⇒ 500; bản cũ ở
+ * đây nuốt lỗi thành «doanh thu 0đ, thuế 0đ». */
 
-    const salesRevenue = net('511', 'credit') - net('521', 'debit') // doanh thu thuần
-    const financialIncome = net('515', 'credit')
-    const otherIncome = net('711', 'credit')
-    const revenue = salesRevenue + financialIncome + otherIncome
-
-    const cogs = net('632', 'debit')
-    const financialExpense = net('635', 'debit')
-    const sellingExpense = net('641', 'debit')
-    const adminExpense = net('642', 'debit')
-    const otherExpense = net('811', 'debit')
-    const deductibleExpenses = cogs + financialExpense + sellingExpense + adminExpense + otherExpense
-
-    const taxableIncome = revenue - deductibleExpenses
-    const assessableIncome = Math.max(taxableIncome, 0) // không tính thuế trên số lỗ
-    const citPayable = Math.round(assessableIncome * CIT_RATE)
-
-    return {
-        revenue: Math.round(revenue),
-        salesRevenue: Math.round(salesRevenue),
-        financialIncome: Math.round(financialIncome),
-        otherIncome: Math.round(otherIncome),
-        deductibleExpenses: Math.round(deductibleExpenses),
-        cogs: Math.round(cogs),
-        financialExpense: Math.round(financialExpense),
-        sellingExpense: Math.round(sellingExpense),
-        adminExpense: Math.round(adminExpense),
-        otherExpense: Math.round(otherExpense),
-        taxableIncome: Math.round(taxableIncome),
-        citRate: CIT_RATE,
-        citPayable,
-    }
+/** ?quarter= gửi lên: không gửi ⇒ null; sai (0, 5, chữ) ⇒ NaN để route trả 400 thay vì lặng lẽ tính cả năm. */
+const docQuy = (q: unknown): number | null => {
+    if (q === undefined || q === '') return null
+    const n = Number(q)
+    return Number.isInteger(n) && n >= 1 && n <= 4 ? n : NaN
 }
+const QUY_SAI = { success: false, error: 'quarter phải từ 1 đến 4' }
 
-async function citForPeriod(prisma: any, gte: string, lte: string) {
-    const entries: Entry[] = await prisma.journalEntry.findMany({
-        where: { date: { gte, lte } },
-        select: { debitAccount: true, creditAccount: true, amount: true },
-    }).catch(() => [])
-    return computeCit(entries)
-}
-
-// GET /api/tax/cit-return?year=
+// GET /api/tax/cit-return?year=[&quarter=] — không gửi quarter ⇒ cả năm. Trang «Thuế TNDN» gửi quý người dùng chọn.
 router.get('/cit-return', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
-        const p = resolvePeriod({ year: req.query.year })
-        const data = await citForPeriod(prisma, p.gte, p.lte)
+        const quarter = docQuy(req.query.quarter)
+        if (Number.isNaN(quarter)) return res.status(400).json(QUY_SAI)
+        const p = resolvePeriod({ year: req.query.year, quarter: quarter ?? undefined })
+        const data = await docTndn(prisma, p.gte, p.lte)
         res.json({
             success: true,
             data: {
                 form: '03/TNDN',
-                title: 'Tờ khai quyết toán thuế thu nhập doanh nghiệp',
+                title: quarter
+                    ? 'Tạm tính thuế thu nhập doanh nghiệp theo quý'
+                    : 'Tờ khai quyết toán thuế thu nhập doanh nghiệp',
                 period: p.period,
                 year: p.year,
+                quarter,
                 ...data,
+                taxRate: Math.round(data.citRate * 100), // trang web in phần trăm
             },
         })
     } catch (err: any) {
@@ -245,13 +212,15 @@ router.get('/cit-return', authMiddleware, XEM_THUE, async (req: AuthRequest, res
     }
 })
 
-// GET /api/tax/cit-quarterly?quarter=&year=
+// GET /api/tax/cit-quarterly?quarter=&year= — số của quý được hỏi (mặc định quý này) + `quarters`: đủ bốn quý cho bảng trên web
 router.get('/cit-quarterly', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
-        const quarter = Number(req.query.quarter) || Math.floor(new Date().getMonth() / 3) + 1
+        const hoi = docQuy(req.query.quarter)
+        if (Number.isNaN(hoi)) return res.status(400).json(QUY_SAI)
+        const quarter = hoi ?? Math.floor(new Date().getMonth() / 3) + 1
         const p = resolvePeriod({ quarter, year: req.query.year })
-        const data = await citForPeriod(prisma, p.gte, p.lte)
+        const quarters = await docTndnBonQuy(prisma, p.year)
         res.json({
             success: true,
             data: {
@@ -259,9 +228,9 @@ router.get('/cit-quarterly', authMiddleware, XEM_THUE, async (req: AuthRequest, 
                 title: 'Tạm tính thuế thu nhập doanh nghiệp theo quý',
                 period: p.period,
                 year: p.year,
-                quarter,
                 provisional: true,
-                ...data,
+                ...quarters[quarter - 1],
+                quarters,
             },
         })
     } catch (err: any) {
@@ -351,12 +320,12 @@ router.post('/export-xml', authMiddleware, XUAT_XML, async (req: AuthRequest, re
         } else if (type === 'cit') {
             maTKhai = '03/TNDN'
             tenTKhai = 'Tờ khai quyết toán thuế thu nhập doanh nghiệp'
-            const c = await citForPeriod(prisma, p.gte, p.lte)
+            const c = await docTndn(prisma, p.gte, p.lte)
             ctieu = `      <ctA1>${num(c.revenue)}</ctA1>
       <ctB1>${num(c.deductibleExpenses)}</ctB1>
       <ctC1>${num(c.taxableIncome)}</ctC1>
       <ctC4>${num(Math.max(c.taxableIncome, 0))}</ctC4>
-      <ctC7>${c.citRate * 100}</ctC7>
+      <ctC7>${num(c.citRate * 100)}</ctC7>
       <ctD1>${num(c.citPayable)}</ctD1>`
         } else {
             maTKhai = '05/KK-TNCN'

@@ -14,7 +14,8 @@ import { TRANG_THAI_TRA_VAO_SO, canButToanChiTien, cachChiTienCuaPhieuTra } from
 import { COA_SEED, accountName } from '../lib/chartOfAccounts'
 import { enforcePeriodLock, assertNotLocked } from '../lib/periodLock'
 import { ngayVN, ngayButToan, ngayVNCuaMoc, mocNgayLoc } from '../lib/vnTime'
-import { tinhB01, tinhB02, tinhB03 } from '../lib/baoCaoTaiChinh'
+import { tinhB01, tinhB02, tinhB03, tinhLaiLo, laKetChuyen, duNo } from '../lib/baoCaoTaiChinh'
+import { docTndn, chiTieuTndn, dongChiTieuTndn } from '../lib/toKhaiTndn'
 import { giaiTrinhKhaiBoSung } from '../lib/amendmentExplain'
 import { ganTienChoMoc, type MocNghiaVu } from '../lib/taxCalendar'
 import { nguongChiuThueHKD } from '../lib/taxAudit'
@@ -5610,10 +5611,9 @@ router.post('/z-reports', authMiddleware, SUA_THUE, async (req: AuthRequest, res
     }
 })
 
-// Quarterly Corporate Income Tax declaration per TT200/2014 + circular 80/2021.
-// Line codes (ct01..ct07) match mã chỉ tiêu on form 03/TNDN.
-
-const CIT_DEFAULT_RATE = 20 // % — standard CIT rate
+/* Tờ khai 03/TNDN theo quý, số tự tính từ sổ. Phép tính và bảy chỉ tiêu ct01…ct07 nằm ở lib/toKhaiTndn, CHUNG với trang
+ * «Thuế TNDN» (/api/tax/cit-return) ⇒ hai trang của cùng một quý ra cùng một số. Bản cũ ở đây cộng GỘP bên Có của doanh thu
+ * và bên Nợ của chi phí nên tính thuế cả trên phiếu đã huỷ (sửa 20/12/2026). */
 
 function citQuarterRange(year: number, quarter: number) {
     const startMonth = (quarter - 1) * 3 // 0,3,6,9
@@ -5631,54 +5631,19 @@ function citPeriodKey(year: number, quarter: number) {
 
 async function computeCitLines(prisma: any, year: number, quarter: number) {
     const { dateGte, dateLte } = citQuarterRange(year, quarter)
-    const entries = await prisma.journalEntry.findMany({
-        where: { date: { gte: dateGte, lte: dateLte } },
-        select: { debitAccount: true, creditAccount: true, amount: true },
-    })
-
-    const sumCredit = (prefix: string) =>
-        entries.filter((e: any) => e.creditAccount?.startsWith(prefix))
-            .reduce((s: number, e: any) => s + (e.amount || 0), 0)
-    const sumDebit = (prefix: string) =>
-        entries.filter((e: any) => e.debitAccount?.startsWith(prefix))
-            .reduce((s: number, e: any) => s + (e.amount || 0), 0)
-
-    const rev511 = sumCredit('511')
-    const rev515 = sumCredit('515')
-    const rev711 = sumCredit('711')
-    const exp632 = sumDebit('632')
-    const exp635 = sumDebit('635')
-    const exp641 = sumDebit('641')
-    const exp642 = sumDebit('642')
-    const exp811 = sumDebit('811')
-
-    const totalRevenue = rev511 + rev515 + rev711
-    const totalExpenses = exp632 + exp635 + exp641 + exp642 + exp811
-
-    const ct01 = totalRevenue
-    const ct02 = 0
-    const ct03 = ct01 - totalExpenses
-    const ct04 = 0
-    const ct05 = Math.max(0, ct03 - ct04)
-    const ct06 = CIT_DEFAULT_RATE
-    const ct07 = Math.round(ct05 * ct06 / 100)
-
-    const lineItems = [
-        { code: 'ct01', label: 'Tổng doanh thu', value: ct01 },
-        { code: 'ct02', label: 'Doanh thu miễn thuế', value: ct02 },
-        { code: 'ct03', label: 'Thu nhập chịu thuế', value: ct03 },
-        { code: 'ct04', label: 'Lỗ kết chuyển', value: ct04 },
-        { code: 'ct05', label: 'TNCT sau chuyển lỗ', value: ct05 },
-        { code: 'ct06', label: 'Thuế suất (%)', value: ct06 },
-        { code: 'ct07', label: 'Thuế TNDN phải nộp', value: ct07 },
-    ]
-
+    const so = await docTndn(prisma, dateGte, dateLte)
+    const chiTieu = chiTieuTndn(so)
     return {
-        lineItems,
-        revenue: { tk511: rev511, tk515: rev515, tk711: rev711, total: totalRevenue },
-        expenses: { tk632: exp632, tk635: exp635, tk641: exp641, tk642: exp642, tk811: exp811, total: totalExpenses },
+        ...chiTieu, // ct01…ct07 + taxRate: tab «03/TNDN» đọc thẳng theo tên
+        lineItems: dongChiTieuTndn(chiTieu),
+        revenue: { tk511: so.grossSales, tk521: so.salesDeductions, tk515: so.financialIncome, tk711: so.otherIncome, total: so.revenue },
+        expenses: { tk632: so.cogs, tk635: so.financialExpense, tk641: so.sellingExpense, tk642: so.adminExpense, tk811: so.otherExpense, total: so.deductibleExpenses },
     }
 }
+
+/** ct01…ct07 của tờ khai đã lưu, lấy lại từ lineItems trong notes — bảng «Tờ khai đã lưu» trên web đọc theo tên. */
+const chiTieuDaLuu = (lineItems: any[]) =>
+    Object.fromEntries(lineItems.filter(l => /^ct0[1-7]$/.test(String(l?.code))).map(l => [l.code, l.value]))
 
 // GET /api/tax/cit-declaration/calculate?year=2026&quarter=1
 router.get('/cit-declaration/calculate', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
@@ -5707,9 +5672,11 @@ router.get('/cit-declaration', authMiddleware, XEM_THUE, async (req: AuthRequest
             orderBy: [{ year: 'desc' }, { quarter: 'desc' }],
         })
         const data = rows.map(r => {
-            let lineItems: any[] = []
-            try { lineItems = r.notes ? JSON.parse(r.notes).lineItems || [] : [] } catch (_) { }
+            let ghi: any = {}
+            try { ghi = r.notes ? JSON.parse(r.notes) || {} : {} } catch (_) { }
+            const lineItems: any[] = Array.isArray(ghi.lineItems) ? ghi.lineItems : []
             return {
+                ...chiTieuDaLuu(lineItems), taxRate: ghi.taxRate ?? null,
                 id: r.id, period: r.period, year: r.year, quarter: r.quarter,
                 formType: r.formType, status: r.status,
                 taxCode: r.taxCode, companyName: r.companyName,
@@ -5762,12 +5729,14 @@ router.post('/cit-declaration', authMiddleware, KHAI_TNDN, async (req: AuthReque
 
         // If lineItems weren't supplied, compute from journal entries
         let lineItems = bodyLines
+        let taxRate: number | null = Number(req.body.taxRate) || null
         if (!lineItems || lineItems.length === 0) {
             const computed = await computeCitLines(prisma, year, quarter)
             lineItems = computed.lineItems
+            taxRate = computed.taxRate
         }
 
-        const payload = JSON.stringify({ lineItems, userNotes: notesText })
+        const payload = JSON.stringify({ lineItems, taxRate, userNotes: notesText })
 
         const data = await prisma.taxDeclaration.create({
             data: {
@@ -5787,7 +5756,7 @@ router.post('/cit-declaration', authMiddleware, KHAI_TNDN, async (req: AuthReque
 
         res.status(201).json({
             success: true,
-            data: { ...data, lineItems },
+            data: { ...chiTieuDaLuu(lineItems), taxRate, ...data, lineItems },
         })
     } catch (err: any) {
         console.error('POST /cit-declaration error:', err)
@@ -5881,10 +5850,11 @@ router.get('/cit-declaration/appendix/pl01-2', authMiddleware, XEM_THUE, async (
         }
         const { dateGte, dateLte } = citQuarterRange(year, quarter)
 
-        const entries = await prisma.journalEntry.findMany({
+        // Số THUẦN như tờ khai (Nợ − Có, bỏ bút kết chuyển): cộng riêng bên Nợ là tính cả giá vốn của phiếu đã huỷ
+        const entries = (await prisma.journalEntry.findMany({
             where: { date: { gte: dateGte, lte: dateLte } },
-            select: { debitAccount: true, debitAccountName: true, amount: true },
-        })
+            select: { debitAccount: true, debitAccountName: true, creditAccount: true, creditAccountName: true, amount: true },
+        })).filter((e: any) => !laKetChuyen(e))
 
         const groups: Array<{ code: string; label: string }> = [
             { code: '632', label: 'Giá vốn hàng bán' },
@@ -5896,22 +5866,23 @@ router.get('/cit-declaration/appendix/pl01-2', authMiddleware, XEM_THUE, async (
 
         // Aggregate amounts and collect sub-account breakdown per group
         const rows = groups.map((g, idx) => {
-            const matched = entries.filter((e: any) => e.debitAccount?.startsWith(g.code))
-            const amount = matched.reduce((s: number, e: any) => s + (e.amount || 0), 0)
+            const matched = entries.filter((e: any) => e.debitAccount?.startsWith(g.code) || e.creditAccount?.startsWith(g.code))
             const subMap: Record<string, { code: string; name: string; amount: number; count: number }> = {}
             for (const e of matched) {
-                const k = e.debitAccount
-                if (!subMap[k]) subMap[k] = { code: k, name: e.debitAccountName || k, amount: 0, count: 0 }
-                subMap[k].amount += e.amount || 0
-                subMap[k].count += 1
+                for (const [k, ten, dau] of [[e.debitAccount, e.debitAccountName, 1], [e.creditAccount, e.creditAccountName, -1]] as const) {
+                    if (!k?.startsWith(g.code)) continue
+                    if (!subMap[k]) subMap[k] = { code: k, name: ten || k, amount: 0, count: 0 }
+                    subMap[k].amount += dau * (e.amount || 0)
+                    subMap[k].count += 1
+                }
             }
             return {
                 stt: idx + 1,
                 accountCode: g.code,
                 accountName: g.label,
-                amount,
+                amount: Math.round(duNo(entries, g.code)),
                 entryCount: matched.length,
-                breakdown: Object.values(subMap).sort((a, b) => b.amount - a.amount),
+                breakdown: Object.values(subMap).map(s => ({ ...s, amount: Math.round(s.amount) })).sort((a, b) => b.amount - a.amount),
             }
         })
 
@@ -6469,6 +6440,12 @@ function netCreditChange(entries: CashFlowEntry[], prefixes: string[]): number {
     return sumCreditsTo(entries, prefixes) - sumDebitsTo(entries, prefixes)
 }
 
+/** Tiền đã chi cho một tài khoản (Nợ TK / Có 111|112), trừ bút đảo của chính khoản chi đó (Nợ 111|112 / Có TK). */
+function netCashPaid(entries: CashFlowEntry[], account: string): number {
+    const withCash = entries.filter(e => startsWithAny(e.debitAccount, ['111', '112']) || startsWithAny(e.creditAccount, ['111', '112']))
+    return netDebitChange(withCash, [account])
+}
+
 function cashFlowDateRange(year: number, month?: number) {
     if (month) {
         const startDate = `${year}-${String(month).padStart(2, '0')}-01`
@@ -6482,57 +6459,44 @@ function cashFlowDateRange(year: number, month?: number) {
 async function computeCashFlow(prisma: any, year: number, month?: number) {
     const { startDate, endDate } = cashFlowDateRange(year, month)
 
-    let periodEntries: CashFlowEntry[] = []
-    try {
-        periodEntries = await prisma.journalEntry.findMany({
-            where: { date: { gte: startDate, lte: endDate } },
-            select: { debitAccount: true, creditAccount: true, amount: true },
-        })
-    } catch (_) { periodEntries = [] }
+    // Đọc sổ hỏng thì NÉM (route trả 500). Bản cũ nuốt thành sổ rỗng nên mất kết nối là cả báo cáo hiện 0đ như số thật.
+    const periodEntries: CashFlowEntry[] = await prisma.journalEntry.findMany({
+        where: { date: { gte: startDate, lte: endDate } },
+        select: { debitAccount: true, creditAccount: true, amount: true },
+    })
+    const openingEntries: CashFlowEntry[] = await prisma.journalEntry.findMany({
+        where: { date: { lt: startDate } },
+        select: { debitAccount: true, creditAccount: true, amount: true },
+    })
 
-    let openingEntries: CashFlowEntry[] = []
-    try {
-        openingEntries = await prisma.journalEntry.findMany({
-            where: { date: { lt: startDate } },
-            select: { debitAccount: true, creditAccount: true, amount: true },
-        })
-    } catch (_) { openingEntries = [] }
+    /* Phương pháp gián tiếp: lãi THUẦN ± biến động thuần của công nợ, tồn kho. Lãi mà cộng gộp thì phiếu đã huỷ vẫn nằm trong [01]
+     * trong khi công nợ và tồn kho của nó đã triệt tiêu ⇒ dòng tiền thừa ra đúng phần lãi đó (sửa 20/12/2026). */
+    const kq = tinhLaiLo(periodEntries)
+    const ct01 = kq.loiNhuanTruocThue
 
-    const rev511 = sumCreditsTo(periodEntries, ['511'])
-    const rev515 = sumCreditsTo(periodEntries, ['515'])
-    const rev711 = sumCreditsTo(periodEntries, ['711'])
-    const exp632 = sumDebitsTo(periodEntries, ['632'])
-    const exp635 = sumDebitsTo(periodEntries, ['635'])
-    const exp641 = sumDebitsTo(periodEntries, ['641'])
-    const exp642 = sumDebitsTo(periodEntries, ['642'])
-    const exp811 = sumDebitsTo(periodEntries, ['811'])
-    const totalRevenue = rev511 + rev515 + rev711
-    const totalExpenses = exp632 + exp635 + exp641 + exp642 + exp811
-    const ct01 = totalRevenue - totalExpenses
-
-    const ct02 = sumCreditsTo(periodEntries, ['214'])
+    // Nợ 214 / Có 211|213 là xoá sổ tài sản lúc thanh lý, không phải đảo khấu hao
+    const ct02 = netCreditChange(periodEntries.filter(e => !startsWithAny(e.creditAccount, ['211', '212', '213', '217'])), ['214'])
     const ct03 = netCreditChange(periodEntries, ['229'])
     const ct04 = netCreditChange(periodEntries, ['413'])
     const ct05 = 0
-    const ct06 = exp635 - rev515
+    const ct06 = kq.chiPhiTaiChinh - kq.doanhThuTaiChinh
 
     const ct08 = ct01 + ct02 + ct03 + ct04 + ct05 + ct06
 
-    const deltaReceivables = netDebitChange(periodEntries, ['131'])
+    /* Nhóm tài khoản theo hướng dẫn lập mã 09, 10, 11 của B03-DN (TT 200). Bản cũ chỉ đọc 131, 331 và 152/155/156: thuế GTGT, lương,
+     * phải thu và phải trả khác (138, 338) rơi khỏi báo cáo nên tiền cuối kỳ [70] không khớp sổ quỹ. */
+    const deltaReceivables = netDebitChange(periodEntries, ['131', '133', '136', '138', '141', '244'])
     const ct09 = -deltaReceivables
-    const deltaInventory = netDebitChange(periodEntries, ['152', '155', '156'])
+    const deltaInventory = netDebitChange(periodEntries, ['15'])
     const ct10 = -deltaInventory
-    const deltaPayables = netCreditChange(periodEntries, ['331'])
+    // Trừ 3334: thuế TNDN tính trên lãi không nằm trong [01], còn phần đã nộp có dòng riêng [15]
+    const deltaPayables = netCreditChange(periodEntries, ['331', '333', '334', '335', '336', '338']) - netCreditChange(periodEntries, ['3334'])
     const ct11 = deltaPayables
     const deltaPrepaid = netDebitChange(periodEntries, ['142', '242'])
     const ct12 = -deltaPrepaid
 
-    const ct14 = -periodEntries
-        .filter(e => e.debitAccount?.startsWith('635') && startsWithAny(e.creditAccount, ['111', '112']))
-        .reduce((s, e) => s + (e.amount || 0), 0)
-    const ct15 = -periodEntries
-        .filter(e => e.debitAccount?.startsWith('3334') && startsWithAny(e.creditAccount, ['111', '112']))
-        .reduce((s, e) => s + (e.amount || 0), 0)
+    const ct14 = -netCashPaid(periodEntries, '635')
+    const ct15 = -netCashPaid(periodEntries, '3334')
 
     const ct20 = ct08 + ct09 + ct10 + ct11 + ct12 + ct14 + ct15
 
@@ -6550,9 +6514,7 @@ async function computeCashFlow(prisma: any, year: number, month?: number) {
     const ct34 = -periodEntries
         .filter(e => e.debitAccount?.startsWith('341') && startsWithAny(e.creditAccount, ['111', '112']))
         .reduce((s, e) => s + (e.amount || 0), 0)
-    const ct36 = -periodEntries
-        .filter(e => e.debitAccount?.startsWith('421') && startsWithAny(e.creditAccount, ['111', '112']))
-        .reduce((s, e) => s + (e.amount || 0), 0)
+    const ct36 = -netCashPaid(periodEntries, '421')
     const ct40 = ct33 + ct34 + ct36
 
     const ct50 = ct20 + ct30 + ct40
@@ -7464,20 +7426,19 @@ router.get('/budget-vs-actual', authMiddleware, XEM_THUE, async (req: AuthReques
 
 type LedgerEntry = { date: string; debitAccount: string; creditAccount: string; amount: number; description?: string | null; reference?: string | null }
 
+// Đọc hỏng thì NÉM: hai route gọi hàm này đều trả 500. Trả mảng rỗng là báo cáo ra toàn số 0 mà không ai biết sổ chưa đọc được.
 async function loadJournalEntries(prisma: any, startDate?: string, endDate?: string): Promise<LedgerEntry[]> {
-    try {
-        const where: any = {}
-        if (startDate || endDate) {
-            where.date = {
-                ...(startDate ? { gte: startDate } : {}),
-                ...(endDate ? { lte: endDate } : {}),
-            }
+    const where: any = {}
+    if (startDate || endDate) {
+        where.date = {
+            ...(startDate ? { gte: startDate } : {}),
+            ...(endDate ? { lte: endDate } : {}),
         }
-        return await prisma.journalEntry.findMany({
-            where,
-            orderBy: [{ date: 'asc' }, { createdAt: 'asc' }],
-        })
-    } catch (_) { return [] }
+    }
+    return prisma.journalEntry.findMany({
+        where,
+        orderBy: [{ date: 'asc' }, { createdAt: 'asc' }],
+    })
 }
 
 function balanceForCode(entries: LedgerEntry[], code: string, nature: string | null): { debits: number; credits: number; balance: number } {
@@ -7511,21 +7472,20 @@ router.get('/reports/summary', authMiddleware, XEM_THUE, async (req: AuthRequest
         const netDr = (es: LedgerEntry[], prefixes: string[]) => sumDr(es, prefixes) - sumCr(es, prefixes)
         const netCr = (es: LedgerEntry[], prefixes: string[]) => sumCr(es, prefixes) - sumDr(es, prefixes)
 
-        // Income statement (period flows)
-        const revenue511 = sumCr(periodEntries, ['511'])
-        const revenue515 = sumCr(periodEntries, ['515'])
-        const revenue711 = sumCr(periodEntries, ['711'])
-        const totalRevenue = revenue511 + revenue515 + revenue711
-        const cogs = sumDr(periodEntries, ['632'])
-        const opex = sumDr(periodEntries, ['641', '642'])
-        const finExp = sumDr(periodEntries, ['635'])
-        const otherExp = sumDr(periodEntries, ['811'])
-        const cit = sumDr(periodEntries, ['821'])
+        // Income statement (period flows) — số thuần, chung phép tính với B02 và tờ khai TNDN. Bản cũ cộng gộp cả phiếu đã huỷ.
+        const kq = tinhLaiLo(periodEntries)
+        const netSales = kq.doanhThuThuan
+        const totalRevenue = netSales + kq.doanhThuTaiChinh + kq.thuNhapKhac
+        const cogs = kq.giaVon
+        const opex = kq.chiPhiBanHang + kq.chiPhiQuanLy
+        const finExp = kq.chiPhiTaiChinh
+        const otherExp = kq.chiPhiKhac
+        const cit = kq.chiPhiThueTNDN
         const totalExpenses = cogs + opex + finExp + otherExp + cit
-        const grossProfit = revenue511 - cogs
+        const grossProfit = kq.loiNhuanGop
         const operatingProfit = grossProfit - opex
-        const profitBeforeTax = totalRevenue - (cogs + opex + finExp + otherExp)
-        const netProfit = profitBeforeTax - cit
+        const profitBeforeTax = kq.loiNhuanTruocThue
+        const netProfit = kq.loiNhuanSauThue
 
         // Balance sheet (ending balances)
         const currentAssets = netDr(allUntilEnd, ['111', '112', '121', '128', '131', '133', '138', '141', '142', '152', '153', '154', '155', '156', '157'])
@@ -7546,7 +7506,7 @@ router.get('/reports/summary', authMiddleware, XEM_THUE, async (req: AuthRequest
         const currentRatio = currentLiabilities === 0 ? null : currentAssets / currentLiabilities
         const debtRatio = totalAssets === 0 ? null : totalLiabilities / totalAssets
         const roe = equity === 0 ? null : netProfit / equity
-        const grossMargin = revenue511 === 0 ? null : grossProfit / revenue511
+        const grossMargin = netSales === 0 ? null : grossProfit / netSales
         const netMargin = totalRevenue === 0 ? null : netProfit / totalRevenue
 
         res.json({
@@ -7554,7 +7514,7 @@ router.get('/reports/summary', authMiddleware, XEM_THUE, async (req: AuthRequest
             data: {
                 year, startDate, endDate,
                 incomeStatement: {
-                    revenue: { sales: revenue511, financial: revenue515, other: revenue711, total: totalRevenue },
+                    revenue: { sales: netSales, financial: kq.doanhThuTaiChinh, other: kq.thuNhapKhac, total: totalRevenue },
                     cogs,
                     grossProfit,
                     operatingExpenses: opex,

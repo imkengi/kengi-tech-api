@@ -308,33 +308,57 @@ export interface KetQuaB02 {
     docDuoc: boolean
 }
 
-function tinhSoB02(d: DongSo[]): SoB02 {
-    const doanhThu = duCo(d, '511')
-    const giamTruDoanhThu = duNo(d, '521')
+/**
+ * Bút toán KẾT CHUYỂN cuối kỳ: đưa số dư TK 5–8 về 0 để khoá sổ, KHÔNG phải doanh thu hay chi phí phát sinh. Cộng lẫn vào thì
+ * kỳ nào đã khoá sổ, doanh thu / chi phí / lãi thuần của kỳ đó đều ra 0.
+ *   · một vế là 911: Nợ 511 / Có 911 · Nợ 911 / Có 632 · Nợ 911 / Có 421…
+ *   · Nợ 511 / Có 521: đưa giảm trừ doanh thu về 511 trước khi đẩy sang 911 (routes/accounting.ts). Chứng từ bán và trả hàng
+ *     luôn ghi 521 đối ứng 111|112|131, nên cặp này không lẫn với bút đảo VOID-DISC-.
+ * Nhận theo TÀI KHOẢN chứ không theo referenceType 'closing': bút kết chuyển gõ tay ở Sổ Nhật Ký mang nhãn khác.
+ * CHỈ dùng cho báo cáo lãi lỗ. B01 phải GIỮ các bút này — chính chúng đưa lãi sang 421.
+ */
+export function laKetChuyen(e: { debitAccount?: string | null; creditAccount?: string | null }): boolean {
+    const no = e.debitAccount || '', co = e.creditAccount || ''
+    return no.startsWith('911') || co.startsWith('911') || (no.startsWith('511') && co.startsWith('521'))
+}
+
+/**
+ * LÃI / LỖ CỦA MỘT KỲ — MỘT phép tính cho mọi nơi (20/12/2026): B02, tờ khai và tạm tính TNDN (lib/toKhaiTndn), lưu chuyển tiền
+ * gián tiếp và tổng hợp năm (routes/tax), tạm nộp TNDN quý (lib/lichNghiaVuThue), quyết toán TNDN có điều chỉnh (lib/citAdjustment).
+ *
+ * Số THUẦN từng tài khoản: phát sinh trừ bút đảo (VOID-, REV-) và bút điều chỉnh (ADJ-), trừ TK 521, bỏ bút kết chuyển. Trước đó
+ * mỗi nơi tự cộng một kiểu: routes/tax cộng GỘP bên Có của doanh thu và bên Nợ của chi phí nên phiếu đã huỷ vẫn nằm trong lãi
+ * tính thuế; citAdjustment và lichNghiaVuThue trừ bút đảo nhưng quên TK 521. Cần lãi từ sổ thì gọi hàm này, đừng tự cộng lại.
+ *
+ * Sổ có bút toán lẻ đồng (giá vốn bình quân): làm tròn TỪNG tài khoản rồi mới cộng trừ, nên mọi dòng trên báo cáo cộng khớp từng
+ * đồng. Làm tròn sau cùng thì «doanh thu − chi phí» có thể lệch lãi 1–2đ ngay trên mặt tờ khai.
+ */
+export function tinhLaiLo(dong: DongSo[]): SoB02 {
+    const d = dong.filter(e => !laKetChuyen(e))
+    const co = (tk: string) => Math.round(duCo(d, tk))
+    const no = (tk: string) => Math.round(duNo(d, tk))
+
+    const doanhThu = co('511')
+    const giamTruDoanhThu = no('521')
     const doanhThuThuan = doanhThu - giamTruDoanhThu
-    const giaVon = duNo(d, '632')
+    const giaVon = no('632')
     const loiNhuanGop = doanhThuThuan - giaVon
-    const doanhThuTaiChinh = duCo(d, '515')
-    const chiPhiTaiChinh = duNo(d, '635')
-    const chiPhiBanHang = duNo(d, '641')
-    const chiPhiQuanLy = duNo(d, '642')
+    const doanhThuTaiChinh = co('515')
+    const chiPhiTaiChinh = no('635')
+    const chiPhiBanHang = no('641')
+    const chiPhiQuanLy = no('642')
     const loiNhuanThuan = loiNhuanGop + doanhThuTaiChinh - chiPhiTaiChinh - chiPhiBanHang - chiPhiQuanLy
-    const thuNhapKhac = duCo(d, '711')
-    const chiPhiKhac = duNo(d, '811')
+    const thuNhapKhac = co('711')
+    const chiPhiKhac = no('811')
     const loiNhuanKhac = thuNhapKhac - chiPhiKhac
     const loiNhuanTruocThue = loiNhuanThuan + loiNhuanKhac
-    const chiPhiThueTNDN = duNo(d, '821')
+    const chiPhiThueTNDN = no('821')
     const loiNhuanSauThue = loiNhuanTruocThue - chiPhiThueTNDN
 
-    const r = Math.round
     return {
-        doanhThu: r(doanhThu), giamTruDoanhThu: r(giamTruDoanhThu), doanhThuThuan: r(doanhThuThuan),
-        giaVon: r(giaVon), loiNhuanGop: r(loiNhuanGop),
-        doanhThuTaiChinh: r(doanhThuTaiChinh), chiPhiTaiChinh: r(chiPhiTaiChinh),
-        chiPhiBanHang: r(chiPhiBanHang), chiPhiQuanLy: r(chiPhiQuanLy), loiNhuanThuan: r(loiNhuanThuan),
-        thuNhapKhac: r(thuNhapKhac), chiPhiKhac: r(chiPhiKhac), loiNhuanKhac: r(loiNhuanKhac),
-        loiNhuanTruocThue: r(loiNhuanTruocThue), chiPhiThueTNDN: r(chiPhiThueTNDN),
-        loiNhuanSauThue: r(loiNhuanSauThue),
+        doanhThu, giamTruDoanhThu, doanhThuThuan, giaVon, loiNhuanGop,
+        doanhThuTaiChinh, chiPhiTaiChinh, chiPhiBanHang, chiPhiQuanLy, loiNhuanThuan,
+        thuNhapKhac, chiPhiKhac, loiNhuanKhac, loiNhuanTruocThue, chiPhiThueTNDN, loiNhuanSauThue,
     }
 }
 
@@ -353,8 +377,9 @@ export async function tinhB02(
         ? await docSo(prisma, { date: { gte: luiNam(opts.tu), lte: luiNam(opts.den) } })
         : null
 
-    const kyNay = tinhSoB02(nay.dong)
-    const chiPhiNhanCong622 = Math.round(duNo(nay.dong, '622'))
+    const kyNay = tinhLaiLo(nay.dong)
+    // Bỏ bút kết chuyển như trên: khoá sổ đẩy 622 sang 911 thì số dư về 0, cảnh báo bên dưới tắt oan
+    const chiPhiNhanCong622 = Math.round(duNo(nay.dong.filter(e => !laKetChuyen(e)), '622'))
     const vatDauRa = Math.round(duCo(nay.dong, '3331'))
 
     const canhBao: string[] = []
@@ -371,7 +396,7 @@ export async function tinhB02(
     return {
         tu: opts.tu, den: opts.den,
         kyNay,
-        kyTruoc: truoc ? tinhSoB02(truoc.dong) : null,
+        kyTruoc: truoc ? tinhLaiLo(truoc.dong) : null,
         chiPhiNhanCong622, vatDauRa, canhBao,
         docDuoc: nay.docDuoc,
     }

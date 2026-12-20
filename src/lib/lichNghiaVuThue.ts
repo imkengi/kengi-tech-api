@@ -9,6 +9,7 @@
 
 import { ganTienChoMoc, type MocNghiaVu } from './taxCalendar'
 import { suyHoSoThue, gieoLichNghiaVu } from './taxCalendarStore'
+import { tinhLaiLo } from './baoCaoTaiChinh'
 import { ngayVN } from './vnTime'
 
 /* Bảng CHƯA MIGRATE (P2021) thì coi như rỗng — cửa hàng chưa bật tính năng đó, đúng là không có
@@ -117,19 +118,16 @@ export async function docLichNghiaVu(prisma: any, q: ThamSoLich) {
             where: { date: { gte: `${year}-01-01`, lte: `${year}-12-31` } },
             select: { date: true, debitAccount: true, creditAccount: true, amount: true },
         }).catch(rongNeuChuaCoBang)
-        const laiTheoQuy = new Map<number, number>()
-        const laDoanhThu = (tk: string) => /^(511|515|711)/.test(tk)
-        const laChiPhi = (tk: string) => /^(632|635|641|642|811)/.test(tk)
+        // Lãi từng quý bằng phép tính chung với tờ khai TNDN (tinhLaiLo). Quý chưa có bút toán nào thì KHÔNG có trong map.
+        const butToanTheoQuy = new Map<number, any[]>()
         for (const e of btNam) {
             const q = Math.ceil(Number(String(e.date).slice(5, 7)) / 3)
             if (!q) continue
-            let v = 0
-            if (laDoanhThu(String(e.creditAccount || ''))) v += e.amount
-            if (laDoanhThu(String(e.debitAccount || ''))) v -= e.amount
-            if (laChiPhi(String(e.debitAccount || ''))) v -= e.amount
-            if (laChiPhi(String(e.creditAccount || ''))) v += e.amount
-            laiTheoQuy.set(q, (laiTheoQuy.get(q) || 0) + v)
+            if (!butToanTheoQuy.has(q)) butToanTheoQuy.set(q, [])
+            butToanTheoQuy.get(q)!.push(e)
         }
+        const laiTheoQuy = new Map(Array.from(butToanTheoQuy,
+            ([q, dong]): [number, number] => [q, tinhLaiLo(dong).loiNhuanTruocThue]))
 
         const dtNamTruoc: any[] = await prisma.journalEntry.findMany({
             where: { date: { gte: `${year - 1}-01-01`, lte: `${year - 1}-12-31` } },

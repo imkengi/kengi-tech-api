@@ -17,39 +17,39 @@
  * tính lại — một nguồn sự thật, sửa luật một chỗ.
  */
 
+import { tinhLaiLo, type DongSo } from './baoCaoTaiChinh'
+
 /**
  * Lãi/lỗ kế toán từng năm trong 6 năm gần nhất (dương = lãi).
  *
- * Gộp bằng SQL thô: quét 6 năm bút toán về ứng dụng rồi cộng trong JavaScript có
- * thể kéo về hàng chục nghìn dòng — quá nặng cho pool kết nối nhỏ của mỗi cửa
- * hàng. Nhóm doanh thu/chi phí lấy đúng như phép tính quyết toán sẵn có để hai
- * nơi không ra hai số khác nhau.
+ * SQL chỉ gom theo (năm, TK Nợ, TK Có): 6 năm bút toán còn vài trăm dòng, không
+ * kéo hàng chục nghìn dòng về ứng dụng (pool mỗi cửa hàng rất nhỏ). Phép cộng
+ * lãi là tinhLaiLo, CHUNG với tờ khai TNDN và B02 — bản cũ tự cộng bằng CASE WHEN
+ * nên quên TK 521, và năm nào đã kết chuyển sang 911 thì lãi năm đó ra 0.
  */
 export async function layLaiLoTheoNam(prisma: any, nam: number): Promise<Map<number, number>> {
-    const ra = new Map<number, number>()
-    const DT = ['511', '515', '711']
-    const CP = ['632', '635', '641', '642', '811']
-    const dieuKien = (cot: string, ds: string[]) =>
-        ds.map(p => `"${cot}" LIKE '${p}%'`).join(' OR ')
+    let rows: any[]
     try {
-        const rows: any[] = await prisma.$queryRawUnsafe(`
-            SELECT LEFT(date, 4) AS nam,
-                   SUM(CASE WHEN ${dieuKien('creditAccount', DT)} THEN amount ELSE 0 END)::float8
-                 - SUM(CASE WHEN ${dieuKien('debitAccount', DT)}  THEN amount ELSE 0 END)::float8 AS doanhthu,
-                   SUM(CASE WHEN ${dieuKien('debitAccount', CP)}  THEN amount ELSE 0 END)::float8
-                 - SUM(CASE WHEN ${dieuKien('creditAccount', CP)} THEN amount ELSE 0 END)::float8 AS chiphi
+        rows = await prisma.$queryRawUnsafe(`
+            SELECT LEFT(date, 4) AS nam, "debitAccount", "creditAccount", SUM(amount)::float8 AS amount
             FROM "JournalEntry"
             WHERE date >= '${nam - 5}-01-01' AND date <= '${nam}-12-31'
-            GROUP BY 1
+            GROUP BY 1, 2, 3
         `)
-        for (const r of rows || []) {
-            ra.set(Number(r.nam), Math.round((Number(r.doanhthu) || 0) - (Number(r.chiphi) || 0)))
-        }
-    } catch {
-        /* Thiếu bảng hoặc SQL không chạy được: trả map rỗng để phần chuyển lỗ bỏ
-         * qua, thay vì làm hỏng cả bảng quyết toán. */
+    } catch (e: any) {
+        /* Cửa hàng CHƯA có bảng sổ ⇒ map rỗng, phần chuyển lỗ bỏ qua. Lỗi đọc khác
+         * phải nổi lên: nuốt thành rỗng là bảng quyết toán hiện «lãi kế toán 0đ,
+         * không phải nộp thuế» trong khi chưa đọc được sổ. */
+        if (/does not exist/i.test(String(e?.message || ''))) return new Map()
+        throw e
     }
-    return ra
+    const theoNam = new Map<number, DongSo[]>()
+    for (const r of rows || []) {
+        const n = Number(r.nam)
+        if (!theoNam.has(n)) theoNam.set(n, [])
+        theoNam.get(n)!.push({ debitAccount: r.debitAccount, creditAccount: r.creditAccount, amount: Number(r.amount) || 0 })
+    }
+    return new Map(Array.from(theoNam, ([n, dong]): [number, number] => [n, tinhLaiLo(dong).loiNhuanTruocThue]))
 }
 
 /** Thuế TNDN đã tạm nộp trong năm = phát sinh Nợ TK 3334 (đã nộp vào ngân sách) */
