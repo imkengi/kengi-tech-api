@@ -17,7 +17,7 @@ import { coNguoiMuaTay, ghepGiaKhachTheoDong, giaKhachMonCuaDon, khachTraTuGhiCh
 import type { GiaKhachMon } from '../src/lib/hoaDonMii'
 import { ghiChuDonMii } from '../src/lib/miiShopee'
 import { xuatHoaDonMii } from '../src/services/hoaDonMii'
-import { findInvoiceQueue, invoiceQueueStats, issueInvoiceForTransaction, miiChoXuatTheoNgay } from '../src/routes/einvoice'
+import { findInvoiceQueue, invoiceQueueStats, issueInvoiceForTransaction, luuHoaDonDaPhatHanh, miiChoXuatTheoNgay } from '../src/routes/einvoice'
 import { luuGiaKhachMon } from '../src/services/giaKhachMii'
 import { getProvider } from '../src/services/einvoice'
 
@@ -489,6 +489,40 @@ async function chay() {
         ca('có bảng khiếu nại MII thì tính là đang trả hàng; chưa có bảng thì không nhắc tới', tat.cau.filter(c => c.sql.includes('$4')).every(c => c.sql.includes('"MiiTraHang"')) && bat.cau.every(c => !c.sql.includes('"MiiTraHang"')))
         ca('tên + địa chỉ S-Retail không ra hàng đợi', [tat.cau[0], bat.cau[0]].every(c => bang(gon(c.sql).match(/THEN NULL ELSE (?:t\."customerName"|c\.address) END/g), ['THEN NULL ELSE t."customerName" END', 'THEN NULL ELSE c.address END'])), gon(tat.cau[0].sql).slice(0, 400))
         ca('tiền hàng đợi của đơn MII không lấy giá trên phiếu', [...tat.cau, ...bat.cau, ...batCoBang.cau].every(c => !/SUM\(t\.total\)|, t\.total,/.test(c.sql)))
+    }
+    nhom('J. Nhà cung cấp đã phát hành mà cơ sở dữ liệu mất kết nối đúng lúc lưu')
+    {
+        const im = console.warn; console.warn = () => { }
+        const P = (code: string) => Object.assign(new Error(code), { code })
+        /** Bảng hoá đơn giả: lần lưu thứ n ném loi[n]; `daGhi` ⇒ máy chủ đã ghi xong rồi mới rớt kết nối. */
+        const bangHd = (loi: (string | null)[], daGhi = false) => {
+            const hd: any[] = []; let goi = 0
+            return { hd, soLan: () => goi, sp: { eInvoice: {
+                findFirst: async (a: any) => hd.find(h => h.invoiceNumber === a.where.invoiceNumber && h.transactionId === a.where.transactionId) || null,
+                create: async (a: any) => { const l = loi[goi++]; if (!l || daGhi) hd.push(a.data); if (l) throw P(l); return a.data },
+            } } }
+        }
+        const to = { transactionId: 'tx-1', invoiceNumber: '901', status: 'SENT' }
+        const nghi: number[] = []; const cho = async (ms: number) => { nghi.push(ms) }
+        const a = bangHd(['P1001', 'P1017', 'P2024'])
+        ca('rớt ba lần rồi lại được ⇒ lưu đúng một bản', (await luuHoaDonDaPhatHanh(a.sp, to, cho)).invoiceNumber === '901' && a.hd.length === 1 && a.soLan() === 4, a.hd)
+        const b = bangHd(['P1017'], true)
+        ca('máy chủ ghi xong mới rớt ⇒ không ghi bản thứ hai', (await luuHoaDonDaPhatHanh(b.sp, to, cho)).invoiceNumber === '901' && b.hd.length === 1 && b.soLan() === 1, b.hd)
+        const c = bangHd(['P2002'])
+        const loiC = await luuHoaDonDaPhatHanh(c.sp, to, cho).catch(e => String(e.message))
+        ca('lỗi dữ liệu ⇒ không thử lại, báo rõ số hoá đơn đã xuất', c.soLan() === 1 && /số 901 nhưng chưa lưu được/.test(loiC), loiC)
+        nghi.length = 0
+        const d = bangHd(Array(50).fill('P1001'))
+        const loiD = await luuHoaDonDaPhatHanh(d.sp, to, cho).catch(e => String(e.message))
+        const tong = nghi.reduce((s, n) => s + n, 0)
+        ca('mất kết nối mãi ⇒ bỏ sau 1–3 phút (hạn một phiếu của lượt đêm là 12 phút), báo rõ số', /số 901/.test(loiD) && tong >= 60_000 && tong <= 180_000, { loiD, tong })
+
+        datLai()
+        const that = csdl(), taoGoc = that.sp.eInvoice.create; let lan = 0
+        that.sp.eInvoice.create = async (x: any) => { if (lan++ === 0) throw P('P1001'); return taoGoc(x) }
+        const r = await issueInvoiceForTransaction(that.sp, 'tx-mii-1', CONG_TY)
+        ca('đường xuất thật: lần lưu đầu rớt ⇒ vẫn có bản ghi, nhà cung cấp chỉ bị gọi một lần', r.success && daGui.length === 1 && that.hoaDon.length === 1 && that.hoaDon[0].status === 'SENT', { r, gui: daGui.length })
+        console.warn = im
     }
     ca('lời gọi mạng duy nhất là tra MST (bị chặn mà vẫn xuất được)', goiMang.length > 0 && goiMang.every(u => u.includes(CONG_TY.buyerTaxCode)), goiMang)
 

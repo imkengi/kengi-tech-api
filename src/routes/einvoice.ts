@@ -45,7 +45,7 @@ import { hoaDonCuaKhach, mstHopLe } from '../lib/hoaDonKhach'
 import { traMst } from '../lib/traMst'
 import { docDauHuy } from '../lib/nguonPhieu'
 import { nguonPhieuTra } from '../lib/traHangPhieu'
-import { DAU_DAO_HOAN_TIEN } from '../lib/donHoanTienSan'
+import { DAU_DAO_HOAN_TIEN, laLoiKetNoiCsdl } from '../lib/donHoanTienSan'
 import { laPhieuMii, NEN_TANG_MII, snTuPhieuMii } from '../lib/miiShopee'
 import { coNguoiMuaTay, mocTuXuatMii, phieuTheoGiaKhach, sqlKhachTra, type GiaKhachTra } from '../lib/hoaDonMii'
 import { sqlTienDoiSoat } from '../lib/doiSoatMii'
@@ -788,6 +788,28 @@ export async function phieuThuocDonMii(prisma: any, receiptNumber: unknown): Pro
     return String(don?.platform ?? '').trim().toLowerCase() === NEN_TANG_MII
 }
 
+/** LƯU TỜ NHÀ CUNG CẤP ĐÃ PHÁT HÀNH (20/12/2026). Lớp prisma chỉ thử lại trong 0,75 giây; lượt đêm 20/12 mất kết nối lâu hơn thế
+ *  đúng lúc lưu, nên có tờ lên cơ quan thuế mà Kengi không biết, tồn kho thuế cũng không trừ. Ở đây chờ tiếp tới khoảng 2 phút, chỉ
+ *  với lỗi mất kết nối. Từ lần hai phải TÌM trước khi ghi: kết nối có thể rớt sau khi máy chủ đã ghi xong. */
+const CHO_LUU_LAI_MS = [2_000, 5_000, 10_000, 20_000, 30_000, 40_000]
+export async function luuHoaDonDaPhatHanh(prisma: any, data: any, cho = (ms: number) => new Promise<void>(r => setTimeout(r, ms))): Promise<any> {
+    for (let lan = 0; ; lan++) {
+        try {
+            const daCo = lan > 0 && await prisma.eInvoice.findFirst({
+                where: { transactionId: data.transactionId, invoiceNumber: data.invoiceNumber, status: { in: TRANG_THAI_HD_DA_CO_SO } },
+            })
+            return daCo || await prisma.eInvoice.create({ data })
+        } catch (e) {
+            const loi = moTaLoi(e)
+            if (lan >= CHO_LUU_LAI_MS.length || !laLoiKetNoiCsdl(loi)) {
+                throw new Error(`Đã xuất hoá đơn số ${data.invoiceNumber} nhưng chưa lưu được vào Kengi: ${loi}`)
+            }
+            console.warn(`[einvoice] hoá đơn số ${data.invoiceNumber} đã xuất, lưu hỏng lần ${lan + 1} vì mất kết nối — ${CHO_LUU_LAI_MS[lan] / 1000}s nữa thử lại`)
+            await cho(CHO_LUU_LAI_MS[lan])
+        }
+    }
+}
+
 export async function issueInvoiceForTransaction(
     prisma: any,
     txId: string,
@@ -1044,34 +1066,33 @@ export async function issueInvoiceForTransaction(
         }
     })
     buoc('lưu hoá đơn')
-    const record = await prisma.eInvoice.create({
-        data: {
-            transactionId: txId,
-            // Thiếu 2 trường này thì HĐ xuất qua hàng đợi KHÔNG hiện ở màn Danh sách
-            // HĐĐT (lọc theo chi nhánh) và biến mất khi lọc theo khoảng ngày.
-            branchId: tx.branchId || null,
-            invoiceDate: new Date().toISOString().slice(0, 10),
-            provider: config.provider,
-            invoiceNumber: result.invoiceNumber || null,
-            // Ký hiệu/mẫu số theo cấu hình — trước đây bỏ trống nên chi tiết hiện "—"
-            invoiceSymbol: config.serialNo || config.invoiceSerial || null,
-            lookupCode: result.lookupCode || null,
-            pdfUrl: result.pdfUrl || null,
-            xmlData: result.xmlData || null,
-            status: result.success ? 'SENT' : 'ERROR',
-            errorMessage: result.errorMessage || null,
-            issuedAt: result.success ? new Date() : null,
-            sentAt: result.success ? new Date() : null,
-            buyerName: invoiceData.buyerName,
-            buyerTaxCode: invoiceData.buyerTaxCode,
-            buyerAddress: invoiceData.buyerAddress,
-            totalAmount: invoiceData.total,
-            vatAmount: invoiceData.vatAmount,
-            totalBeforeVat: (invoiceData.total || 0) - (invoiceData.vatAmount || 0),
-            paymentMethod: invoiceData.paymentMethod,
-            items: { create: itemRows },
-        },
-    })
+    const banGhi = {
+        transactionId: txId,
+        // Thiếu 2 trường này thì HĐ xuất qua hàng đợi KHÔNG hiện ở màn Danh sách
+        // HĐĐT (lọc theo chi nhánh) và biến mất khi lọc theo khoảng ngày.
+        branchId: tx.branchId || null,
+        invoiceDate: new Date().toISOString().slice(0, 10),
+        provider: config.provider,
+        invoiceNumber: result.invoiceNumber || null,
+        // Ký hiệu/mẫu số theo cấu hình — trước đây bỏ trống nên chi tiết hiện "—"
+        invoiceSymbol: config.serialNo || config.invoiceSerial || null,
+        lookupCode: result.lookupCode || null,
+        pdfUrl: result.pdfUrl || null,
+        xmlData: result.xmlData || null,
+        status: result.success ? 'SENT' : 'ERROR',
+        errorMessage: result.errorMessage || null,
+        issuedAt: result.success ? new Date() : null,
+        sentAt: result.success ? new Date() : null,
+        buyerName: invoiceData.buyerName,
+        buyerTaxCode: invoiceData.buyerTaxCode,
+        buyerAddress: invoiceData.buyerAddress,
+        totalAmount: invoiceData.total,
+        vatAmount: invoiceData.vatAmount,
+        totalBeforeVat: (invoiceData.total || 0) - (invoiceData.vatAmount || 0),
+        paymentMethod: invoiceData.paymentMethod,
+        items: { create: itemRows },
+    }
+    const record = result.success ? await luuHoaDonDaPhatHanh(prisma, banGhi) : await prisma.eInvoice.create({ data: banGhi })
     if (result.success) {
         buoc('ghi số lên phiếu')
         await prisma.transaction.update({
