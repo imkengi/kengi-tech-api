@@ -100,6 +100,12 @@ function khauHaoTrongChiPhi(dong: DongSo[]): number {
             : (e.debitAccount || '').startsWith('214') && laChiPhi(e.creditAccount) ? -e.amount : 0)
 }
 
+/** Số phiếu và doanh thu chưa thuế theo phiếu bán của một năm hoặc một tháng, để đặt cạnh số của sổ. */
+export async function doanhThuTheoPhieu(p: any, nam: number, thang?: number) {
+    const ky = (await docPhieuBanNam(p, nam)).filter(x => !thang || x.thang === thang)
+    return { soPhieu: cong(ky, x => x.soPhieu), doanhThu: Math.round(cong(ky, x => x.doanhThu)) }
+}
+
 /** Số của GET /api/tax/summary. `nguon: 'chung-tu'` = năm này chưa có bút lãi lỗ: doanh thu lấy từ phiếu bán, các số lãi là null. */
 export async function tongHopNam(p: any, nam: number) {
     // TUẦN TỰ: pool prod = 1 kết nối

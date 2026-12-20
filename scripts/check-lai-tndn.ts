@@ -297,7 +297,7 @@ async function chupSo(prisma: any) {
     }
     anh['tổng hợp năm'] = (await goi(`/api/tax/reports/summary?year=${NAM}`)).data?.incomeStatement
     const kq = (await goi(`/api/tax/income-statement?year=${NAM}`)).data || {}
-    anh['KQKD'] = { netRevenue: kq.netRevenue, discount: kq.discount, cogs: kq.cogs, profitBeforeTax: kq.profitBeforeTax, netIncome: kq.netIncome }
+    anh['KQKD'] = Object.fromEntries(['netRevenue', 'discount', 'cogs', 'profitBeforeTax', 'netIncome', 'grossMargin', 'netMargin', 'rawExpenses', 'expenseBreakdown'].map(k => [k, kq[k]]))
     const moc: any[] = (await goi(`/api/tax/deadlines?year=${NAM}`)).data || []
     anh['tạm nộp quý'] = [1, 2, 3, 4].map(q => moc.find(m => m.taxType === 'TNDN_TAM_NOP' && m.period === `TN-Q${q}/${NAM}`)?.estimatedAmount)
     const qt = (await goi(`/api/tax/cit-adjustment?year=${NAM}`)).data || {}
@@ -372,6 +372,11 @@ async function main() {
         cogs: 19_500_001, operatingExpenses: 6_800_000, profitBeforeTax: CA_NAM.taxableIncome, cit: 900_000, netProfit: CA_NAM.taxableIncome - 900_000,
     })
     khopSo('KQKD (B02)', truoc['KQKD'], { netRevenue: 30_600_000, discount: 1_900_000, cogs: 19_500_001, profitBeforeTax: CA_NAM.taxableIncome, netIncome: CA_NAM.taxableIncome - 900_000 })
+    khopSo('KQKD: biên lãi chia cho doanh thu trên sổ, bằng trang Phân Tích DT', truoc['KQKD'], { grossMargin: truoc['Phân Tích DT']?.kpis?.grossMargin, netMargin: truoc['Phân Tích DT']?.kpis?.netMargin })
+    khopSo('KQKD: bảng chi phí theo tài khoản của sổ, không có phiếu trả nhà cung cấp / chờ duyệt / đã huỷ', truoc['KQKD'], {
+        rawExpenses: MONG_TONG_HOP.totalExpenses,
+        expenseBreakdown: [['TK 6411', 4_000_000], ['TK 6421', 2_200_000], ['TK 6424', 600_000], ['TK 635', 350_000], ['TK 811', 130_000]].map(([category, amount]) => ({ category, amount })),
+    })
     dung('Nghĩa Vụ Thuế: tạm nộp TNDN từng quý = thuế của quý đó', JSON.stringify(truoc['tạm nộp quý']) === JSON.stringify([600_000, 0, 80_000, 648_000]), truoc['tạm nộp quý'])
     khopSo('quyết toán có điều chỉnh: lãi kế toán + lỗ năm trước đã trừ 521', truoc['quyết toán'], {
         loiNhuanKeToan: CA_NAM.taxableIncome, laiLoCacNam: [{ nam: NAM - 1, laiLo: LO_NAM_TRUOC }, { nam: NAM, laiLo: CA_NAM.taxableIncome }],
@@ -516,6 +521,9 @@ async function main() {
             ['bảng bốn quý', `/api/tax/cit-quarterly?year=${NAM}`],
             ['phụ lục chi phí', `/api/tax/cit-declaration/appendix/pl01-2?year=${NAM}&quarter=4`],
             ['lưu chuyển tiền', `/api/tax/cash-flow-statement?year=${NAM}`],
+            ['lưu chuyển tiền tóm tắt', `/api/tax/cash-flow?year=${NAM}`],
+            ['bảng cân đối kế toán', `/api/tax/balance-sheet?year=${NAM}`],
+            ['KQKD', `/api/tax/income-statement?year=${NAM}`],
             ['tổng hợp năm', `/api/tax/reports/summary?year=${NAM}`],
             ['quyết toán có điều chỉnh', `/api/tax/cit-adjustment?year=${NAM}`],
             ['Quản Lý Thuế', `/api/tax/summary?year=${NAM}`],
@@ -531,6 +539,13 @@ async function main() {
         ] as Array<[string, string, any?]>) {
             const r = await goi(url, body)
             dung(`${ten}: mất kết nối ⇒ 500, không hiện 0đ`, r.status === 500 && r.data === undefined, { status: r.status, data: r.data })
+        }
+        {   // Chỉ lượt đọc sổ hỏng, lượt đọc phiếu bán ngay sau đó vẫn được: không được ra «lãi 0đ» bên cạnh doanh thu có thật
+            const chapChon = taoPrisma(taoSo())
+            chapChon.cacBang.journalEntry.findMany = async () => { throw new Error(LOI_KET_NOI) }
+            hienTai = chapChon.prisma
+            dung('KQKD: chỉ lượt đọc sổ hỏng cũng ⇒ 500', (await goi(`/api/tax/income-statement?year=${NAM}`)).status === 500)
+            hienTai = taoPrisma(taoSo(), true).prisma
         }
         const ai = await Promise.resolve(FINANCE_TOOLS.find(t => t.name === 'tax_cit_settlement')!.run({ year: NAM }, { prisma: hienTai } as any)).then(() => 'trả số', (e: any) => e.message)
         console.error = inLoi
@@ -669,6 +684,9 @@ async function main() {
         const chua = (await goi(`/api/tax/revenue-analysis?year=${NAM + 5}`)).data
         dung('Phân Tích DT năm chưa ghi sổ: có doanh thu tháng 2, không có lãi', chua?.nguon === 'chung-tu' && chua.kpis.netRevenue === 4_000_000 && chua.kpis.netProfit === null && chua.monthly[1].revenue === 4_000_000 && chua.monthly[1].netProfit === null, chua)
         dung('Phân Tích DT: cột doanh thu theo phiếu bán của tháng 10', (await goi(`/api/tax/revenue-analysis?year=${NAM}`)).data?.monthly?.[9]?.doanhThuPhieu === 19_600_000)
+
+        khopSo('KQKD cả năm: số phiếu và doanh thu theo phiếu bán để đối chiếu', (await goi(`/api/tax/income-statement?year=${NAM}`)).data, { txCount: 6, rawRevenue: 38_300_000, netRevenue: 34_300_000 })
+        khopSo('KQKD tháng 10: theo ngày trên phiếu, không theo ngày nhập máy', (await goi(`/api/tax/income-statement?year=${NAM}&month=10`)).data, { txCount: 1, rawRevenue: 19_600_000 })
 
         const nhomHang = (await goi(`/api/tax/cit-declaration/appendix/pl01-1?year=${NAM}&quarter=4`)).data
         dung('phụ lục doanh thu: từng nhóm hàng, giảm giá cả phiếu một dòng riêng, cộng đúng tổng', JSON.stringify(nhomHang?.lines?.map((l: any) => [l.label, l.amount])) === JSON.stringify([['Nồi', 11_500_000], ['Chảo', 8_400_000], ['Khác', 200_000], ['Giảm giá, phụ thu tính trên cả phiếu', -500_000]])

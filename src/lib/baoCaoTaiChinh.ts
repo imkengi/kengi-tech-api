@@ -305,6 +305,8 @@ export interface KetQuaB02 {
     chiPhiNhanCong622: number
     /** VAT đầu ra (Có 3331) — KHÔNG phải chi phí thuế TNDN, để riêng cho rõ */
     vatDauRa: number
+    /** Chi phí ngoài giá vốn [22] + [25] + [26] + [32] của kỳ này, tách theo tài khoản chi tiết trên sổ */
+    chiPhiChiTiet: Array<{ ma: string; ten: string | null; soTien: number }>
     canhBao: string[]
     docDuoc: boolean
 }
@@ -369,6 +371,24 @@ export function tinhLaiLo(dong: DongSo[]): SoB02 {
     }
 }
 
+/** 635, 641, 642, 811 theo từng tài khoản chi tiết, số thuần như tinhLaiLo. Khoản đã đảo hết (còn 0đ) không hiện. */
+function chiPhiTheoTaiKhoan(dong: DongSo[]): KetQuaB02['chiPhiChiTiet'] {
+    const gom = new Map<string, { ma: string; ten: string | null; soTien: number }>()
+    const them = (ma: string | null | undefined, ten: string | null | undefined, soTien: number) => {
+        if (!ma || !/^(635|641|642|811)/.test(ma)) return
+        const r = gom.get(ma) ?? { ma, ten: null, soTien: 0 }
+        r.ten ||= ten || null
+        r.soTien += soTien
+        gom.set(ma, r)
+    }
+    for (const e of dong) {
+        if (laKetChuyen(e)) continue
+        them(e.debitAccount, e.debitAccountName, e.amount || 0)
+        them(e.creditAccount, e.creditAccountName, -(e.amount || 0))
+    }
+    return [...gom.values()].map(r => ({ ...r, soTien: Math.round(r.soTien) })).filter(r => r.soTien !== 0).sort((x, y) => y.soTien - x.soTien)
+}
+
 /** Lùi `n` năm trên chuỗi YYYY-MM-DD, giữ nguyên tháng/ngày. */
 export function luiNam(ngay: string, n = 1): string {
     const y = Number(ngay.slice(0, 4))
@@ -404,7 +424,7 @@ export async function tinhB02(
         tu: opts.tu, den: opts.den,
         kyNay,
         kyTruoc: truoc ? tinhLaiLo(truoc.dong) : null,
-        chiPhiNhanCong622, vatDauRa, canhBao,
+        chiPhiNhanCong622, vatDauRa, chiPhiChiTiet: chiPhiTheoTaiKhoan(nay.dong), canhBao,
         docDuoc: nay.docDuoc,
     }
 }

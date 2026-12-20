@@ -15,7 +15,7 @@ import { enforcePeriodLock, assertNotLocked } from '../lib/periodLock'
 import { ngayVN, ngayButToan, ngayVNCuaMoc, mocNgayLoc } from '../lib/vnTime'
 import { tinhB01, tinhB02, tinhB03, tinhLuuChuyenTien, tinhLaiLo, laKetChuyen, duNo } from '../lib/baoCaoTaiChinh'
 import { docTndn, chiTieuTndn, dongChiTieuTndn } from '../lib/toKhaiTndn'
-import { tongHopNam, phanTichNam, doPhuSo } from '../lib/laiLoNam'
+import { tongHopNam, phanTichNam, doPhuSo, doanhThuTheoPhieu } from '../lib/laiLoNam'
 import { kyKetChuyen, duKienKetChuyen, ghiKetChuyen } from '../lib/ketChuyen'
 import { giaiTrinhKhaiBoSung } from '../lib/amendmentExplain'
 import { ganTienChoMoc, type MocNghiaVu } from '../lib/taxCalendar'
@@ -3053,6 +3053,7 @@ router.get('/balance-sheet', authMiddleware, XEM_THUE, async (req: AuthRequest, 
          * sản khác nhau, và ô "Cân đối" thì luôn sáng vì số bù làm đẳng thức thành
          * hằng đúng. Nay số liệu giống hệt màn Kế Toán. */
         const b = await tinhB01(req.storePrisma!, { ngay: dateEnd })
+        if (!b.docDuoc) throw new Error('Không đọc được sổ nhật ký, chưa lập được bảng cân đối kế toán') // trả bảng 0đ là báo sai
 
         const raDong = (r: { ma: string; ten: string; kyNay: number }) =>
             ({ code: r.ma, name: r.ten, balance: r.kyNay })
@@ -3110,28 +3111,12 @@ router.get('/income-statement', authMiddleware, XEM_THUE, async (req: AuthReques
          *     đúng quy trình nó phải kết chuyển qua 154 → 632, cộng cả hai là đếm
          *     hai lần. Nay trả riêng ở `laborCost622` kèm cảnh báo. */
         const b = await tinhB02(prisma, { tu: dateGte, den: dateEnd })
+        if (!b.docDuoc) throw new Error('Không đọc được sổ nhật ký, chưa lập được báo cáo kết quả kinh doanh')
         const k = b.kyNay
+        const bien = (lai: number) => (k.doanhThuThuan > 0 ? (lai / k.doanhThuThuan) * 100 : 0)
 
-        // Số liệu gốc (ngoài sổ) để đối chiếu — giữ nguyên như cũ
-        const start = month ? new Date(year, month - 1, 1) : new Date(year, 0, 1)
-        const end = month ? new Date(year, month, 0, 23, 59, 59, 999) : new Date(year, 11, 31, 23, 59, 59, 999)
-        // Tuần tự: pool prod mỗi store 1 kết nối
-        const txs = await prisma.transaction.findMany({
-            where: { status: { in: ['completed', 'partial'] }, createdAt: { gte: start, lte: end } },
-            select: { total: true, tax: true, subtotal: true, discount: true },
-        })
-        const rawExpenses = await prisma.expense.findMany({
-            where: { date: { gte: start, lte: end } },
-            select: { amount: true, category: true },
-        })
-
-        const totalRawRevenue = txs.reduce((s: number, t: any) => s + (t.subtotal || t.total || 0), 0)
-        const totalRawExpenses = rawExpenses.reduce((s: number, e: any) => s + (e.amount || 0), 0)
-        const expByCategory: Record<string, number> = {}
-        rawExpenses.forEach((e: any) => {
-            const cat = e.category || 'other'
-            expByCategory[cat] = (expByCategory[cat] || 0) + (e.amount || 0)
-        })
+        // Đọc ngoài sổ chỉ để đối chiếu. Tuần tự: pool prod mỗi store 1 kết nối
+        const phieu = await doanhThuTheoPhieu(prisma, year, month)
 
         res.json({
             success: true, data: {
@@ -3156,12 +3141,14 @@ router.get('/income-statement', authMiddleware, XEM_THUE, async (req: AuthReques
                 laborCost622: b.chiPhiNhanCong622,
                 warnings: b.canhBao,
                 readable: b.docDuoc,
-                grossMargin: totalRawRevenue > 0 ? (k.loiNhuanGop / totalRawRevenue * 100) : 0,
-                netMargin: totalRawRevenue > 0 ? (k.loiNhuanSauThue / totalRawRevenue * 100) : 0,
-                txCount: txs.length,
-                rawRevenue: totalRawRevenue,
-                rawExpenses: totalRawExpenses,
-                expenseBreakdown: Object.entries(expByCategory).map(([category, amount]) => ({ category, amount })),
+                /* Biên lãi = lãi trên sổ chia doanh thu TRÊN SỔ. Bản trước 20/12/2026 chia cho doanh thu của phiếu bán (sổ ghi thiếu phiếu
+                 * là biên tụt theo), còn bảng chi phí thì cộng cả phiếu trả nhà cung cấp, phiếu chờ duyệt và phiếu đã huỷ. */
+                grossMargin: bien(k.loiNhuanGop),
+                netMargin: bien(k.loiNhuanSauThue),
+                txCount: phieu.soPhieu,
+                rawRevenue: phieu.doanhThu,
+                rawExpenses: k.chiPhiTaiChinh + k.chiPhiBanHang + k.chiPhiQuanLy + k.chiPhiKhac,
+                expenseBreakdown: b.chiPhiChiTiet.map(c => ({ category: c.ten ? `TK ${c.ma} — ${c.ten}` : `TK ${c.ma}`, amount: c.soTien })),
             }
         })
     } catch (err) { console.error('GET /income-statement error:', err); res.status(500).json({ success: false, error: 'Internal server error' }) }
@@ -3213,6 +3200,7 @@ router.get('/cash-flow', authMiddleware, XEM_THUE, async (req: AuthRequest, res:
          * chuyển thuần KHÔNG khớp biến động số dư tiền mà không ai biết. Lib dùng
          * chung có nhánh vét và tự kiểm phép khớp (`tiesOut`). */
         const b = await tinhB03(req.storePrisma!, { tu: dateGte, den: dateEnd })
+        if (!b.docDuoc) throw new Error('Không đọc được sổ nhật ký, chưa lập được lưu chuyển tiền')
 
         res.json({
             success: true, data: {
