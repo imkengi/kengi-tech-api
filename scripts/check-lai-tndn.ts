@@ -15,6 +15,9 @@
  *  G. Nhận diện bút kết chuyển.
  *  H. Kết chuyển: ăn cả hoặc không gì, kỳ đã chốt thì không chốt lại, số dư ngược chiều cũng về 0.
  *  I. Phiếu bán so với sổ: độ phủ sổ, năm chưa ghi sổ không bịa lãi, phụ lục doanh thu theo nhóm hàng, tệp XML tải về.
+ *  J. Bảng kê mua vào / bán ra: kỳ theo ngày chứng từ, tiền thuế chỉ lấy từ chứng từ, tổng thuế bằng chỉ tiêu [25] / [35] của tờ khai.
+ *  K. Số dư tài khoản, cân đối phát sinh.   L. Ngân sách.   M. Tỷ giá và đánh giá lại ngoại tệ.
+ *  N. Hoá đơn điều chỉnh.   O. Nhật ký kiểm toán.   P. Thêm / xoá tài khoản.
  *
  * Express thật, đúng thứ tự mount ở src/index.ts; prisma giả theo select/where. Mọi số tiền ở đây là số bịa.
  */
@@ -156,7 +159,7 @@ function khopDieuKien(v: any, dk: any): boolean {
     if ('in' in dk) return dk.in.includes(v)
     if ('contains' in dk) return String(v ?? '').includes(String(dk.contains))
     if ('startsWith' in dk) return String(v ?? '').startsWith(String(dk.startsWith))
-    if ('not' in dk) return v !== dk.not
+    if ('not' in dk) return (v ?? null) !== dk.not
     return (dk.gte === undefined || v >= dk.gte) && (dk.gt === undefined || v > dk.gt)
         && (dk.lte === undefined || v <= dk.lte) && (dk.lt === undefined || v < dk.lt)
 }
@@ -183,7 +186,17 @@ function bang(ten: string, rows: Dong[] = []) {
         deleteMany: async (a: any = {}) => { const bo = new Set(tim(a.where)); const giu = rows.filter(r => !bo.has(r)); rows.splice(0, rows.length, ...giu); return { count: bo.size } },
         count: async (a: any = {}) => tim(a.where).length,
         aggregate: async (a: any = {}) => ({ _sum: Object.fromEntries(Object.keys(a._sum || {}).map(f => [f, tim(a.where).reduce((s, r) => s + (Number(r[f]) || 0), 0)])), _count: { _all: tim(a.where).length }, _min: {}, _max: {}, _avg: {} }),
-        groupBy: async () => [],
+        update: async (a: any) => { const r = tim(a.where)[0]; if (!r) throw new Error('Record to update not found'); return Object.assign(r, a.data) },
+        delete: async (a: any) => { const r = tim(a.where)[0]; if (!r) throw new Error('Record to delete does not exist'); return rows.splice(rows.indexOf(r), 1)[0] },
+        groupBy: async (a: any) => {
+            const gom = new Map<string, Dong[]>()
+            for (const r of tim(a.where)) { const k = JSON.stringify(a.by.map((f: string) => r[f])); gom.set(k, [...(gom.get(k) || []), r]) }
+            return [...gom.values()].map(ds => ({
+                ...chon(ds[0]!, Object.fromEntries(a.by.map((f: string) => [f, true]))), _count: { _all: ds.length },
+                _sum: Object.fromEntries(Object.keys(a._sum || {}).map(f => [f, ds.reduce((s, r) => s + (Number(r[f]) || 0), 0)])),
+                _max: Object.fromEntries(Object.keys(a._max || {}).map(f => [f, ds.map(r => r[f]).filter(v => v != null).sort().at(-1) ?? null])),
+            }))
+        },
     }
 }
 
@@ -193,7 +206,7 @@ function taoPrisma(so: BT[], docSoHong = false) {
         journalEntry: bang('bt', so.map((b, i) => ({ id: `goc-${i}`, debitAccountName: null, creditAccountName: null, ...b }))),
         storeSettings: bang('cauhinh', [{ businessType: 'company', name: 'Công ty Thử Nghiệm', taxCode: '0000000000' }]),
     }
-    if (docSoHong) cacBang.journalEntry.findMany = async () => { throw new Error(LOI_KET_NOI) }
+    if (docSoHong) cacBang.journalEntry.findMany = cacBang.journalEntry.groupBy = async () => { throw new Error(LOI_KET_NOI) }
     const goc: any = {
         $executeRawUnsafe: async () => 0,
         $executeRaw: async () => 0,
@@ -202,6 +215,7 @@ function taoPrisma(so: BT[], docSoHong = false) {
          * trên sổ. Câu khác ⇒ rỗng (bộ soát thuế chạy kèm ở quyết toán có hàng chục câu, không thuộc phần đang kiểm). */
         $queryRawUnsafe: async (sql: string, ...thamSo: any[]) => {
             if (docSoHong && sql.includes('"JournalEntry"')) throw new Error(LOI_KET_NOI)
+            if (sql.includes(`to_regclass('"EInvoice"')`)) return [{ co: !!cacBang.eInvoice }]
             const so: Dong[] = cacBang.journalEntry.rows, phieu: Dong[] = cacBang.transaction?.rows || []
             const coBut = (ref: string) => so.find(e => e.reference === ref)
             const gop = (gom: Map<string, Dong>, khoa: string, moi: Dong) => { if (!gom.has(khoa)) gom.set(khoa, moi); return gom.get(khoa)! }
@@ -268,8 +282,8 @@ const authGia = (req: any, _res: any, next: any) => {
     next()
 }
 let goc = ''
-async function goi(url: string, body?: any) {
-    const r = await fetch(goc + url, body === undefined ? {} : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+async function goi(url: string, body?: any, method = body === undefined ? 'GET' : 'POST') {
+    const r = await fetch(goc + url, body === undefined ? { method } : { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
     const j: any = await r.json().catch(() => ({}))
     return { status: r.status, data: j.data, error: j.error }
 }
@@ -707,6 +721,229 @@ async function main() {
             dung(`XML ${type}: tải về thành tệp, đúng số của trang tờ khai`, r.status === 200 && /application\/xml/.test(r.headers.get('content-type') || '') && (r.headers.get('content-disposition') || '').includes(`ToKhai_${ma}_Q4-${NAM}.xml`)
                 && Object.entries(mong).every(([k, v]) => xml.includes(`<${k}>${v}</${k}>`)), xml.slice(-700))
         }
+    }
+
+    const im = async <T>(viec: () => Promise<T>) => { const giu = console.error; console.error = () => { }; try { return await viec() } finally { console.error = giu } }
+    const luc = (iso: string) => new Date(`${NAM}-${iso}`)
+
+    nhom('J. Bảng kê mua vào, bán ra')
+    {
+        const nhap = (code: string, ngay: string, totalCost: number, them: Dong = {}) =>
+            ({ code, status: 'completed', supplierId: null, supplierName: null, totalCost, totalDiscount: 0, vatAmount: 0, hasVatInvoice: false, vatInvoiceNo: null, transactionDate: luc(ngay), createdAt: luc('12-30T03:00:00Z'), ...them })
+        const chi = (description: string, amount: number, them: Dong = {}) =>
+            ({ description, amount, vatAmount: null, invoiceNo: null, invoiceSymbol: null, invoiceDate: null, supplierName: null, supplierTaxCode: null, status: 'active', category: 'rent', date: luc('10-10T03:00:00Z'), ...them })
+        const ban = (receiptNumber: string, total: number, tax: number, them: Dong = {}) =>
+            ({ id: `gd-${receiptNumber}`, receiptNumber, total, tax, status: 'completed', vatStatus: 'none', vatInvoiceNumber: null, customerName: null, transactionDate: luc('10-05T03:00:00Z'), createdAt: luc('12-30T03:00:00Z'), ...them })
+        const hoaDon = (phieu: string, them: Dong) => ({ transactionId: `gd-${phieu}`, status: 'SENT', invoiceType: 'SALE', invoiceSymbol: 'C31TMI', buyerName: null, buyerTaxCode: null, ...them })
+        const traThue = bt('10-21', '3331', '131', 40_000, 'RETVAT-TH2', 'return')
+        const kho = taoPrisma([
+            bt('10-03', '1331', '331', 760_000, 'IMPVAT-PN1', 'import'), bt('10-15', '1331', '331', 75_000, 'IMPVAT-PN6', 'import'),
+            bt('10-10', '1331', '111', 500_000, 'EXPVAT-E1', 'expense'),
+            { ...bt('10-31', '641', '131-SHOPEE', 2_000_000, `PFEEINV-SHOPEE-${NAM}-10`, 'platform-fee-invoice'), description: `Phí sàn Shopee kỳ ${NAM}-10 - HĐ 555` } as BT,
+            { ...bt('10-31', '133', '131-SHOPEE', 200_000, `PFEEINV-VAT-SHOPEE-${NAM}-10`, 'platform-fee-invoice'), description: `VAT phí sàn Shopee kỳ ${NAM}-10 - HĐ 555` } as BT,
+            bt('10-05', '131', '3331', 1_600_000, 'VAT-B1'), bt('10-05', '131', '3331', 72_000, 'VAT-B3'), bt('10-05', '131', '3331', 100_000, 'VAT-B6'),
+            bt('10-20', '5212', '131', 2_000_000, 'RET-TH1', 'return'), bt('10-20', '3331', '131', 160_000, 'RETVAT-TH1', 'return'),
+            bt('10-21', '5212', '131', 500_000, 'RET-TH2', 'return'), traThue, dao(traThue, '10-22'),
+            bt('10-25', '131', '3331', 100_000, 'HDDC-DC1-VAT', 'adjustment-invoice'), bt('10-31', '3331', '131', 24_000, 'HDDC-DC4-VAT', 'adjustment-invoice'),
+        ])
+        kho.cacBang.supplier = bang('ncc', [{ id: 'ncc1', name: 'NCC Một', taxCode: '0100000001' }])
+        kho.cacBang.importReceipt = bang('pn', [
+            nhap('PN1', '10-03T03:00:00Z', 10_000_000, { totalDiscount: 500_000, vatAmount: 760_000, hasVatInvoice: true, vatInvoiceNo: '123', supplierId: 'ncc1', supplierName: 'NCC Một' }),
+            nhap('PN2', '10-04T03:00:00Z', 3_000_000),                                                  // không hoá đơn: không được bịa tiền thuế
+            nhap('PN3', '10-05T03:00:00Z', 2_000_000, { hasVatInvoice: true, vatInvoiceNo: '124' }),     // có hoá đơn, chưa ghi tiền thuế
+            nhap('PN4', '09-30T18:00:00Z', 1_000_000),                                                  // 01:00 ngày 01/10 giờ VN
+            nhap('PN5', '10-31T17:30:00Z', 99_000_000, { hasVatInvoice: true, vatInvoiceNo: '125' }),    // 00:30 ngày 01/11 giờ VN: tháng sau
+            nhap('PN6', '', 1_500_000, { transactionDate: null, createdAt: luc('10-15T03:00:00Z'), vatAmount: 75_000 }),
+            nhap('PN7', '10-06T03:00:00Z', 88_000_000, { status: 'draft' }),
+        ])
+        kho.cacBang.expense = bang('chi', [
+            chi('Tiền nhà tháng 10', 5_500_000, { vatAmount: 500_000, invoiceNo: 'HD-9', invoiceSymbol: '1C31TAA', supplierName: 'Chủ nhà' }),
+            chi('Trả tiền hàng', 70_000_000, { category: 'supplier_payment', vatAmount: 7_000_000, invoiceNo: 'HD-8' }),
+            chi('Chờ duyệt', 60_000_000, { status: 'pending', vatAmount: 6_000_000, invoiceNo: 'HD-7' }),
+            chi('Quảng cáo', 1_000_000, { invoiceNo: 'HD-10' }),
+            chi('Không hoá đơn', 4_000_000), chi('Số hoá đơn để trống', 4_000_000, { invoiceNo: '' }),
+        ])
+        kho.cacBang.transaction = bang('gd', [
+            ban('B1', 21_600_000, 1_600_000, { customerName: 'Khách Một' }),
+            ban('ONLINE-MII-S1', 200_000, 0, { vatStatus: 'issued', vatInvoiceNumber: '7' }),            // sàn mua 200.000, khách trả 240.000
+            ban('B3', 972_000, 72_000, { vatStatus: 'issued' }),
+            ban('B4', 5_000_000, 0), ban('B5', 10_800_000, 800_000, { status: 'voided' }),
+            ban('B6', 1_100_000, 100_000, { status: 'partial' }),
+            ban('B7', 33_000_000, 3_000_000, { transactionDate: luc('10-31T18:00:00Z'), createdAt: luc('10-31T03:00:00Z') }), // 01:00 ngày 01/11 giờ VN
+        ])
+        kho.cacBang.returnOrder = bang('th', [{ code: 'TH1', customerName: 'Khách Trả' }, { code: 'TH2', customerName: 'Khách Trả' }])
+        const dieuChinh = (code: string, adjustmentDate: string, type: string, subtotal: number, vatAmount: number, status = 'approved') => ({ code, adjustmentDate: `${NAM}-${adjustmentDate}`, type, subtotal, vatAmount, status, buyerName: 'Khách Một', buyerTaxCode: null })
+        kho.cacBang.adjustmentInvoice = bang('dc', [
+            dieuChinh('DC1', '10-25', 'increase', 1_000_000, 100_000), dieuChinh('DC2', '10-25', 'increase', 8_000_000, 800_000, 'draft'),
+            dieuChinh('DC3', '10-25', 'info_correction', 0, 0), dieuChinh('DC4', '10-31', 'decrease', -300_000, -24_000),
+        ])
+        hienTai = kho.prisma
+
+        const mua = (await goi(`/api/tax/vat-purchase-list?year=${NAM}&month=10`)).data, dongMua = (ma: string) => mua?.rows?.find((r: any) => r.documentNo === ma)
+        dung('mua vào: kỳ cắt theo ngày chứng từ giờ VN, bỏ phiếu nháp, phiếu chờ duyệt, tiền trả nhà cung cấp', JSON.stringify(mua?.rows?.map((r: any) => r.documentNo)) === JSON.stringify(['PN4', 'PN1', 'PN2', 'PN3', 'Tiền nhà tháng 10', 'Quảng cáo', 'PN6', `Phí sàn Shopee kỳ ${NAM}-10 - HĐ 555`]), mua?.rows?.map((r: any) => r.documentNo))
+        khopSo('phiếu không có hoá đơn: tiền thuế và số hoá đơn để trống, không tự nhân 10%', dongMua('PN2'), { vatAmount: null, vatRate: null, invoiceNo: null, hasInvoice: false, goodsValue: 3_000_000 })
+        khopSo('phiếu có hoá đơn: giá trị trừ chiết khấu, đúng thuế trên chứng từ, có MST nhà cung cấp', dongMua('PN1'), { goodsValue: 9_500_000, vatAmount: 760_000, vatRate: 8, invoiceNo: '123', supplierTaxCode: '0100000001' })
+        khopSo('phiếu chi: tách thuế ra khỏi số đã chi', dongMua('Tiền nhà tháng 10'), { goodsValue: 5_000_000, vatAmount: 500_000, vatRate: 10, invoiceNo: 'HD-9', invoiceSymbol: '1C31TAA' })
+        khopSo('hoá đơn phí sàn: ghép đúng tiền thuế của chính tờ đó', mua?.rows?.at(-1), { goodsValue: 2_000_000, vatAmount: 200_000, invoiceNo: '555', supplierName: 'Shopee' })
+        khopSo('tổng mua vào: tách phần vào tờ khai, phần chưa có hoá đơn, phần chưa ghi thuế', mua?.totals, {
+            count: 8, goodsValue: 25_000_000, vatAmount: 1_535_000, invoiced: { count: 6, goodsValue: 21_000_000, vatAmount: 1_535_000 },
+            missingInvoice: { count: 2, goodsValue: 4_000_000, vatAmount: 0 }, missingVat: { count: 2, goodsValue: 3_000_000, vatAmount: 0 },
+        })
+
+        const ra = (await goi(`/api/tax/vat-sales-list?year=${NAM}&month=10`)).data, dongBan = (ma: string) => ra?.rows?.filter((r: any) => r.documentNo === ma)
+        khopSo('bán ra khi chưa có bảng hoá đơn điện tử: lấy số trên phiếu', dongBan('ONLINE-MII-S1')?.[0], { goodsValue: 200_000, vatAmount: 0, invoiceNo: '7' })
+        kho.cacBang.eInvoice = bang('hd', [
+            hoaDon('ONLINE-MII-S1', { invoiceNumber: '7', buyerName: 'Người Mua', totalBeforeVat: 240_000, vatAmount: 0, totalAmount: 240_000 }),
+            hoaDon('B3', { status: 'REPLACED', invoiceNumber: '11', buyerName: 'Ghi Nhầm', totalBeforeVat: 500_000, vatAmount: 40_000, totalAmount: 540_000 }),
+            hoaDon('B3', { status: 'SIGNED', invoiceType: 'REPLACEMENT', invoiceNumber: '12', buyerName: 'Công ty Mua', buyerTaxCode: '0200000002', totalBeforeVat: 900_000, vatAmount: 72_000, totalAmount: 972_000 }),
+            hoaDon('B3', { invoiceType: 'ADJUSTMENT', invoiceNumber: '13', totalBeforeVat: -1, vatAmount: -1, totalAmount: -2 }),
+        ])
+        const ban2 = (await goi(`/api/tax/vat-sales-list?year=${NAM}&month=10`)).data, dong2 = (ma: string) => ban2?.rows?.filter((r: any) => r.documentNo === ma)
+        khopSo('đơn MII: kê theo giá người mua trả trên hoá đơn', dong2('ONLINE-MII-S1')?.[0], { goodsValue: 240_000, invoiceNo: '7', customerName: 'Người Mua' })
+        khopSo('hoá đơn đã thay thế: lấy tờ còn hiệu lực, đủ MST người mua', dong2('B3')?.[0], { goodsValue: 900_000, vatAmount: 72_000, vatRate: 8, invoiceNo: '12', customerName: 'Công ty Mua', customerTaxCode: '0200000002' })
+        dung('khách trả hàng ghi âm, phiếu trả đã huỷ thì cộng lại', JSON.stringify([...dong2('TH1'), ...dong2('TH2')].map((r: any) => [r.goodsValue, r.vatAmount, r.customerName])) === JSON.stringify([[-2_000_000, -160_000, 'Khách Trả'], [-500_000, -40_000, 'Khách Trả'], [500_000, 40_000, 'Khách Trả']]), ban2?.rows)
+        khopSo('tổng bán ra: phiếu chưa xuất hoá đơn đếm riêng', ban2?.totals, { count: 9, goodsValue: 20_840_000, vatAmount: 1_688_000, missingInvoice: { count: 1, goodsValue: 5_000_000 } })
+
+        const tk = (await goi(`/api/tax/vat-return?year=${NAM}&month=10`)).data
+        dung('thuế của hai bảng kê bằng đúng chỉ tiêu [25] và [35] trên tờ khai', tk?.inputVat === mua?.totals.vatAmount && tk?.outputVat === ban2?.totals.vatAmount, { inputVat: tk?.inputVat, outputVat: tk?.outputVat })
+        for (const [duong, bangHong] of [['vat-purchase-list', 'importReceipt'], ['vat-purchase-list', 'expense'], ['vat-sales-list', 'transaction'], ['vat-sales-list', 'eInvoice'], ['vat-sales-list', 'journalEntry']] as const) {
+            const giu = kho.cacBang[bangHong].findMany
+            kho.cacBang[bangHong].findMany = async () => { throw new Error(LOI_KET_NOI) }
+            const r = await im(() => goi(`/api/tax/${duong}?year=${NAM}&month=10`))
+            kho.cacBang[bangHong].findMany = giu
+            dung(`${duong}: không đọc được ${bangHong} ⇒ 500, không trả bảng rỗng`, r.status === 500 && r.data === undefined, r)
+        }
+    }
+
+    nhom('K. Số dư tài khoản, cân đối phát sinh')
+    {
+        const so = [...taoSo(), { ...bt('12-20', '111', '131', 5_000_000, 'COC-KH', 'manual'), date: `${NAM - 1}-12-20`, debitAccountName: 'Tiền mặt' } as BT]
+        hienTai = taoPrisma(so).prisma
+        await hienTai.chartOfAccount.createMany({ data: [{ code: '131', name: 'Phải thu khách (đã đổi tên)', nature: 'Debit', type: 'Asset' }] })
+        const ds: any[] = (await goi(`/api/tax/account-balances?year=${NAM}`)).data || [], cua = (ma: string) => ds.find(a => a.code === ma)
+        const trong = so.filter(e => e.date <= `${NAM}-12-31`)
+        dung('số dư từng tài khoản bằng sổ, không lấy bút của năm sau', ds.length > 15 && ds.every(a => Math.abs(a.balance - trong.reduce((s, e) => s + (e.debitAccount === a.code ? e.amount : 0) - (e.creditAccount === a.code ? e.amount : 0), 0)) < 0.01), ds)
+        dung('cộng mọi số dư ra 0', Math.abs(ds.reduce((s, a) => s + a.balance, 0)) < 0.01)
+        dung('tên: hệ thống tài khoản, rồi tên trên bút toán, rồi tên mẫu', cua('131')?.name === 'Phải thu khách (đã đổi tên)' && cua('111')?.name === 'Tiền mặt' && /thuế/i.test(cua('3331')?.name || ''), [cua('131'), cua('111'), cua('3331')])
+
+        const cd = (await goi(`/api/tax/export/trial-balance?year=${NAM}`)).data, t = cd?.totals || {}
+        khopSo('đầu kỳ: khách trả trước nằm bên Có của 131, không mất đi', cd?.rows?.find((r: any) => r.accountCode === '131'), { openingDebit: 0, openingCredit: 4_200_000 })
+        dung('đầu kỳ, phát sinh, cuối kỳ đều cân hai bên', [['openingDebit', 'openingCredit'], ['periodDebit', 'periodCredit'], ['closingDebit', 'closingCredit']].every(([a, b]) => t[a!] > 0 && Math.abs(t[a!] - t[b!]) < 0.01), t)
+        hienTai = taoPrisma(so, true).prisma
+        for (const duong of ['account-balances', 'export/trial-balance']) {
+            const r = await im(() => goi(`/api/tax/${duong}?year=${NAM}`))
+            dung(`${duong}: đọc sổ hỏng ⇒ 500`, r.status === 500 && r.data === undefined, r)
+        }
+    }
+
+    nhom('L. Ngân sách')
+    {
+        const ns = taoPrisma(taoSo())
+        hienTai = ns.prisma
+        ns.cacBang.user = bang('nd', [{ id: 'chu', name: 'Chủ Cửa Hàng' }])
+        const dat = (accountCode: string, amount: unknown, month?: number) => goi('/api/tax/budget', { accountCode, year: NAM, month, amount })
+        const lan = [await dat('641', 1), await dat('641', 4_000_000), await dat('6411', 1_000_000), await dat('511', 30_000_000), await dat('641', 500_000, 11)]
+        dung('lưu kế hoạch cả năm hai lần: sửa dòng cũ, không hỏng, không đẻ thêm dòng', lan.every(r => r.status === 201) && ns.cacBang.taxBudget.rows.length === 4, { ma: lan.map(r => r.status), rows: ns.cacBang.taxBudget.rows })
+        dung('số tiền không hợp lệ ⇒ 400', (await dat('642', 'abc')).status === 400 && (await dat('642', -5)).status === 400)
+        khopSo('nhật ký ghi tên người làm, không phải email', ns.cacBang.taxAuditLog.rows[0], { userId: 'chu', userName: 'Chủ Cửa Hàng', action: 'budget.upsert' })
+
+        const tron = (o: any): any => typeof o === 'number' ? Math.round(o * 100) / 100 : Array.isArray(o) ? o.map(tron) : o && typeof o === 'object' ? Object.fromEntries(Object.entries(o).map(([k, v]) => [k, tron(v)])) : o
+        const xem = async (q: string) => tron((await goi(`/api/tax/budget-vs-actual?year=${NAM}${q}`)).data)
+        const nam = await xem(''), dong = (d: any, ma: string) => d?.rows?.find((r: any) => r.accountCode === ma)
+        khopSo('cả năm: đặt cho 641 thì gồm cả 6411', dong(nam, '641'), { budget: 4_000_000, actual: 4_000_000, status: 'on-target', kind: 'expense' })
+        khopSo('doanh thu là phần ròng sau bút đảo và điều chỉnh', dong(nam, '511'), { budget: 30_000_000, actual: 32_500_000.4, status: 'over', kind: 'revenue' })
+        khopSo('tổng: doanh thu và chi phí tách riêng, 6411 không cộng lần nữa vào 641', nam?.summary, {
+            revenue: { count: 1, budget: 30_000_000, actual: 32_500_000.4, variance: 2_500_000.4 }, expense: { count: 1, budget: 4_000_000, actual: 4_000_000, variance: 0 }, overCount: 2, underCount: 0,
+        })
+        const t11 = await xem('&month=11')
+        dung('xem tháng 11: chỉ kế hoạch của tháng 11', t11?.rows?.length === 1 && t11.rows[0].budget === 500_000 && t11.rows[0].actual === 1_000_000, t11?.rows)
+        await hienTai.journalEntry.createMany({ data: [bt('12-31', '511', '911', 32_500_000.4, 'CLOSE-511', 'closing'), bt('12-31', '911', '6411', 4_000_000, 'CLOSE-6411', 'closing')] })
+        dung('khoá sổ cuối năm không làm thực tế về 0', JSON.stringify(await xem('')) === JSON.stringify(nam))
+        hienTai = taoPrisma(taoSo(), true).prisma
+        await hienTai.taxBudget.create({ data: { accountCode: '641', year: NAM, month: null, amount: 1 } })
+        const hong = await im(() => goi(`/api/tax/budget-vs-actual?year=${NAM}`))
+        dung('đọc sổ hỏng ⇒ 500, không hiện thực tế 0đ', hong.status === 500 && hong.data === undefined, hong)
+    }
+
+    nhom('M. Tỷ giá, đánh giá lại ngoại tệ')
+    {
+        const tg = taoPrisma([])
+        hienTai = tg.prisma
+        const rows: Dong[] = tg.cacBang.journalEntry.rows
+        const luu = (them: Dong) => goi('/api/tax/exchange-rates', { date: `${NAM}-10-31`, fromCurrency: 'USD', rate: 25_000, ...them })
+        dung('lưu tỷ giá: mặc định quy ra VND, lưu lại cùng ngày thì sửa dòng cũ', (await luu({})).status === 201 && (await luu({ rate: 25_100 })).status === 201 && tg.cacBang.exchangeRate.rows.length === 1
+            && tg.cacBang.exchangeRate.rows[0].toCurrency === 'VND' && tg.cacBang.exchangeRate.rows[0].rate === 25_100, tg.cacBang.exchangeRate?.rows)
+        dung('thiếu mã tiền hoặc tỷ giá bằng 0 ⇒ 400', (await luu({ fromCurrency: '' })).status === 400 && (await luu({ rate: 0 })).status === 400)
+
+        const danhGia = (them: Dong = {}) => goi('/api/tax/exchange-rates/revalue', {
+            date: `${NAM}-11-30`, fromCurrency: 'usd', newRate: 25_000, balances: [{ account: '1122', foreignAmount: 1000, oldRate: 24_000 }, { account: '331', foreignAmount: 500, oldRate: 24_000 }], ...them,
+        })
+        const taoThat = tg.cacBang.journalEntry.create
+        let lan = 0
+        tg.cacBang.journalEntry.create = async (a: any) => { if (++lan === 2) throw new Error(LOI_KET_NOI); return taoThat(a) }
+        const giuaChung = await im(() => danhGia())
+        tg.cacBang.journalEntry.create = taoThat
+        dung('hỏng ở tài khoản thứ hai ⇒ 500 và không bút nào nằm lại', giuaChung.status === 500 && rows.length === 0, { status: giuaChung.status, rows })
+        const r = await danhGia()
+        khopSo('hai tài khoản cùng ngày: ghi đủ hai bút', r.data, { entriesCreated: 2, totalGain: 1_000_000, totalLoss: 500_000, netImpact: 500_000, fromCurrency: 'USD' })
+        dung('tiền gửi tăng giá là lãi (Nợ 1122 / Có 413), nợ phải trả tăng giá là lỗ (Nợ 413 / Có 331)', JSON.stringify(rows.map(e => [e.debitAccount, e.creditAccount, e.amount])) === JSON.stringify([['1122', '413', 1_000_000], ['413', '331', 500_000]]) && new Set(rows.map(e => e.reference)).size === 2, rows)
+        const lai = await danhGia()
+        dung('bấm lần hai ⇒ 409, không ghi thêm', lai.status === 409 && rows.length === 2, lai)
+        const xau: Array<[string, Dong]> = [['ngày sai', { date: '30/11' }], ['VND', { fromCurrency: 'VND' }], ['tỷ giá 0', { newRate: 0 }], ['không có dòng nào', { balances: [] }],
+            ['dòng thiếu số dư', { date: `${NAM}-12-31`, balances: [{ account: '1122', foreignAmount: 0, oldRate: 1 }] }], ['tài khoản lạ', { date: `${NAM}-12-31`, balances: [{ account: 'abc', foreignAmount: 1, oldRate: 1 }] }],
+            ['một tài khoản hai dòng', { date: `${NAM}-12-31`, balances: [{ account: '1122', foreignAmount: 1, oldRate: 1 }, { account: '1122', foreignAmount: 2, oldRate: 1 }] }]]
+        const ma = []
+        for (const [, them] of xau) ma.push((await danhGia(them)).status)
+        dung('nhập sai ⇒ 400, sổ giữ nguyên', ma.every(m => m === 400) && rows.length === 2, xau.map(([ten], i) => [ten, ma[i]]))
+        await hienTai.periodLock.create({ data: { isActive: true, lockDate: `${NAM}-12-31`, periodType: 'year', branchId: null } })
+        const khoa = await danhGia({ date: `${NAM}-12-31` })
+        dung('kỳ đã khoá ⇒ 423, sổ giữ nguyên', khoa.status === 423 && rows.length === 2, khoa)
+    }
+
+    nhom('N. Hoá đơn điều chỉnh')
+    {
+        const dc = taoPrisma([])
+        hienTai = dc.prisma
+        const rows: Dong[] = dc.cacBang.journalEntry.rows
+        const lap = (type: string) => goi('/api/tax/adjustment-invoices', {
+            adjustmentDate: `${NAM}-10-20`, type, originalInvoiceNumber: '00000123', originalInvoiceDate: `${NAM}-10-02`, reason: 'Sai số lượng',
+            items: [{ productName: 'Nồi', quantity: 2, unitPrice: 500_000, vatRate: 8 }],
+        })
+        const giam = await lap('decrease'), nham = await lap('increase')
+        khopSo('lập bản giảm: máy chủ tự ghi âm', giam.data, { status: 'draft', subtotal: -1_000_000, vatAmount: -80_000, totalAmount: -1_080_000 })
+        const khoa = await hienTai.periodLock.create({ data: { isActive: true, lockDate: `${NAM}-10-31`, periodType: 'month', branchId: null } })
+        const chan = await goi(`/api/tax/adjustment-invoices/${giam.data?.id}/approve`, {})
+        dung('kỳ đã khoá: duyệt ⇒ 423, vẫn là bản nháp, sổ giữ nguyên', chan.status === 423 && rows.length === 0 && dc.cacBang.adjustmentInvoice.rows[0].status === 'draft', chan)
+        await hienTai.periodLock.delete({ where: { id: khoa.id } })
+        const duyet = await goi(`/api/tax/adjustment-invoices/${giam.data?.id}/approve`, {})
+        dung('duyệt ghi hai bút đảo chiều', duyet.status === 200 && JSON.stringify(rows.map(e => [e.debitAccount, e.creditAccount, e.amount])) === JSON.stringify([['511', '131', 1_000_000], ['3331', '131', 80_000]]), rows)
+        const xoaDaDuyet = await goi(`/api/tax/adjustment-invoices/${giam.data?.id}`, undefined, 'DELETE'), xoaNhap = await goi(`/api/tax/adjustment-invoices/${nham.data?.id}`, undefined, 'DELETE')
+        dung('xoá được bản nháp, không xoá được bản đã vào sổ', xoaDaDuyet.status === 400 && xoaNhap.status === 200 && dc.cacBang.adjustmentInvoice.rows.map((x: any) => x.id).join() === giam.data?.id, { xoaDaDuyet, xoaNhap })
+    }
+
+    nhom('O. Nhật ký kiểm toán')
+    {
+        const nk = taoPrisma([])
+        hienTai = nk.prisma
+        nk.cacBang.taxAuditLog = bang('nk', ['10-04T16:30:00Z', '10-04T17:30:00Z', '10-05T16:30:00Z', '10-05T17:30:00Z'].map((t, i) => ({ id: `nk-${i}`, action: 'budget.update', entityType: 'TaxBudget', timestamp: luc(t) })))
+        const r: any = await (await fetch(`${goc}/api/tax/audit-log?from=${NAM}-10-05&to=${NAM}-10-05`)).json()
+        const ds = Array.isArray(r.data) ? r.data : r.data?.rows || r.data?.items || []
+        dung('lọc một ngày: trọn ngày đó theo giờ VN, kể cả buổi tối', ds.map((x: any) => x.id).sort().join() === 'nk-1,nk-2', r)
+    }
+
+    nhom('P. Thêm, xoá tài khoản')
+    {
+        const tk = taoPrisma(taoSo())
+        hienTai = tk.prisma
+        const them = (code: string, type: string, nature: string, name = 'Tài khoản thử') => goi('/api/tax/chart-of-accounts', { code, name, type, nature })
+        dung('loại hoặc tính chất ngoài bộ chuẩn ⇒ 400, không lưu', (await them('1129', 'TS', 'D')).status === 400 && (await them('1129', 'Asset', 'DC')).status === 400 && !(tk.cacBang.chartOfAccount?.rows.length), tk.cacBang.chartOfAccount?.rows)
+        dung('đúng bộ chuẩn thì lưu, trùng số hiệu ⇒ 409', (await them('1129', 'Asset', 'Debit')).status === 201 && (await them('1129', 'Asset', 'Debit')).status === 409)
+        dung('sửa sang loại lạ ⇒ 400', (await goi('/api/tax/chart-of-accounts/1129', { type: 'TS' }, 'PUT')).status === 400 && (await goi('/api/tax/chart-of-accounts/1129', { name: 'Tên mới' }, 'PUT')).status === 200)
+        const xoa = (ma: string) => goi(`/api/tax/chart-of-accounts/${ma}`, undefined, 'DELETE')
+        await them('6411', 'Expense', 'Debit')
+        dung('tài khoản đã có bút toán: không xoá được', (await xoa('6411')).status === 400 && tk.cacBang.chartOfAccount.rows.find((a: any) => a.code === '6411').isActive === true)
+        const da = await xoa('1129'), laiThem = await them('1129', 'Asset', 'Debit', 'Thêm lại')
+        dung('xoá rồi thêm lại được, vẫn một dòng', da.status === 200 && laiThem.status === 201 && JSON.stringify(tk.cacBang.chartOfAccount.rows.filter((a: any) => a.code === '1129').map((a: any) => [a.name, a.isActive])) === '[["Thêm lại",true]]', tk.cacBang.chartOfAccount.rows)
     }
 
     sv.close()

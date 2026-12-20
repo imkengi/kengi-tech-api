@@ -14,10 +14,11 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { Router, Response } from 'express'
-import { authMiddleware, AuthRequest, getBranchFilter } from '../middleware/auth'
+import { authMiddleware, AuthRequest } from '../middleware/auth'
 import { requirePermission } from '../middleware/permissionMiddleware'
 import { errMsg } from '../lib/errorResponse'
 import { pad2, resolvePeriod, sideSum, tinhToKhaiGtgt, type Entry } from '../lib/toKhaiGtgt'
+import { bangKeBanRa, bangKeMuaVao } from '../lib/bangKeGtgt'
 import { docTndn, docTndnBonQuy } from '../lib/toKhaiTndn'
 
 const router = Router()
@@ -26,17 +27,6 @@ const router = Router()
  * «Tờ Khai GTGT» / «Thuế TNDN»); POST /export-xml chỉ DỰNG tệp, không ghi gì ⇒ tax.view hoặc quyền lẻ «Xuất XML». */
 const XEM_THUE = requirePermission('tax.view')
 const XUAT_XML = requirePermission('tax.view', 'tax.export_xml')
-
-// Default VAT rate (%) from the store's tax config, falling back to 10%.
-async function defaultVatRate(prisma: any, req: AuthRequest): Promise<number> {
-    try {
-        const configs = await prisma.taxConfig.findMany({ where: { ...getBranchFilter(req as any), status: 'active' } })
-        const def = configs.find((t: any) => t.isDefault)
-        return def?.rate ?? configs[0]?.rate ?? 10
-    } catch {
-        return 10
-    }
-}
 
 // ═════════════════════════════════════════════════════════════════════════════
 //  01/GTGT — Tờ khai thuế GTGT
@@ -61,55 +51,7 @@ router.get('/vat-return', authMiddleware, XEM_THUE, async (req: AuthRequest, res
 // GET /api/tax/vat-purchase-list?month=&year=  (or ?quarter=&year=)
 router.get('/vat-purchase-list', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
-        const prisma: any = req.storePrisma!
-        const p = resolvePeriod(req.query)
-        const rate = await defaultVatRate(prisma, req)
-
-        const receipts = await prisma.importReceipt.findMany({
-            where: { status: 'completed', createdAt: { gte: p.start, lte: p.end } },
-            select: { id: true, code: true, supplierId: true, supplierName: true, totalCost: true, transactionDate: true, createdAt: true },
-            orderBy: { createdAt: 'asc' },
-        }).catch(() => [])
-
-        // Resolve supplier tax codes in one query.
-        const supplierIds = Array.from(new Set(receipts.map((r: any) => r.supplierId).filter(Boolean)))
-        const suppliers = supplierIds.length
-            ? await prisma.supplier.findMany({ where: { id: { in: supplierIds } }, select: { id: true, name: true, taxCode: true } }).catch(() => [])
-            : []
-        const taxCodeById = new Map<string, { name: string; taxCode: string | null }>(
-            suppliers.map((s: any) => [s.id, { name: s.name, taxCode: s.taxCode }]),
-        )
-
-        // ImportReceipt.totalCost is recorded ex-VAT (goods value); VAT is derived at the default rate.
-        const rows = receipts.map((r: any) => {
-            const sup = r.supplierId ? taxCodeById.get(r.supplierId) : undefined
-            const goodsValue = r.totalCost || 0
-            const vatAmount = Math.round(goodsValue * rate / 100)
-            return {
-                invoiceNo: r.code,
-                date: r.transactionDate || r.createdAt,
-                supplierName: r.supplierName || sup?.name || '',
-                supplierTaxCode: sup?.taxCode || '',
-                goodsValue: Math.round(goodsValue),
-                vatRate: rate,
-                vatAmount,
-            }
-        })
-
-        res.json({
-            success: true,
-            data: {
-                form: '01-2/GTGT',
-                title: 'Bảng kê hóa đơn, chứng từ hàng hóa, dịch vụ mua vào',
-                period: p.period,
-                rows,
-                totals: {
-                    count: rows.length,
-                    goodsValue: rows.reduce((s: number, r: any) => s + r.goodsValue, 0),
-                    vatAmount: rows.reduce((s: number, r: any) => s + r.vatAmount, 0),
-                },
-            },
-        })
+        res.json({ success: true, data: await bangKeMuaVao(req.storePrisma!, req.query) })
     } catch (err: any) {
         console.error('GET /tax/vat-purchase-list error:', err)
         res.status(500).json({ success: false, error: errMsg(err) })
@@ -123,46 +65,7 @@ router.get('/vat-purchase-list', authMiddleware, XEM_THUE, async (req: AuthReque
 // GET /api/tax/vat-sales-list?month=&year=  (or ?quarter=&year=)
 router.get('/vat-sales-list', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
-        const prisma: any = req.storePrisma!
-        const p = resolvePeriod(req.query)
-
-        // Only invoiced sales carry VAT (tax > 0 or a VAT invoice was issued).
-        const txs = await prisma.transaction.findMany({
-            where: {
-                status: { in: ['completed', 'partial'] },
-                createdAt: { gte: p.start, lte: p.end },
-                OR: [{ tax: { gt: 0 } }, { vatStatus: 'issued' }],
-            },
-            select: {
-                receiptNumber: true, vatInvoiceNumber: true, customerName: true,
-                subtotal: true, tax: true, total: true, transactionDate: true, createdAt: true,
-            },
-            orderBy: { createdAt: 'asc' },
-        }).catch(() => [])
-
-        const rows = txs.map((t: any) => ({
-            invoiceNo: t.vatInvoiceNumber || t.receiptNumber,
-            date: t.transactionDate || t.createdAt,
-            customerName: t.customerName || 'Khách lẻ',
-            customerTaxCode: '', // Customer model has no tax code field; left blank for HTKK
-            goodsValue: Math.round(t.subtotal || ((t.total || 0) - (t.tax || 0))),
-            vatAmount: Math.round(t.tax || 0),
-        }))
-
-        res.json({
-            success: true,
-            data: {
-                form: '01-1/GTGT',
-                title: 'Bảng kê hóa đơn, chứng từ hàng hóa, dịch vụ bán ra',
-                period: p.period,
-                rows,
-                totals: {
-                    count: rows.length,
-                    goodsValue: rows.reduce((s: number, r: any) => s + r.goodsValue, 0),
-                    vatAmount: rows.reduce((s: number, r: any) => s + r.vatAmount, 0),
-                },
-            },
-        })
+        res.json({ success: true, data: await bangKeBanRa(req.storePrisma!, req.query) })
     } catch (err: any) {
         console.error('GET /tax/vat-sales-list error:', err)
         res.status(500).json({ success: false, error: errMsg(err) })

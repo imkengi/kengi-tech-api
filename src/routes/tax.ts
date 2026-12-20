@@ -13,7 +13,7 @@ import { TRANG_THAI_TRA_VAO_SO, canButToanChiTien, cachChiTienCuaPhieuTra } from
 import { COA_SEED, accountName } from '../lib/chartOfAccounts'
 import { enforcePeriodLock, assertNotLocked } from '../lib/periodLock'
 import { ngayVN, ngayButToan, ngayVNCuaMoc, mocNgayLoc } from '../lib/vnTime'
-import { tinhB01, tinhB02, tinhB03, tinhLuuChuyenTien, tinhLaiLo, laKetChuyen, duNo } from '../lib/baoCaoTaiChinh'
+import { tinhB01, tinhB02, tinhB03, tinhLuuChuyenTien, tinhLaiLo, laKetChuyen, duNo, duCo } from '../lib/baoCaoTaiChinh'
 import { docTndn, chiTieuTndn, dongChiTieuTndn } from '../lib/toKhaiTndn'
 import { tongHopNam, phanTichNam, doPhuSo, doanhThuTheoPhieu } from '../lib/laiLoNam'
 import { kyKetChuyen, duKienKetChuyen, ghiKetChuyen } from '../lib/ketChuyen'
@@ -3156,28 +3156,43 @@ router.get('/income-statement', authMiddleware, XEM_THUE, async (req: AuthReques
 
 // ── ACCOUNT BALANCES (Số dư tài khoản) ──────────────────────────────────────
 
+type CapNoCo = { debitAccount: string; creditAccount: string; amount: number; so: number; tenNo: string; tenCo: string }
+/** Sổ kế toán gom theo cặp Nợ / Có ngay trong CSDL. Đọc hỏng thì NÉM: trả rỗng là trang hiện mọi tài khoản không có số dư. */
+async function gomSoTheoCap(prisma: any, where: any): Promise<CapNoCo[]> {
+    const nhom: any[] = await prisma.journalEntry.groupBy({
+        by: ['debitAccount', 'creditAccount'], where, _sum: { amount: true }, _count: { _all: true },
+        _max: { debitAccountName: true, creditAccountName: true },
+    })
+    return nhom.map(g => ({
+        debitAccount: g.debitAccount, creditAccount: g.creditAccount, amount: g._sum.amount || 0, so: g._count._all,
+        tenNo: g._max.debitAccountName || '', tenCo: g._max.creditAccountName || '',
+    }))
+}
+/** Phát sinh Nợ, phát sinh Có, số bút toán và tên của từng tài khoản. */
+function phatSinhTungTaiKhoan(cap: CapNoCo[]) {
+    const ra = new Map<string, { no: number; co: number; so: number; ten: string }>()
+    const cong = (ma: string, ve: 'no' | 'co', c: CapNoCo, ten: string) => {
+        const o = ra.get(ma) ?? { no: 0, co: 0, so: 0, ten: '' }
+        o[ve] += c.amount
+        o.so += c.so
+        o.ten ||= ten
+        ra.set(ma, o)
+    }
+    for (const c of cap) { cong(c.debitAccount, 'no', c, c.tenNo); cong(c.creditAccount, 'co', c, c.tenCo) }
+    return ra
+}
+
 router.get('/account-balances', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
-        const prisma = req.storePrisma!
+        const prisma: any = req.storePrisma!
         const year = Number(req.query.year) || new Date().getFullYear()
-        const dateEnd = `${year}-12-31`
+        const ps = phatSinhTungTaiKhoan(await gomSoTheoCap(prisma, { date: { lte: `${year}-12-31` } }))
+        const heThong: any[] = await prisma.chartOfAccount.findMany({ where: { code: { in: [...ps.keys()] } }, select: { code: true, name: true } })
+        const ten = new Map(heThong.map(a => [a.code, a.name]))
 
-        let entries: any[] = []
-        try { entries = await prisma.journalEntry.findMany({ where: { date: { lte: dateEnd } } }) } catch (_) { }
-
-        const balances: Record<string, { debit: number; credit: number; name: string; count: number }> = {}
-        for (const e of entries) {
-            if (!balances[e.debitAccount]) balances[e.debitAccount] = { debit: 0, credit: 0, name: e.debitAccountName || '', count: 0 }
-            if (!balances[e.creditAccount]) balances[e.creditAccount] = { debit: 0, credit: 0, name: e.creditAccountName || '', count: 0 }
-            balances[e.debitAccount].debit += e.amount
-            balances[e.debitAccount].count++
-            balances[e.creditAccount].credit += e.amount
-            balances[e.creditAccount].count++
-        }
-
-        const result = Object.entries(balances).map(([code, b]) => ({
-            code, name: b.name, debit: b.debit, credit: b.credit,
-            balance: b.debit - b.credit, count: b.count,
+        const result = [...ps].map(([code, b]) => ({
+            code, name: ten.get(code) || b.ten || accountName(code), debit: b.no, credit: b.co,
+            balance: b.no - b.co, count: b.so,
         })).sort((a, b) => a.code.localeCompare(b.code))
 
         res.json({ success: true, data: result })
@@ -5990,6 +6005,20 @@ router.put('/adjustment-invoices/:id', authMiddleware, SUA_THUE, async (req: Aut
     }
 })
 
+// DELETE /api/tax/adjustment-invoices/:id — bỏ bản NHÁP lập nhầm. Bản đã duyệt đã vào sổ nên không xoá được.
+router.delete('/adjustment-invoices/:id', authMiddleware, SUA_THUE, async (req: AuthRequest, res: Response) => {
+    try {
+        const prisma = req.storePrisma! as any
+        const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id
+        const { count } = await prisma.adjustmentInvoice.deleteMany({ where: { id, status: 'draft' } })
+        if (!count) return res.status(400).json({ success: false, error: 'Chỉ xoá được hoá đơn điều chỉnh còn ở trạng thái nháp' })
+        res.json({ success: true })
+    } catch (err: any) {
+        console.error('DELETE /adjustment-invoices/:id error:', err)
+        res.status(500).json({ success: false, error: errMsg(err) })
+    }
+})
+
 // POST /api/tax/adjustment-invoices/:id/approve — finalize + create journal entries
 //
 // Bút toán theo TT200/TT133:
@@ -6014,6 +6043,14 @@ router.post('/adjustment-invoices/:id/approve', authMiddleware, SUA_THUE, async 
         }
 
         const branchId = getBranchId(req) || null
+        if (inv.type !== 'info_correction') {
+            try {
+                await assertNotLocked(prisma, branchId, inv.adjustmentDate)
+            } catch (lockErr: any) {
+                if (lockErr?.code === 'PERIOD_LOCKED') return res.status(423).json({ success: false, code: 'PERIOD_LOCKED', lockDate: lockErr.lockDate, error: lockErr.message })
+                throw lockErr
+            }
+        }
         const userId = req.user?.userId || null
         const journalDate = inv.adjustmentDate
         const ref = `HDDC-${inv.code}`
@@ -6319,36 +6356,41 @@ router.get('/chart-of-accounts/:code', authMiddleware, XEM_THUE, async (req: Aut
     }
 })
 
+/** Báo cáo xếp tài khoản theo đúng hai bộ giá trị này; lưu chữ khác vào là tài khoản đó rơi khỏi báo cáo. */
+const loaiTaiKhoanSai = (type: unknown, nature: unknown) =>
+    (type !== undefined && !['Asset', 'Liability', 'Equity', 'Revenue', 'Expense', 'OffBalance'].includes(String(type)))
+    || (nature !== undefined && !['Debit', 'Credit'].includes(String(nature)))
+
 // POST /api/tax/chart-of-accounts
 router.post('/chart-of-accounts', authMiddleware, QUAN_LY_TAI_KHOAN, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const { code, name, nameEn, level, parentCode, type, nature, description, isActive } = req.body || {}
         if (!code || !name || !type || !nature) {
-            return res.status(400).json({ success: false, error: 'code, name, type, nature la bat buoc' })
+            return res.status(400).json({ success: false, error: 'Cần số hiệu, tên, loại và tính chất tài khoản' })
         }
-        const existing = await prisma.chartOfAccount.findUnique({ where: { code } }).catch(() => null)
-        if (existing) {
-            return res.status(409).json({ success: false, error: `Account ${code} da ton tai` })
-        }
+        if (loaiTaiKhoanSai(type, nature)) return res.status(400).json({ success: false, error: 'Loại hoặc tính chất tài khoản không hợp lệ' })
+        const existing = await prisma.chartOfAccount.findUnique({ where: { code } })
+        if (existing?.isActive) return res.status(409).json({ success: false, error: `Tài khoản ${code} đã có` })
         if (parentCode) {
-            const parent = await prisma.chartOfAccount.findUnique({ where: { code: parentCode } }).catch(() => null)
-            if (!parent) return res.status(400).json({ success: false, error: `parentCode ${parentCode} khong ton tai` })
+            const parent = await prisma.chartOfAccount.findUnique({ where: { code: parentCode } })
+            if (!parent) return res.status(400).json({ success: false, error: `Không có tài khoản cha ${parentCode}` })
         }
-        const data = await prisma.chartOfAccount.create({
-            data: {
-                code: String(code),
-                name: String(name),
-                nameEn: nameEn ? String(nameEn) : null,
-                level: Number(level) || (parentCode ? 2 : 1),
-                parentCode: parentCode ? String(parentCode) : null,
-                type: String(type),
-                nature: String(nature),
-                description: description ? String(description) : null,
-                isActive: isActive !== false,
-                isSystem: false,
-            },
-        })
+        const taiKhoan = {
+            code: String(code),
+            name: String(name),
+            nameEn: nameEn ? String(nameEn) : null,
+            level: Number(level) || (parentCode ? 2 : 1),
+            parentCode: parentCode ? String(parentCode) : null,
+            type: String(type),
+            nature: String(nature),
+            description: description ? String(description) : null,
+            isActive: isActive !== false,
+        }
+        // Xoá chỉ là tắt, dòng cũ vẫn giữ số hiệu: thêm lại thì bật dòng đó lên
+        const data = existing
+            ? await prisma.chartOfAccount.update({ where: { code: taiKhoan.code }, data: taiKhoan })
+            : await prisma.chartOfAccount.create({ data: { ...taiKhoan, isSystem: false } })
         res.status(201).json({ success: true, data })
     } catch (err: any) {
         console.error('POST /chart-of-accounts error:', err)
@@ -6365,6 +6407,7 @@ router.put('/chart-of-accounts/:code', authMiddleware, QUAN_LY_TAI_KHOAN, async 
         if (!existing) return res.status(404).json({ success: false, error: 'Not found' })
 
         const { name, nameEn, level, parentCode, type, nature, description, isActive } = req.body || {}
+        if (loaiTaiKhoanSai(type, nature)) return res.status(400).json({ success: false, error: 'Loại hoặc tính chất tài khoản không hợp lệ' })
         const updateData: any = {}
         if (name !== undefined) updateData.name = String(name)
         if (nameEn !== undefined) updateData.nameEn = nameEn === null ? null : String(nameEn)
@@ -6391,8 +6434,10 @@ router.delete('/chart-of-accounts/:code', authMiddleware, QUAN_LY_TAI_KHOAN, asy
         const existing = await prisma.chartOfAccount.findUnique({ where: { code } }).catch(() => null)
         if (!existing) return res.status(404).json({ success: false, error: 'Not found' })
         if (existing.isSystem) {
-            return res.status(400).json({ success: false, error: 'Khong the xoa tai khoan he thong' })
+            return res.status(400).json({ success: false, error: 'Không xoá được tài khoản hệ thống' })
         }
+        const coBut = await prisma.journalEntry.findFirst({ where: { OR: [{ debitAccount: code }, { creditAccount: code }] }, select: { id: true } })
+        if (coBut) return res.status(400).json({ success: false, error: `Tài khoản ${code} đã có bút toán nên không xoá được` })
         const data = await prisma.chartOfAccount.update({ where: { code }, data: { isActive: false } })
         res.json({ success: true, data })
     } catch (err: any) {
@@ -6443,10 +6488,11 @@ router.get('/exchange-rates/:id', authMiddleware, XEM_THUE, async (req: AuthRequ
 router.post('/exchange-rates', authMiddleware, SUA_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
-        const { date, fromCurrency, toCurrency, rate, source, notes } = req.body || {}
-        if (!date || !fromCurrency || !toCurrency || rate === undefined || rate === null) {
-            return res.status(400).json({ success: false, error: 'date, fromCurrency, toCurrency, rate la bat buoc' })
+        const { date, fromCurrency, toCurrency = 'VND', rate, source, notes } = req.body || {}
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(String(date || '')) || !/^[A-Z]{3}$/.test(String(fromCurrency || ''))) {
+            return res.status(400).json({ success: false, error: 'Cần ngày và mã ngoại tệ 3 chữ cái, ví dụ USD' })
         }
+        if (!(Number(rate) > 0)) return res.status(400).json({ success: false, error: 'Tỷ giá phải lớn hơn 0' })
         const data = await prisma.exchangeRate.upsert({
             where: {
                 date_fromCurrency_toCurrency: {
@@ -6505,82 +6551,62 @@ router.delete('/exchange-rates/:id', authMiddleware, SUA_THUE, async (req: AuthR
     }
 })
 
-// POST /api/tax/exchange-rates/revalue - month-end FX revaluation for TK112/131/331 via TK413
-router.post('/exchange-rates/revalue', authMiddleware, TAO_BUT_TOAN, async (req: AuthRequest, res: Response) => {
+/* POST /api/tax/exchange-rates/revalue — đánh giá lại số dư ngoại tệ cuối kỳ, chênh lệch vào TK 413.
+ * body: { date, fromCurrency, newRate, balances: [{ account, foreignAmount, oldRate, description? }] } (chỉ quy ra VND)
+ * Mỗi tài khoản một mã `FX-REVAL-<ngày>-<tiền>-<TK>`: cột reference là duy nhất, bản trước dùng CHUNG một mã nên từ tài khoản thứ hai là
+ * hỏng giữa chừng, để lại bút đầu mồ côi. Ghi tất cả hoặc không gì. */
+router.post('/exchange-rates/revalue', authMiddleware, TAO_BUT_TOAN, enforcePeriodLock('date'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
-        const { date, fromCurrency, toCurrency, newRate, balances } = req.body || {}
-        if (!date || !fromCurrency || !toCurrency || newRate === undefined) {
-            return res.status(400).json({ success: false, error: 'date, fromCurrency, toCurrency, newRate la bat buoc' })
+        const { balances } = req.body || {}
+        const date = String(req.body?.date || ''), tien = String(req.body?.fromCurrency || '').trim().toUpperCase(), newRate = Number(req.body?.newRate)
+        const sai = (error: string) => res.status(400).json({ success: false, error })
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return sai('Ngày đánh giá lại không hợp lệ')
+        if (!/^[A-Z]{3}$/.test(tien) || tien === 'VND') return sai('Mã ngoại tệ gồm 3 chữ cái, ví dụ USD')
+        if (!(newRate > 0)) return sai('Tỷ giá cuối kỳ phải lớn hơn 0')
+        if (!Array.isArray(balances) || balances.length === 0) return sai('Chưa nhập tài khoản ngoại tệ nào')
+
+        const dong = balances.map((b: any) => {
+            const account = String(b?.account || '').trim(), foreignAmount = Number(b?.foreignAmount), oldRate = Number(b?.oldRate)
+            const isLiability = /^3/.test(account)
+            const delta = Math.round(foreignAmount * newRate - foreignAmount * oldRate)
+            return { account, foreignAmount, oldRate, isLiability, delta, isGain: isLiability ? delta < 0 : delta > 0, description: b?.description || null }
+        })
+        const hong = dong.find(d => !/^\d{3}/.test(d.account) || !(d.foreignAmount > 0) || !(d.oldRate > 0))
+        if (hong) return sai(`Dòng ${hong.account || 'chưa có tài khoản'}: cần số tài khoản, số dư ngoại tệ và tỷ giá ghi sổ lớn hơn 0`)
+        if (new Set(dong.map(d => d.account)).size !== dong.length) return sai('Một tài khoản nhập hai dòng, hãy gộp lại thành một')
+
+        const maCua = (tk: string) => `FX-REVAL-${date}-${tien}-${tk}`
+        const daCo = await prisma.journalEntry.findFirst({ where: { reference: { in: dong.map(d => maCua(d.account)) } }, select: { reference: true } })
+        if (daCo) {
+            return res.status(409).json({ success: false, error: `Ngày ${date} đã đánh giá lại ${tien} cho TK ${daCo.reference.slice(maCua('').length)}. Muốn làm lại thì xoá bút toán đó ở Nhật Ký Chung trước.` })
         }
-        if (!Array.isArray(balances) || balances.length === 0) {
-            return res.status(400).json({ success: false, error: 'balances (mang) la bat buoc' })
-        }
 
-        const FX_ACCOUNT = '413'
-        const FX_ACCOUNT_NAME = 'Chenh lech ty gia hoi doai'
-        const branchId = getBranchId(req as any) || null
-        const createdEntries: any[] = []
-        let totalGain = 0, totalLoss = 0
-
-        for (const b of balances as Array<any>) {
-            const account = String(b.account || '').trim()
-            if (!account) continue
-            const foreignAmount = Number(b.foreignAmount || 0)
-            const oldRate = Number(b.oldRate || 0)
-            const isLiability = Boolean(b.isLiability) || account.startsWith('331') || account.startsWith('341')
-            const newValue = foreignAmount * Number(newRate)
-            const oldValue = foreignAmount * oldRate
-            const delta = newValue - oldValue
-            if (delta === 0) continue
-
-            let debitAccount: string, creditAccount: string, amount = Math.abs(delta), isGain: boolean
-            if (!isLiability) {
-                isGain = delta > 0
-                if (isGain) { debitAccount = account; creditAccount = FX_ACCOUNT }
-                else { debitAccount = FX_ACCOUNT; creditAccount = account }
-            } else {
-                isGain = delta < 0
-                if (isGain) { debitAccount = account; creditAccount = FX_ACCOUNT }
-                else { debitAccount = FX_ACCOUNT; creditAccount = account }
+        const TK413 = { ma: '413', ten: accountName('413') }
+        const branchId = getBranchId(req) || null
+        const entries: any[] = await prisma.$transaction(async (db: any) => {
+            const ra: any[] = []
+            for (const d of dong.filter(x => x.delta !== 0)) {
+                const tk = { ma: d.account, ten: accountName(d.account) }
+                const [no, co] = d.isGain ? [tk, TK413] : [TK413, tk]
+                ra.push(await db.journalEntry.create({
+                    data: {
+                        date, description: `Đánh giá lại ${tien} - TK ${d.account} (${d.isGain ? 'lãi' : 'lỗ'} tỷ giá)`,
+                        debitAccount: no.ma, debitAccountName: no.ten, creditAccount: co.ma, creditAccountName: co.ten,
+                        amount: Math.abs(d.delta), reference: maCua(d.account), referenceType: 'fx-revaluation',
+                        notes: JSON.stringify({ fromCurrency: tien, toCurrency: 'VND', newRate, ...d }),
+                        branchId, createdBy: req.user?.userId || null,
+                    },
+                }))
             }
+            return ra
+        })
 
-            if (isGain) totalGain += amount
-            else totalLoss += amount
-
-            const entry = await prisma.journalEntry.create({
-                data: {
-                    date: String(date),
-                    description: `Danh gia lai ngoai te ${fromCurrency}/${toCurrency} TK${account} (${isGain ? 'lai' : 'lo'} ty gia)`,
-                    debitAccount,
-                    creditAccount,
-                    amount,
-                    reference: `FX-REVAL-${String(date)}`,
-                    referenceType: 'fx-revaluation',
-                    notes: JSON.stringify({
-                        fromCurrency, toCurrency, newRate: Number(newRate), oldRate, foreignAmount,
-                        account, isLiability, delta, kind: isGain ? 'gain' : 'loss',
-                        userDescription: b.description || null,
-                    }),
-                    branchId,
-                    createdBy: (req as any).user?.id || null,
-                },
-            })
-            createdEntries.push(entry)
-        }
-
+        const totalGain = dong.filter(d => d.isGain).reduce((s, d) => s + Math.abs(d.delta), 0)
+        const totalLoss = dong.filter(d => !d.isGain).reduce((s, d) => s + Math.abs(d.delta), 0)
         res.status(201).json({
             success: true,
-            data: {
-                date, fromCurrency, toCurrency, newRate: Number(newRate),
-                fxAccount: FX_ACCOUNT,
-                fxAccountName: FX_ACCOUNT_NAME,
-                entriesCreated: createdEntries.length,
-                totalGain,
-                totalLoss,
-                netImpact: totalGain - totalLoss,
-                entries: createdEntries,
-            },
+            data: { date, fromCurrency: tien, toCurrency: 'VND', newRate, fxAccount: TK413.ma, entriesCreated: entries.length, totalGain, totalLoss, netImpact: totalGain - totalLoss, entries },
         })
     } catch (err: any) {
         console.error('POST /exchange-rates/revalue error:', err)
@@ -6602,6 +6628,8 @@ async function logTaxAction(
 ) {
     try {
         const ip = ipNguoiGoi(req)
+        // Token không mang tên người dùng, phải tra; hụt thì ghi email
+        const nguoi = req.user?.userId ? await prisma.user.findUnique({ where: { id: req.user.userId }, select: { name: true } }) : null
         await prisma.taxAuditLog.create({
             data: {
                 action: args.action,
@@ -6609,7 +6637,7 @@ async function logTaxAction(
                 entityId: args.entityId || null,
                 // token mang `userId`, không có `id` — đọc user.id từng làm cột này LUÔN null (lọc ?userId= không ra dòng nào)
                 userId: req.user?.userId || null,
-                userName: (req as any).user?.name || (req as any).user?.email || null,
+                userName: nguoi?.name || req.user?.email || null,
                 changes: args.changes !== undefined ? JSON.stringify(args.changes) : null,
                 ip,
             },
@@ -6780,8 +6808,8 @@ router.get('/audit-log', authMiddleware, XEM_THUE, async (req: AuthRequest, res:
         const where: any = {}
         if (req.query.from || req.query.to) {
             where.timestamp = {
-                ...(req.query.from ? { gte: new Date(String(req.query.from)) } : {}),
-                ...(req.query.to ? { lte: new Date(String(req.query.to)) } : {}),
+                ...(req.query.from ? { gte: mocNgayLoc(String(req.query.from), 'dau') } : {}),
+                ...(req.query.to ? { lte: mocNgayLoc(String(req.query.to), 'cuoi') } : {}),
             }
         }
         if (req.query.entityType) where.entityType = String(req.query.entityType)
@@ -6846,29 +6874,17 @@ router.post('/budget', authMiddleware, SUA_THUE, async (req: AuthRequest, res: R
         const prisma: any = req.storePrisma!
         const { accountCode, year, month, amount, notes } = req.body || {}
         if (!accountCode || !year || amount === undefined) {
-            return res.status(400).json({ success: false, error: 'accountCode, year, amount la bat buoc' })
+            return res.status(400).json({ success: false, error: 'Cần số hiệu tài khoản, năm và số tiền' })
         }
         const monthVal = month === undefined || month === null || month === '' ? null : Number(month)
-        const data = await prisma.taxBudget.upsert({
-            where: {
-                accountCode_year_month: {
-                    accountCode: String(accountCode),
-                    year: Number(year),
-                    month: monthVal as any,
-                },
-            },
-            create: {
-                accountCode: String(accountCode),
-                year: Number(year),
-                month: monthVal,
-                amount: Number(amount),
-                notes: notes ? String(notes) : null,
-            },
-            update: {
-                amount: Number(amount),
-                notes: notes !== undefined ? (notes ? String(notes) : null) : undefined,
-            },
-        })
+        if (!(Number(amount) >= 0)) return res.status(400).json({ success: false, error: 'Số tiền kế hoạch phải từ 0 trở lên' })
+        // Không dùng upsert: kế hoạch CẢ NĂM có month = null, mà Prisma không nhận null trong khoá ghép duy nhất nên lưu là hỏng
+        const khoa = { accountCode: String(accountCode).trim(), year: Number(year), month: monthVal }
+        const cu = await prisma.taxBudget.findFirst({ where: khoa, select: { id: true } })
+        const giaTri = { amount: Number(amount), ...(notes !== undefined ? { notes: notes ? String(notes) : null } : {}) }
+        const data = cu
+            ? await prisma.taxBudget.update({ where: { id: cu.id }, data: giaTri })
+            : await prisma.taxBudget.create({ data: { ...khoa, ...giaTri } })
         await logTaxAction(prisma, req, {
             action: 'budget.upsert',
             entityType: 'TaxBudget',
@@ -6916,95 +6932,53 @@ router.delete('/budget/:id', authMiddleware, SUA_THUE, async (req: AuthRequest, 
     }
 })
 
-// GET /api/tax/budget-vs-actual?year=&month= - compare budget vs actual
+/* GET /api/tax/budget-vs-actual?year=&month= — kế hoạch so với sổ kế toán.
+ * Xem THÁNG thì lấy kế hoạch đặt cho đúng tháng đó, xem NĂM thì lấy kế hoạch cả năm: trộn hai loại là so số cả năm với một tháng.
+ * Đặt cho TK 641 thì gồm cả 6411, 6418… Bút kết chuyển cuối kỳ không phải chi phí hay doanh thu phát sinh nên bỏ ra. */
 router.get('/budget-vs-actual', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const year = Number(req.query.year) || new Date().getFullYear()
         const month = req.query.month ? Number(req.query.month) : undefined
-
         const { startDate, endDate } = cashFlowDateRange(year, month)
 
-        // Pull budgets: if month given, get monthly budgets for that month; else year-level (month null)
-        const budgetWhere: any = { year }
-        if (month) {
-            // Combine month-specific and yearly budgets (yearly = month null)
-            budgetWhere.OR = [{ month }, { month: null }]
-        } else {
-            budgetWhere.month = null
-        }
-        const budgets: any[] = await prisma.taxBudget.findMany({ where: budgetWhere })
-
-        // Pull journal entries for period
-        let entries: any[] = []
-        try {
-            entries = await prisma.journalEntry.findMany({
-                where: { date: { gte: startDate, lte: endDate } },
-                select: { debitAccount: true, creditAccount: true, amount: true },
-            })
-        } catch (_) { entries = [] }
-
-        // Pull chart of accounts for nature lookup
-        const codes = new Set<string>(budgets.map(b => b.accountCode))
-        for (const e of entries) {
-            if (e.debitAccount) codes.add(e.debitAccount)
-            if (e.creditAccount) codes.add(e.creditAccount)
-        }
-        let coaList: any[] = []
-        try {
-            coaList = await prisma.chartOfAccount.findMany({
-                where: { code: { in: Array.from(codes) } },
-                select: { code: true, name: true, type: true, nature: true },
-            })
-        } catch (_) { coaList = [] }
+        const budgets: any[] = await prisma.taxBudget.findMany({ where: { year, month: month ?? null }, orderBy: { accountCode: 'asc' } })
+        const ma: string[] = budgets.map(b => b.accountCode)
+        const coaList: any[] = ma.length ? await prisma.chartOfAccount.findMany({ where: { code: { in: ma } }, select: { code: true, name: true, nature: true } }) : []
         const coaByCode = new Map<string, any>(coaList.map(c => [c.code, c]))
+        const dong = ma.length
+            ? (await gomSoTheoCap(prisma, { date: { gte: startDate, lte: endDate } })).filter(e => !laKetChuyen(e))
+            : []
 
-        // Compute actual per accountCode appearing in budgets
-        type Row = {
-            accountCode: string; accountName: string | null; nature: string | null;
-            budget: number; actual: number; debits: number; credits: number;
-            variance: number; variancePct: number; status: 'over' | 'under' | 'on-target' | 'no-budget';
-        }
-        const rows: Row[] = []
-
-        // Helper: actual based on nature
-        const computeActual = (code: string, nature: string | null) => {
-            let debits = 0, credits = 0
-            for (const e of entries) {
-                if (e.debitAccount === code || e.debitAccount?.startsWith(code + '.')) debits += e.amount || 0
-                if (e.creditAccount === code || e.creditAccount?.startsWith(code + '.')) credits += e.amount || 0
-            }
-            const actual = nature === 'Credit' ? credits - debits : debits - credits
-            return { debits, credits, actual }
-        }
-
-        for (const b of budgets) {
-            const coa = coaByCode.get(b.accountCode)
-            const { debits, credits, actual } = computeActual(b.accountCode, coa?.nature || null)
+        const rows = budgets.map(b => {
+            const code: string = b.accountCode, coa = coaByCode.get(code)
+            // Tài khoản ngoài hệ thống: đầu 3, 4, 5, 7 dư Có
+            const nature: string = coa?.nature || (/^[3457]/.test(code) ? 'Credit' : 'Debit')
+            const actual = nature === 'Credit' ? duCo(dong, code) : duNo(dong, code)
             const variance = actual - b.amount
-            const variancePct = b.amount === 0 ? 0 : (variance / b.amount) * 100
-            let status: Row['status'] = 'on-target'
-            if (Math.abs(variancePct) > 5) status = variance > 0 ? 'over' : 'under'
-            rows.push({
-                accountCode: b.accountCode,
-                accountName: coa?.name || null,
-                nature: coa?.nature || null,
-                budget: b.amount,
-                actual, debits, credits,
-                variance, variancePct, status,
-            })
-        }
+            const variancePct = b.amount === 0 ? null : (variance / b.amount) * 100
+            const lech = variancePct === null ? variance !== 0 : Math.abs(variancePct) > 5
+            return {
+                id: b.id, accountCode: code, accountName: coa?.name || accountName(code), nature,
+                kind: /^[57]/.test(code) ? 'revenue' : /^[68]/.test(code) ? 'expense' : 'other',
+                budget: b.amount, actual, variance, variancePct, notes: b.notes ?? null,
+                status: !lech ? 'on-target' : variance > 0 ? 'over' : 'under',
+            }
+        })
 
+        // Cộng riêng doanh thu và chi phí. Đã đặt cho 641 thì không cộng thêm 6411, kẻo một khoản tính hai lần.
+        const goc = rows.filter(r => !rows.some(x => x !== r && r.accountCode.startsWith(x.accountCode)))
+        const cong = (kind: string) => {
+            const ds = goc.filter(r => r.kind === kind)
+            const budget = ds.reduce((s, r) => s + r.budget, 0), actual = ds.reduce((s, r) => s + r.actual, 0)
+            return { count: ds.length, budget, actual, variance: actual - budget }
+        }
         res.json({
             success: true,
             data: {
-                year, month: month || null,
-                startDate, endDate,
-                rows,
+                year, month: month || null, startDate, endDate, rows,
                 summary: {
-                    totalBudget: rows.reduce((s, r) => s + r.budget, 0),
-                    totalActual: rows.reduce((s, r) => s + r.actual, 0),
-                    totalVariance: rows.reduce((s, r) => s + r.variance, 0),
+                    revenue: cong('revenue'), expense: cong('expense'),
                     overCount: rows.filter(r => r.status === 'over').length,
                     underCount: rows.filter(r => r.status === 'under').length,
                 },
@@ -7198,75 +7172,27 @@ router.get('/export/trial-balance', authMiddleware, XUAT_EXCEL, async (req: Auth
         const month = req.query.month ? Number(req.query.month) : undefined
         const { startDate, endDate } = cashFlowDateRange(year, month)
 
-        const periodEntries = await loadJournalEntries(prisma, startDate, endDate)
-        const openingEntries = await loadJournalEntries(prisma, undefined, startDate)
-        // openingEntries above includes entries on startDate; we want strictly before.
-        // Re-pull explicitly with lt to be precise.
-        const openingStrict = await prisma.journalEntry.findMany({
-            where: { date: { lt: startDate } },
-            select: { debitAccount: true, creditAccount: true, amount: true },
-        }).catch(() => [])
-
-        // Collect all account codes from both
-        const codes = new Set<string>()
-        for (const e of openingStrict) {
-            if (e.debitAccount) codes.add(e.debitAccount)
-            if (e.creditAccount) codes.add(e.creditAccount)
-        }
-        for (const e of periodEntries) {
-            if (e.debitAccount) codes.add(e.debitAccount)
-            if (e.creditAccount) codes.add(e.creditAccount)
-        }
-
-        let coaList: any[] = []
-        try {
-            coaList = await prisma.chartOfAccount.findMany({
-                where: { code: { in: Array.from(codes) } },
-                select: { code: true, name: true, nature: true, type: true },
-            })
-        } catch (_) { coaList = [] }
+        const dauKy = phatSinhTungTaiKhoan(await gomSoTheoCap(prisma, { date: { lt: startDate } }))
+        const trongKy = phatSinhTungTaiKhoan(await gomSoTheoCap(prisma, { date: { gte: startDate, lte: endDate } }))
+        const codes = [...new Set([...dauKy.keys(), ...trongKy.keys()])].sort()
+        const coaList: any[] = await prisma.chartOfAccount.findMany({
+            where: { code: { in: codes } },
+            select: { code: true, name: true, nature: true, type: true },
+        })
         const coaByCode = new Map<string, any>(coaList.map(c => [c.code, c]))
 
-        type TBRow = {
-            accountCode: string; accountName: string | null; nature: string | null; type: string | null;
-            openingDebit: number; openingCredit: number;
-            periodDebit: number; periodCredit: number;
-            closingDebit: number; closingCredit: number;
-        }
-
-        const sortedCodes = Array.from(codes).sort()
-        const rows: TBRow[] = sortedCodes.map(code => {
-            const coa = coaByCode.get(code)
-            const nature = coa?.nature || null
-
-            let openDr = 0, openCr = 0
-            for (const e of openingStrict) {
-                if (e.debitAccount === code) openDr += e.amount || 0
-                if (e.creditAccount === code) openCr += e.amount || 0
-            }
-            const openingNet = nature === 'Credit' ? openCr - openDr : openDr - openCr
-            const openingDebit = openingNet >= 0 && nature !== 'Credit' ? openingNet : (nature !== 'Credit' && openingNet < 0 ? 0 : 0)
-            const openingCredit = nature === 'Credit' ? Math.max(openingNet, 0) : (openingNet < 0 ? -openingNet : 0)
-
-            let periodDr = 0, periodCr = 0
-            for (const e of periodEntries) {
-                if (e.debitAccount === code) periodDr += e.amount || 0
-                if (e.creditAccount === code) periodCr += e.amount || 0
-            }
-
-            const closingNet = nature === 'Credit'
-                ? (openCr + periodCr) - (openDr + periodDr)
-                : (openDr + periodDr) - (openCr + periodCr)
-            const closingDebit = nature === 'Credit' ? (closingNet < 0 ? -closingNet : 0) : Math.max(closingNet, 0)
-            const closingCredit = nature === 'Credit' ? Math.max(closingNet, 0) : (closingNet < 0 ? -closingNet : 0)
-
+        // Số dư nằm ở bên nào thì ghi bên đó. Bản trước xếp theo tính chất tài khoản nên khách trả trước (131 dư Có) mất khỏi số đầu kỳ.
+        const rows = codes.map(code => {
+            const coa = coaByCode.get(code), dau = dauKy.get(code), ky = trongKy.get(code)
+            const moDau = (dau?.no ?? 0) - (dau?.co ?? 0)
+            const cuoi = moDau + (ky?.no ?? 0) - (ky?.co ?? 0)
             return {
                 accountCode: code,
-                accountName: coa?.name || null,
-                nature, type: coa?.type || null,
-                openingDebit, openingCredit,
-                periodDebit: periodDr, periodCredit: periodCr,
-                closingDebit, closingCredit,
+                accountName: coa?.name || ky?.ten || dau?.ten || null,
+                nature: coa?.nature || null, type: coa?.type || null,
+                openingDebit: Math.max(moDau, 0), openingCredit: Math.max(-moDau, 0),
+                periodDebit: ky?.no ?? 0, periodCredit: ky?.co ?? 0,
+                closingDebit: Math.max(cuoi, 0), closingCredit: Math.max(-cuoi, 0),
             }
         })
 
