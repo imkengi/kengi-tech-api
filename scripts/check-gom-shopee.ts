@@ -44,7 +44,8 @@ const ngu = (ms: number) => new Promise<void>(r => setTimeout(r, ms))
 
 // ─── Đồng hồ giả: mọi lượt ngủ xếp hàng theo giờ ảo, hết việc chờ thì nhảy tới mốc kế ───
 class DongHo {
-    nay = Date.UTC(2026, 11, 19, 0, 0, 0)
+    // Neo theo giờ thật: hopThuWebhook tính tuổi tin bằng Date.now(), neo ngày cứng thì quá 24 giờ là A7 đỏ oan
+    nay = Math.floor(Date.now() / 1000) * 1000
     private cho: Array<{ luc: number; stt: number; r: () => void }> = []
     private stt = 0
     ngu = (ms: number) => new Promise<void>(r => { this.cho.push({ luc: this.nay + Math.max(0, ms), stt: this.stt++, r }) })
