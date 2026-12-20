@@ -42,6 +42,8 @@ export const DAU_CHO_HANG_VE = '[Chờ hàng hoàn về mới cộng kho]'
 export const DAU_DA_CONG_KHO = '[Đã cộng kho hàng hoàn]'
 export const TIEN_TO_DOANH_THU = ['SALE-', 'VAT-', 'DISC-', 'COLLECT-'] as const
 export const TIEN_TO_GIA_VON = 'COGS-'
+/** Giá vốn ghi THÊM cho phiếu (đổi hàng trên phiếu Shopee MII, services/doiHangPhieuMii) — đảo cùng lúc với COGS-. */
+export const TIEN_TO_GIA_VON_THEM = 'ADJ-COGS-'
 
 const vnd = (n: number | null | undefined) => `${Math.round(Number(n) || 0).toLocaleString('vi-VN')}đ`
 const soHuu = (v: any): number | null => (v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v))
@@ -130,7 +132,7 @@ export function quyetDinhDaoPhieu(d: DauVaoDao): QuyetDinhDao {
 
 /** Ref bút toán gốc sẽ đảo: có trong sổ và chưa có bản 'REV-'. Giá vốn chỉ đảo khi hàng vào lại kho. */
 export function refCanDao(soPhieu: string, coTrongSo: Set<string>, o: { daoDoanhThu: boolean; daoGiaVon: boolean }): string[] {
-    const tienTo: string[] = [...(o.daoDoanhThu ? TIEN_TO_DOANH_THU : []), ...(o.daoGiaVon ? [TIEN_TO_GIA_VON] : [])]
+    const tienTo: string[] = [...(o.daoDoanhThu ? TIEN_TO_DOANH_THU : []), ...(o.daoGiaVon ? [TIEN_TO_GIA_VON, TIEN_TO_GIA_VON_THEM] : [])]
     return tienTo.map(t => `${t}${soPhieu}`).filter(r => coTrongSo.has(r) && !coTrongSo.has(`REV-${r}`))
 }
 

@@ -8,15 +8,18 @@
  * thêm cặp điều chỉnh: huỷ đơn và nhận kiện trả cộng lại kho theo chính thẻ xuất của phiếu (huyDonMii, congKhoKhiHangVeNguyenVen).
  * Mỗi phiếu đổi để lại một dòng AuditLog đủ để đổi ngược.
  *
- * KHÔNG đụng: tiền trên phiếu, nợ S-Retail, bút toán. Giá vốn trên sổ vẫn theo mã cũ; `giaVonLech` là phần chênh để báo.
+ * KHÔNG đụng: tiền trên phiếu, nợ S-Retail, bút toán. Giá vốn trên sổ vẫn theo mã cũ; `giaVonLech` là phần chênh để báo, sửa bằng
+ * suaGiaVonDoiHang (cuối tệp) — việc riêng, duyệt riêng.
  */
+import { TIEN_TO_GIA_VON, TIEN_TO_GIA_VON_THEM } from '../lib/donHoanTienSan'
 import * as M from '../lib/miiShopee'
 import { moTaLoi } from '../lib/gomLoi'
 import { ngayVN, ngayVNCuaMoc } from '../lib/vnTime'
-import { PHU_THUOC_THAT, type PhuThuocMii } from './miiShopee'
+import { PHU_THUOC_THAT, phieuTraMiiTu, type PhuThuocMii } from './miiShopee'
 
 type SP = any
 type Phu = Pick<PhuThuocMii, 'chinhTon' | 'docKhoaSo'>
+const NHAT_KY = 'mii-doi-hang-phieu'
 
 export interface PhieuDoiHang { soPhieu: string; ngay: string | null; soLuong: number; lyDo?: string }
 export interface KetQuaDoiHang {
@@ -150,7 +153,7 @@ export async function doiHangPhieuMii(
                 await phu.chinhTon(tx, moi.id, null, -v.soLuong, 'Phiếu Shopee MII ghi nhầm hàng')
                 await tx.auditLog.create({
                     data: {
-                        userName: 'admin (sửa phiếu Shopee MII)', action: 'mii-doi-hang-phieu', entity: 'Transaction', entityId: v.phieuId,
+                        userName: 'admin (sửa phiếu Shopee MII)', action: NHAT_KY, entity: 'Transaction', entityId: v.phieuId,
                         details: JSON.stringify({ soPhieu: v.soPhieu, soLuong: v.soLuong, tu: { id: v.cuId, sku: skuCu }, sang: { id: moi.id, sku: moi.sku } }),
                     },
                 })
@@ -160,4 +163,102 @@ export async function doiHangPhieuMii(
     const hong = new Set(loiGhi.map(l => l.soPhieu))
     const sau = await docHang(sp, ids)
     return { ...tomTat(o.modelId, { ...kh, viec: viec.filter(v => !hong.has(v.soPhieu)) }, truoc, p => sau.get(p.id)?.stock), loiGhi }
+}
+
+// ─── Giá vốn trên sổ của các phiếu đã đổi — POST /admin/mii-doi-hang-phieu/gia-von ───────────
+//
+// COGS-<phiếu> (Nợ 632 / Có 156) lập lúc phiếu còn mang mã cũ. Ghi THÊM ADJ-COGS-<phiếu> cho phần chênh, cùng ngày bút toán gốc, KHÔNG
+// sửa bút toán gốc (như services/kiotvietRoiDong). Huỷ phiếu và nhận kiện trả đảo cả hai khoá (autoJournal, daoPhieuDonHoanTien).
+
+export interface DongGiaVon { soPhieu: string; ngay: string; truoc: number; sau: number; lech: number }
+export interface KetQuaGiaVon {
+    ghi: DongGiaVon[]
+    boQua: { soPhieu: string; lyDo: string }[]
+    /** Giá vốn trên sổ giảm (+) / tăng (−) bao nhiêu. */
+    tongLech: number
+    loiGhi?: { soPhieu: string; loi: string }[]
+}
+interface ViecGiaVon extends DongGiaVon { phieuId: string; trangThai: string; ghiChu: string | null; goc: any; dienGiai: string; cachTinh: string }
+
+const haiLe = (n: number) => Math.round(n * 100) / 100
+const tien = (n: number) => `${n.toLocaleString('vi-VN', { maximumFractionDigits: 2 })}đ`
+const gon = ({ soPhieu, ngay, truoc, sau, lech }: DongGiaVon): DongGiaVon => ({ soPhieu, ngay, truoc, sau, lech })
+const tongLech = (ds: DongGiaVon[]) => haiLe(ds.reduce((s, v) => s + v.lech, 0))
+
+async function lapGiaVon(sp: SP, phu: Pick<Phu, 'docKhoaSo'>): Promise<{ viec: ViecGiaVon[]; boQua: { soPhieu: string; lyDo: string }[] }> {
+    const nhatKy: any[] = await sp.auditLog.findMany({ where: { action: NHAT_KY }, select: { entityId: true, details: true } })
+    const doi = nhatKy.map(n => ({ phieuId: n.entityId, ...JSON.parse(n.details) }))
+    const phieu: any[] = await sp.transaction.findMany({
+        where: { id: { in: doi.map(d => d.phieuId) } },
+        select: { id: true, receiptNumber: true, status: true, notes: true, items: { select: { productId: true, quantity: true, baseQuantity: true } } },
+    })
+    const khoaCua = (so: string) => [TIEN_TO_GIA_VON, TIEN_TO_GIA_VON_THEM].flatMap(t => [`${t}${so}`, `REV-${t}${so}`, `VOID-${t}${so}`])
+    const butToan: any[] = await sp.journalEntry.findMany({
+        where: { reference: { in: phieu.flatMap(t => khoaCua(t.receiptNumber)) } },
+        select: { reference: true, date: true, amount: true, debitAccount: true, debitAccountName: true, creditAccount: true, creditAccountName: true, referenceType: true, branchId: true },
+    })
+    const theoKhoa = new Map(butToan.map(b => [b.reference, b]))
+    const hang = await docHang(sp, [...new Set([...doi.flatMap(d => [d.tu.id, d.sang.id]), ...phieu.flatMap(t => t.items.map((i: any) => i.productId))])])
+    const gia = (id: string): number => hang.get(id)?.costPrice ?? NaN   // hàng đã xoá ⇒ NaN ⇒ không khớp ⇒ để nguyên
+    const khoa = await phu.docKhoaSo(sp)
+
+    const viec: ViecGiaVon[] = [], boQua: { soPhieu: string; lyDo: string }[] = []
+    for (const t of phieu) {
+        const so = t.receiptNumber, goc = theoKhoa.get(`${TIEN_TO_GIA_VON}${so}`), lan = doi.filter(d => d.phieuId === t.id)
+        const lech = haiLe(lan.reduce((s, d) => s + d.soLuong * (gia(d.tu.id) - gia(d.sang.id)), 0))
+        // Cùng cách tính với autoJournal: giá vốn × số lượng theo đơn vị gốc
+        const sau = haiLe(t.items.reduce((s: number, i: any) => s + gia(i.productId) * (i.baseQuantity > 0 ? i.baseQuantity : i.quantity), 0))
+        const tinhTrang = phieuTraMiiTu(t)
+        const lyDo = !goc ? 'phiếu chưa có bút toán giá vốn'
+            : theoKhoa.has(`${TIEN_TO_GIA_VON_THEM}${so}`) ? 'đã chỉnh giá vốn rồi'
+            // «chờ hàng»: doanh thu đã đảo nhưng giá vốn còn ở 632 tới khi kiện về ⇒ vẫn phải đúng giá
+            : (tinhTrang !== 'song' && tinhTrang !== 'cho-hang') || theoKhoa.has(`REV-${TIEN_TO_GIA_VON}${so}`) || theoKhoa.has(`VOID-${TIEN_TO_GIA_VON}${so}`) ? 'phiếu đã huỷ hoặc đã trả'
+            : khoa && goc.date <= khoa ? `bút toán ngày ${goc.date} nằm trong kỳ đã khoá sổ (tới ${khoa})`
+            : lech === 0 ? 'hai mã cùng giá vốn'
+            : goc.debitAccount !== '632' || goc.creditAccount !== '156' || !(Math.abs(goc.amount - lech - sau) < 1) ? 'giá vốn trên sổ không khớp giá vốn hiện tại của hàng trên phiếu'
+            : null
+        if (lyDo) { boQua.push({ soPhieu: so, lyDo }); continue }
+        viec.push({
+            soPhieu: so, ngay: goc.date, truoc: goc.amount, sau, lech, phieuId: t.id, trangThai: t.status, ghiChu: t.notes, goc,
+            dienGiai: `Điều chỉnh giá vốn ${so} — phiếu ghi nhầm hàng, đổi ${lan.map(d => `${d.tu.sku} → ${d.sang.sku}`).join(', ')}`,
+            cachTinh: lan.map(d => `${d.soLuong} × (${tien(gia(d.tu.id))} − ${tien(gia(d.sang.id))})`).join(' + '),
+        })
+    }
+    return { viec, boQua }
+}
+
+/** Chạy thử, CHỈ ĐỌC. */
+export async function xemGiaVonDoiHang(sp: SP, phu: Pick<Phu, 'docKhoaSo'> = PHU_THUOC_THAT): Promise<KetQuaGiaVon> {
+    const { viec, boQua } = await lapGiaVon(sp, phu)
+    return { ghi: viec.map(gon), boQua, tongLech: tongLech(viec) }
+}
+
+/** GHI. `soPhieu` + `tongLech` (làm tròn đồng) là con số chủ shop đã gật; khác thực tế lúc này ⇒ `lech`, không ghi gì. */
+export async function suaGiaVonDoiHang(
+    sp: SP, o: { soPhieu: number; tongLech: number }, phu: Pick<Phu, 'docKhoaSo'> = PHU_THUOC_THAT,
+): Promise<KetQuaGiaVon | { loi: string; lech: true }> {
+    const { viec, boQua } = await lapGiaVon(sp, phu)
+    if (viec.length !== o.soPhieu || Math.round(tongLech(viec)) !== o.tongLech) {
+        return { lech: true, loi: `lúc này là ${viec.length} phiếu, chênh ${tien(tongLech(viec))}, khác con số đã duyệt (${o.soPhieu} phiếu, ${tien(o.tongLech)}) — chưa ghi gì` }
+    }
+    const loiGhi: { soPhieu: string; loi: string }[] = []
+    for (const v of viec) {
+        try {
+            await sp.$transaction(async (tx: SP) => {
+                // Giữ dòng phiếu (không đổi gì): huỷ đơn và nhận kiện trả sửa dòng này TRƯỚC rồi mới đảo bút toán ⇒ không bỏ sót bút toán mới
+                const giu = await tx.transaction.updateMany({ where: { id: v.phieuId, status: v.trangThai, notes: v.ghiChu }, data: { status: v.trangThai } })
+                if (giu.count !== 1) throw new Error('phiếu vừa bị sửa')
+                const no = { debitAccount: v.goc.debitAccount, debitAccountName: v.goc.debitAccountName, creditAccount: v.goc.creditAccount, creditAccountName: v.goc.creditAccountName }
+                await tx.journalEntry.create({
+                    data: {
+                        date: v.ngay, description: v.dienGiai, notes: v.cachTinh, amount: Math.abs(v.lech), reference: `${TIEN_TO_GIA_VON_THEM}${v.soPhieu}`,
+                        ...(v.lech < 0 ? no : { debitAccount: no.creditAccount, debitAccountName: no.creditAccountName, creditAccount: no.debitAccount, creditAccountName: no.debitAccountName }),
+                        referenceType: v.goc.referenceType, branchId: v.goc.branchId, createdBy: null,
+                    },
+                })
+            })
+        } catch (e) { loiGhi.push({ soPhieu: v.soPhieu, loi: moTaLoi(e) }) }
+    }
+    const xong = viec.filter(v => !loiGhi.some(l => l.soPhieu === v.soPhieu))
+    return { ghi: xong.map(gon), boQua, tongLech: tongLech(xong), loiGhi }
 }

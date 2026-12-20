@@ -255,6 +255,9 @@ async function main() {
     const r2 = refCanDao('ONLINE-SPE-X', co, { daoDoanhThu: true, daoGiaVon: true })
     ok('cộng kho: đảo cả COGS', r2.includes('COGS-ONLINE-SPE-X') && r2.length === 3, r2)
     ok('RET- đã có: chỉ còn COGS (khi cộng kho)', refCanDao('ONLINE-SPE-X', co, { daoDoanhThu: false, daoGiaVon: true }).join() === 'COGS-ONLINE-SPE-X')
+    const coThem = new Set([...co, 'ADJ-COGS-ONLINE-SPE-X'])
+    ok('giá vốn ghi thêm ADJ-COGS- đi cùng COGS-: chờ hàng thì giữ, cộng kho thì đảo', !refCanDao('ONLINE-SPE-X', coThem, { daoDoanhThu: true, daoGiaVon: false }).some(r => r.includes('COGS'))
+        && refCanDao('ONLINE-SPE-X', coThem, { daoDoanhThu: false, daoGiaVon: true }).join() === 'COGS-ONLINE-SPE-X,ADJ-COGS-ONLINE-SPE-X')
     ok('công tắc: rỗng / "1" ⇒ tắt', cheDoKhoTuBien(undefined) === null && cheDoKhoTuBien('') === null && cheDoKhoTuBien('1') === null)
     ok('công tắc: hai giá trị hợp lệ', cheDoKhoTuBien('khi-hang-ve') === 'khi-hang-ve' && cheDoKhoTuBien(' cong-kho ') === 'cong-kho')
     ok('mã đơn từ phiếu trả', maDonTuPhieuTra('RTN-SH-9', 'ABC') === 'SPE-ABC' && maDonTuPhieuTra('RTN-TT-9', '123') === 'TIK-123'
@@ -299,6 +302,17 @@ async function main() {
         const btTruoc = s.db.bt.length
         const lai = await daoMotPhieu(s.sp, { ma: 'SPE-A', soPhieu: 'ONLINE-SPE-A', congKho: true, daoDoanhThu: true, lyDo: 'hoàn' }, { chinhKho: s.chinhKho })
         ok('chạy lại đảo phiếu ⇒ làm nốt, không cộng / không đảo thêm', lai.lamNot && lai.congKho === 0 && lai.daoButToan === 0 && s.db.bt.length === btTruoc && s.ghi.chinhKho.length === 1, lai)
+    }
+
+    {
+        const s = soGia(donMau('SPE-A2'))
+        s.db.bt.push(bt('ADJ-COGS-ONLINE-SPE-A2', '156', '632', 6000))
+        const du632 = () => s.db.bt.filter(b => /COGS-ONLINE-SPE-A2$/.test(String(b.reference))).reduce((x, b) => x + (b.debitAccount === '632' ? b.amount : 0) - (b.creditAccount === '632' ? b.amount : 0), 0)
+        const truoc = du632()
+        await daoMotPhieu(s.sp, { ma: 'SPE-A2', soPhieu: 'ONLINE-SPE-A2', congKho: false, daoDoanhThu: true, lyDo: 'hoàn', homNay: '2026-12-01' }, { chinhKho: s.chinhKho })
+        ok('phiếu có giá vốn ghi thêm ADJ-COGS-: chờ hàng về thì giá vốn đứng yên', truoc > 0 && du632() === truoc, { truoc, sau: du632() })
+        await congKhoKhiHangVeNguyenVen(s.sp, 'SPE-A2', { homNay: '2026-12-05' }, { chinhKho: s.chinhKho })
+        ok('… hàng về nguyên vẹn thì đảo cả hai, 632 của phiếu về 0', du632() === 0 && s.db.bt.some(b => b.reference === 'REV-ADJ-COGS-ONLINE-SPE-A2'), du632())
     }
 
     console.log('\n[8] Trạm quay với phiếu KHÔNG mang dấu chờ')

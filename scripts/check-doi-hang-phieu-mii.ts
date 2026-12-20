@@ -7,11 +7,13 @@
  *  ĐỔI TRỌN hoặc KHÔNG ĐỔI GÌ: dòng phiếu, dòng đơn, thẻ kho (tại chỗ), tồn hai mã nằm chung một giao dịch CSDL.
  *  KHÔNG ĐỤNG tiền, nợ, bút toán (kho giả ném lỗi khi chạm bảng không khai).
  *  CON SỐ ĐÃ DUYỆT khác thực tế ⇒ không ghi.
+ *  GIÁ VỐN TRÊN SỔ (suaGiaVonDoiHang, duyệt riêng): chỉ ghi THÊM phần chênh, mỗi phiếu một lần, không sửa bút toán gốc.
  * Kho giả chạy theo `where` + `select` như Prisma. Dữ liệu hoàn toàn giả (repo công khai). Không CSDL, không mạng.
  */
 import fs from 'fs'
 import path from 'path'
-import { doiHangPhieuMii, xemDoiHangPhieuMii } from '../src/services/doiHangPhieuMii'
+import { doiHangPhieuMii, suaGiaVonDoiHang, xemDoiHangPhieuMii, xemGiaVonDoiHang } from '../src/services/doiHangPhieuMii'
+import { DAU_CHO_HANG_VE, DAU_DA_CONG_KHO, DAU_DAO_HOAN_TIEN } from '../src/lib/donHoanTienSan'
 
 let dat = 0, hong = 0
 const J = JSON.stringify
@@ -43,16 +45,20 @@ const chon = (d: Dong, sel?: Dong): Dong => !sel ? d : Object.fromEntries(Object
 /** `truocGhi(lần, bang)` chạy ngay khi giao dịch của phiếu mở — chỗ cho một lượt khác chen vào. */
 function taoKho(bang: Bang, truocGhi?: (lan: number, b: Bang) => void) {
     const ghi: string[] = []
-    let trongGD = false, lan = 0
-    const model = (ten: string) => {
+    let lan = 0
+    const model = (ten: string, laGD: boolean) => {
         const ds = () => ten === 'transactionItem' ? bang.transaction.flatMap(t => t.items) : ten === 'onlineOrderItem' ? bang.onlineOrder.flatMap(o => o.items) : bang[ten]
-        const canGD = (viec: string) => { if (!trongGD) throw new Error(`ghi ${ten} ngoài giao dịch`); ghi.push(`${ten}.${viec}`) }
+        const canGD = (viec: string) => { if (!laGD) throw new Error(`ghi ${ten} ngoài giao dịch`); ghi.push(`${ten}.${viec}`) }
         return {
             findMany: async (o: Dong) => ds().filter(d => hop(d, o.where)).map(d => structuredClone(chon(d, o.select))),
             findUnique: async (o: Dong) => { const d = ds().find(x => hop(x, o.where)); return d ? structuredClone(chon(d, o.select)) : null },
             count: async (o: Dong) => ds().filter(d => hop(d, o.where)).length,
             updateMany: async (o: Dong) => { canGD('updateMany'); const x = ds().filter(d => hop(d, o.where)); x.forEach(d => Object.assign(d, o.data)); return { count: x.length } },
-            create: async (o: Dong) => { canGD('create'); bang[ten].push(o.data); return o.data },
+            create: async (o: Dong) => {
+                canGD('create')
+                if (o.data.reference && ds().some(d => d.reference === o.data.reference)) throw Object.assign(new Error('trùng khoá reference'), { code: 'P2002' })
+                bang[ten].push(o.data); return o.data
+            },
         }
     }
     const khach = (laGD: boolean): any => new Proxy({}, {
@@ -62,19 +68,18 @@ function taoKho(bang: Bang, truocGhi?: (lan: number, b: Bang) => void) {
                 return async (f: (tx: any) => Promise<any>) => {
                     truocGhi?.(++lan, bang)
                     const luu = structuredClone(bang)
-                    trongGD = true
-                    try { return await f(khach(true)) } catch (e) { for (const b of Object.keys(bang)) bang[b] = luu[b]; throw e } finally { trongGD = false }
+                    try { return await f(khach(true)) } catch (e) { for (const b of Object.keys(bang)) bang[b] = luu[b]; throw e }
                 }
             }
-            if (k in bang || k === 'transactionItem' || k === 'onlineOrderItem') return model(k)
+            if (k in bang || k === 'transactionItem' || k === 'onlineOrderItem') return model(k, laGD)
             throw new Error(`kho giả: chạm bảng ngoài danh sách «${String(k)}»`)
         },
     })
     return { sp: khach(false), bang, ghi }
 }
 
-const CU = { id: 'p-cu', sku: 'CU-THU', name: 'Chảo thử cũ', stock: -20, costPrice: 73000, bundleId: null, mergedIntoId: null, productType: 'goods' }
-const MOI = { id: 'p-moi', sku: 'MOI-THU', name: 'Chảo thử mới', stock: 0, costPrice: 67000, bundleId: null, mergedIntoId: null, productType: 'goods' }
+const CU = { id: 'p-cu', sku: 'CU-THU', name: 'Chảo thử cũ', stock: -20, costPrice: 71000, bundleId: null, mergedIntoId: null, productType: 'goods' }
+const MOI = { id: 'p-moi', sku: 'MOI-THU', name: 'Chảo thử mới', stock: 0, costPrice: 65000, bundleId: null, mergedIntoId: null, productType: 'goods' }
 const NOI = { id: 'p-noi', sku: 'NOI-THU', name: 'Nồi thử', stock: 3, costPrice: 50000, bundleId: null, mergedIntoId: null, productType: 'goods' }
 const MA = '9000000002'
 const don = (x: string) => `MII-TEST00000${x}`, phieu = (x: string) => `ONLINE-${don(x)}`
@@ -204,6 +209,110 @@ async function main() {
         const dau = ad.indexOf("router.post('/mii-doi-hang-phieu'"), doan = ad.slice(dau, ad.indexOf('\nrouter.', dau + 10))
         const thu = doan.indexOf('if (b.apply !== true)'), xem = doan.indexOf('xemDoiHangPhieuMii('), chan = doan.indexOf('!Number.isSafeInteger(b.soPhieu)'), ghi = doan.indexOf('D.doiHangPhieuMii(')
         ca('5 mặc định chạy thử; ghi phải kèm soPhieu + sangSku; lệch ⇒ 409', dau > 0 && thu > 0 && xem > thu && chan > xem && ghi > chan && /typeof b\.sangSku !== 'string'/.test(doan) && /kq\.lech \? 409/.test(doan), { dau, thu, xem, chan, ghi })
+    }
+
+    console.log('── 6. Giá vốn trên sổ của phiếu đã đổi')
+    const COT = { debitAccount: '632', debitAccountName: 'Giá vốn hàng bán', creditAccount: '156', creditAccountName: 'Hàng hóa' }
+    /** Phiếu vào sổ lúc còn mang mã cũ (giá vốn mã cũ) → đổi hàng → `sua` dựng tình huống. Giá vốn mã mới có số lẻ như giá bình quân thật. */
+    const daDoi = async (ds: Record<string, Tuy>, giaMoi = 65000.35, sua?: (b: Bang, but: (x: string) => Dong) => void, heSo = 1) => {
+        const b = duLieu(ds, heSo)
+        b.product[1].costPrice = giaMoi
+        const gia = (id: string) => b.product.find(p => p.id === id)!.costPrice
+        const bt = b.transaction.map(t => ({
+            ...COT, reference: `COGS-${t.receiptNumber}`, date: '2026-12-05', description: 'Giá vốn', notes: null, referenceType: 'sale', branchId: 'cn-1',
+            amount: t.items.reduce((s: number, i: Dong) => s + gia(i.productId) * i.baseQuantity, 0),
+        }))
+        const r: any = await doiHangPhieuMii(taoKho(b).sp, { modelId: MA, soPhieu: Object.keys(ds).length, sangSku: 'MOI-THU' }, taoPhu(b))
+        if (r.loi || r.loiGhi.length) throw new Error(J(r))
+        b.journalEntry = bt
+        sua?.(b, x => bt.find(j => j.reference === `COGS-${phieu(x)}`)!)
+        return b
+    }
+    {
+        const b = await daDoi({ A: {}, B: { kemNoi: true }, C: { sl: 2 } })
+        const { sp, ghi } = taoKho(b), phu = taoPhu(b), truoc = structuredClone(b)
+        const xem: any = await xemGiaVonDoiHang(sp, phu)
+        ca('6.1 chạy thử: chênh theo số cái, hàng khác trên phiếu không tính; không ghi gì', J(xem) === J({
+            ghi: [
+                { soPhieu: phieu('A'), ngay: '2026-12-05', truoc: 71000, sau: 65000.35, lech: 5999.65 },
+                { soPhieu: phieu('B'), ngay: '2026-12-05', truoc: 121000, sau: 115000.35, lech: 5999.65 },
+                { soPhieu: phieu('C'), ngay: '2026-12-05', truoc: 142000, sau: 130000.7, lech: 11999.3 },
+            ], boQua: [], tongLech: 23998.6,
+        }) && J(b) === J(truoc) && !ghi.length, xem)
+        for (const [ten, o] of [['số phiếu', { soPhieu: 2, tongLech: 23999 }], ['số tiền', { soPhieu: 3, tongLech: 23998 }]] as const) {
+            const r: any = await suaGiaVonDoiHang(sp, o, phu)
+            ca(`6.2 ${ten} khác con số đã duyệt ⇒ không ghi`, r.lech === true && J(b) === J(truoc) && !ghi.length, r)
+        }
+        const r: any = await suaGiaVonDoiHang(sp, { soPhieu: 3, tongLech: 23999 }, phu)
+        ca('6.3 ghi đủ 3 phiếu', J({ ...r, loiGhi: 0 }) === J({ ...xem, loiGhi: 0 }) && !r.loiGhi.length, r)
+        const them = b.journalEntry.slice(3)
+        ca('6.4 mỗi phiếu một bút toán Nợ 156 / Có 632, cùng ngày bút toán gốc, khoá ADJ-COGS-', J(them.map(j => [j.reference, j.date, j.debitAccount, j.debitAccountName, j.creditAccount, j.creditAccountName, j.amount, j.referenceType, j.branchId]))
+            === J([['A', 5999.65], ['B', 5999.65], ['C', 11999.3]].map(([x, t]) => [`ADJ-COGS-${phieu(String(x))}`, '2026-12-05', '156', 'Hàng hóa', '632', 'Giá vốn hàng bán', t, 'sale', 'cn-1'])), them)
+        ca('6.5 diễn giải đọc ra được vì sao và cách tính', them[2].description === `Điều chỉnh giá vốn ${phieu('C')} — phiếu ghi nhầm hàng, đổi CU-THU → MOI-THU` && them[2].notes === '2 × (71.000đ − 65.000,35đ)', them[2])
+        ca('6.6 bút toán gốc, phiếu, đơn, kho, tồn không đổi', J({ ...b, journalEntry: b.journalEntry.slice(0, 3) }) === J(truoc))
+        const giua = J(b), lai: any = await xemGiaVonDoiHang(sp, phu), ghiLai: any = await suaGiaVonDoiHang(sp, { soPhieu: 3, tongLech: 23999 }, phu)
+        ca('6.7 chạy lại: cả 3 «đã chỉnh giá vốn rồi», không ghi lần hai', lai.ghi.length === 0 && lai.boQua.length === 3 && lai.boQua.every((x: any) => /đã chỉnh/.test(x.lyDo)) && ghiLai.lech === true && J(b) === giua, { lai, ghiLai })
+    }
+    {
+        const cho = `Đơn | ${DAU_DAO_HOAN_TIEN} x ${DAU_CHO_HANG_VE}`
+        const b = await daDoi({ A: {}, B: {}, C: {}, D: {}, E: {}, F: {}, G: {}, H: {}, I: {}, K: {}, L: {} }, 65000.35, (x, but) => {
+            const phieuCua = (m: string) => x.transaction.find(t => t.id === `t-${m}`)!
+            x.journalEntry = x.journalEntry.filter(j => j !== but('B'))
+            x.journalEntry.push({ ...but('C'), reference: `ADJ-COGS-${phieu('C')}` }, { ...but('D'), reference: `VOID-COGS-${phieu('D')}` }, { ...but('E'), reference: `REV-COGS-${phieu('E')}` })
+            Object.assign(phieuCua('F'), { status: 'voided', notes: 'Huỷ tự động' })
+            Object.assign(phieuCua('G'), { status: 'voided', notes: cho })
+            Object.assign(phieuCua('H'), { status: 'voided', notes: `${cho} ${DAU_DA_CONG_KHO}` })
+            but('I').date = '2026-11-30'
+            but('K').amount += 1
+            but('L').creditAccount = '1561'
+        })
+        const r: any = await xemGiaVonDoiHang(taoKho(b).sp, taoPhu(b, '2026-11-30'))
+        const ly = Object.fromEntries(r.boQua.map((x: any) => [x.soPhieu.slice(-1), x.lyDo]))
+        ca('6.8 vẫn chỉnh phiếu trả đang CHỜ kiện về (giá vốn còn nằm ở 632)', J(cuoi(r.ghi)) === J(['A', 'G']) && r.tongLech === 11999.3, r)
+        ca('6.9 để nguyên kèm lý do: chưa vào sổ, đã chỉnh, đã đảo VOID- / REV-, đã huỷ, đã trả xong', /chưa có bút toán/.test(ly.B) && /đã chỉnh/.test(ly.C) && ['D', 'E', 'F', 'H'].every(x => /đã huỷ hoặc đã trả/.test(ly[x])), ly)
+        ca('6.10 để nguyên kèm lý do: kỳ khoá sổ, số tiền lệch, tài khoản lạ', /khoá sổ/.test(ly.I) && /không khớp/.test(ly.K) && /không khớp/.test(ly.L) && Object.keys(ly).length === 9, ly)
+    }
+    {
+        const r1: any = await xemGiaVonDoiHang(taoKho(await daDoi({ A: {} }, 71000)).sp, taoPhu(duLieu({})))
+        const xoa = await daDoi({ A: {} }, undefined, b => { b.product.shift() })
+        const r2: any = await xemGiaVonDoiHang(taoKho(xoa).sp, taoPhu(xoa))
+        ca('6.11 hai mã cùng giá vốn, hoặc mã cũ đã xoá khỏi danh mục ⇒ không ghi', !r1.ghi.length && /cùng giá vốn/.test(r1.boQua[0].lyDo) && !r2.ghi.length && /không khớp/.test(r2.boQua[0].lyDo), { r1, r2 })
+    }
+    {
+        const b = await daDoi({ A: { sl: 2 } }, 73000.5)
+        const r: any = await suaGiaVonDoiHang(taoKho(b).sp, { soPhieu: 1, tongLech: -4001 }, taoPhu(b)), j = b.journalEntry[1]
+        ca('6.12 mã mới đắt hơn ⇒ Nợ 632 / Có 156, số tiền dương', r.tongLech === -4001 && J([j.debitAccount, j.debitAccountName, j.creditAccount, j.creditAccountName, j.amount]) === J([...Object.values(COT), 4001]), { r, j })
+    }
+    {
+        const b = await daDoi({ A: {} }, undefined, x => {
+            x.auditLog.push({ action: 'mii-doi-hang-phieu', entityId: 't-A', details: J({ soPhieu: phieu('A'), soLuong: 1, tu: { id: MOI.id, sku: MOI.sku }, sang: { id: NOI.id, sku: NOI.sku } }) }, { action: 'việc khác', entityId: 't-A', details: 'x' })
+            Object.assign(x.transaction[0].items[0], { productId: NOI.id, sku: NOI.sku })
+        })
+        const r: any = await xemGiaVonDoiHang(taoKho(b).sp, taoPhu(b))
+        ca('6.13 phiếu đổi hàng hai lần ⇒ một dòng, chênh từ mã đầu tới mã cuối; nhật ký việc khác không tính', J(r.ghi) === J([{ soPhieu: phieu('A'), ngay: '2026-12-05', truoc: 71000, sau: 50000, lech: 21000 }]), r)
+    }
+    {
+        const b = await daDoi({ A: { kemNoi: true } }, undefined, x => { x.transaction[0].items[1].baseQuantity = 0 }, 6)
+        const r: any = await xemGiaVonDoiHang(taoKho(b).sp, taoPhu(b))
+        ca('6.14 hệ số 6: một thùng tính 6 cái; dòng cũ không ghi số lượng gốc thì lấy số lượng bán (như autoJournal)', J(r.ghi) === J([{ soPhieu: phieu('A'), ngay: '2026-12-05', truoc: 476000, sau: 440002.1, lech: 35997.9 }]), r)
+    }
+    for (const [ten, chen, khuon] of [
+        ['phiếu vừa bị huỷ', (b: Bang) => { b.transaction[1].status = 'voided' }, /vừa bị sửa/],
+        ['trạm quay vừa nhận kiện (chỉ đổi ghi chú)', (b: Bang) => { b.transaction[1].notes += ' x' }, /vừa bị sửa/],
+        ['lượt khác vừa ghi', (b: Bang) => { b.journalEntry.push({ reference: `ADJ-COGS-${phieu('B')}` }) }, /trùng khoá|P2002/],
+    ] as [string, (b: Bang) => void, RegExp][]) {
+        const b = await daDoi({ A: {}, B: {}, C: {} })
+        const { sp } = taoKho(b, (lan, x) => { if (lan === 2) chen(x) })
+        const r: any = await suaGiaVonDoiHang(sp, { soPhieu: 3, tongLech: 17999 }, taoPhu(b))
+        ca(`6.15 ${ten} giữa lúc chọn và lúc ghi ⇒ phiếu đó báo lỗi, hai phiếu kia xong`, J(cuoi(r.ghi)) === J(['A', 'C']) && r.tongLech === 11999.3 && r.loiGhi.length === 1 && khuon.test(r.loiGhi[0].loi)
+            && J(b.journalEntry.filter(j => j.amount === 5999.65).map(j => j.reference.slice(-1))) === J(['A', 'C']), r)
+    }
+    {
+        const ad = fs.readFileSync(path.join(__dirname, '..', 'src/routes/admin.ts'), 'utf8').replace(/\r\n/g, '\n')
+        const dau = ad.indexOf("router.post('/mii-doi-hang-phieu/gia-von'"), doan = ad.slice(dau, ad.indexOf('\nrouter.', dau + 10))
+        const xem = doan.indexOf('if (b.apply !== true) { res.json({ success: true, cheDo: \'CHẠY THỬ\', data: await D.xemGiaVonDoiHang(sp) }); return }')
+        const chan = doan.indexOf('!Number.isSafeInteger(b.soPhieu) || b.soPhieu < 1 || !Number.isSafeInteger(b.tongLech)'), ghi = doan.indexOf('D.suaGiaVonDoiHang(')
+        ca('6.16 đường gọi: mặc định chạy thử; ghi phải kèm soPhieu + tongLech; lệch ⇒ 409', dau > 0 && xem > 0 && chan > xem && ghi > chan && /res\.status\(409\)/.test(doan.slice(ghi)), { dau, xem, chan, ghi })
     }
 
     console.log(`\n${dat}/${dat + hong} ca đạt`)

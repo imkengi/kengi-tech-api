@@ -19,7 +19,7 @@
  */
 import {
     phanLoaiTienHoanShopee, phanLoaiTienHoanTikTok, hangVeTuGhiChu, quyetDinhDaoPhieu, refCanDao, butToanDaoHoan, cheDoKhoTuBien,
-    laLoiKetNoiCsdl, LY_DO_HOAN_KHO, DAU_DAO_HOAN_TIEN, DAU_CHO_HANG_VE, DAU_DA_CONG_KHO, TIEN_TO_DOANH_THU, TIEN_TO_GIA_VON,
+    laLoiKetNoiCsdl, LY_DO_HOAN_KHO, DAU_DAO_HOAN_TIEN, DAU_CHO_HANG_VE, DAU_DA_CONG_KHO, TIEN_TO_DOANH_THU, TIEN_TO_GIA_VON, TIEN_TO_GIA_VON_THEM,
     type CheDoKho, type NhomHoan, type HanhDongHoan, type HangVe, type PhanLoaiTien, type QuyetDinhDao,
 } from '../lib/donHoanTienSan'
 import type { EscrowGon } from '../lib/phiShopeeHoanTat'
@@ -113,11 +113,12 @@ async function congKhoTheoTheKho(sp: Sp, soPhieu: string, maTra: string[], ghiCh
     return { soCai, boQua }
 }
 
-/** Đảo các bút toán gốc chưa đảo của phiếu. */
+/** Khoá mọi bút toán của phiếu kèm khoá đảo của chúng — đọc một lượt để refCanDao chọn. */
+const khoaButToan = (soPhieu: string) => [...TIEN_TO_DOANH_THU, TIEN_TO_GIA_VON, TIEN_TO_GIA_VON_THEM].flatMap(t => [`${t}${soPhieu}`, `REV-${t}${soPhieu}`])
+
 /** Đảo bút toán phiếu bán đơn sàn (REV-<ref>, P2002 = đã đảo). Shopee MII trả hàng (services/miiShopee.ts) dùng chung. */
 export async function daoButToan(sp: Sp, ma: string, soPhieu: string, o: { daoDoanhThu: boolean; daoGiaVon: boolean; homNay: string; viSao: string }): Promise<number> {
-    const goc = [...TIEN_TO_DOANH_THU, TIEN_TO_GIA_VON].map(t => `${t}${soPhieu}`)
-    const coSan: any[] = await sp.journalEntry.findMany({ where: { reference: { in: [...goc, ...goc.map(r => `REV-${r}`)] } } })
+    const coSan: any[] = await sp.journalEntry.findMany({ where: { reference: { in: khoaButToan(soPhieu) } } })
     const theoRef = new Map(coSan.map(e => [e.reference, e]))
     let n = 0
     for (const ref of refCanDao(soPhieu, new Set(theoRef.keys()), o)) {
@@ -340,8 +341,7 @@ async function docBoiCanh(sp: Sp, ma: string, soPhieu: string): Promise<BoiCanh>
     const daCoButToanTraHang = tra.length
         ? (await sp.journalEntry.count({ where: { reference: { in: tra.map(p => `RET-${p.code}`) } } })) > 0
         : false
-    const goc = [...TIEN_TO_DOANH_THU, TIEN_TO_GIA_VON].map(t => `${t}${soPhieu}`)
-    const bt: any[] = await sp.journalEntry.findMany({ where: { reference: { in: [...goc, ...goc.map(r => `REV-${r}`)] } } })
+    const bt: any[] = await sp.journalEntry.findMany({ where: { reference: { in: khoaButToan(soPhieu) } } })
     return {
         phieuTra: tra.map(p => ({ id: p.id, code: p.code, status: String(p.status || ''), tienHoan: Number(p.totalRefund ?? p.refundAmount) || 0, channelId: p.channelId || null, notes: p.notes || null })),
         don: don || null,

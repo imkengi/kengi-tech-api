@@ -15715,6 +15715,31 @@ router.post('/mii-doi-hang-phieu', async (req: Request, res: Response) => {
 })
 
 /**
+ * Giá vốn trên sổ của các phiếu đã đổi hàng bằng lệnh trên (suaGiaVonDoiHang) — POST /admin/mii-doi-hang-phieu/gia-von
+ *   { storeCode }                                   chạy thử, CHỈ ĐỌC: phiếu nào sẽ có thêm bút toán ADJ-COGS-, bao nhiêu
+ *   { storeCode, apply: true, soPhieu, tongLech }   GHI — soPhieu + tongLech (làm tròn đồng) là con số chủ shop đã gật; khác số hiện tại ⇒ 409, không ghi
+ */
+router.post('/mii-doi-hang-phieu/gia-von', async (req: Request, res: Response) => {
+    try {
+        const b = req.body || {}
+        const store = await prisma.store.findFirst({ where: { code: String(b.storeCode || '').trim() }, select: { code: true, schema: true } })
+        if (!store) { res.status(404).json({ success: false, error: 'store?' }); return }
+        const sp: any = getStorePrisma(store.schema)
+        const D = await import('../services/doiHangPhieuMii')
+        if (b.apply !== true) { res.json({ success: true, cheDo: 'CHẠY THỬ', data: await D.xemGiaVonDoiHang(sp) }); return }
+        if (!Number.isSafeInteger(b.soPhieu) || b.soPhieu < 1 || !Number.isSafeInteger(b.tongLech)) {
+            res.status(400).json({ success: false, error: 'ghi thật cần soPhieu và tongLech — con số chủ shop đã gật' }); return
+        }
+        const kq = await D.suaGiaVonDoiHang(sp, { soPhieu: b.soPhieu, tongLech: b.tongLech })
+        if ('loi' in kq) { res.status(409).json({ success: false, error: kq.loi }); return }
+        console.log(`[MII] ${store.code}: chỉnh giá vốn ${kq.ghi.length} phiếu đã đổi hàng, ${kq.tongLech}đ${kq.loiGhi?.length ? ` · hỏng ${kq.loiGhi.length}` : ''}`)
+        res.json({ success: !kq.loiGhi?.length, cheDo: 'GHI THẬT', data: kq })
+    } catch (err: any) {
+        res.status(500).json({ success: false, error: moTaLoi(err) })
+    }
+})
+
+/**
  * DỜI NGÀY BÚT TOÁN CŨ VỀ NGÀY VIỆT NAM CỦA CHỨNG TỪ (04/12/2026, lib/doiNgayButToanCu.ts) — POST /admin/doi-ngay-but-toan-cu
  *   { storeCode } | { storeCodes: [...] } | { tatCa: true }      chạy thử (CHỈ ĐỌC): số bút toán sẽ đổi theo kỳ + nguyên nhân
  *   { storeCode, apply: true, loai: ['hong' | 'utc' | 'ngayTao' | 'phieuSua', …] }   GHI — một cửa hàng, loại phải nêu rõ
