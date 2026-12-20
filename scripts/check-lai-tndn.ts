@@ -826,12 +826,21 @@ async function main() {
         dung('cộng mọi số dư ra 0', Math.abs(ds.reduce((s, a) => s + a.balance, 0)) < 0.01)
         dung('tên: hệ thống tài khoản, rồi tên trên bút toán, rồi tên mẫu', cua('131')?.name === 'Phải thu khách (đã đổi tên)' && cua('111')?.name === 'Tiền mặt' && /thuế/i.test(cua('3331')?.name || ''), [cua('131'), cua('111'), cua('3331')])
 
+        const lech = []
+        for (const ma of ['131', '133', '333', '642', '511', '632']) for (const ky of ['', '&month=11']) {
+            const c = (await goi(`/api/tax/ledger?account=${ma}&year=${NAM}${ky}`)).data, den = ky ? `${NAM}-11-31` : `${NAM}-12-31`
+            const dung1 = so.filter(e => e.date <= den).reduce((s, e) => s + (e.debitAccount.startsWith(ma) ? e.amount : 0) - (e.creditAccount.startsWith(ma) ? e.amount : 0), 0)
+            if (!c || (!ky && !c.entries.length) || Math.abs(c.closingBalance - dung1) > 0.01 || Math.abs(c.openingBalance + c.totalDebit - c.totalCredit - c.closingBalance) > 0.01 || (c.entries.at(-1)?.balance ?? c.openingBalance) !== c.closingBalance) lech.push([ma + ky, c?.closingBalance, dung1])
+        }
+        const soCai = (await goi(`/api/tax/ledger?account=131&year=${NAM}`)).data
+        dung('sổ cái: tài khoản cha gồm cả tài khoản con, số dư cuối bằng sổ', lech.length === 0 && soCai?.entries.some((e: any) => e.account.startsWith('131-')) && soCai.accountName === 'Phải thu khách (đã đổi tên)', { lech, ten: soCai?.accountName })
+
         const cd = (await goi(`/api/tax/export/trial-balance?year=${NAM}`)).data, t = cd?.totals || {}
         khopSo('đầu kỳ: khách trả trước nằm bên Có của 131, không mất đi', cd?.rows?.find((r: any) => r.accountCode === '131'), { openingDebit: 0, openingCredit: 4_200_000 })
         dung('đầu kỳ, phát sinh, cuối kỳ đều cân hai bên', [['openingDebit', 'openingCredit'], ['periodDebit', 'periodCredit'], ['closingDebit', 'closingCredit']].every(([a, b]) => t[a!] > 0 && Math.abs(t[a!] - t[b!]) < 0.01), t)
         hienTai = taoPrisma(so, true).prisma
-        for (const duong of ['account-balances', 'export/trial-balance']) {
-            const r = await im(() => goi(`/api/tax/${duong}?year=${NAM}`))
+        for (const duong of ['account-balances', 'export/trial-balance', 'ledger']) {
+            const r = await im(() => goi(`/api/tax/${duong}?year=${NAM}&account=131`))
             dung(`${duong}: đọc sổ hỏng ⇒ 500`, r.status === 500 && r.data === undefined, r)
         }
     }
@@ -846,6 +855,12 @@ async function main() {
         dung('lưu kế hoạch cả năm hai lần: sửa dòng cũ, không hỏng, không đẻ thêm dòng', lan.every(r => r.status === 201) && ns.cacBang.taxBudget.rows.length === 4, { ma: lan.map(r => r.status), rows: ns.cacBang.taxBudget.rows })
         dung('số tiền không hợp lệ ⇒ 400', (await dat('642', 'abc')).status === 400 && (await dat('642', -5)).status === 400)
         khopSo('nhật ký ghi tên người làm, không phải email', ns.cacBang.taxAuditLog.rows[0], { userId: 'chu', userName: 'Chủ Cửa Hàng', action: 'budget.upsert' })
+        const boDi = (await dat('642', 9, 3)).data?.id, han = await hienTai.taxDeadline.create({ data: { taxType: 'BCTC', period: `${NAM}`, status: 'pending' } })
+        const xong = [await goi(`/api/tax/budget/${boDi}`, { amount: 8 }, 'PUT'), await goi(`/api/tax/budget/${boDi}`, undefined, 'DELETE'), await goi(`/api/tax/deadlines/${han.id}/submit`, {}), await goi(`/api/tax/deadlines/${han.id}`, { status: 'pending' }, 'PUT')]
+        const ghi = ns.cacBang.taxAuditLog.rows.slice(-4).map((r: any) => [r.action, JSON.parse(r.changes)]), tk = { accountCode: '642', year: NAM, month: 3 }, ky = { taxType: 'BCTC', period: `${NAM}` }
+        dung('sửa / xoá ngân sách, đánh dấu đã nộp, sửa hạn nộp: nhật ký nói rõ tài khoản hoặc loại thuế, kỳ', xong.every(r => r.status === 200) && JSON.stringify(ghi) === JSON.stringify([
+            ['budget.update', { ...tk, amount: 8 }], ['budget.delete', { ...tk, amount: 8 }], ['deadline.update', { ...ky, status: 'submitted', filedAt: ghi[2]?.[1]?.filedAt }], ['deadline.update', { ...ky, status: 'pending' }],
+        ]) && !!ghi[2]?.[1]?.filedAt, { ma: xong.map(r => r.status), ghi })
 
         const tron = (o: any): any => typeof o === 'number' ? Math.round(o * 100) / 100 : Array.isArray(o) ? o.map(tron) : o && typeof o === 'object' ? Object.fromEntries(Object.entries(o).map(([k, v]) => [k, tron(v)])) : o
         const xem = async (q: string) => tron((await goi(`/api/tax/budget-vs-actual?year=${NAM}${q}`)).data)

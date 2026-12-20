@@ -1805,50 +1805,42 @@ router.delete('/platform-settlement', authMiddleware, SUA_BUT_TOAN, async (req: 
 
 // ── LEDGER (Sổ Cái) ────────────────────────────────────────────────────────
 
-// GET /api/tax/ledger?account=111&year=2026&month=3
+// GET /api/tax/ledger?account=111&year=2026&month=3 — gồm cả tài khoản con: 131 có 131-SHOPEE, 642 có 6421
 router.get('/ledger', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
-        const prisma = req.storePrisma!
-        const account = req.query.account as string
+        const prisma: any = req.storePrisma!
+        const account = String(req.query.account || '').trim()
         const year = Number(req.query.year) || new Date().getFullYear()
         const month = req.query.month ? Number(req.query.month) : undefined
         if (!account) return res.status(400).json({ success: false, error: 'account query param required' })
 
         const dateGte = month ? `${year}-${String(month).padStart(2, '0')}-01` : `${year}-01-01`
         const dateEnd = month ? `${year}-${String(month).padStart(2, '0')}-31` : `${year}-12-31`
+        const thuoc = (ma: string) => ma.startsWith(account)
 
-        const [entries, openingEntries] = await Promise.all([
-            prisma.journalEntry.findMany({
-                where: {
-                    OR: [{ debitAccount: account }, { creditAccount: account }],
-                    date: { gte: dateGte, lte: dateEnd },
-                },
-                orderBy: { date: 'asc' },
-            }),
-            // Số dư đầu kỳ = lũy kế trước ngày bắt đầu kỳ
-            prisma.journalEntry.findMany({
-                where: {
-                    OR: [{ debitAccount: account }, { creditAccount: account }],
-                    date: { lt: dateGte },
-                },
-                select: { debitAccount: true, creditAccount: true, amount: true },
-            }),
-        ])
+        const entries: any[] = await prisma.journalEntry.findMany({
+            where: {
+                OR: [{ debitAccount: { startsWith: account } }, { creditAccount: { startsWith: account } }],
+                date: { gte: dateGte, lte: dateEnd },
+            },
+            orderBy: [{ date: 'asc' }, { createdAt: 'asc' }],
+        })
+        const ten = await prisma.chartOfAccount.findFirst({ where: { code: account }, select: { name: true } })
 
+        // Số dư đầu kỳ = lũy kế trước ngày bắt đầu kỳ
         let openingBalance = 0
-        for (const e of openingEntries) {
-            if (e.debitAccount === account) openingBalance += e.amount
-            if (e.creditAccount === account) openingBalance -= e.amount
-        }
+        for (const [ma, b] of phatSinhTungTaiKhoan(await gomSoTheoCap(prisma, { date: { lt: dateGte } }))) if (thuoc(ma)) openingBalance += b.no - b.co
 
         let runningBalance = openingBalance
         const ledgerEntries = entries.map(e => {
-            const debit = e.debitAccount === account ? e.amount : 0
-            const credit = e.creditAccount === account ? e.amount : 0
+            const benNo = thuoc(e.debitAccount)
+            const debit = benNo ? e.amount : 0
+            const credit = thuoc(e.creditAccount) ? e.amount : 0
             runningBalance += debit - credit
             return {
                 id: e.id, date: e.date, description: e.description,
-                counterAccount: e.debitAccount === account ? e.creditAccount : e.debitAccount,
+                account: benNo ? e.debitAccount : e.creditAccount,
+                counterAccount: benNo ? e.creditAccount : e.debitAccount,
                 debit, credit, balance: runningBalance,
                 reference: e.reference,
                 referenceType: e.referenceType || 'manual',
@@ -1863,7 +1855,7 @@ router.get('/ledger', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Re
             data: {
                 account,
                 accountCode: account,
-                accountName: accountName(account),
+                accountName: ten?.name || accountName(account),
                 entries: ledgerEntries,
                 openingBalance,
                 totalDebit, totalCredit,
@@ -6579,7 +6571,7 @@ router.post('/exchange-rates/revalue', authMiddleware, TAO_BUT_TOAN, enforcePeri
         const maCua = (tk: string) => `FX-REVAL-${date}-${tien}-${tk}`
         const daCo = await prisma.journalEntry.findFirst({ where: { reference: { in: dong.map(d => maCua(d.account)) } }, select: { reference: true } })
         if (daCo) {
-            return res.status(409).json({ success: false, error: `Ngày ${date} đã đánh giá lại ${tien} cho TK ${daCo.reference.slice(maCua('').length)}. Muốn làm lại thì xoá bút toán đó ở Nhật Ký Chung trước.` })
+            return res.status(409).json({ success: false, error: `Ngày ${date.split('-').reverse().join('/')} đã đánh giá lại ${tien} cho TK ${daCo.reference.slice(maCua('').length)}. Muốn làm lại thì xoá bút toán đó ở Nhật Ký Chung trước.` })
         }
 
         const TK413 = { ma: '413', ten: accountName('413') }
@@ -6688,6 +6680,12 @@ router.post('/deadlines/:id/submit', authMiddleware, KHAI_BAT_KY, async (req: Au
              * chưa bao giờ ăn thua. Cùng lớp lỗi với Customer.loyaltyTier. */
             data: { status: 'submitted', filedAt: new Date() },
         })
+        await logTaxAction(prisma, req, {
+            action: 'deadline.update',
+            entityType: 'TaxDeadline',
+            entityId: id,
+            changes: { taxType: data.taxType, period: data.period, status: data.status, filedAt: data.filedAt },
+        })
         res.json({ success: true, data })
     } catch (err: any) {
         console.error('POST /deadlines/:id/submit error:', err)
@@ -6790,7 +6788,7 @@ router.put('/deadlines/:id', authMiddleware, KHAI_BAT_KY, async (req: AuthReques
             action: 'deadline.update',
             entityType: 'TaxDeadline',
             entityId: id,
-            changes: updateData,
+            changes: { taxType: data.taxType, period: data.period, ...updateData },
         })
         res.json({ success: true, data })
     } catch (err: any) {
@@ -6909,7 +6907,8 @@ router.put('/budget/:id', authMiddleware, SUA_THUE, async (req: AuthRequest, res
         if (notes !== undefined) updateData.notes = notes === null ? null : String(notes)
         const data = await prisma.taxBudget.update({ where: { id }, data: updateData })
         await logTaxAction(prisma, req, {
-            action: 'budget.update', entityType: 'TaxBudget', entityId: id, changes: updateData,
+            action: 'budget.update', entityType: 'TaxBudget', entityId: id,
+            changes: { accountCode: data.accountCode, year: data.year, month: data.month, ...updateData },
         })
         res.json({ success: true, data })
     } catch (err: any) {
@@ -6923,8 +6922,11 @@ router.delete('/budget/:id', authMiddleware, SUA_THUE, async (req: AuthRequest, 
     try {
         const prisma: any = req.storePrisma!
         const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id
-        await prisma.taxBudget.delete({ where: { id } })
-        await logTaxAction(prisma, req, { action: 'budget.delete', entityType: 'TaxBudget', entityId: id })
+        const cu = await prisma.taxBudget.delete({ where: { id } })
+        await logTaxAction(prisma, req, {
+            action: 'budget.delete', entityType: 'TaxBudget', entityId: id,
+            changes: { accountCode: cu.accountCode, year: cu.year, month: cu.month, amount: cu.amount },
+        })
         res.json({ success: true })
     } catch (err: any) {
         console.error('DELETE /budget/:id error:', err)
