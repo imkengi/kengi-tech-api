@@ -15683,6 +15683,38 @@ router.post('/tu-xuat-mii', async (req: Request, res: Response) => {
 })
 
 /**
+ * ĐỔI HÀNG TRÊN PHIẾU SHOPEE MII ĐÃ LÊN (20/12/2026, services/doiHangPhieuMii.ts) — POST /admin/mii-doi-hang-phieu
+ *   { storeCode, modelId }                                  chạy thử, CHỈ ĐỌC: phiếu nào đổi sang mặt hàng đang nối tay, phiếu nào bỏ qua, tồn trước/sau
+ *   { storeCode, modelId, apply: true, soPhieu, sangSku }   GHI — soPhieu + sangSku là con số chủ shop đã gật; khác số hiện tại ⇒ 409, không ghi
+ * Đổi dòng phiếu, dòng đơn, thẻ kho và tồn hai mã. Không đụng tiền, nợ, bút toán; phiếu đã có hoá đơn điện tử thì để nguyên.
+ */
+router.post('/mii-doi-hang-phieu', async (req: Request, res: Response) => {
+    try {
+        const b = req.body || {}
+        const modelId = String(b.modelId || '').trim()
+        if (!/^\d{4,20}$/.test(modelId)) { res.status(400).json({ success: false, error: 'cần modelId — mã phân loại của S-Retail' }); return }
+        const store = await prisma.store.findFirst({ where: { code: String(b.storeCode || '').trim() }, select: { code: true, schema: true } })
+        if (!store) { res.status(404).json({ success: false, error: 'store?' }); return }
+        const sp: any = getStorePrisma(store.schema)
+        const D = await import('../services/doiHangPhieuMii')
+        if (b.apply !== true) {
+            const thu = await D.xemDoiHangPhieuMii(sp, modelId)
+            if ('loi' in thu) { res.status(400).json({ success: false, error: thu.loi }); return }
+            res.json({ success: true, cheDo: 'CHẠY THỬ', data: thu }); return
+        }
+        if (!Number.isSafeInteger(b.soPhieu) || b.soPhieu < 1 || typeof b.sangSku !== 'string' || !b.sangSku) {
+            res.status(400).json({ success: false, error: 'ghi thật cần soPhieu và sangSku — con số chủ shop đã gật' }); return
+        }
+        const kq = await D.doiHangPhieuMii(sp, { modelId, soPhieu: b.soPhieu, sangSku: b.sangSku })
+        if ('loi' in kq) { res.status(kq.lech ? 409 : 400).json({ success: false, error: kq.loi }); return }
+        console.log(`[MII] ${store.code}: đổi hàng ${kq.doi.length} phiếu sang ${kq.sang.sku}${kq.loiGhi?.length ? ` · hỏng ${kq.loiGhi.length}` : ''}`)
+        res.json({ success: !kq.loiGhi?.length, cheDo: 'GHI THẬT', data: kq })
+    } catch (err: any) {
+        res.status(500).json({ success: false, error: moTaLoi(err) })
+    }
+})
+
+/**
  * DỜI NGÀY BÚT TOÁN CŨ VỀ NGÀY VIỆT NAM CỦA CHỨNG TỪ (04/12/2026, lib/doiNgayButToanCu.ts) — POST /admin/doi-ngay-but-toan-cu
  *   { storeCode } | { storeCodes: [...] } | { tatCa: true }      chạy thử (CHỈ ĐỌC): số bút toán sẽ đổi theo kỳ + nguyên nhân
  *   { storeCode, apply: true, loai: ['hong' | 'utc' | 'ngayTao' | 'phieuSua', …] }   GHI — một cửa hàng, loại phải nêu rõ
