@@ -10,8 +10,8 @@
  * nhận ≤ 0 mới là hoàn TOÀN BỘ. Sàn bồi thường (giá bán 0 mà thực nhận > 0) hay hoàn MỘT PHẦN thì GIỮ phiếu.
  *
  * KHO (chủ shop quyết — hai chế độ, xem CheDoKho):
- *  'khi-hang-ve' — huỷ phiếu + đảo bút toán doanh thu (SALE-/VAT-/DISC-/COLLECT-); kho CHỈ cộng khi trạm quay ghi
- *                  hàng về NGUYÊN VẸN, lúc đó mới đảo luôn giá vốn COGS-. Hàng không về ⇒ giá vốn ở lại sổ cái
+ *  'khi-hang-ve' — huỷ phiếu + đảo bút toán doanh thu (TIEN_TO_DOANH_THU); kho CHỈ cộng khi trạm quay ghi hàng về
+ *                  NGUYÊN VẸN, lúc đó mới đảo luôn giá vốn COGS-/ADJ-COGS-. Hàng không về ⇒ giá vốn ở lại sổ cái
  *                  (đó chính là khoản mất hàng), tồn không phình hàng ma.
  *  'cong-kho'    — như công cụ sửa 21/10: huỷ phiếu + đảo MỌI bút toán + cộng lại kho ngay.
  * Hàng đã vào Kho Hư Hỏng thì KHÔNG cộng tồn bán được ở chế độ nào (đã nằm ở kho hư rồi).
@@ -40,10 +40,16 @@ export const DAU_DAO_HOAN_TIEN = '[Đảo do sàn hoàn tiền]'
 /** Phiếu đã huỷ nhưng kho CHƯA cộng — trạm quay nhận hàng nguyên vẹn thì cộng (services/daoPhieuDonHoanTien). */
 export const DAU_CHO_HANG_VE = '[Chờ hàng hoàn về mới cộng kho]'
 export const DAU_DA_CONG_KHO = '[Đã cộng kho hàng hoàn]'
-export const TIEN_TO_DOANH_THU = ['SALE-', 'VAT-', 'DISC-', 'COLLECT-'] as const
+/** Doanh thu ghi THÊM cho phiếu (sửa giá đơn TikTok cũ, lib/suaGiaSanTikTok) — đảo cùng lúc với SALE-. */
+export const TIEN_TO_DOANH_THU_THEM = 'ADJ-SALE-'
+export const TIEN_TO_DOANH_THU = ['SALE-', 'VAT-', 'DISC-', 'COLLECT-', TIEN_TO_DOANH_THU_THEM] as const
 export const TIEN_TO_GIA_VON = 'COGS-'
 /** Giá vốn ghi THÊM cho phiếu (đổi hàng trên phiếu Shopee MII, services/doiHangPhieuMii) — đảo cùng lúc với COGS-. */
 export const TIEN_TO_GIA_VON_THEM = 'ADJ-COGS-'
+/** Mọi bút toán tự sinh của một phiếu đơn sàn — nơi đảo / đếm đọc hằng này, đừng gõ lại danh sách (20/12/2026: ba bản gõ tay
+ *  cùng thiếu ADJ- ⇒ huỷ phiếu xong phần doanh thu điều chỉnh còn nằm lại trên 511). KHÔNG đổi chữ các tiền tố: chúng là khoá
+ *  chống ghi trùng của bút toán đã nằm trên sổ. */
+export const TIEN_TO_BUT_TOAN_PHIEU = [...TIEN_TO_DOANH_THU, TIEN_TO_GIA_VON, TIEN_TO_GIA_VON_THEM] as const
 
 const vnd = (n: number | null | undefined) => `${Math.round(Number(n) || 0).toLocaleString('vi-VN')}đ`
 const soHuu = (v: any): number | null => (v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v))

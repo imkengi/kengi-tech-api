@@ -19,7 +19,7 @@ import fs from 'fs'
 import path from 'path'
 import {
     phanLoaiTienHoanShopee, phanLoaiTienHoanTikTok, hangVeTuGhiChu, quyetDinhDaoPhieu, refCanDao, cheDoKhoTuBien, maDonTuPhieuTra,
-    laLoiKetNoiCsdl, LY_DO_HOAN_KHO, DAU_DAO_HOAN_TIEN, DAU_CHO_HANG_VE, DAU_DA_CONG_KHO, type DauVaoDao,
+    laLoiKetNoiCsdl, LY_DO_HOAN_KHO, DAU_DAO_HOAN_TIEN, DAU_CHO_HANG_VE, DAU_DA_CONG_KHO, TIEN_TO_BUT_TOAN_PHIEU, type DauVaoDao,
 } from '../src/lib/donHoanTienSan'
 import { daoMotPhieu, congKhoKhiHangVeNguyenVen, soatTienHoanShopeeTheoLich, daoPhieuTikTokDaHoan, daoDonSanDaHoanTien } from '../src/services/daoPhieuDonHoanTien'
 import { DAU_NHAN_HOAN, DAU_VAO_KHO_HU } from '../src/lib/nhanHangHoan'
@@ -152,6 +152,8 @@ function soGia(init: Partial<Record<'tx' | 'don' | 'the' | 'hang' | 'bt' | 'tra'
 
 const bt = (ref: string, no: string, co: string, tien: number) =>
     ({ reference: ref, debitAccount: no, debitAccountName: no, creditAccount: co, creditAccountName: co, amount: tien, referenceType: 'online', branchId: null, date: '2026-08-20' })
+/** Số dư Nợ − Có của một tài khoản trên sổ giả. */
+const duTk = (ds: Row[], tk: string) => ds.reduce((x, b) => x + (b.debitAccount === tk ? b.amount : 0) - (b.creditAccount === tk ? b.amount : 0), 0)
 const ngay = new Date('2026-08-20T03:00:00Z')
 /** Một đơn Shopee đã bán: phiếu 100k, thẻ kho trừ 2 cái p1 + 1 cái p2 (đã GỘP sang mã khác), bút toán đủ bộ. */
 function donMau(ma: string, o: { conDon?: boolean; stockDeducted?: boolean; status?: string; notes?: string | null } = {}) {
@@ -258,6 +260,16 @@ async function main() {
     const coThem = new Set([...co, 'ADJ-COGS-ONLINE-SPE-X'])
     ok('giá vốn ghi thêm ADJ-COGS- đi cùng COGS-: chờ hàng thì giữ, cộng kho thì đảo', !refCanDao('ONLINE-SPE-X', coThem, { daoDoanhThu: true, daoGiaVon: false }).some(r => r.includes('COGS'))
         && refCanDao('ONLINE-SPE-X', coThem, { daoDoanhThu: false, daoGiaVon: true }).join() === 'COGS-ONLINE-SPE-X,ADJ-COGS-ONLINE-SPE-X')
+    const coDc = new Set([...co, 'ADJ-SALE-ONLINE-SPE-X'])
+    ok('doanh thu ghi thêm ADJ-SALE- đi cùng SALE-: đảo doanh thu thì đảo, đã giảm bằng RET- thì giữ',
+        refCanDao('ONLINE-SPE-X', coDc, { daoDoanhThu: true, daoGiaVon: false }).join() === 'SALE-ONLINE-SPE-X,VAT-ONLINE-SPE-X,ADJ-SALE-ONLINE-SPE-X'
+        && refCanDao('ONLINE-SPE-X', coDc, { daoDoanhThu: false, daoGiaVon: true }).join() === 'COGS-ONLINE-SPE-X')
+    {
+        // Huỷ phiếu tại quầy có danh sách riêng (kèm COLLECT-<số>-…): hai đường phải biết cùng một bộ tiền tố
+        const doan = /export async function reverseJournalEntriesForTransaction[\s\S]*?reference: \{ in: \[([^\]]+)\]/.exec(fs.readFileSync(path.join(__dirname, '..', 'src/lib/autoJournal.ts'), 'utf8'))
+        const quay = [...(doan?.[1] || '').matchAll(/`([A-Z-]+-)\$\{receiptNumber\}`/g)].map(m => m[1])
+        ok('đơn sàn và huỷ phiếu tại quầy (autoJournal) đảo cùng một bộ tiền tố', quay.length > 0 && [...quay].sort().join() === [...TIEN_TO_BUT_TOAN_PHIEU].sort().join(), { quay, donSan: TIEN_TO_BUT_TOAN_PHIEU })
+    }
     ok('công tắc: rỗng / "1" ⇒ tắt', cheDoKhoTuBien(undefined) === null && cheDoKhoTuBien('') === null && cheDoKhoTuBien('1') === null)
     ok('công tắc: hai giá trị hợp lệ', cheDoKhoTuBien('khi-hang-ve') === 'khi-hang-ve' && cheDoKhoTuBien(' cong-kho ') === 'cong-kho')
     ok('mã đơn từ phiếu trả', maDonTuPhieuTra('RTN-SH-9', 'ABC') === 'SPE-ABC' && maDonTuPhieuTra('RTN-TT-9', '123') === 'TIK-123'
@@ -313,6 +325,14 @@ async function main() {
         ok('phiếu có giá vốn ghi thêm ADJ-COGS-: chờ hàng về thì giá vốn đứng yên', truoc > 0 && du632() === truoc, { truoc, sau: du632() })
         await congKhoKhiHangVeNguyenVen(s.sp, 'SPE-A2', { homNay: '2026-12-05' }, { chinhKho: s.chinhKho })
         ok('… hàng về nguyên vẹn thì đảo cả hai, 632 của phiếu về 0', du632() === 0 && s.db.bt.some(b => b.reference === 'REV-ADJ-COGS-ONLINE-SPE-A2'), du632())
+    }
+
+    for (const congKho of [false, true]) {
+        const s = soGia(donMau('TIK-DC'))
+        s.db.bt.push(bt('ADJ-SALE-ONLINE-TIK-DC', '131-SHOPEE', '511', 7000))
+        await daoMotPhieu(s.sp, { ma: 'TIK-DC', soPhieu: 'ONLINE-TIK-DC', congKho, daoDoanhThu: true, lyDo: 'hoàn', homNay: '2026-12-01' }, { chinhKho: s.chinhKho })
+        ok(`phiếu có doanh thu ghi thêm ADJ-SALE-, ${congKho ? 'cộng kho ngay' : 'chờ hàng về'}: huỷ xong 511 và phải thu sàn của phiếu về 0`,
+            duTk(s.db.bt, '511') === 0 && duTk(s.db.bt, '131-SHOPEE') === 0 && s.db.bt.some(b => b.reference === 'REV-ADJ-SALE-ONLINE-TIK-DC'), s.db.bt.map(b => b.reference))
     }
 
     console.log('\n[8] Trạm quay với phiếu KHÔNG mang dấu chờ')
@@ -406,6 +426,18 @@ async function main() {
         ok('hoàn đủ + cộng kho ngay ⇒ huỷ phiếu, cộng 2 cái', r2 === 'da-dao' && s.db.tx[0]!.status === 'voided' && s.ghi.chinhKho.reduce((a, x) => a + x.sl, 0) === 2)
         const r3 = await daoPhieuTikTokDaHoan(s.sp, { orderSn: '777', tienHoan: 100000, nhan: 'Gian TT' }, { cheDo: 'cong-kho', guiTin: tinGia, chinhKho: s.chinhKho })
         ok('gọi lại ⇒ bỏ qua (phiếu đã huỷ)', r3 === 'bo-qua' && s.ghi.chinhKho.length === 1)
+    }
+    {
+        // Phiếu huỷ từ trước, sổ cũ còn sót ADJ-SALE-: chỉ công cụ có con số duyệt (services/daoDieuChinhPhieuHuy) mới được đảo
+        for (const notes of ['huỷ từ trước', null]) {
+            const m = donMau('TIK-778', { status: 'voided', notes })
+            const s = soGia({ ...m, bt: [...m.bt, bt('REV-SALE-ONLINE-TIK-778', '511', '131-SHOPEE', 90000), bt('ADJ-SALE-ONLINE-TIK-778', '131-TIKTOK', '511', 7000)] })
+            const r = await daoPhieuTikTokDaHoan(s.sp, { orderSn: '778', tienHoan: 100000, nhan: 'Gian TT' }, { cheDo: 'khi-hang-ve', guiTin: tinGia, chinhKho: s.chinhKho })
+            const k = await congKhoKhiHangVeNguyenVen(s.sp, 'TIK-778', {}, { chinhKho: s.chinhKho })
+            const d = await daoMotPhieu(s.sp, { ma: 'TIK-778', soPhieu: 'ONLINE-TIK-778', congKho: true, daoDoanhThu: true, lyDo: 'hoàn' }, { chinhKho: s.chinhKho })
+            ok(`phiếu đã huỷ từ trước (${notes ?? 'ghi chú trống'}) còn sót ADJ-SALE- ⇒ lượt tự động, trạm quay, đảo một phiếu đều KHÔNG ghi vào sổ cũ`,
+                r === 'bo-qua' && k === null && !!d.loi && s.ghi.bt === 0 && s.ghi.tx === 0 && s.ghi.chinhKho.length === 0, { r, k, d })
+        }
     }
     {
         const s = soGia({ ...donMau('SPE-G'), khoa: { lockDate: '2026-08-31', isActive: true } })
@@ -613,6 +645,22 @@ async function main() {
             const r2 = await daoTiep(s, 'TIK-H1')
             ok('đảo lần nữa sau khi trạm quay đã cộng ⇒ không cộng / không đảo thêm',
                 !r2.giuKhoChoHangVe && !r2.stockRestored && s.ghi.chinhKho.length === 1 && s.db.bt.length === soBt2, r2)
+        }
+        {
+            const s = donCon('TIK-HD')
+            s.db.bt.push(bt('ADJ-SALE-ONLINE-TIK-HD', '131-SHOPEE', '511', 7000), bt('ADJ-COGS-ONLINE-TIK-HD', '632', '156', 3000))
+            await hoan(s, 'TIK-HD')
+            const cho = { dt: duTk(s.db.bt, '511'), gv: duTk(s.db.bt, '632') }
+            await im(() => congKhoKhiHangVeNguyenVen(s.sp, 'TIK-HD', {}, { chinhKho: s.chinhKho }))
+            ok('phiếu có ADJ-SALE- + ADJ-COGS-, chờ hàng về: doanh thu về 0 ngay, giá vốn (cả phần ghi thêm) đứng yên tới khi trạm quay ghi nguyên vẹn',
+                cho.dt === 0 && cho.gv === 63000 && duTk(s.db.bt, '632') === 0 && dem(s, 'REV-ADJ-COGS-ONLINE-TIK-HD') === 1, { cho, refs: s.db.bt.map(b => b.reference) })
+        }
+        {
+            const s = donCon('TIK-HE')
+            s.db.bt.push(bt('ADJ-SALE-ONLINE-TIK-HE', '131-SHOPEE', '511', 7000), bt('ADJ-COGS-ONLINE-TIK-HE', '632', '156', 3000))
+            await daoTiep(s, 'TIK-HE')
+            ok('đơn huỷ thường: đảo đủ cả ADJ-SALE- + ADJ-COGS-, mọi tài khoản của phiếu về 0',
+                ['511', '632', '156', '131-SHOPEE', '33311'].every(tk => duTk(s.db.bt, tk) === 0), s.db.bt.map(b => b.reference))
         }
         {
             const s = donCon('TIK-H2', { tra: [vuTT('r-h2', 'TIK-H2', `[TikTok] Status: x\n${DAU_NHAN_HOAN} 03/12 10:00 — Nguyên vẹn — a@b`)] })

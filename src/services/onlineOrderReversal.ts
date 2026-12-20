@@ -2,10 +2,10 @@
 //  ONLINE ORDER REVERSAL — đảo mọi hiệu ứng khi đơn sàn bị HỦY/HOÀN:
 //    (a) hoàn kho theo items của đơn (nếu đã trừ — cờ stockDeducted)
 //    (b) void Transaction đã convert từ đơn (receiptNumber ONLINE-<orderNumber>)
-//    (c) đảo bút toán SALE-/VAT-/DISC-/COGS-/COLLECT- (reference REV-<refGốc>)
+//    (c) đảo mọi bút toán của phiếu (lib/donHoanTienSan TIEN_TO_BUT_TOAN_PHIEU, reference REV-<refGốc>)
 //
 //  PHIẾU ĐANG CHỜ HÀNG HOÀN VỀ (05/12/2026) — phiếu bán mang dấu chờ của đường đảo theo tiền sàn hoàn
-//  (services/daoPhieuDonHoanTien, công tắc DAO_PHIEU_HOAN_TIEN=khi-hang-ve) ⇒ KHÔNG làm (a) và KHÔNG đảo COGS-:
+//  (services/daoPhieuDonHoanTien, công tắc DAO_PHIEU_HOAN_TIEN=khi-hang-ve) ⇒ KHÔNG làm (a) và KHÔNG đảo COGS-/ADJ-COGS-:
 //  kho + giá vốn chỉ trạm quay mở, lúc ghi hàng về NGUYÊN VẸN (congKhoKhiHangVeNguyenVen). Trước ngày này webhook /
 //  đổi trạng thái tay tới SAU lúc đảo vẫn giành cờ stockDeducted và cộng kho sớm cho phiếu đang chờ.
 //  opts.choHangVe = chính lời gọi này huỷ phiếu KÈM dấu chờ (returnSync qua daoDonSanDaHoanTien).
@@ -22,7 +22,9 @@
 
 import { adjustSellableStock } from '../lib/warehouseHelper'
 import { moTaLoi } from '../lib/gomLoi'
-import { cheDoKhoTuBien, DAU_DAO_HOAN_TIEN, DAU_CHO_HANG_VE, DAU_DA_CONG_KHO } from '../lib/donHoanTienSan'
+import {
+    cheDoKhoTuBien, DAU_DAO_HOAN_TIEN, DAU_CHO_HANG_VE, DAU_DA_CONG_KHO, TIEN_TO_BUT_TOAN_PHIEU, TIEN_TO_GIA_VON, TIEN_TO_GIA_VON_THEM,
+} from '../lib/donHoanTienSan'
 import { khoaThuTach } from '../lib/autoJournal'
 import { ngayButToan } from '../lib/vnTime'
 
@@ -57,10 +59,6 @@ export function isReversalStatus(status?: string | null, env: string | null | un
     if (status === 'TO_RETURN') return cheDoKhoTuBien(env) === null
     return REVERSAL_STATUSES.has(status)
 }
-
-// Các prefix bút toán tự sinh cho 1 receiptNumber (xem src/lib/autoJournal.ts —
-// KHÔNG đổi các prefix này, DELETE /api/tax/auto-journal dọn theo chúng)
-const JOURNAL_PREFIXES = ['SALE-', 'VAT-', 'DISC-', 'COGS-', 'COLLECT-'] as const
 
 export interface ReversalOptions {
     userId?: string | null
@@ -254,15 +252,16 @@ export async function reverseOnlineOrderEffects(
         }
     }
 
-    // ── (c) Đảo bút toán SALE-/VAT-/DISC-/COGS-/COLLECT- ────────────────────
+    // ── (c) Đảo bút toán của phiếu ──────────────────────────────────────────
     // Với mỗi ref đang tồn tại → tạo bút toán đảo (đổi chỗ Nợ/Có, cùng amount),
     // reference = 'REV-' + refGốc. Ref @unique → P2002 = đã đảo rồi, bỏ qua.
     const refs: string[] = []
     const receiptSet = new Set<string>(receiptCandidates)
     if (tx?.receiptNumber) receiptSet.add(tx.receiptNumber)
     for (const rn of receiptSet) {
-        for (const p of JOURNAL_PREFIXES) {
-            if (giuKho && p === 'COGS-') continue   // giá vốn giữ tới khi hàng về — trạm quay đảo cùng lúc cộng kho
+        for (const p of TIEN_TO_BUT_TOAN_PHIEU) {
+            // giá vốn giữ tới khi hàng về — trạm quay đảo cùng lúc cộng kho
+            if (giuKho && (p === TIEN_TO_GIA_VON || p === TIEN_TO_GIA_VON_THEM)) continue
             refs.push(`${p}${rn}`)
         }
         // Thu tách theo tài khoản (COLLECT-<số>-111 / -112, autoJournal 04/12/2026) — đơn sàn hiện không sinh khoá này

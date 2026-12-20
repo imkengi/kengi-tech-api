@@ -19,7 +19,7 @@
  */
 import {
     phanLoaiTienHoanShopee, phanLoaiTienHoanTikTok, hangVeTuGhiChu, quyetDinhDaoPhieu, refCanDao, butToanDaoHoan, cheDoKhoTuBien,
-    laLoiKetNoiCsdl, LY_DO_HOAN_KHO, DAU_DAO_HOAN_TIEN, DAU_CHO_HANG_VE, DAU_DA_CONG_KHO, TIEN_TO_DOANH_THU, TIEN_TO_GIA_VON, TIEN_TO_GIA_VON_THEM,
+    laLoiKetNoiCsdl, LY_DO_HOAN_KHO, DAU_DAO_HOAN_TIEN, DAU_CHO_HANG_VE, DAU_DA_CONG_KHO, TIEN_TO_BUT_TOAN_PHIEU, TIEN_TO_GIA_VON,
     type CheDoKho, type NhomHoan, type HanhDongHoan, type HangVe, type PhanLoaiTien, type QuyetDinhDao,
 } from '../lib/donHoanTienSan'
 import type { EscrowGon } from '../lib/phiShopeeHoanTat'
@@ -114,7 +114,7 @@ async function congKhoTheoTheKho(sp: Sp, soPhieu: string, maTra: string[], ghiCh
 }
 
 /** Khoá mọi bút toán của phiếu kèm khoá đảo của chúng — đọc một lượt để refCanDao chọn. */
-const khoaButToan = (soPhieu: string) => [...TIEN_TO_DOANH_THU, TIEN_TO_GIA_VON, TIEN_TO_GIA_VON_THEM].flatMap(t => [`${t}${soPhieu}`, `REV-${t}${soPhieu}`])
+const khoaButToan = (soPhieu: string) => TIEN_TO_BUT_TOAN_PHIEU.flatMap(t => [`${t}${soPhieu}`, `REV-${t}${soPhieu}`])
 
 /** Đảo bút toán phiếu bán đơn sàn (REV-<ref>, P2002 = đã đảo). Shopee MII trả hàng (services/miiShopee.ts) dùng chung. */
 export async function daoButToan(sp: Sp, ma: string, soPhieu: string, o: { daoDoanhThu: boolean; daoGiaVon: boolean; homNay: string; viSao: string }): Promise<number> {

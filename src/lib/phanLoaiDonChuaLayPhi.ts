@@ -12,6 +12,7 @@
  * sửa. KHÔNG ghi gì — sửa phiếu/kho/hoá đơn là việc kế toán, chủ shop quyết.
  * Luật: đọc không được thì nói "lỗi hỏi sàn", KHÔNG xếp đại vào một nhóm.
  */
+import { TIEN_TO_BUT_TOAN_PHIEU } from './donHoanTienSan'
 
 export type LoaiDon =
     | 'huy'               // sàn báo huỷ: không có bán hàng
@@ -79,11 +80,9 @@ export function laSaiGianShopee(data: any): boolean {
 
 /* ─── Đối chiếu sổ cho từng phiếu (đọc) ───────────────────────────────────── */
 
-export const TIEN_TO_BUT_TOAN = ['SALE-', 'VAT-', 'DISC-', 'COGS-', 'COLLECT-'] as const
-
 /** Mọi mã bút toán có thể có của một phiếu (cùng bộ với onlineOrderReversal) + bản đảo. */
 export function maButToanCuaPhieu(soPhieu: string): string[] {
-    const goc = TIEN_TO_BUT_TOAN.map(p => `${p}${soPhieu}`)
+    const goc = TIEN_TO_BUT_TOAN_PHIEU.map(p => `${p}${soPhieu}`)
     return [...goc, ...goc.map(r => `REV-${r}`)]
 }
 

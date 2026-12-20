@@ -17,6 +17,7 @@
  *  3. Truy vết chỉ nói "thiếu" khi chắc chắn thiếu; chỗ không đủ dữ liệu để kết
  *     luận thì ghi "không kiểm được", vì báo bừa làm kế toán mất niềm tin.
  */
+import { TIEN_TO_BUT_TOAN_PHIEU } from './donHoanTienSan'
 
 export type KieuCot = 'tien' | 'so' | 'ngay' | 'chu'
 
@@ -903,6 +904,25 @@ export async function truyVetChungTu(prisma: any, maTim: string): Promise<KetQua
         `Không tìm thấy chứng từ "${ma}". Nhập số phiếu bán (vd HD000123), mã phiếu nhập, hoặc số hóa đơn điện tử.`)
 }
 
+/** Câu về bút toán đảo ở mốc bút toán — phiếu bán bình thường ⇒ chuỗi rỗng. Chỉ nêu SỰ VIỆC: giá vốn chưa đảo có thể do
+ *  hàng hoàn chưa về, doanh thu chưa đảo có thể do đã giảm bằng phiếu trả hàng (RET-). */
+function chuDaoButToan(theoKhoa: Map<string, any>, gd: { receiptNumber: string; status: string }): string {
+    const TEN: Record<(typeof TIEN_TO_BUT_TOAN_PHIEU)[number], string> = {
+        'SALE-': 'doanh thu', 'ADJ-SALE-': 'điều chỉnh doanh thu', 'VAT-': 'thuế GTGT', 'DISC-': 'chiết khấu', 'COLLECT-': 'thu tiền',
+        'COGS-': 'giá vốn', 'ADJ-COGS-': 'điều chỉnh giá vốn',
+    }
+    const daDao: string[] = [], chuaDao: string[] = []
+    for (const t of TIEN_TO_BUT_TOAN_PHIEU) {
+        const khoa = `${t}${gd.receiptNumber}`
+        if (!theoKhoa.has(khoa)) continue
+        const dao = theoKhoa.get(`REV-${khoa}`) || theoKhoa.get(`VOID-${khoa}`)
+        if (dao) daDao.push(`${TEN[t]} (${dao.date})`)
+        else chuaDao.push(TEN[t])
+    }
+    return (daDao.length ? ` Đã đảo: ${daDao.join(', ')}.` : '')
+        + (gd.status === 'voided' && chuaDao.length ? ` Phiếu đã huỷ, chưa có bút toán đảo cho: ${chuaDao.join(', ')}.` : '')
+}
+
 async function truyVetBanHang(
     prisma: any, gd: any, moc: MocTruyVet[], canhBao: string[], ma: string,
 ): Promise<KetQuaTruyVet> {
@@ -980,23 +1000,33 @@ async function truyVetBanHang(
         canhBao.push('Chưa có hóa đơn điện tử: Điều 90 Luật Quản lý thuế buộc lập hóa đơn khi bán hàng, kể cả khách không lấy.')
     }
 
-    const bt = await prisma.journalEntry.findMany({
-        where: { reference: { in: [`SALE-${gd.receiptNumber}`, `VAT-${gd.receiptNumber}`, `COGS-${gd.receiptNumber}`, `DISC-${gd.receiptNumber}`, `COLLECT-${gd.receiptNumber}`] } },
+    // Đọc cả bút toán điều chỉnh (ADJ-) và bút toán đảo (REV- đơn sàn, VOID- tại quầy): thiếu chúng thì số ở đây khác sổ cái
+    const bt: any[] = await prisma.journalEntry.findMany({
+        where: { reference: { in: TIEN_TO_BUT_TOAN_PHIEU.flatMap(t => ['', 'REV-', 'VOID-'].map(dao => `${dao}${t}${gd.receiptNumber}`)) } },
         select: { reference: true, debitAccount: true, creditAccount: true, amount: true, date: true, description: true },
     }).catch(() => { loiDocBt = true; return [] })
-    const co = (tienTo: string) => (bt || []).find((b: any) => String(b.reference).startsWith(tienTo))
-    const btDt = co('SALE-'), btVat = co('VAT-'), btGv = co('COGS-')
+    const theoKhoa = new Map(bt.map(b => [String(b.reference), b]))
+    const co = (tienTo: string) => theoKhoa.get(`${tienTo}${gd.receiptNumber}`)
+    const btDt = co('SALE-'), btVat = co('VAT-'), btGv = co('COGS-'), dcDt = co('ADJ-SALE-'), dcGv = co('ADJ-COGS-')
+    // Điều chỉnh GIẢM ghi ngược Nợ/Có của bút toán gốc, hoặc cùng chiều mà số âm
+    const chuDieuChinh = (b: any, cungChieuGoc: boolean) =>
+        `điều chỉnh ${cungChieuGoc === (b.amount > 0) ? 'tăng' : 'giảm'} ${Math.abs(r0(b.amount)).toLocaleString('vi-VN')}đ`
+    const chuDcDt = dcDt ? chuDieuChinh(dcDt, String(dcDt.creditAccount).startsWith('511')) : ''
+    const chuDcGv = dcGv ? chuDieuChinh(dcGv, String(dcGv.debitAccount).startsWith('632')) : ''
 
     moc.push({
         buoc: 4,
         ten: 'Bút toán ghi sổ',
         trangThai: btDt ? 'co' : loiDocBt ? 'khong-kiem-duoc' : 'thieu',
-        chiTiet: btDt
+        chiTiet: (btDt
             ? `Doanh thu ${r0(btDt.amount).toLocaleString('vi-VN')}đ (${btDt.debitAccount}/${btDt.creditAccount})` +
+            (dcDt ? `, ${chuDcDt}` : '') +
             (btVat ? `; thuế GTGT ${r0(btVat.amount).toLocaleString('vi-VN')}đ` : '; CHƯA có bút toán thuế') +
-            (btGv ? `; giá vốn ${r0(btGv.amount).toLocaleString('vi-VN')}đ` : '; CHƯA có bút toán giá vốn')
+            (btGv ? `; giá vốn ${r0(btGv.amount).toLocaleString('vi-VN')}đ` : '; CHƯA có bút toán giá vốn') +
+            (dcGv ? `, ${chuDcGv}` : '') + '.'
             : loiDocBt ? 'Không đọc được sổ — CHƯA kết luận được là đã ghi hay chưa.'
-                : 'Chưa ghi sổ doanh thu cho phiếu bán này.',
+                : dcDt ? `Chưa ghi sổ doanh thu gốc cho phiếu bán này, chỉ có bút toán ${chuDcDt} (${dcDt.debitAccount}/${dcDt.creditAccount}).`
+                    : 'Chưa ghi sổ doanh thu cho phiếu bán này.') + chuDaoButToan(theoKhoa, gd),
         cauHoi: 'Doanh thu này vào sổ ngày nào, định khoản ra sao?',
         dulieu: bt,
     })

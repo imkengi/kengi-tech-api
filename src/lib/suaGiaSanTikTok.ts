@@ -21,7 +21,8 @@
  *   1. OnlineOrder.subtotal/total + OnlineOrderItem.unitPrice/lineTotal/discount
  *   2. Transaction `ONLINE-<mã đơn>` (phiếu bán) + dòng hàng + phiếu thanh toán
  *   3. MỘT bút toán điều chỉnh `ADJ-SALE-<số phiếu>`: Nợ 131-TIKTOK / Có 511
- *      phần doanh thu ghi thiếu.
+ *      phần doanh thu ghi thiếu — CHỈ khi doanh thu gốc `SALE-<số phiếu>` đang
+ *      nằm trên sổ (xem doanhThuGoc).
  *
  * VÌ SAO ĐIỀU CHỈNH CHỨ KHÔNG SỬA BÚT TOÁN CŨ. Sửa đè số trên bút toán đã ghi là
  * viết lại lịch sử — sổ mất dấu vết. Bút toán điều chỉnh mang `reference` riêng
@@ -41,8 +42,10 @@ export interface KetQuaSuaGiaSan {
     dungRoi: number            // số dựng lại trùng số đang lưu → chỉ đánh dấu
     suaDuoc: number
     chenhTong: number          // tổng doanh thu ĐƠN SÀN ghi thiếu (đồng)
-    chenhSoTong: number        // tổng doanh thu ghi thiếu TRÊN SỔ (chỉ đơn có phiếu bán)
+    chenhSoTong: number        // tổng doanh thu ghi thiếu TRÊN PHIẾU BÁN (kể cả phiếu chưa lên sổ / kỳ đã khoá)
     boQuaHoaDon: number        // đã xuất HĐĐT → không đụng
+    phieuDaHuy: number         // phiếu bán đã huỷ / đã trả → không đụng, chỉ đánh dấu
+    chuaLenSo: number          // phiếu chưa có doanh thu gốc trên sổ → sửa chứng từ, không ghi bút toán
     loiSan: number             // TikTok không trả đơn / lỗi gọi
     khongCoDong: number        // sàn trả đơn nhưng không có dòng hàng
     khongTyLeDuoc: number      // đơn đang lưu 0đ → không suy ra tỉ lệ cho phiếu bán
@@ -79,6 +82,20 @@ function chiaTheoTiLe(dong: { lineTotal: number }[], tong: number): number[] {
     return ra
 }
 
+/**
+ * Bút toán doanh thu gốc của phiếu, nếu nó ĐANG nằm trên sổ (chưa bị đảo). Không có thì không có gì để điều chỉnh:
+ *  · phiếu chưa lên sổ (đơn sàn cũ) — ghi bù về sau lấy thẳng số MỚI trên phiếu, thêm ADJ-SALE- là tính phần chênh hai lần;
+ *  · SALE- đã đảo — doanh thu đã về 0, ghi thêm là doanh thu ma.
+ * Bản chạy 06/09/2026 không hỏi câu này nên để lại ADJ-SALE- đứng một mình trên sổ, cả ở phiếu đã huỷ.
+ */
+async function doanhThuGoc(sp: any, soPhieu: string): Promise<{ date: string } | null> {
+    const goc = `SALE-${soPhieu}`
+    const ds: any[] = await sp.journalEntry.findMany({
+        where: { reference: { in: [goc, `REV-${goc}`, `VOID-${goc}`] } }, select: { reference: true, date: true },
+    })
+    return ds.length === 1 && ds[0].reference === goc ? ds[0] : null
+}
+
 export async function suaGiaSanTikTok(
     sp: any,
     svc: any,
@@ -95,7 +112,7 @@ export async function suaGiaSanTikTok(
     const batDau = Date.now()
     const k: KetQuaSuaGiaSan = {
         cheDo: opts.apply ? 'GHI THẬT' : 'CHỈ CHẠY THỬ (không ghi)',
-        quet: 0, dungRoi: 0, suaDuoc: 0, chenhTong: 0, chenhSoTong: 0, boQuaHoaDon: 0,
+        quet: 0, dungRoi: 0, suaDuoc: 0, chenhTong: 0, chenhSoTong: 0, boQuaHoaDon: 0, phieuDaHuy: 0, chuaLenSo: 0,
         loiSan: 0, khongCoDong: 0, khongTyLeDuoc: 0, phieuLa: 0, dongChiaTiLe: 0,
         coPhieuBan: 0, daGhiButToan: 0, khoaSo: 0, loiGhi: 0,
         doiChieu: { soDon: 0, khop: 0, lech: 0, lechTrungBinh: 0 },
@@ -187,8 +204,14 @@ export async function suaGiaSanTikTok(
         const soPhieu = `ONLINE-${o.orderNumber}`
         const phieu = await sp.transaction.findFirst({
             where: { receiptNumber: soPhieu },
-            select: { id: true, subtotal: true, total: true, amountReceived: true, branchId: true, createdAt: true, transactionDate: true, items: { select: { id: true, lineTotal: true, quantity: true } }, payments: { select: { id: true, amount: true } } },
+            select: { id: true, status: true, subtotal: true, total: true, amountReceived: true, branchId: true, createdAt: true, transactionDate: true, items: { select: { id: true, lineTotal: true, quantity: true } }, payments: { select: { id: true, amount: true } } },
         })
+        /* Lọc trạng thái ĐƠN ở trên chưa đủ: khách trả hàng sau khi đơn hoàn tất thì phiếu bán bị huỷ mà đơn vẫn COMPLETED. */
+        if (phieu?.status === 'voided' || phieu?.status === 'returned') {
+            k.phieuDaHuy++
+            if (opts.apply) await sp.onlineOrder.update({ where: { id: o.id }, data: { giaSanSuaLuc: new Date() } }).catch(() => { })
+            continue
+        }
         if (phieu) {
             const hd = await sp.eInvoice.count({
                 where: { transactionId: phieu.id, status: { in: TRANG_THAI_HD_DA_PHAT_HANH } },
@@ -198,6 +221,19 @@ export async function suaGiaSanTikTok(
                 if (k.donDaXuatHoaDon.length < 50) k.donDaXuatHoaDon.push(o.orderNumber)
                 continue   // KHÔNG đánh dấu — còn chờ chủ shop quyết
             }
+        }
+
+        // Đọc sổ TRƯỚC khi ghi bất cứ thứ gì: đọc hỏng thì để nguyên đơn này cho lượt sau
+        let butGoc: { date: string } | null = null
+        if (phieu && opts.ghiSo) {
+            try {
+                butGoc = await doanhThuGoc(sp, soPhieu)
+            } catch (e: any) {
+                k.loiGhi++
+                if (k.loiMau.length < 3) k.loiMau.push(`${o.orderNumber}: không đọc được sổ, chưa sửa gì — ${String(e?.message || e).slice(0, 140)}`)
+                continue
+            }
+            if (!butGoc) k.chuaLenSo++
         }
 
         const chenh = subMoi - subCu
@@ -317,15 +353,14 @@ export async function suaGiaSanTikTok(
                 }
 
                 // 5d. Bút toán điều chỉnh — MỘT dòng, khoá theo reference riêng
-                if (opts.ghiSo && chenhSo !== 0) {
+                if (butGoc && chenhSo !== 0) {
                     const { khoaSoChan } = await import('./periodLock')
                     const { ngayChungTuVN } = await import('./vnTime')
                     /* Điều chỉnh rơi ĐÚNG kỳ của bút toán SALE gốc. Trước 13/10/2026 là
                      * `String(Date).slice(0, 10)` ⇒ "Wed Aug 26": 881 bút toán (98,7tr, KENGISTORE
                      * 06/09) nằm ngoài mọi báo cáo lọc theo ngày, và khoá sổ so chuỗi đó cũng sai. */
-                    const butGoc = await sp.journalEntry.findUnique({ where: { reference: `SALE-${soPhieu}` }, select: { date: true } }).catch(() => null)
-                    const ngay = /^\d{4}-\d{2}-\d{2}/.test(String(butGoc?.date || ''))
-                        ? String(butGoc!.date).slice(0, 10)
+                    const ngay = /^\d{4}-\d{2}-\d{2}/.test(String(butGoc.date || ''))
+                        ? String(butGoc.date).slice(0, 10)
                         : ngayChungTuVN(phieu)   // ngày chứng từ theo giờ VN (04/12/2026) — bản cũ cắt UTC
                     const khoa = await khoaSoChan(sp, phieu.branchId ?? null, ngay).catch(() => null)
                     if (khoa) {

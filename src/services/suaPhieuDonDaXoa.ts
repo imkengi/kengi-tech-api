@@ -6,13 +6,13 @@
  *   1. huỷ phiếu — UPDATE có điều kiện status chưa voided/returned (chạy lại vô hại)
  *   2. cộng lại kho — đúng phần CÒN ÂM của thẻ kho 'ONLINE-<mã>' từng hàng, đọc lại và
  *      ghi trong MỘT giao dịch DB cho từng dòng ⇒ chạy lại không cộng hai lần
- *   3. đảo bút toán SALE-/VAT-/DISC-/COGS-/COLLECT- — 'REV-<ref>', ngày hôm nay, ref unique
+ *   3. đảo mọi bút toán của phiếu (TIEN_TO_BUT_TOAN_PHIEU) — 'REV-<ref>', ngày hôm nay, ref unique
  * Giống đường đảo thường (services/onlineOrderReversal.ts), khác ở chỗ đi từ PHIẾU vì đơn
  * gốc đã mất. MẶC ĐỊNH chạy thử: tính đủ việc sẽ làm, không ghi gì.
  * KHÔNG đụng hoá đơn điện tử — trả danh sách phiếu đã xuất HĐ để kế toán xử lý.
  */
 import { phanLoaiDonChuaLayPhi, type CongSan, type GianSan, type KhoMeDoc, type DbPhanLoai } from './phanLoaiDonChuaLayPhi'
-import { TIEN_TO_BUT_TOAN } from '../lib/phanLoaiDonChuaLayPhi'
+import { TIEN_TO_BUT_TOAN_PHIEU } from '../lib/donHoanTienSan'
 import { quyetDinh, dongKhoCanCong, butToanDao, GHI_CHU_HUY, type HanhDong } from '../lib/suaPhieuDonDaXoa'
 import { adjustSellableStock } from '../lib/warehouseHelper'
 import { moTaLoi } from '../lib/gomLoi'
@@ -68,7 +68,7 @@ export async function suaPhieuDonDaXoa(
         FROM "InventoryTransaction" it LEFT JOIN "Product" p ON p.id = it."productId"
         WHERE it."referenceId" = ANY($1::text[])
         GROUP BY it."referenceId", it."productId", p.id, p."mergedIntoId"`, soPhieu)) as any[]
-    const refsButToan = soPhieu.flatMap(rn => TIEN_TO_BUT_TOAN.flatMap(t => [`${t}${rn}`, `REV-${t}${rn}`]))
+    const refsButToan = soPhieu.flatMap(rn => TIEN_TO_BUT_TOAN_PHIEU.flatMap(t => [`${t}${rn}`, `REV-${t}${rn}`]))
     const butToan = new Map<string, any>(((await sp.$queryRawUnsafe(
         `SELECT * FROM "JournalEntry" WHERE reference = ANY($1::text[])`, refsButToan)) as any[]).map(e => [e.reference, e]))
     const hoaDon = (await sp.$queryRawUnsafe(`
@@ -92,7 +92,7 @@ export async function suaPhieuDonDaXoa(
         keHoach.push({
             ma: d.ma, soPhieu: rn, loai: d.loai, lyDoSan: d.lyDo, hanhDong: qd.hanhDong, lyDo: qd.lyDo,
             tienPhieu: d.tienPhieu, ngayPhieu, kho: cong, khoBoQua: boQua,
-            butToan: qd.hanhDong === 'bo-qua' ? [] : TIEN_TO_BUT_TOAN.map(x => `${x}${rn}`).filter(r => butToan.has(r) && !butToan.has(`REV-${r}`)),
+            butToan: qd.hanhDong === 'bo-qua' ? [] : TIEN_TO_BUT_TOAN_PHIEU.map(x => `${x}${rn}`).filter(r => butToan.has(r) && !butToan.has(`REV-${r}`)),
             hoaDon: hoaDon.filter(h => h.transactionId === t.id),
         })
     }

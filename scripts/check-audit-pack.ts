@@ -354,6 +354,43 @@ async function main() {
     ok('cảnh báo chưa kết chuyển giá vốn',
         v5.canhBao.some(c => c.includes('giá vốn')), v5.canhBao)
 
+    console.log('▸ Bút toán điều chỉnh (ADJ-) và bút toán đảo (REV- / VOID-)')
+    {
+        const b = (reference: string, debitAccount: string, creditAccount: string, amount: number, date = '2026-08-20') => ({ date, debitAccount, creditAccount, amount, reference, description: reference })
+        const moc4 = async (them: any[], sua: (k: Kho) => void = () => { }) => {
+            const k = khoDayDu()
+            k.journal.push(...them); sua(k)
+            const v = await truyVetChungTu(fakePrisma(k), 'HD001')
+            return { ...v.moc[3]!, canhBao: v.canhBao, soButToan: v.moc[3]!.dulieu.length }
+        }
+        const huy = (k: Kho) => { k.transactions[0].status = 'voided' }
+        const GOC = 'Doanh thu 10.000.000đ (131/511); thuế GTGT 1.000.000đ; giá vốn 6.000.000đ.'
+        const DAO = [b('REV-SALE-HD001', '511', '131', 10_000_000), b('VOID-VAT-HD001', '3331', '131', 1_000_000), b('REV-COGS-HD001', '156', '632', 6_000_000), b('REV-COLLECT-HD001', '131', '111', 11_000_000)]
+
+        const thuong = await moc4([])
+        ok('phiếu bình thường: chỉ nêu bút toán gốc, không nhắc chuyện đảo', thuong.chiTiet === GOC, thuong.chiTiet)
+        const dc = await moc4([b('ADJ-SALE-HD001', '131', '511', 250_000), b('ADJ-COGS-HD001', '156', '632', 90_000)])
+        ok('nêu phần điều chỉnh cạnh số gốc: doanh thu tăng, giá vốn giảm (bút toán ngược chiều)',
+            dc.chiTiet === 'Doanh thu 10.000.000đ (131/511), điều chỉnh tăng 250.000đ; thuế GTGT 1.000.000đ; giá vốn 6.000.000đ, điều chỉnh giảm 90.000đ.', dc.chiTiet)
+        ok('… và kèm đủ bút toán trong dữ liệu', dc.soButToan === 6, dc.soButToan)
+        const am = await moc4([b('ADJ-SALE-HD001', '131', '511', -250_000), b('ADJ-COGS-HD001', '632', '156', 90_000)])
+        ok('điều chỉnh cùng chiều mà số âm ⇒ giảm; giá vốn cùng chiều ⇒ tăng', /điều chỉnh giảm 250\.000đ/.test(am.chiTiet) && /điều chỉnh tăng 90\.000đ/.test(am.chiTiet), am.chiTiet)
+        const het = await moc4([b('ADJ-SALE-HD001', '131', '511', 250_000), ...DAO, b('REV-ADJ-SALE-HD001', '511', '131', 250_000, '2026-12-01')], huy)
+        ok('phiếu huỷ, đảo đủ: nêu từng phần kèm ngày đảo, không còn phần nào chưa đảo',
+            het.chiTiet.endsWith(' Đã đảo: doanh thu (2026-08-20), thuế GTGT (2026-08-20), thu tiền (2026-08-20), điều chỉnh doanh thu (2026-12-01), giá vốn (2026-08-20).'), het.chiTiet)
+        const sot = await moc4([b('ADJ-SALE-HD001', '131', '511', 250_000), ...DAO], huy)
+        ok('phiếu huỷ mà sót phần điều chỉnh ⇒ nói đúng phần còn sót', sot.chiTiet.endsWith(' Phiếu đã huỷ, chưa có bút toán đảo cho: điều chỉnh doanh thu.'), sot.chiTiet)
+        const lac = await moc4([b('ADJ-SALE-HD001', '131-TIKTOK', '511', 250_000)], k => { k.journal = k.journal.filter(j => !/^(SALE|VAT|COGS|COLLECT)-HD001$/.test(String(j.reference))) })
+        ok('chỉ có bút toán điều chỉnh, không có doanh thu gốc ⇒ vẫn là mắt xích đứt, nhưng nêu bút toán đang nằm trên sổ',
+            lac.trangThai === 'thieu' && lac.chiTiet === 'Chưa ghi sổ doanh thu gốc cho phiếu bán này, chỉ có bút toán điều chỉnh tăng 250.000đ (131-TIKTOK/511).', lac)
+        const nguoi = await moc4([b('ADJ-SALE-HD0011', '131', '511', 1), b('REV-SALE-HD0011', '511', '131', 1)])
+        ok('bút toán của phiếu khác có số bắt đầu giống nhau không lẫn vào', nguoi.chiTiet === GOC && nguoi.soButToan === 4, nguoi)
+        const kLoi: any = fakePrisma(khoDayDu())
+        kLoi.journalEntry = { findMany: async () => { throw new Error('mất kết nối') } }
+        const loi = (await truyVetChungTu(kLoi, 'HD001')).moc[3]!
+        ok('không đọc được sổ ⇒ «không kiểm được», không kết luận thiếu', loi.trangThai === 'khong-kiem-duoc' && /CHƯA kết luận/.test(loi.chiTiet), loi)
+    }
+
     console.log('▸ Phiếu nhập không hóa đơn')
     const v6 = await truyVetChungTu(px, 'PN002')
     ok('nhận diện là phiếu nhập', v6.loai === 'nhap-hang', v6.loai)

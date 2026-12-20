@@ -22,7 +22,7 @@ function ok(ten: string, dk: boolean, thucTe?: any) {
 const qd = (x: any) => quyetDinh({ coPhieuTraDaDuyet: false, trangThaiPhieu: 'completed', ngayPhieu: '2026-08-20', ngayKhoaSo: null, donGocConTrongBang: false, ...x }).hanhDong
 
 /** Sổ giả của một cửa hàng: phiếu, thẻ kho, bút toán — ghi lại MỌI lần ghi. */
-function soGia(opts: { khoaSo?: string | null; khoaSoHong?: boolean } = {}) {
+function soGia(opts: { khoaSo?: string | null; khoaSoHong?: boolean; dieuChinh?: boolean } = {}) {
     const don = ['A', 'B', 'C', 'D', 'E', 'F', 'G']   // SPE-A … SPE-G
     const phieu = new Map(don.map(m => [`ONLINE-SPE-${m}`, { id: `t${m}`, receiptNumber: `ONLINE-SPE-${m}`, status: m === 'F' ? 'voided' : 'completed', total: 100000, transactionDate: new Date('2026-08-20T03:00:00Z'), createdAt: new Date('2026-08-20T03:00:00Z'), vatStatus: m === 'B' ? 'issued' : 'none', coSoHoaDon: m === 'B' }]))
     const the = [  // thẻ kho: mỗi đơn trừ 2 cái hàng p1; C trừ thêm 1 cái hàng p2 đã GỘP
@@ -33,6 +33,10 @@ function soGia(opts: { khoaSo?: string | null; khoaSoHong?: boolean } = {}) {
         ['SALE-ONLINE-SPE-A', { reference: 'SALE-ONLINE-SPE-A', debitAccount: '131-SHOPEE', debitAccountName: 'Phải thu Shopee', creditAccount: '511', creditAccountName: 'Doanh thu', amount: 100000, referenceType: 'online', branchId: null }],
         ['COGS-ONLINE-SPE-A', { reference: 'COGS-ONLINE-SPE-A', debitAccount: '632', debitAccountName: 'Giá vốn', creditAccount: '156', creditAccountName: 'Hàng hoá', amount: 60000, referenceType: 'online', branchId: null }],
     ])
+    if (opts.dieuChinh) {
+        butToan.set('ADJ-SALE-ONLINE-SPE-A', { ...butToan.get('SALE-ONLINE-SPE-A'), reference: 'ADJ-SALE-ONLINE-SPE-A', amount: 7000 })
+        butToan.set('ADJ-COGS-ONLINE-SPE-A', { ...butToan.get('COGS-ONLINE-SPE-A'), reference: 'ADJ-COGS-ONLINE-SPE-A', amount: 3000 })
+    }
     const ghi = { update: [] as string[], kho: [] as any[], chinhKho: [] as any[], butToan: [] as string[], einvoice: 0 }
     const chungDoc = async (sql: string, ...p: any[]): Promise<any> => {
         if (/"EInvoice"/.test(sql) && !/^\s*SELECT/i.test(sql)) ghi.einvoice++
@@ -92,7 +96,7 @@ function soGia(opts: { khoaSo?: string | null; khoaSoHong?: boolean } = {}) {
         async chiTiet(ma) { return new Map(ma.map(m => [m, { trangThai: ['A', 'F', 'G'].includes(m) ? 'CANCELLED' : 'COMPLETED' }])) },
         async quyetToanTikTok() { return { soGiaoDich: 0, thucNhan: null } },
     })
-    return { sp, ghi, the, phieu, chinhKho, taoCong }
+    return { sp, ghi, the, phieu, butToan, chinhKho, taoCong }
 }
 
 async function main() {
@@ -158,6 +162,14 @@ async function main() {
         ok('4i. tổng lần 1 đếm đúng 4 phiếu đã huỷ, 6 cái đã cộng, 2 bút toán đã đảo',
             Object.values(kq1.theoHanhDong).reduce((a, x) => a + x.daHuy, 0) === 4 && Object.values(kq1.theoHanhDong).reduce((a, x) => a + x.daCongCai, 0) === 6
             && Object.values(kq1.theoHanhDong).reduce((a, x) => a + x.daDaoBt, 0) === 2, kq1.theoHanhDong)
+    }
+
+    {
+        const s = soGia({ dieuChinh: true })
+        await suaPhieuDonDaXoa(s.sp, { apply: true, tu: 0, gioiHan: 50, hanMs: 60_000, homNay: '2026-10-21' }, { taoCong: s.taoCong, chinhKho: s.chinhKho as any })
+        const du = (tk: string) => [...s.butToan.values()].reduce((x, b) => x + (b.debitAccount === tk ? b.amount : 0) - (b.creditAccount === tk ? b.amount : 0), 0)
+        ok('4k. phiếu có bút toán điều chỉnh ADJ-SALE- / ADJ-COGS-: huỷ xong doanh thu, giá vốn, phải thu, hàng hoá của phiếu đều về 0',
+            ['511', '632', '131-SHOPEE', '156'].every(tk => du(tk) === 0) && s.ghi.butToan.length === 4, s.ghi.butToan)
     }
 
     /* 5 — khoá sổ */

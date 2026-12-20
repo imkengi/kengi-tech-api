@@ -52,7 +52,9 @@ async function main() {
     ok('2c. lỗi token → KHÔNG phải sai gian', !laSaiGianShopee({ error: 'error_auth', message: 'Invalid access_token.' }))
     ok('2d. bị giới hạn lượt → KHÔNG phải sai gian', !laSaiGianShopee({ error: 'error_server', message: 'Too many requests' }))
     const refs = maButToanCuaPhieu('ONLINE-SPE-A')
-    ok('2e. đủ 5 tiền tố bút toán + 5 bản đảo REV-', refs.length === 10 && refs.includes('SALE-ONLINE-SPE-A') && refs.includes('REV-COGS-ONLINE-SPE-A'), refs)
+    const khoaGoc = ['SALE-', 'VAT-', 'DISC-', 'COLLECT-', 'COGS-', 'ADJ-SALE-', 'ADJ-COGS-'].map(t => `${t}ONLINE-SPE-A`)
+    ok('2e. đủ mọi bút toán của phiếu, kể cả điều chỉnh ADJ-, và bản đảo REV- của từng cái',
+        JSON.stringify([...refs].sort()) === JSON.stringify([...khoaGoc, ...khoaGoc.map(k => `REV-${k}`)].sort()), refs)
 
     /* 3 — chạy cả luồng với sàn giả + sổ giả. */
     const gian: GianSan[] = [
