@@ -2011,7 +2011,8 @@ export interface KetQuaMaChanHoaDon {
     chamTranGoiNcc: boolean
     /** Hàng đợi dài hơn `tranQuet` phiếu — phần giao sau chưa được đọc. */
     chamTranQuet: boolean
-    /** Câu tiếng Việt nói rõ chạm trần nào (web hiện nguyên văn); null = không chạm trần. */
+    /** Câu tiếng Việt nói rõ chạm trần nào (web hiện nguyên văn); null = không chạm trần.
+     *  Web đặt câu này DƯỚI bảng mã ⇒ đừng chỉ vị trí («dưới đây», «ở trên»…). */
     moTaTran: string | null
     /** Số phiếu hàng đợi lượt đêm đã đọc (≤ tranQuet). */
     soPhieuHangDoi: number
@@ -2088,7 +2089,7 @@ export async function maChanHoaDon(prisma: any, opts: { now?: Date } = {}): Prom
         chamTran: luot.chamTranGoiNcc || luot.chamTranQuet,
         chamTranGoiNcc: luot.chamTranGoiNcc,
         chamTranQuet: luot.chamTranQuet,
-        moTaTran: cauTran ? `${cauTran} Danh sách mã dưới đây cũng chỉ tính các phiếu đã xét.` : null,
+        moTaTran: cauTran ? `${cauTran} Danh sách mã này cũng chỉ tính các phiếu đã xét.` : null,
         soPhieuHangDoi: luot.soQuet,
         soPhieuCoTraHang: luot.soCoTraHang,
         soPhieuChoDuyet: luot.soChoDuyet,

@@ -793,6 +793,9 @@ async function main() {
         ok('chạm trần gọi ⇒ moTaTran nói đúng trần nào + số phiếu chưa tới lượt + danh sách chỉ tính phiếu đã xét',
             String(k.moTaTran).includes(`đủ ${TRAN_GOI_NCC_MOI_DEM.toLocaleString('vi-VN')} lần gọi nhà cung cấp`)
             && String(k.moTaTran).includes('1 phiếu giao sau chưa tới lượt') && String(k.moTaTran).includes('chỉ tính các phiếu đã xét'), k.moTaTran)
+        // Web (MaChanHoaDonPanel) đặt câu này DƯỚI bảng mã — bản 17/12/2026 ghi «danh sách mã dưới đây», chỉ ngược chiều.
+        ok('moTaTran không chỉ vị trí trên màn (web đặt câu dưới bảng mã)',
+            !/dưới đây|bên dưới|phía dưới|ở trên|phía trên|bên trên|sau đây/i.test(String(k.moTaTran)), k.moTaTran)
         ok('chưa chạm trần thì không báo chamTran, không câu trần, không phiếu chưa tới lượt',
             kq.chamTran === false && !kq.chamTranGoiNcc && !kq.chamTranQuet && kq.moTaTran === null && kq.soPhieuChuaToiLuot === 0,
             [kq.chamTran, kq.moTaTran, kq.soPhieuChuaToiLuot])
