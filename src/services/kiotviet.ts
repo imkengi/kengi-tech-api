@@ -309,6 +309,26 @@ export const KV = {
 
     deleteWebhook: (creds: KiotVietCreds, id: string | number) =>
         sendJson(creds, 'DELETE', `/webhooks/${id}`),
+
+    /* ─── GHI CHỨNG TỪ (21/12/2026, services/miiKiotViet.ts — đơn Shopee MII trừ tồn KiotViet) ───
+     * Lần đầu Kengi GHI chứng từ sang KiotViet. Chỉ hai việc: lập hoá đơn và huỷ hoá đơn — KiotViet không có API trả hàng,
+     * xuất huỷ hay kiểm kho (đọc tài liệu 21/12/2026). */
+
+    /** MỘT hàng hoá theo MÃ, kèm tồn từng chi nhánh. Mã không có ⇒ KiotVietError status 404 (bên gọi tự phân biệt với đọc hỏng). */
+    productByCode: (creds: KiotVietCreds, code: string) =>
+        fetchJson(creds, `/products/code/${encodeURIComponent(code)}`, { includeInventory: true }),
+
+    /** MỘT hoá đơn theo mã — tra lại hoá đơn đã lập khi lần lập trước không rõ kết cục */
+    invoiceByCode: (creds: KiotVietCreds, code: string) =>
+        fetchJson(creds, `/invoices/code/${encodeURIComponent(code)}`, {}),
+
+    /** Lập hoá đơn (POST /invoices) — KiotViet trừ tồn ngay khi lập */
+    createInvoice: (creds: KiotVietCreds, body: Record<string, any>) =>
+        sendJson(creds, 'POST', '/invoices', body),
+
+    /** Huỷ hoá đơn (DELETE /invoices/{id}) — KiotViet cộng tồn lại; isVoidPayment huỷ luôn phiếu thu gắn kèm nếu có */
+    cancelInvoice: (creds: KiotVietCreds, id: string | number) =>
+        sendJson(creds, 'DELETE', `/invoices/${encodeURIComponent(String(id))}?isVoidPayment=true`),
 }
 
 /** POST/DELETE tới KiotViet. Tách khỏi fetchJson vì fetchJson chỉ làm GET. */

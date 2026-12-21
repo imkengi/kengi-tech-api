@@ -15740,6 +15740,90 @@ router.post('/mii-doi-hang-phieu/gia-von', async (req: Request, res: Response) =
 })
 
 /**
+ * ĐƠN SHOPEE MII → HOÁ ĐƠN KIOTVIET ĐỂ TRỪ TỒN (21/12/2026, services/miiKiotViet.ts) — POST /admin/mii-kiotviet
+ *   { con, cauHinh: { me, chiNhanh, nguoiBan, kenh?, doiTacGiao?, tuNgay } }   lưu cấu hình, KHÔNG bật — soát chi nhánh và người
+ *                                                    bán có thật bên KiotViet của cửa hàng mẹ
+ *   { con }                                          CHẠY THỬ: hoá đơn nào sẽ lập, dòng nào bỏ và vì sao, hai thân hoá đơn mẫu — không ghi
+ *   { con, apply: true, soHoaDon, soCai, gioiHan?, chiSn? }   GHI: lập tối đa gioiHan hoá đơn + huỷ hoá đơn của phiếu đã huỷ; hai số
+ *                                                    là con số chủ shop đã gật — khác kế hoạch hiện tại ⇒ 409, không ghi
+ *   { con, bat: true | false }                       bật / tắt tự lập trong lượt MII hằng giờ
+ *   { con, xem: true }                               bảng: đếm theo trạng thái + các dòng cần người xem
+ */
+router.post('/mii-kiotviet', async (req: Request, res: Response) => {
+    try {
+        const b = req.body || {}
+        const con = String(b.con || '').trim()
+        if (!/^[A-Za-z0-9_-]{2,40}$/.test(con)) { res.status(400).json({ success: false, error: 'con = mã cửa hàng bán MII' }); return }
+        const S = await import('../services/miiKiotViet')
+        const db: any = registryPrisma
+        if (b.cauHinh) {
+            const c = b.cauHinh
+            const me = String(c.me || '').trim()
+            const so = (x: any) => (x === null || x === undefined || x === '' ? null : Number(x))
+            const chiNhanh = Number(c.chiNhanh), nguoiBan = Number(c.nguoiBan), kenh = so(c.kenh), doiTacGiao = so(c.doiTacGiao)
+            const tuNgay = String(c.tuNgay || '').trim()
+            if (!me || !Number.isSafeInteger(chiNhanh) || !Number.isSafeInteger(nguoiBan) || !/^\d{4}-\d{2}-\d{2}$/.test(tuNgay)
+                || (kenh !== null && !Number.isSafeInteger(kenh)) || (doiTacGiao !== null && !Number.isSafeInteger(doiTacGiao))) {
+                res.status(400).json({ success: false, error: 'cauHinh cần me, chiNhanh, nguoiBan (số), tuNgay YYYY-MM-DD; kenh, doiTacGiao tuỳ chọn' }); return
+            }
+            const khoa = await S.docKhoaKvMe(db, me)
+            if (!khoa) { res.status(400).json({ success: false, error: `cửa hàng ${me} chưa nối KiotViet` }); return }
+            const { KV } = await import('../services/kiotviet')
+            const cn: any = await KV.raw(khoa, '/branches', { pageSize: 100 })
+            const nd: any = await KV.raw(khoa, '/users', { pageSize: 100 })
+            const coChiNhanh = (cn?.data || []).some((x: any) => Number(x?.id) === chiNhanh)
+            const nguoi = (nd?.data || []).find((x: any) => Number(x?.id) === nguoiBan)
+            if (!coChiNhanh || !nguoi) {
+                res.status(400).json({ success: false, error: `KiotViet của ${me} ${!coChiNhanh ? 'không có chi nhánh này' : 'không có người bán này'}` }); return
+            }
+            await S.luuCauHinhKvMii(db, { con, me, chiNhanh, nguoiBan, kenh, doiTacGiao, tuNgay })
+            res.json({ success: true, data: { ...(await S.docCauHinhKvMii(db, con)), nguoiBanTen: nguoi.userName } }); return
+        }
+        if (b.xem === true) {
+            res.json({ success: true, data: { cauHinh: await S.docCauHinhKvMii(db, con), ...(await S.xemBangKvMii(db, con)) } }); return
+        }
+        if (typeof b.bat === 'boolean') {
+            if (!(await S.datCongTacKvMii(db, con, b.bat))) { res.status(404).json({ success: false, error: 'chưa có cấu hình — gửi cauHinh trước' }); return }
+            console.log(`[MII→KiotViet] ${con}: ${b.bat ? 'BẬT' : 'tắt'} tự lập hoá đơn KiotViet mỗi lượt MII`)
+            res.json({ success: true, data: await S.docCauHinhKvMii(db, con) }); return
+        }
+        const ch = await S.docCauHinhKvMii(db, con)
+        if (!ch) { res.status(404).json({ success: false, error: 'chưa có cấu hình — gửi cauHinh trước' }); return }
+        const store = await prisma.store.findFirst({ where: { code: con }, select: { schema: true } })
+        if (!store) { res.status(404).json({ success: false, error: 'store?' }); return }
+        const khoa = await S.docKhoaKvMe(db, ch.me)
+        if (!khoa) { res.status(400).json({ success: false, error: `cửa hàng ${ch.me} chưa nối KiotViet` }); return }
+        const apply = b.apply === true
+        if (apply && (!Number.isSafeInteger(b.soHoaDon) || !Number.isSafeInteger(b.soCai) || b.soHoaDon < 0 || b.soCai < 0)) {
+            res.status(400).json({ success: false, error: 'ghi thật cần soHoaDon và soCai — con số chủ shop đã gật' }); return
+        }
+        const sp: any = getStorePrisma(store.schema)
+        const chiSn = Array.isArray(b.chiSn) ? b.chiSn.map((x: any) => String(x).trim()).filter(Boolean).slice(0, 500) : undefined
+        // Ghi thật giữ CÙNG khoá với nhịp phút 41 — hai lượt không lập chồng; chạy thử không cần khoá
+        const { giuKhoaViec } = await import('../lib/khoaViecNen')
+        const khoaViec = apply ? await giuKhoaViec(S.khoaViecKvMii(con), { hanMs: 120_000, kienNhanMs: 3_000 }) : null
+        if (apply && !khoaViec) { res.status(409).json({ success: false, error: 'đang có lượt lập hoá đơn KiotViet khác chạy — đợi vài phút' }); return }
+        let kq: Awaited<ReturnType<typeof S.chayHoaDonKvMii>>
+        try {
+            kq = await S.chayHoaDonKvMii({
+                con, sp, db, kv: S.kvMiiThat(khoa), ch, apply, chiSn,
+                gioiHan: apply ? Math.max(1, Math.min(150, Number(b.gioiHan) || 50)) : undefined,
+                hetHan: Date.now() + 240_000,
+                conGiu: khoaViec ? khoaViec.conGiu : undefined,
+                xacNhan: apply ? { soHoaDon: b.soHoaDon, soCai: b.soCai } : undefined,
+            })
+        } finally {
+            if (khoaViec) await khoaViec.tra()
+        }
+        if (apply && kq.ok) console.log(`${S.dongNhatKyKvMii(con, kq)} (đường quản trị)`)
+        res.status(kq.ok ? 200 : (String(kq.loi || '').startsWith('kế hoạch đã đổi') ? 409 : 400))
+            .json({ success: kq.ok, cheDo: apply ? 'GHI THẬT' : 'CHẠY THỬ', data: kq, ...(kq.ok ? {} : { error: kq.loi }) })
+    } catch (err: any) {
+        res.status(500).json({ success: false, error: moTaLoi(err) })
+    }
+})
+
+/**
  * ĐẢO DOANH THU ĐIỀU CHỈNH (ADJ-SALE-) CÒN SÓT TRÊN PHIẾU ĐƠN SÀN ĐÃ HUỶ (20/12/2026, services/daoDieuChinhPhieuHuy.ts)
  *   POST /admin/dao-dieu-chinh-phieu-huy
  *   { storeCode }                                   chạy thử, CHỈ ĐỌC: phiếu nào, bao nhiêu tiền, phiếu nào để nguyên và vì sao

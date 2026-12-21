@@ -158,6 +158,16 @@ router.post('/tick', async (req: Request, res: Response) => {
         } catch (e: any) { ra.mii = 'loi: ' + (e?.message || e) }
     }
 
+    /* Phiếu Shopee MII → hoá đơn KiotViet của cửa hàng mẹ để trừ tồn (21/12/2026): phút 41 — nửa giờ sau lượt MII phút 11,
+     * không trùng nhịp nào ở trên. Chỉ cửa hàng đã BẬT (POST /admin/mii-kiotviet); mỗi cửa hàng một khoá CSDL nên nhiều bản
+     * máy cùng phút cũng chỉ một bản lập. services/miiKiotViet.ts */
+    if (new Date().getUTCMinutes() === 41) {
+        try {
+            const { nhipKvMii } = await import('../services/miiKiotViet')
+            ra.miiKv = await nhipKvMii(35_000)
+        } catch (e: any) { ra.miiKv = 'loi: ' + (e?.message || e) }
+    }
+
     /* Tự tua video Shopee quá 60 giây rồi xếp lịch đăng lại (05/12/2026). Nhịp CHỈ dò (SQL rẻ) rồi gọi yêu cầu riêng
      * POST /tu-cat-video ở dưới: tua mất 30–90 giây, mà Cloud Scheduler KHÔNG chạy chồng nhịp — tua ngay trong nhịp là
      * nhịp phút sau bị bỏ (lỡ đăng video hẹn giờ, gửi Zalo). lib/tuCatVideo.ts */
