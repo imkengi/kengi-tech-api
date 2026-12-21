@@ -15746,7 +15746,9 @@ router.post('/mii-doi-hang-phieu/gia-von', async (req: Request, res: Response) =
  *   { con }                                          CHẠY THỬ: hoá đơn nào sẽ lập, dòng nào bỏ và vì sao, hai thân hoá đơn mẫu — không ghi
  *   { con, apply: true, soHoaDon, soCai, gioiHan?, chiSn? }   GHI: lập tối đa gioiHan hoá đơn + huỷ hoá đơn của phiếu đã huỷ; hai số
  *                                                    là con số chủ shop đã gật — khác kế hoạch hiện tại ⇒ 409, không ghi
- *   { con, bat: true | false }                       bật / tắt tự lập trong lượt MII hằng giờ
+ *   { con, khoKiem: { ma?: [], xoa?: [], den? } }    chốt / bỏ chốt «mã để kho kiểm lại» (phiếu tạo trước mốc thì không trừ mã đó;
+ *                                                     bỏ chốt chỉ tác động phiếu CHƯA có dòng trong bảng — đơn đã 'bo_qua'/'xong' giữ nguyên)
+ *   { con, bat: true | false }                       bật / tắt tự lập trong nhịp phút 41 mỗi giờ
  *   { con, xem: true }                               bảng: đếm theo trạng thái + các dòng cần người xem
  */
 router.post('/mii-kiotviet', async (req: Request, res: Response) => {
@@ -15778,6 +15780,20 @@ router.post('/mii-kiotviet', async (req: Request, res: Response) => {
             }
             await S.luuCauHinhKvMii(db, { con, me, chiNhanh, nguoiBan, kenh, doiTacGiao, tuNgay })
             res.json({ success: true, data: { ...(await S.docCauHinhKvMii(db, con)), nguoiBanTen: nguoi.userName } }); return
+        }
+        if (b.khoKiem) {
+            // Mã để kho kiểm lại: dòng mã đó trên phiếu MII tạo trước/đúng mốc thì không trừ (mặc định mốc = bây giờ)
+            const kk = b.khoKiem
+            const den = kk.den ? new Date(String(kk.den)) : new Date()
+            const ds = (x: any) => (Array.isArray(x) ? x.map((m: any) => String(m).trim()).filter(Boolean).slice(0, 200) : [])
+            const ma = ds(kk.ma), xoa = ds(kk.xoa)
+            if (Number.isNaN(den.getTime()) || (!ma.length && !xoa.length)) {
+                res.status(400).json({ success: false, error: 'khoKiem cần ma[] (chốt) hoặc xoa[] (bỏ chốt); den là mốc ISO, bỏ trống = bây giờ' }); return
+            }
+            const moi = await S.ghiKhoKiemKvMii(db, con, Object.fromEntries(ma.map((m: string) => [m, den])), xoa)
+            if (!moi) { res.status(404).json({ success: false, error: 'chưa có cấu hình — gửi cauHinh trước' }); return }
+            console.log(`[MII→KiotViet] ${con}: chốt để kho kiểm lại ${ma.join(', ') || '—'}${xoa.length ? ` · bỏ chốt ${xoa.join(', ')}` : ''}`)
+            res.json({ success: true, data: { khoKiem: moi } }); return
         }
         if (b.xem === true) {
             res.json({ success: true, data: { cauHinh: await S.docCauHinhKvMii(db, con), ...(await S.xemBangKvMii(db, con)) } }); return

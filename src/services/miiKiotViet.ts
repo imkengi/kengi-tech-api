@@ -93,6 +93,8 @@ export function damBaoBangKvMii(db: DbRaw): Promise<void> {
                 "tuNgay"     DATE NOT NULL,
                 "capNhatLuc" TIMESTAMPTZ NOT NULL DEFAULT now()
             )`)
+            // Mã để kho kiểm lại, chốt theo mốc lúc tạo phiếu: { "<sku>": "<ISO>" } (lib/miiKiotViet.ts KhoKiem) — thêm 22/12/2026
+            await tao(`ALTER TABLE ${BANG_CH} ADD COLUMN IF NOT EXISTS "khoKiem" JSONB`)
             await tao(`CREATE TABLE IF NOT EXISTS ${BANG_HD} (
                 "con"        TEXT NOT NULL,
                 "sn"         TEXT NOT NULL,
@@ -120,24 +122,57 @@ export interface CauHinhMiiKv extends K.CauHinhKv {
     bat: boolean
     /** 'YYYY-MM-DD' — phiếu MII có ngày bán (giờ VN) từ ngày này */
     tuNgay: string
+    /** mã để kho kiểm lại → mốc ISO: dòng mã đó trên phiếu tạo trước/đúng mốc thì không trừ */
+    khoKiem: Record<string, string>
 }
+
+const docJson = (x: any): any => { if (typeof x !== 'string') return x; try { return JSON.parse(x) } catch { return null } }
+/** Chỉ giữ cặp mã → mốc hợp lệ (dữ liệu hỏng thì bỏ cặp đó, không đoán) */
+function gonKhoKiem(x: any): Record<string, string> {
+    const o = docJson(x)
+    const ra: Record<string, string> = {}
+    if (o && typeof o === 'object' && !Array.isArray(o)) {
+        for (const [k, v] of Object.entries(o)) if (k.trim() && typeof v === 'string' && !Number.isNaN(Date.parse(v))) ra[k.trim()] = new Date(v).toISOString()
+    }
+    return ra
+}
+export const khoKiemTu = (r: Record<string, string>): K.KhoKiem => new Map(Object.entries(r).map(([k, v]) => [k, new Date(v)]))
 
 export async function docCauHinhKvMii(db: DbRaw, con: string): Promise<CauHinhMiiKv | null> {
     await damBaoBangKvMii(db)
     const r: any[] = await db.$queryRawUnsafe(
         `SELECT "con","me","bat","chiNhanh"::text AS "chiNhanh","nguoiBan"::text AS "nguoiBan","kenh"::text AS "kenh",
-                "doiTacGiao"::text AS "doiTacGiao", to_char("tuNgay",'YYYY-MM-DD') AS "tuNgay"
+                "doiTacGiao"::text AS "doiTacGiao", to_char("tuNgay",'YYYY-MM-DD') AS "tuNgay", "khoKiem"
            FROM ${BANG_CH} WHERE "con" = $1`, con)
     const c = r?.[0]
     if (!c) return null
     const so = (x: any) => (x === null || x === undefined ? null : Number(x))
     return {
-        con: c.con, me: c.me, bat: !!c.bat, tuNgay: c.tuNgay,
+        con: c.con, me: c.me, bat: !!c.bat, tuNgay: c.tuNgay, khoKiem: gonKhoKiem(c.khoKiem),
         chiNhanh: Number(c.chiNhanh), nguoiBan: Number(c.nguoiBan), kenh: so(c.kenh), doiTacGiao: so(c.doiTacGiao),
     }
 }
 
-export async function luuCauHinhKvMii(db: DbRaw, c: Omit<CauHinhMiiKv, 'bat'>): Promise<void> {
+/**
+ * Ghi mã để kho kiểm lại. `them`: mã → mốc (mốc cũ muộn hơn thì GIỮ mốc cũ — không bao giờ thu hẹp phần đã chốt);
+ * `xoa`: bỏ chốt hẳn mã đó — chỉ tác động phiếu CHƯA có dòng trong bảng (đơn đã 'bo_qua'/'xong' giữ nguyên, không tự lập bù). Trả bản sau khi ghi.
+ */
+export async function ghiKhoKiemKvMii(db: DbRaw, con: string, them: Record<string, Date>, xoa: string[] = []): Promise<Record<string, string> | null> {
+    await damBaoBangKvMii(db)
+    const r: any[] = await db.$queryRawUnsafe(`SELECT "khoKiem" FROM ${BANG_CH} WHERE "con" = $1`, con)
+    if (!r?.length) return null
+    const cu = gonKhoKiem(r[0].khoKiem)
+    for (const [ma, den] of Object.entries(them)) {
+        const k = ma.trim()
+        if (!k || Number.isNaN(den.getTime())) continue
+        if (!cu[k] || Date.parse(cu[k]) < den.getTime()) cu[k] = den.toISOString()
+    }
+    for (const ma of xoa) delete cu[ma.trim()]
+    await db.$executeRawUnsafe(`UPDATE ${BANG_CH} SET "khoKiem" = $2::jsonb, "capNhatLuc" = now() WHERE "con" = $1`, con, JSON.stringify(cu))
+    return cu
+}
+
+export async function luuCauHinhKvMii(db: DbRaw, c: Omit<CauHinhMiiKv, 'bat' | 'khoKiem'>): Promise<void> {
     await damBaoBangKvMii(db)
     await db.$executeRawUnsafe(
         `INSERT INTO ${BANG_CH} ("con","me","bat","chiNhanh","nguoiBan","kenh","doiTacGiao","tuNgay","capNhatLuc")
@@ -236,6 +271,7 @@ interface DauPhieu {
     status: string
     notes: string
     ngay: Date
+    taoLuc: Date
 }
 
 /** Ngày 'YYYY-MM-DD' (giờ VN) → mốc UTC của 0h VN ngày đó */
@@ -257,6 +293,7 @@ async function docDauPhieu(sp: any, tuNgay: string): Promise<{ dau: DauPhieu[]; 
             status: String(t.status || ''),
             notes: String(t.notes || ''),
             ngay: new Date(t.transactionDate ?? t.createdAt),
+            taoLuc: new Date(t.createdAt),
         })),
         chamTran: ds.length >= TRAN_PHIEU,
     }
@@ -283,6 +320,7 @@ async function docDongPhieu(sp: any, dau: DauPhieu[]): Promise<K.PhieuMiiKv[]> {
         sn: p.sn,
         soPhieu: p.soPhieu,
         ngay: p.ngay,
+        taoLuc: p.taoLuc,
         vanDon: vanDon.get(maDonMii(p.sn)) ?? null,
         dong: (dong.get(p.id) || []).map((dh: any) => ({
             sku: String(dh.sku || '').trim(),
@@ -314,7 +352,11 @@ export interface KetQuaKvMii {
         /** Theo mã: tồn KiotViet bây giờ, sẽ trừ bao nhiêu, còn lại bao nhiêu */
         theoMa: { sku: string; tenKv: string; ton: number; tru: number; conLai: number }[]
         mau: Record<string, any>[]
+        /** mã đang chốt để kho kiểm lại (mã → mốc) */
+        khoKiem: Record<string, string>
     }
+    /** CHỈ khi ghi thật: mã vừa chốt thêm trong lượt này (tổng cần > tồn) */
+    chotThem?: string[]
     /** CHỈ khi chạy thử: từng hoá đơn sẽ lập */
     danhSach?: { sn: string; ngay: string; soCai: number; tien: number; dong: string[]; boQua: string[] }[]
     daLap: { sn: string; kvId: number | null; kvMa: string | null; soCai: number; tien: number; trangThaiKv: string }[]
@@ -355,7 +397,7 @@ export async function chayHoaDonKvMii(o: TuyChonKvMii): Promise<KetQuaKvMii> {
     const nghi = o.nghi ?? nghiThat
     const kq: KetQuaKvMii = {
         ok: true, chayThat: o.apply, soPhieuDoc: 0,
-        keHoach: { soHoaDon: 0, soCai: 0, tien: 0, boQuaCaDon: 0, maThieuTon: [], maKhongCo: [], dongBoQua: [], theoMa: [], mau: [] },
+        keHoach: { soHoaDon: 0, soCai: 0, tien: 0, boQuaCaDon: 0, maThieuTon: [], maKhongCo: [], dongBoQua: [], theoMa: [], mau: [], khoKiem: ch.khoKiem || {} },
         daLap: [], loiLap: [], boQuaGhi: 0, canHuy: [], daHuy: [], loiHuy: [], choHangVe: [], chuaRo: [],
     }
     const conViec = () => {
@@ -364,6 +406,7 @@ export async function chayHoaDonKvMii(o: TuyChonKvMii): Promise<KetQuaKvMii> {
         return null
     }
     await damBaoBangKvMii(db)
+    const batDau = new Date()   // phiếu đọc ở lượt này đều tạo TRƯỚC mốc này — mốc chốt mã thiếu tồn
     const { dau, chamTran } = await docDauPhieu(sp, ch.tuNgay)
     kq.soPhieuDoc = dau.length
     if (chamTran) return { ...kq, ok: false, loi: `chạm trần ${TRAN_PHIEU} phiếu MII một lượt — thu hẹp «từ ngày» rồi chạy lại` }
@@ -424,7 +467,7 @@ export async function chayHoaDonKvMii(o: TuyChonKvMii): Promise<KetQuaKvMii> {
         hang.set(m, h)
     }
 
-    const kh = K.keHoachHoaDonKv(canLap, hang)
+    const kh = K.keHoachHoaDonKv(canLap, hang, khoKiemTu(ch.khoKiem || {}))
     const boQuaGom = new Map<string, { sku: string; sl: number; lyDo: string }>()
     for (const h of kh.hoaDon) for (const b of h.boQua) {
         const khoa = `${b.sku}|${b.lyDo}`
@@ -443,6 +486,7 @@ export async function chayHoaDonKvMii(o: TuyChonKvMii): Promise<KetQuaKvMii> {
             return { sku, tenKv: h.ten, ton: h.ton, tru: n, conLai: h.ton - n }
         }).sort((a, b) => b.tru - a.tru),
         mau: kh.hoaDon.filter(h => h.dong.length).slice(0, 2).map(h => K.thanHoaDonKv(h, ch)),
+        khoKiem: ch.khoKiem || {},
     }
     if (!o.apply) {
         kq.danhSach = kh.hoaDon.map(h => ({
@@ -455,6 +499,15 @@ export async function chayHoaDonKvMii(o: TuyChonKvMii): Promise<KetQuaKvMii> {
 
     if (o.xacNhan && (o.xacNhan.soHoaDon !== kh.soHoaDon || o.xacNhan.soCai !== kh.soCai)) {
         return { ...kq, ok: false, loi: `kế hoạch đã đổi: nay ${kh.soHoaDon} hoá đơn / ${kh.soCai} cái, con số đã gật ${o.xacNhan.soHoaDon} / ${o.xacNhan.soCai} — chạy thử lại rồi gật số mới` }
+    }
+
+    // Chốt mã thiếu tồn TRƯỚC khi lập: lượt bị cắt (giới hạn, hết giờ) thì lượt sau vẫn bỏ đúng các mã này trên phiếu cũ
+    if (kh.maThieuTon.length) {
+        const them: Record<string, Date> = {}
+        for (const m of kh.maThieuTon) them[m.sku] = batDau
+        const moi = await ghiKhoKiemKvMii(db, con, them)
+        if (moi) kq.keHoach.khoKiem = moi
+        kq.chotThem = kh.maThieuTon.map(m => m.sku)
     }
 
     const gioiHan = o.gioiHan ?? Number.POSITIVE_INFINITY
@@ -546,7 +599,24 @@ export async function xemBangKvMii(db: DbRaw, con: string): Promise<{ theoTrangT
 export function dongNhatKyKvMii(con: string, kq: KetQuaKvMii): string {
     return `[MII→KiotViet] ${con}: lập ${kq.daLap.length} hoá đơn (${kq.daLap.reduce((s, x) => s + x.soCai, 0)} cái) · huỷ ${kq.daHuy.length}`
         + ` · bỏ cả đơn ${kq.boQuaGhi} · từ chối ${kq.loiLap.length} · huỷ hỏng ${kq.loiHuy.length} · chờ hàng về ${kq.choHangVe.length}`
-        + ` · chưa rõ ${kq.chuaRo.length}${kq.dung ? ` · DỪNG: ${kq.dung}` : ''}`
+        + ` · chưa rõ ${kq.chuaRo.length}${kq.chotThem?.length ? ` · chốt để kho kiểm lại: ${kq.chotThem.join(', ')}` : ''}`
+        + `${kq.dung ? ` · DỪNG: ${kq.dung}` : ''}`
+}
+
+/**
+ * Tin + push khi lượt TỰ ĐỘNG vừa chốt mã thiếu tồn (KiotViet không đủ hàng cho các đơn MII đang chờ): các dòng đó KHÔNG lập hoá đơn,
+ * kho phải kiểm lại — không báo thì chủ shop không biết đơn nào chưa trừ tồn (đặt im = trần cắt âm thầm). type 'warning' (chuông web
+ * + app đã nhận, nhóm Hệ thống) — KHÔNG đặt type mới (phải khai 3 chỗ: BE/Android/web).
+ */
+export function tinChotKhoKiem(kq: KetQuaKvMii): { title: string; message: string } | null {
+    const ds = kq.keHoach.maThieuTon.filter(m => kq.chotThem?.includes(m.sku))
+    if (!ds.length) return null
+    return {
+        title: `⚠️ Shopee MII: ${ds.length} mã chưa trừ được tồn KiotViet`,
+        message: (`KiotViet không đủ hàng cho các đơn Shopee MII: `
+            + ds.map(m => `${m.sku} (tồn ${m.ton}, đơn cần ${m.can})`).join('; ')
+            + `. Các dòng này KHÔNG lập hoá đơn KiotViet — nhờ kho kiểm lại tồn. Đơn MII mới của các mã này vẫn tự trừ khi KiotViet đủ hàng.`).slice(0, 500),
+    }
 }
 
 /**
@@ -577,12 +647,21 @@ export async function nhipKvMii(nganSachMs = 35_000): Promise<string> {
             if (!khoaKv) { ra.push(`${con}:me-chua-noi-kiotviet`); continue }
             const nha = giuClient(schema)
             try {
+                const sp = getStorePrisma(schema)
                 const kq = await chayHoaDonKvMii({
-                    con, sp: getStorePrisma(schema), db, kv: kvMiiThat(khoaKv), ch, apply: true,
+                    con, sp, db, kv: kvMiiThat(khoaKv), ch, apply: true,
                     gioiHan: 30, hetHan: hetHan - 3_000, conGiu: khoa.conGiu,
                 })
                 if (!kq.ok) { console.warn(`[MII→KiotViet] ${con}: ${kq.loi}`); ra.push(`${con}:loi`); continue }
-                if (kq.daLap.length || kq.daHuy.length || kq.loiLap.length || kq.loiHuy.length || kq.boQuaGhi || (kq.dung && !/^hết giờ/.test(kq.dung))) {
+                const tin = tinChotKhoKiem(kq)
+                if (tin) {
+                    try {
+                        const n = await (sp as any).notification.create({ data: { type: 'warning', title: tin.title, message: tin.message } })
+                        const { sendPushToStore } = await import('../routes/notifications')
+                        sendPushToStore(sp, tin.title, tin.message, { id: n.id, type: 'warning' }).catch(() => { })
+                    } catch (e: any) { console.warn(`[MII→KiotViet] ${con}: không gửi được tin mã thiếu tồn — ${moTaLoi(e)}`) }
+                }
+                if (kq.daLap.length || kq.daHuy.length || kq.loiLap.length || kq.loiHuy.length || kq.boQuaGhi || kq.chotThem?.length || (kq.dung && !/^hết giờ/.test(kq.dung))) {
                     console.log(dongNhatKyKvMii(con, kq))
                     for (const x of kq.loiLap.slice(0, 3)) console.warn(`[MII→KiotViet] ${con}: đơn ${x.sn} bị từ chối — ${x.loi}`)
                 }

@@ -41,9 +41,19 @@ export interface PhieuMiiKv {
     sn: string
     soPhieu: string
     ngay: Date
+    /** lúc Kengi tạo phiếu (createdAt) — so với mốc chốt «để kho kiểm lại» */
+    taoLuc?: Date
     vanDon: string | null
     dong: DongPhieuMiiKv[]
 }
+
+/**
+ * MÃ ĐỂ KHO KIỂM LẠI — chốt CỐ ĐỊNH theo từng mã: dòng của mã đó trên phiếu MII tạo TRƯỚC hoặc ĐÚNG mốc thì không trừ, và không
+ * tính vào tổng cần. Vì sao (đo 21/12/2026, lượt lập bù chạy hai đợt): luật «tổng cần > tồn ⇒ bỏ cả mã» chỉ đúng khi xét MỘT lần
+ * trên cả tập đơn — đợt 1 lập xong một phần thì tổng cần của phần còn lại tụt dưới tồn, đợt 2 định trừ dở mã đã quyết bỏ
+ * (máy chủ chặn nhờ con số đã gật). Phiếu tạo SAU mốc (đơn mới) xét lại bình thường.
+ */
+export type KhoKiem = ReadonlyMap<string, Date>
 
 /** Hàng hoá bên KiotViet, `ton` = tồn tại chi nhánh đang dùng */
 export interface HangKv {
@@ -98,10 +108,15 @@ export interface KeHoachKv {
  * Lập kế hoạch hoá đơn cho các phiếu MII CHƯA có hoá đơn KiotViet. THUẦN.
  * `hang`: sku → hàng KiotViet; `null` = KiotViet trả lời KHÔNG có mã đó (khác với đọc hỏng — đọc hỏng thì bên gọi phải dừng).
  */
-export function keHoachHoaDonKv(phieu: readonly PhieuMiiKv[], hang: ReadonlyMap<string, HangKv | null>): KeHoachKv {
+export function keHoachHoaDonKv(phieu: readonly PhieuMiiKv[], hang: ReadonlyMap<string, HangKv | null>, khoKiem: KhoKiem = new Map()): KeHoachKv {
+    // Không có lúc tạo ⇒ coi là phiếu CŨ (an toàn: bỏ, không trừ nhầm)
+    const chot = (p: PhieuMiiKv, sku: string) => {
+        const den = khoKiem.get(sku)
+        return !!den && (!p.taoLuc || p.taoLuc.getTime() <= den.getTime())
+    }
     const can = new Map<string, number>()
     for (const p of phieu) for (const d of p.dong) {
-        if (Number.isSafeInteger(d.sl) && d.sl > 0) can.set(d.sku, (can.get(d.sku) || 0) + d.sl)
+        if (Number.isSafeInteger(d.sl) && d.sl > 0 && !chot(p, d.sku)) can.set(d.sku, (can.get(d.sku) || 0) + d.sl)
     }
     const maThieuTon: MaThieuTon[] = []
     const maKhongCo: string[] = []
@@ -120,6 +135,7 @@ export function keHoachHoaDonKv(phieu: readonly PhieuMiiKv[], hang: ReadonlyMap<
         const boQua: DongBoQuaKv[] = []
         for (const d of p.dong) {
             if (!Number.isSafeInteger(d.sl) || d.sl <= 0) { boQua.push({ sku: d.sku, sl: d.sl, lyDo: `số lượng lạ (${d.sl})` }); continue }
+            if (chot(p, d.sku)) { boQua.push({ sku: d.sku, sl: d.sl, lyDo: `mã để kho kiểm lại (chốt ${ngayGioKv(khoKiem.get(d.sku)!).slice(0, 16).replace('T', ' ')})` }); continue }
             if (!hang.has(d.sku)) { boQua.push({ sku: d.sku, sl: d.sl, lyDo: 'chưa tra được mã này bên KiotViet' }); continue }
             const h = hang.get(d.sku)
             if (!h) { boQua.push({ sku: d.sku, sl: d.sl, lyDo: 'KiotViet không có mã này' }); continue }
