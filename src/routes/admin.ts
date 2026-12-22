@@ -15159,7 +15159,9 @@ router.get('/do-canh-webhook-kiotviet', async (_req: Request, res: Response) => 
  * đọc hộp thư đã gắn của cửa hàng, liệt kê hoá đơn XML tìm được + sẽ xử lý thế
  * nào (chờ nhập hàng / phiếu chi chờ duyệt / đã có trong sổ). Không có ?storeCode
  * thì chỉ liệt kê cửa hàng nào đã gắn hộp thư.
- * GET /admin/do-hoa-don-xml-email?storeCode=HUTI&soNgay=14 */
+ * GET /admin/do-hoa-don-xml-email?storeCode=HUTI&soNgay=14
+ *   …&tuNgay=YYYY-MM-DD&denNgay=YYYY-MM-DD  (denNgay không tính, ≤ 45 ngày/lượt) — thư CŨ hơn cửa sổ quét tự động;
+ *   kèm `thuKhac`: người gửi thư hoá đơn / biên nhận không có XML (dò khoản chi định kỳ chưa vào sổ, 22/12/2026) */
 router.get('/do-hoa-don-xml-email', async (req: Request, res: Response) => {
     try {
         const ma = String(req.query.storeCode || '').trim()
@@ -15176,6 +15178,15 @@ router.get('/do-hoa-don-xml-email', async (req: Request, res: Response) => {
         }
         const store = await registryPrisma.store.findFirst({ where: { code: ma }, select: { schema: true } })
         if (!store) return res.status(404).json({ success: false, error: 'Không thấy cửa hàng' })
+        const qTu = String(req.query.tuNgay || '').trim(), qDen = String(req.query.denNgay || '').trim()
+        if (qTu || qDen) {
+            const tu = new Date(`${qTu}T00:00:00+07:00`), den = new Date(`${qDen}T00:00:00+07:00`)
+            const soNgayKhoang = (den.getTime() - tu.getTime()) / 86400_000
+            if (!/^\d{4}-\d{2}-\d{2}$/.test(qTu) || !/^\d{4}-\d{2}-\d{2}$/.test(qDen) || !(soNgayKhoang > 0 && soNgayKhoang <= 45)) {
+                return res.status(400).json({ success: false, error: 'tuNgay/denNgay dạng YYYY-MM-DD, denNgay sau tuNgay, tối đa 45 ngày' })
+            }
+            return res.json({ success: true, data: await quetHoaDonXmlEmail(getStorePrisma(store.schema), { cheDo: 'chay-thu', khoang: { tu, den } }) })
+        }
         const soNgay = Math.min(45, Math.max(1, Number(req.query.soNgay) || 7))
         res.json({ success: true, data: await quetHoaDonXmlEmail(getStorePrisma(store.schema), { cheDo: 'chay-thu', soNgay }) })
     } catch (e) {

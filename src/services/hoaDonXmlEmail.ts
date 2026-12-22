@@ -31,6 +31,7 @@ import {
 } from '../lib/hoaDonDauVao'
 import { layXmlTrongZip } from '../lib/giaiNenZip'
 import { moTaLoi } from '../lib/gomLoi'
+import { khongDau } from '../lib/dvvc'
 
 const BANG = '"HoaDonEmailXml"'
 const BANG_LUOT = '"HoaDonEmailLuotQuet"'
@@ -213,6 +214,27 @@ function coTepHoaDon(node: any): boolean {
 export type CheDoQuet = 'tu-dong' | 'tay' | 'chay-thu'
 /** Một hộp thư trong lượt quét (06/12/2026 — cửa hàng gắn được nhiều hộp thư). */
 export interface HopTrongLuot { id: string; email: string; tuNgay: string; soThu: number; soTep: number; loi?: string }
+/** Người gửi thư nhắc hoá đơn / biên nhận mà KHÔNG kèm XML (chạy thử theo khoảng ngày) — dò khoản chi định kỳ chưa vào sổ */
+export interface NguonThu { nguoiGui: string; so: number; tu: string; den: string; tieuDe: string }
+
+const RE_THU_CHI = /hoa don|invoice|receipt|bien lai|bien nhan|thanh toan|payment|billing|sao ke|statement/
+
+/** Gom thư theo người gửi: số thư, ngày đầu – cuối, tiêu đề mẫu; nhiều thư xếp trước. */
+export function gomNguonThu(ds: readonly { from: string; subject: string; date: Date | null }[], toiDa = 80): NguonThu[] {
+    const m = new Map<string, { so: number; tu: number; den: number; tieuDe: string }>()
+    for (const t of ds) {
+        const nguoi = String(t.from || '').trim().toLowerCase()
+        if (!nguoi || !RE_THU_CHI.test(khongDau(String(t.subject || '')).toLowerCase())) continue
+        const luc = t.date instanceof Date && !Number.isNaN(t.date.getTime()) ? t.date.getTime() : 0
+        const g = m.get(nguoi)
+        if (!g) m.set(nguoi, { so: 1, tu: luc, den: luc, tieuDe: String(t.subject).slice(0, 120) })
+        else { g.so++; if (luc) { g.tu = g.tu ? Math.min(g.tu, luc) : luc; g.den = Math.max(g.den, luc) } }
+    }
+    const ngay = (n: number) => (n ? new Date(n + 7 * 3600_000).toISOString().slice(0, 10) : '')
+    return [...m].map(([nguoiGui, g]) => ({ nguoiGui, so: g.so, tu: ngay(g.tu), den: ngay(g.den), tieuDe: g.tieuDe }))
+        .sort((a, b) => b.so - a.so || a.nguoiGui.localeCompare(b.nguoiGui)).slice(0, toiDa)
+}
+
 export interface KetQuaQuet {
     cheDo: CheDoQuet
     tuNgay: string
@@ -230,6 +252,8 @@ export interface KetQuaQuet {
     mau: Array<{ ncc: string; mst: string; mua: string; so: string; ngay: string; tong: number; loai: string; lyDo: string; ketQua: string; canhBao: string }>
     /** Từng hộp thư: quét từ ngày nào, bao nhiêu thư / tệp, lỗi gì. Hộp lỗi không làm hỏng lượt — nhưng mốc của nó đứng yên. */
     hopThu: HopTrongLuot[]
+    /** chỉ có ở lượt chạy thử theo khoảng ngày */
+    thuKhac?: NguonThu[]
 }
 
 /**
@@ -257,7 +281,16 @@ export function mocQuetCuaHopThu(
     return new Date(Math.max(tu, bayGio - TOI_DA_NGAY * 86400_000))
 }
 
-export async function quetHoaDonXmlEmail(prisma: any, opts: { cheDo: CheDoQuet; soNgay?: number; accountId?: string }): Promise<KetQuaQuet> {
+/**
+ * `khoang` (22/12/2026 — rà chi phí cuối năm): quét thư nhận trong [tu, den) bất kể mốc lượt trước, CHỈ chạy thử — thư cũ hơn
+ * cửa sổ quét tự động (45 ngày) chưa từng được đọc. Kèm `thuKhac`: người gửi thư hoá đơn / biên nhận không có XML.
+ */
+export async function quetHoaDonXmlEmail(prisma: any, opts: { cheDo: CheDoQuet; soNgay?: number; accountId?: string; khoang?: { tu: Date; den: Date } }): Promise<KetQuaQuet> {
+    if (opts.khoang) {
+        if (opts.cheDo !== 'chay-thu') throw new Error('Quét theo khoảng ngày chỉ dùng cho lượt chạy thử')
+        if (!(opts.khoang.den.getTime() > opts.khoang.tu.getTime())) throw new Error('Khoảng ngày quét không hợp lệ')
+    }
+    const thuKhac: { from: string; subject: string; date: Date | null }[] = []
     const tatCa = await loadMailboxAccounts(prisma)
     if (!tatCa.length) throw new Error('Chưa gắn hộp thư (Hộp Thư → Thêm hộp thư)')
     const hop = opts.accountId && opts.accountId !== 'all' ? tatCa.filter(h => h.id === opts.accountId) : tatCa
@@ -272,10 +305,10 @@ export async function quetHoaDonXmlEmail(prisma: any, opts: { cheDo: CheDoQuet; 
      * `to_jsonb(l)->>'taiKhoan'`: bảng tạo trước 06/12 mà chưa có lượt GHI nào chạy damBaoBang (chỉ chạy thử) thì chưa
      * có cột — đọc kiểu này ra NULL thay vì lỗi "column does not exist". */
     const bayGio = Date.now()
-    const luotCu: any[] = !opts.soNgay && daCoBang ? await prisma.$queryRawUnsafe(
+    const luotCu: any[] = !opts.soNgay && !opts.khoang && daCoBang ? await prisma.$queryRawUnsafe(
         `SELECT l."batDau", to_jsonb(l)->>'taiKhoan' AS "taiKhoan" FROM ${BANG_LUOT} l
           WHERE l."trangThai" = 'xong' AND l."cheDo" <> 'chay-thu' ORDER BY l."batDau" DESC LIMIT 500`) : []
-    const tuNgayCua = new Map<string, Date>(hop.map(h => [h.id, opts.soNgay
+    const tuNgayCua = new Map<string, Date>(hop.map(h => [h.id, opts.khoang ? opts.khoang.tu : opts.soNgay
         ? new Date(bayGio - Math.min(TOI_DA_NGAY, Math.max(1, opts.soNgay)) * 86400_000)
         : mocQuetCuaHopThu(h, luotCu, bayGio)]))
     const tuNgay = new Date(Math.min(...[...tuNgayCua.values()].map(d => d.getTime())))
@@ -302,14 +335,18 @@ export async function quetHoaDonXmlEmail(prisma: any, opts: { cheDo: CheDoQuet; 
             await withImap(h, async (client) => {
                 const lock = await client.getMailboxLock('INBOX', { readOnly: true })
                 try {
-                    const uids = (await client.search({ since: tuNgayH }, { uid: true }) as number[]) || []
+                    const uids = (await client.search(opts.khoang ? { since: opts.khoang.tu, before: opts.khoang.den } : { since: tuNgayH }, { uid: true }) as number[]) || []
                     const xet = uids.slice(-TOI_DA_THU_XET)
                     if (uids.length > xet.length) kq.ghiChu.push(`${nhan}Hộp thư có ${uids.length} thư từ mốc quét — chỉ xét ${xet.length} thư mới nhất`)
                     const canTai: number[] = []
                     if (xet.length) {
-                        for await (const m of client.fetch(xet.join(','), { uid: true, bodyStructure: true, size: true }, { uid: true })) {
+                        for await (const m of client.fetch(xet.join(','), { uid: true, bodyStructure: true, size: true, envelope: !!opts.khoang }, { uid: true })) {
                             if (Number(m.size) > TOI_DA_BYTE_THU) continue
                             if (coTepHoaDon(m.bodyStructure)) canTai.push(Number(m.uid))
+                            else if (opts.khoang) {
+                                const e = m.envelope
+                                thuKhac.push({ from: String(e?.from?.[0]?.address || ''), subject: String(e?.subject || ''), date: e?.date instanceof Date ? e.date : null })
+                            }
                         }
                     }
                     const tai = canTai.slice(-TOI_DA_THU_TAI)
@@ -396,7 +433,7 @@ export async function quetHoaDonXmlEmail(prisma: any, opts: { cheDo: CheDoQuet; 
                     : pl.loai === 'chiphi' ? 'chờ xem (giống chi phí nhưng có cảnh báo)'
                     : 'chờ nhập hàng'
 
-                if (kq.mau.length < 30) kq.mau.push({
+                if (kq.mau.length < (opts.khoang ? 400 : 30)) kq.mau.push({
                     ncc: hd.sellerName.slice(0, 80), mst: mstBan, mua: mstMua, so: hd.invoiceNumber,
                     ngay: hd.invoiceDate, tong: hd.totals.grandTotal, loai: pl.loai, lyDo: pl.lyDo, ketQua,
                     canhBao: canhBao.join(' · '),
@@ -462,6 +499,7 @@ export async function quetHoaDonXmlEmail(prisma: any, opts: { cheDo: CheDoQuet; 
               WHERE "id" = $1`,
             luotId, kq.soThu, kq.soTep, kq.moiHang, kq.moiChiPhi, kq.moiChuaRo, kq.daCo, kq.boQua, kq.loi.length,
             [...kq.ghiChu, ...kq.loi.slice(0, 10)].join('\n').slice(0, 4000) || null, JSON.stringify(taiKhoan))
+        if (opts.khoang) kq.thuKhac = gomNguonThu(thuKhac)
         return kq
     } catch (e) {
         if (luotId) await prisma.$executeRawUnsafe(

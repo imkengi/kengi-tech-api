@@ -23,7 +23,7 @@ import {
     suaDanhSachHopThu, voiHanGio, __datImapGia, TOI_DA_HOP_THU, type HopThu,
 } from '../src/lib/hopThuImap'
 import router, { gopHopThu } from '../src/routes/mailbox'
-import { mocQuetCuaHopThu, quetHoaDonXmlEmail } from '../src/services/hoaDonXmlEmail'
+import { mocQuetCuaHopThu, quetHoaDonXmlEmail, gomNguonThu } from '../src/services/hoaDonXmlEmail'
 import { authMiddleware } from '../src/middleware/auth'
 
 let dat = 0, hong = 0
@@ -219,6 +219,7 @@ function rfc822(t: ThuGia, den: string): string {
 }
 function khop(t: ThuGia, c: any): boolean {
     if (c.since && new Date(t.date).getTime() < new Date(c.since).getTime() - NGAY) return false
+    if (c.before && new Date(t.date).getTime() >= new Date(c.before).getTime() + NGAY) return false
     if (c.seen === false && t.seen) return false
     if (typeof c.from === 'string' && !t.fromAddress.includes(c.from)) return false
     if (Array.isArray(c.or)) {
@@ -500,6 +501,40 @@ async function phanD() {
     ca('D10 chọn hộp lạ ⇒ 404', loi2?.status === 404)
 }
 
+// ═══ F. Quét thử theo khoảng ngày (rà chi phí cuối năm 22/12/2026) ═══════════
+async function phanF() {
+    console.log('\nF. Quét thử theo khoảng ngày')
+    const { st, luot, prisma } = cuaHangGia()
+    st.row = { id: 'default', name: 'Thử', taxCode: null, mailboxConfig: ghiDanhSachHopThu([
+        { id: idHopThu('cu3@gmail.com'), user: 'cu3@gmail.com', pass: 'a', addedAt: null },
+    ]) }
+    const thu = (uid: number, subject: string, fromAddress: string, ngay: string): any =>
+        ({ uid, subject, fromName: 'x', fromAddress, date: ngay, seen: true, body: 'x' })
+    MAY['cu3@gmail.com'] = { pass: 'a', thu: [
+        thu(1, 'Your receipt from Dịch Vụ Mẫu', 'billing@mau.example', '2026-02-03T03:00:00Z'),
+        thu(2, 'Hoá đơn tháng 2', 'billing@mau.example', '2026-02-20T03:00:00Z'),
+        thu(3, 'HÓA ĐƠN tiền điện', 'dien@mau.example', '2026-02-11T03:00:00Z'),
+        thu(4, 'Khuyến mãi cuối tuần', 'qc@mau.example', '2026-02-12T03:00:00Z'),
+        thu(5, 'Your receipt ngoài khoảng', 'billing@mau.example', '2026-05-01T03:00:00Z'),
+    ] }
+    const khoang = { tu: new Date('2026-02-01T00:00:00+07:00'), den: new Date('2026-03-01T00:00:00+07:00') }
+    let loi = ''
+    try { await quetHoaDonXmlEmail(prisma, { cheDo: 'tay', khoang }) } catch (e: any) { loi = String(e?.message) }
+    ca('F1 khoảng ngày + lượt GHI ⇒ từ chối (không ghi hoá đơn cũ hàng loạt)', /chạy thử/.test(loi), loi)
+    const truoc = luot.length
+    const kq = await quetHoaDonXmlEmail(prisma, { cheDo: 'chay-thu', khoang })
+    ca('F2 chỉ đọc thư trong khoảng; gom người gửi hoá đơn không XML (cả «Hóa»/«Hoá»), bỏ thư khuyến mãi', JSON.stringify(kq.thuKhac?.map(g => [g.nguoiGui, g.so, g.tu, g.den]))
+        === JSON.stringify([['billing@mau.example', 2, '2026-02-03', '2026-02-20'], ['dien@mau.example', 1, '2026-02-11', '2026-02-11']]), kq.thuKhac)
+    ca('F3 lượt khoảng ngày KHÔNG ghi lượt quét (mốc tự động không đổi)', luot.length === truoc)
+    ca('F4 lượt thường không trả thuKhac', (await quetHoaDonXmlEmail(prisma, { cheDo: 'chay-thu', soNgay: 3 })).thuKhac === undefined)
+    ca('F5 gom thư: ngày trống không phá khoảng, người gửi trống bỏ', JSON.stringify(gomNguonThu([
+        { from: 'A@x', subject: 'invoice', date: null }, { from: 'a@x', subject: 'Invoice 2', date: new Date('2026-01-05T00:00:00Z') }, { from: '', subject: 'invoice', date: null },
+    ])) === JSON.stringify([{ nguoiGui: 'a@x', so: 2, tu: '2026-01-05', den: '2026-01-05', tieuDe: 'invoice' }]))
+    const ad = doc('src/routes/admin.ts')
+    const duong = ad.slice(ad.indexOf("router.get('/do-hoa-don-xml-email'"), ad.indexOf("router.post('/quet-hoa-don-xml-email'"))
+    ca('F6 đường quản trị: khoảng ngày chỉ chạy thử, kẹp ≤ 45 ngày', /cheDo: 'chay-thu', khoang/.test(duong) && /<= 45/.test(duong) && !/khoang/.test(ad.slice(ad.indexOf("router.post('/quet-hoa-don-xml-email'"), ad.indexOf("router.post('/quet-hoa-don-xml-email'") + 1500)))
+}
+
 // ═══ E. Soát văn bản ════════════════════════════════════════════════════════════════════════════════════════════════
 function phanE() {
     console.log('\nE. Soát văn bản')
@@ -521,6 +556,7 @@ async function main() {
     await phanB()
     await phanC()
     await phanD()
+    await phanF()
     phanE()
     __datImapGia(null)
     console.log(`\n${dat}/${dat + hong} ca đạt`)
