@@ -254,3 +254,14 @@ export function voiHanGio<T>(p: Promise<T>, ms: number, viec: string): Promise<T
     const het = new Promise<never>((_, loi) => { t = setTimeout(() => loi(new Error(`${viec} quá ${Math.round(ms / 1000)} giây (timeout)`)), ms) })
     return Promise.race([p, het]).finally(() => { if (t) clearTimeout(t) })
 }
+
+/** Chạy `viec` lần lượt trên các hộp thư (tuần tự: quét nặng, pool 1 kết nối) — hộp hỏng không chặn hộp khác. */
+export async function quetTungHop<T>(ds: HopThu[], viec: (h: HopThu) => Promise<T>) {
+    const xong: Array<{ h: HopThu; kq: T }> = []
+    const loi: Array<{ id: string; email: string; error: string; authError: boolean }> = []
+    for (const h of ds) {
+        try { xong.push({ h, kq: await viec(h) }) }
+        catch (e) { loi.push({ id: h.id, email: h.user, error: moTaLoiHopThu(e, h), authError: laLoiDangNhap(e) }) }
+    }
+    return { xong, loi }
+}

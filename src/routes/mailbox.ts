@@ -7,14 +7,14 @@ import { errMsg } from '../lib/errorResponse'
 import { moTaLoi } from '../lib/gomLoi'
 import {
     loadMailboxAccounts, suaDanhSachHopThu, themHopThu, thuDangNhap, withImap, imapHostOf, voiHanGio,
-    laLoiDangNhap, moTaLoiHopThu, idHopThu, TOI_DA_HOP_THU, type HopThu,
+    laLoiDangNhap, moTaLoiHopThu, idHopThu, quetTungHop, TOI_DA_HOP_THU, type HopThu,
 } from '../lib/hopThuImap'
-import { hoaDonDaCo, chuanMst } from '../lib/hoaDonDauVao'
 import {
     quetHoaDonXmlEmail, danhSachHoaDonXml, phanTichHoaDonXml, danhDauDaNhap,
-    chuyenThanhChiPhi, boQuaHoaDonXml, veNhapHang, trongHangDoiXml,
+    chuyenThanhChiPhi, boQuaHoaDonXml, veNhapHang,
 } from '../services/hoaDonXmlEmail'
 import { quetHoaDonTikTokEmail } from '../services/hoaDonTikTokEmail'
+import { quetHoaDonThanThu } from '../services/hoaDonThanThu'
 
 // ═══════════════════════════════════════════════════════════════════════════════
 //  HỘP THƯ CỬA HÀNG (2026-08-04) — check mail ngay trong dashboard.
@@ -251,17 +251,6 @@ router.get('/messages', authMiddleware, requirePermission('mailbox.view'), async
     res.json({ success: true, data: gopHopThu(ket, o.limit) })
 })
 
-/** Chạy `viec` lần lượt trên các hộp thư (tuần tự: quét nặng, pool 1 kết nối) — hộp hỏng không chặn hộp khác. */
-async function quetTungHop<T>(ds: HopThu[], viec: (h: HopThu) => Promise<T>) {
-    const xong: Array<{ h: HopThu; kq: T }> = []
-    const loi: Array<{ id: string; email: string; error: string; authError: boolean }> = []
-    for (const h of ds) {
-        try { xong.push({ h, kq: await viec(h) }) }
-        catch (e) { loi.push({ id: h.id, email: h.user, error: moTaLoiHopThu(e, h), authError: laLoiDangNhap(e) }) }
-    }
-    return { xong, loi }
-}
-
 /** body.accountId: thiếu / 'all' ⇒ mọi hộp; id ⇒ hộp đó; id lạ ⇒ null. */
 function hopCanQuet(ds: HopThu[], accountId: unknown): HopThu[] | null {
     const a = typeof accountId === 'string' ? accountId.trim() : ''
@@ -386,101 +375,24 @@ router.post('/scan-invoices', authMiddleware, requirePermission('mailbox.manage'
         if (!hop) return res.status(404).json({ success: false, error: 'Không thấy hộp thư đã chọn — tải lại trang' })
 
         const days = Math.min(365, Math.max(1, Number(req.body?.days) || 90))
-        const since = new Date(Date.now() - days * 86400_000)
-        const CAP = 300
-
-        // MST của chính cửa hàng — để không nhận nhầm mình làm nhà cung cấp
-        const ownTaxCode = await prisma.eInvoiceConfig.findFirst({ select: { taxCode: true } })
-            .then((c: any) => c?.taxCode || '').catch(() => '')
-
-        const { parseEInvoiceEmail } = await import('../services/einvoiceEmailParser')
-        const { simpleParser } = require('mailparser') as typeof import('mailparser')
-
-        const found: any[] = []
-        let scanned = 0
-        const { loi: hopLoi } = await quetTungHop(hop, h => withImap(h, async (client) => {
-            const lock = await client.getMailboxLock('INBOX', { readOnly: true })
-            try {
-                // Quét theo TIÊU ĐỀ chứ không theo người gửi: mỗi NCC dùng một
-                // nhà cung cấp phần mềm HĐĐT khác nhau (softdreams, vnpt, viettel,
-                // misa…), lọc theo địa chỉ gửi sẽ sót hàng loạt.
-                const uids = await client.search({ since, or: [{ subject: 'hóa đơn điện tử' }, { subject: 'hoá đơn điện tử' }, { subject: 'Hoa don dien tu' }] }, { uid: true }) as number[]
-                if (!uids?.length) return
-                for (const uid of uids.slice(-CAP)) {
-                    const msg = await client.fetchOne(String(uid), { source: true }, { uid: true })
-                    if (!msg?.source) continue
-                    scanned++
-                    const mail = await simpleParser(msg.source)
-                    const inv = parseEInvoiceEmail({
-                        subject: mail.subject || '',
-                        from: mail.from?.text || '',
-                        text: mail.text || '',
-                        html: typeof mail.html === 'string' ? mail.html : null,
-                        ownTaxCode,
-                    })
-                    if (inv) found.push(inv)
-                }
-            } finally { lock.release() }
-        }))
+        const kq = await quetHoaDonThanThu(prisma, hop, {
+            tu: new Date(Date.now() - days * 86400_000), ghi: true, branchId: (req.user as any)?.branchId || null,
+        })
+        const { scanned, parsed, created, duplicate, samples, errors, hopLoi } = kq
         if (hopLoi.length === hop.length) {
             return res.status(hopLoi.every(l => l.authError) ? 400 : 500).json({ success: false, error: 'Không đọc được hộp thư nào: ' + hopLoi.map(l => `${l.email} — ${l.error}`).join('; ').slice(0, 400), accounts: hopLoi })
         }
-
-        const keys = found.map(f => f.dedupKey)
-        const existing = keys.length
-            ? await prisma.expense.findMany({ where: { sourceRef: { in: keys } }, select: { sourceRef: true } })
-            : []
-        const seen = new Set(existing.map((e: any) => e.sourceRef))
-
-        let created = 0, duplicate = 0
-        const samples: any[] = []
-        const errors: string[] = []
-        for (const inv of found) {
-            if (seen.has(inv.dedupKey)) { duplicate++; continue }
-            seen.add(inv.dedupKey)
-            /* 26/09/2026: sourceRef chỉ chặn trùng với CHÍNH đường quét thân thư. Cùng hoá
-             * đơn có thể đã vào sổ qua đường khác — nhập hàng từ file XML (phiếu nhập),
-             * hàng đợi XML tự đọc cuối ngày — tạo thêm phiếu chi là tiền vào sổ hai lần. */
-            const namHd = inv.invoiceDate ? new Date(inv.invoiceDate).getFullYear() : null
-            const trongSo = await hoaDonDaCo(prisma, { mst: chuanMst(inv.sellerTaxCode), so: inv.invoiceNo, kyHieu: inv.invoiceSymbol, tenNcc: inv.sellerName, nam: namHd }).catch(() => null)
-            if (trongSo || await trongHangDoiXml(prisma, inv.sellerTaxCode || '', inv.invoiceNo).catch(() => false)) { duplicate++; continue }
-            try {
-            await prisma.expense.create({
-                data: {
-                    description: `HĐ ${inv.invoiceSymbol || ''} số ${inv.invoiceNo} — ${inv.sellerName || 'NCC'}`.slice(0, 300),
-                    amount: inv.totalAmount,
-                    category: 'Hoá đơn đầu vào',
-                    date: inv.invoiceDate || new Date(),
-                    status: 'pending',           // CHỜ DUYỆT — chưa vào thống kê
-                    vatAmount: inv.vatAmount || 0,
-                    supplierName: inv.sellerName || null,
-                    supplierTaxCode: inv.sellerTaxCode || null,
-                    invoiceNo: inv.invoiceNo,
-                    invoiceSymbol: inv.invoiceSymbol || null,
-                    invoiceDate: inv.invoiceDate || null,
-                    lookupCode: inv.lookupCode || null,
-                    taxAuthorityCode: inv.taxAuthorityCode || null,
-                    sourceRef: inv.dedupKey,
-                    branchId: (req.user as any)?.branchId || null,
-                },
-            })
-            created++
-            if (samples.length < 5) samples.push({ no: inv.invoiceNo, seller: inv.sellerName, total: inv.totalAmount, vat: inv.vatAmount })
-            } catch (e: any) {
-                // MỘT phiếu ghi lỗi (thiếu cột, dữ liệu lạ…) không được giết cả
-                // mẻ quét — báo rõ hoá đơn nào lỗi gì để còn biết đường sửa.
-                errors.push(`HĐ ${inv.invoiceNo}: ${e?.message?.slice(0, 150) || 'lỗi ghi DB'}`)
-            }
-        }
+        const chuaDoc = kq.biCat.reduce((s, c) => s + c.khop - c.doc, 0)
 
         res.json({
             success: true,
             data: {
-                scanned, parsed: found.length, created, duplicate, samples, errors,
+                scanned, parsed, created, duplicate, samples, errors,
                 mailboxes: hop.length, failedMailboxes: hopLoi,
                 message: `Quét ${scanned} thư hoá đơn${hop.length > 1 ? ` trong ${hop.length - hopLoi.length} hộp thư` : ''}: thêm ${created} phiếu chi CHỜ DUYỆT` +
                     `${duplicate ? `, bỏ qua ${duplicate} đã có` : ''}` +
                     `${errors.length ? `, ${errors.length} phiếu LỖI GHI: ${errors[0]}` : ''}` +
+                    `${chuaDoc ? `, còn ${chuaDoc} thư cũ hơn CHƯA đọc` : ''}` +
                     `. Vào Chi phí để soát rồi duyệt — phiếu chờ chưa tính vào sổ.` + cauLoiHop(hopLoi),
             },
         })

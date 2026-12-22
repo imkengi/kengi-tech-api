@@ -10,6 +10,8 @@
  *     trang; tìm kiếm cộng số khớp; đọc một thư theo hộp; gỡ từng hộp; gỡ hết ⇒ cột về NULL; trần 10 hộp.
  *  D. Lượt quét hoá đơn XML: mỗi hộp một mốc; hộp hỏng không làm hỏng lượt nhưng mốc của nó đứng yên; hỏng hết ⇒ lượt lỗi
  *     + mang danh sách hộp hỏng cho cron báo tin.
+ *  G. Hoá đơn nằm trong thân thư (không kèm XML): khoảng ngày, chạy thử không ghi, chỉ ghi khoá đã chọn, không trùng, đọc sổ hỏng
+ *     thì không tạo, quá trần thì báo.
  *  E. Soát văn bản: route được gắn, cron báo hộp hỏng, có trong check:all.
  *
  * Không gọi mạng ngoài 127.0.0.1, không đụng CSDL, không mở hộp thư thật nào.
@@ -24,6 +26,7 @@ import {
 } from '../src/lib/hopThuImap'
 import router, { gopHopThu } from '../src/routes/mailbox'
 import { mocQuetCuaHopThu, quetHoaDonXmlEmail, gomNguonThu } from '../src/services/hoaDonXmlEmail'
+import { quetHoaDonThanThu, TOI_DA_THU_HOA_DON } from '../src/services/hoaDonThanThu'
 import { authMiddleware } from '../src/middleware/auth'
 
 let dat = 0, hong = 0
@@ -272,6 +275,33 @@ function datMayGia() {
     })
 }
 
+/** Sổ chi giả gắn vào prisma giả: Expense + ba câu hỏi chống trùng (Expense / ImportReceipt / hàng đợi XML). */
+function ganSoChi(prisma: any) {
+    const so = { chi: [] as any[], docHong: false, hangDoi: [] as string[] }
+    const goc = prisma.$queryRawUnsafe
+    prisma.$queryRawUnsafe = async (sql: string, ...a: any[]) => {
+        if (/FROM "Expense"/.test(sql)) {
+            if (so.docHong) throw new Error('mất kết nối CSDL (giả)')
+            return so.chi.filter(e => e.status !== 'cancelled' && e.supplierTaxCode === a[0] && String(e.invoiceNo).replace(/^0+/, '') === a[1])
+        }
+        if (/FROM "ImportReceipt"/.test(sql)) return []
+        if (/SELECT 1 FROM "HoaDonEmailXml"/.test(sql)) return so.hangDoi.includes(`${a[0]}|${a[1]}`) ? [{ '?column?': 1 }] : []
+        return goc(sql, ...a)
+    }
+    prisma.expense = {
+        findMany: async ({ where }: any) => so.chi.filter(e => where.sourceRef.in.includes(e.sourceRef)).map(e => ({ sourceRef: e.sourceRef })),
+        create: async ({ data }: any) => { so.chi.push({ ...data }); return data },
+    }
+    return so
+}
+const thuHoaDon = (uid: number, so: string, ngay: string, tien: string): ThuGia => ({
+    uid, subject: `Hóa đơn điện tử số: ${so} - CÔNG TY TNHH BAO BÌ MẪU kính gửi khách hàng`, fromName: 'HĐĐT', fromAddress: 'hd@mau.example',
+    date: ngay, seen: true, body: [
+        'CÔNG TY TNHH BAO BÌ MẪU, Mã số thuế 0100000001 vừa phát hành hóa đơn điện tử cho Quý khách', `Số hóa đơn: ${so}`, 'Ký hiệu hóa đơn: 1C26MAU',
+        `Ngày hóa đơn: ${ngay.slice(8, 10)}/${ngay.slice(5, 7)}/${ngay.slice(0, 4)}`, `Tổng tiền thanh toán: ${tien}`, 'Tiền thuế: 8.000',
+    ].join('\r\n'),
+})
+
 // ═══ B. Đọc–sửa–ghi ═════════════════════════════════════════════════════════════════════════════════════════════════
 async function phanB() {
     console.log('\nB. Đọc–sửa–ghi danh sách hộp thư')
@@ -439,6 +469,18 @@ async function phanC() {
         const r2 = await goi('POST', '/connect', { email: 'h2@gmail.com', appPassword: 'x' })
         ca(`C30 đủ ${TOI_DA_HOP_THU} hộp ⇒ thêm hộp mới 400, cập nhật hộp đã có vẫn 200`, r.ma === 400 && /gỡ bớt/.test(r.than.error) && r2.ma === 200
             && docDanhSachHopThu(st.row!.mailboxConfig).length === TOI_DA_HOP_THU, { r: r.than, r2: r2.ma })
+
+        const so = ganSoChi(prisma)
+        const luc = (ngayTruoc: number) => new Date(Date.now() - ngayTruoc * NGAY).toISOString()
+        MAY['h0@gmail.com'].thu = [thuHoaDon(1, '7', luc(3), '108.000'), thuHoaDon(2, '6', luc(80), '216.000')]
+        MAY['h1@gmail.com'].pass = 'doi-roi'
+        r = await goi('POST', '/scan-invoices', { days: 30 })
+        ca('C31 nút «Trích xuất hoá đơn»: phiếu chi CHỜ DUYỆT, chỉ thư trong số ngày đã chọn, hộp hỏng đứng riêng', r.ma === 200 && r.than.data.created === 1 && so.chi.length === 1
+            && so.chi[0].status === 'pending' && so.chi[0].amount === 108000 && so.chi[0].category === 'Hoá đơn đầu vào' && r.than.data.failedMailboxes.length === 1
+            && /thêm 1 phiếu chi CHỜ DUYỆT/.test(r.than.data.message) && /1 hộp thư không đọc được/.test(r.than.data.message), { r: r.than, chi: so.chi })
+        r = await goi('POST', '/scan-invoices', { days: 30 })
+        ca('C32 bấm lại ⇒ không thêm phiếu, báo đã có', r.than.data.created === 0 && r.than.data.duplicate === 1 && so.chi.length === 1, r.than)
+        ca('C33 người chỉ xem không quét được', (await goi('POST', '/scan-invoices', { days: 30 }, 'xem')).ma === 403)
     } finally {
         sv.close()
     }
@@ -535,6 +577,56 @@ async function phanF() {
     ca('F6 đường quản trị: khoảng ngày chỉ chạy thử, kẹp ≤ 45 ngày', /cheDo: 'chay-thu', khoang/.test(duong) && /<= 45/.test(duong) && !/khoang/.test(ad.slice(ad.indexOf("router.post('/quet-hoa-don-xml-email'"), ad.indexOf("router.post('/quet-hoa-don-xml-email'") + 1500)))
 }
 
+// ═══ G. Hoá đơn trong thân thư ═══════════════════════════════════════════════
+async function phanG() {
+    console.log('\nG. Hoá đơn nằm trong thân thư')
+    const { prisma } = cuaHangGia()
+    const so = ganSoChi(prisma)
+    const hop = [{ id: idHopThu('than@gmail.com'), user: 'than@gmail.com', pass: 'a', addedAt: null }]
+    MAY['than@gmail.com'] = { pass: 'a', thu: [
+        thuHoaDon(1, '101', '2026-02-03T03:00:00Z', '1.080.000'), thuHoaDon(2, '102', '2026-02-20T03:00:00Z', '540.000'),
+        thuHoaDon(3, '103', '2026-05-20T03:00:00Z', '999.000'),
+        { ...thuHoaDon(4, '104', '2026-02-10T03:00:00Z', '1'), subject: 'CÔNG TY MẪU gửi hóa đơn điện tử số 104', body: 'Quý khách xem hoá đơn trong tệp đính kèm.' },
+    ] }
+    const khoang = { tu: new Date('2026-02-01T00:00:00+07:00'), den: new Date('2026-03-01T00:00:00+07:00') }
+    const khoa = (s: string) => `0100000001|1C26MAU|${s}`
+    let kq = await quetHoaDonThanThu(prisma, hop, { ...khoang, ghi: false })
+    ca('G1 chạy thử: đúng thư trong khoảng, đủ số / ngày / tiền / thuế / MST, KHÔNG ghi gì', so.chi.length === 0 && kq.created === 0
+        && JSON.stringify(kq.dong.map(d => [d.khoa, d.ngay, d.tong, d.thue, d.ketQua])) === JSON.stringify([
+            [khoa('101'), '2026-02-03', 1080000, 8000, 'moi'], [khoa('102'), '2026-02-20', 540000, 8000, 'moi']]), kq.dong)
+    ca('G2 thư tiêu đề hoá đơn mà không bóc được ⇒ liệt kê, không im lặng', kq.khongBoc.length === 1 && /số 104/.test(kq.khongBoc[0].tieuDe) && kq.khongBoc[0].ngay === '2026-02-10', kq.khongBoc)
+    kq = await quetHoaDonThanThu(prisma, hop, { ...khoang, ghi: true, chi: [khoa('102')] })
+    ca('G3 ghi theo khoá: chỉ tờ đã chọn thành phiếu chi CHỜ DUYỆT, tờ kia «khong-chon»', so.chi.length === 1 && so.chi[0].sourceRef === khoa('102') && so.chi[0].status === 'pending'
+        && kq.dong.find(d => d.so === '101')?.ketQua === 'khong-chon' && kq.dong.find(d => d.so === '102')?.ketQua === 'da-tao', kq.dong)
+    so.chi[0].status = 'cancelled'
+    kq = await quetHoaDonThanThu(prisma, hop, { ...khoang, ghi: true, chi: [khoa('102')] })
+    ca('G4 phiếu đã HUỶ thì quét lại không đẻ ra nữa', so.chi.length === 1 && kq.created === 0 && kq.duplicate === 1, kq.dong)
+    so.docHong = true
+    kq = await quetHoaDonThanThu(prisma, hop, { ...khoang, ghi: true, chi: [khoa('101')] })
+    ca('G5 đọc sổ HỎNG ⇒ không tạo (tạo mù là tiền vào sổ hai lần), báo lỗi đúng tờ', so.chi.length === 1 && kq.created === 0
+        && kq.dong.find(d => d.so === '101')?.ketQua === 'loi' && kq.errors.some(e => /HĐ 101/.test(e)), kq)
+    so.docHong = false
+    so.chi.push({ status: 'active', supplierTaxCode: '0100000001', invoiceNo: '00000101', invoiceSymbol: 'C26MAU', sourceRef: null })
+    kq = await quetHoaDonThanThu(prisma, hop, { ...khoang, ghi: true, chi: [khoa('101')] })
+    ca('G6 đã vào sổ bằng đường khác (cùng MST + số) ⇒ không tạo, nói rõ nằm ở đâu', so.chi.length === 2 && kq.dong.find(d => d.so === '101')?.ketQua === 'da-co'
+        && /phiếu chi/.test(String(kq.dong.find(d => d.so === '101')?.chiTiet)), kq.dong)
+    so.hangDoi.push('0100000001|103')
+    kq = await quetHoaDonThanThu(prisma, hop, { tu: new Date('2026-05-01T00:00:00+07:00'), den: new Date('2026-06-01T00:00:00+07:00'), ghi: true, chi: [khoa('103')] })
+    ca('G7 đang nằm trong hàng đợi XML ⇒ không tạo', so.chi.length === 2 && kq.dong[0]?.ketQua === 'da-co' && /hàng đợi/.test(String(kq.dong[0]?.chiTiet)), kq.dong)
+    MAY['than@gmail.com'].thu = Array.from({ length: TOI_DA_THU_HOA_DON + 5 }, (_, i) => thuHoaDon(i + 1, String(500 + i), '2026-03-05T03:00:00Z', '10.000'))
+    kq = await quetHoaDonThanThu(prisma, hop, { tu: new Date('2026-03-01T00:00:00+07:00'), den: new Date('2026-04-01T00:00:00+07:00'), ghi: false })
+    ca('G8 quá trần ⇒ báo còn bao nhiêu thư chưa đọc', kq.scanned === TOI_DA_THU_HOA_DON && kq.biCat[0]?.khop === TOI_DA_THU_HOA_DON + 5, kq.biCat)
+    kq = await quetHoaDonThanThu(prisma, [{ ...hop[0], pass: 'sai' }], { ...khoang, ghi: true })
+    ca('G9 không đọc được hộp nào ⇒ trả lỗi hộp, không kết luận «không có hoá đơn»', kq.hopLoi.length === 1 && kq.scanned === 0 && kq.dong.length === 0)
+
+    const ad = doc('src/routes/admin.ts')
+    const ham = ad.slice(ad.indexOf('async function chayHoaDonThanThu'), ad.indexOf("router.get('/tim-thu'"))
+    ca('G10 đường quản trị: ≤ 45 ngày, ghi thì BẮT BUỘC có danh sách khoá, GET luôn chạy thử', /soNgay <= 45/.test(ham) && /ghi && !chi\?\.length/.test(ham)
+        && /get\('\/do-hoa-don-than-thu'[\s\S]{0,120}req\.query, false\)/.test(ham) && /post\('\/quet-hoa-don-than-thu'[\s\S]{0,120}req\.body, true\)/.test(ham))
+    const tim = ad.slice(ad.indexOf("router.get('/tim-thu'"), ad.indexOf('/* HOÁ ĐƠN QUẢNG CÁO TIKTOK TRONG HỘP THƯ'))
+    ca('G11 tìm thư: mở hộp chỉ đọc, bắt buộc có người gửi hoặc tiêu đề', /readOnly: true/.test(tim) && /nguoiGui\.length < 4 && tieuDe\.length < 4/.test(tim))
+}
+
 // ═══ E. Soát văn bản ════════════════════════════════════════════════════════════════════════════════════════════════
 function phanE() {
     console.log('\nE. Soát văn bản')
@@ -557,6 +649,7 @@ async function main() {
     await phanC()
     await phanD()
     await phanF()
+    await phanG()
     phanE()
     __datImapGia(null)
     console.log(`\n${dat}/${dat + hong} ca đạt`)

@@ -15209,6 +15209,77 @@ router.post('/quet-hoa-don-xml-email', async (req: Request, res: Response) => {
     }
 })
 
+/* HOÁ ĐƠN NẰM TRONG THÂN THƯ, KHÔNG KÈM XML (22/12/2026) — services/hoaDonThanThu.ts, cùng bộ với nút
+ * «Trích xuất hoá đơn» ở Hộp thư nhưng theo KHOẢNG NGÀY (≤ 45 ngày/lượt, denNgay không tính).
+ * GET  /admin/do-hoa-don-than-thu?storeCode=X&tuNgay=YYYY-MM-DD&denNgay=YYYY-MM-DD — CHẠY THỬ: từng hoá đơn,
+ *      đã có trong sổ chưa, và thư tiêu đề hoá đơn mà không bóc được.
+ * POST /admin/quet-hoa-don-than-thu {storeCode, tuNgay, denNgay, khoa:[…]} — GHI đúng các khoá đã chọn thành
+ *      phiếu chi CHỜ DUYỆT; thiếu `khoa` ⇒ 400 (không ghi hàng loạt hoá đơn cũ khi chưa ai xem). */
+async function chayHoaDonThanThu(res: Response, p: any, ghi: boolean) {
+    const store = await registryPrisma.store.findFirst({ where: { code: String(p?.storeCode || '').trim() }, select: { schema: true } })
+    if (!store) return res.status(404).json({ success: false, error: 'Không thấy cửa hàng' })
+    const qTu = String(p?.tuNgay || '').trim(), qDen = String(p?.denNgay || '').trim()
+    const tu = new Date(`${qTu}T00:00:00+07:00`), den = new Date(`${qDen}T00:00:00+07:00`)
+    const soNgay = (den.getTime() - tu.getTime()) / 86400_000
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(qTu) || !/^\d{4}-\d{2}-\d{2}$/.test(qDen) || !(soNgay > 0 && soNgay <= 45)) {
+        return res.status(400).json({ success: false, error: 'tuNgay/denNgay dạng YYYY-MM-DD, denNgay sau tuNgay, tối đa 45 ngày' })
+    }
+    const chi = Array.isArray(p?.khoa) ? p.khoa.map((k: unknown) => String(k)).filter(Boolean) : null
+    if (ghi && !chi?.length) return res.status(400).json({ success: false, error: 'Thiếu `khoa`: chạy thử trước, rồi gửi đúng các khoá cần ghi' })
+    const sp = getStorePrisma(store.schema)
+    const { loadMailboxAccounts } = await import('../lib/hopThuImap')
+    const { quetHoaDonThanThu } = await import('../services/hoaDonThanThu')
+    const kq = await quetHoaDonThanThu(sp, await loadMailboxAccounts(sp), { tu, den, ghi, ...(ghi ? { chi: chi! } : {}) })
+    res.json({ success: true, data: kq })
+}
+router.get('/do-hoa-don-than-thu', async (req: Request, res: Response) => {
+    try { await chayHoaDonThanThu(res, req.query, false) } catch (e) { res.status(500).json({ success: false, error: moTaLoi(e) }) }
+})
+router.post('/quet-hoa-don-than-thu', async (req: Request, res: Response) => {
+    try { await chayHoaDonThanThu(res, req.body, true) } catch (e) { res.status(500).json({ success: false, error: moTaLoi(e) }) }
+})
+
+/* TÌM THƯ THEO NGƯỜI GỬI / TIÊU ĐỀ (22/12/2026) — CHỈ ĐỌC, mở hộp readOnly: dò khoản chi định kỳ chưa vào sổ
+ * (biên nhận không có hoá đơn XML, không có mẫu bóc sẵn). BẮT BUỘC có nguoiGui hoặc tieuDe — không lật thư chung chung.
+ * GET /admin/tim-thu?storeCode=X&nguoiGui=…&tieuDe=…&tuNgay=&denNgay=[&n=20 (≤80)][&chars=600 (≤4000)] */
+router.get('/tim-thu', async (req: Request, res: Response) => {
+    try {
+        const store = await registryPrisma.store.findFirst({ where: { code: String(req.query.storeCode || '').trim() }, select: { schema: true } })
+        if (!store) return res.status(404).json({ success: false, error: 'Không thấy cửa hàng' })
+        const nguoiGui = String(req.query.nguoiGui || '').trim(), tieuDe = String(req.query.tieuDe || '').trim()
+        if (nguoiGui.length < 4 && tieuDe.length < 4) return res.status(400).json({ success: false, error: 'Cần nguoiGui hoặc tieuDe (từ 4 ký tự)' })
+        const tu = new Date(`${String(req.query.tuNgay || '')}T00:00:00+07:00`), den = new Date(`${String(req.query.denNgay || '')}T00:00:00+07:00`)
+        if (isNaN(tu.getTime()) || isNaN(den.getTime()) || den <= tu) return res.status(400).json({ success: false, error: 'tuNgay/denNgay dạng YYYY-MM-DD, denNgay sau tuNgay' })
+        const n = Math.min(80, Math.max(1, Number(req.query.n) || 20)), soChu = Math.min(4000, Math.max(100, Number(req.query.chars) || 600))
+        const { loadMailboxAccounts, withImap, quetTungHop } = await import('../lib/hopThuImap')
+        const { htmlToText } = await import('../services/bankEmailParser')
+        const { simpleParser } = require('mailparser') as typeof import('mailparser')
+        const { xong, loi } = await quetTungHop(await loadMailboxAccounts(getStorePrisma(store.schema)), h => withImap(h, async (client) => {
+            const lock = await client.getMailboxLock('INBOX', { readOnly: true })
+            try {
+                const uids = (await client.search({
+                    since: tu, before: den, ...(nguoiGui ? { from: nguoiGui } : {}), ...(tieuDe ? { subject: tieuDe } : {}),
+                }, { uid: true }) as number[]) || []
+                const thu: Array<{ ngay: string; nguoiGui: string; tieuDe: string; chu: string }> = []
+                for (const uid of uids.slice(-n)) {
+                    const msg = await client.fetchOne(String(uid), { source: true }, { uid: true }) as any
+                    if (!msg?.source) continue
+                    const mail = await simpleParser(msg.source)
+                    const chu = (mail.text || '').trim().length > 60 ? mail.text! : htmlToText(typeof mail.html === 'string' ? mail.html : '')
+                    thu.push({
+                        ngay: mail.date ? new Date(mail.date.getTime() + 7 * 3600_000).toISOString().slice(0, 16).replace('T', ' ') : '',
+                        nguoiGui: mail.from?.text || '', tieuDe: mail.subject || '', chu: chu.replace(/[ \t]+/g, ' ').replace(/\s*\n\s*/g, '\n').slice(0, soChu),
+                    })
+                }
+                return { khop: uids.length, thu }
+            } finally { lock.release() }
+        }))
+        res.json({ success: true, data: { hop: xong.map(x => ({ email: x.h.user, ...x.kq })), loi } })
+    } catch (e) {
+        res.status(500).json({ success: false, error: moTaLoi(e) })
+    }
+})
+
 /* HOÁ ĐƠN QUẢNG CÁO TIKTOK TRONG HỘP THƯ (08/12/2026) — services/hoaDonTikTokEmail.ts.
  * GET  /admin/do-hoa-don-tiktok-email?storeCode=X&soNgay=90[&vanBan=1] — CHẠY THỬ, không ghi;
  *      vanBan=1 kèm chữ PDF của tệp đọc HỎNG (≤3 tệp) để sửa bộ đọc mà không phải đoán.
