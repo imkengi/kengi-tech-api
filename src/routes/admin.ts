@@ -15280,6 +15280,39 @@ router.get('/tim-thu', async (req: Request, res: Response) => {
     }
 })
 
+/* HOÁ ĐƠN CỬA HÀNG NÀY ĐÃ XUẤT CHO CỬA HÀNG KIA THEO MISA (22/12/2026) — CHỈ ĐỌC. Hai cửa hàng cùng chủ mua bán với nhau:
+ * bên mua thiếu phiếu nhập / hoá đơn đầu vào thì hỏi thẳng danh sách HĐ ĐÃ PHÁT HÀNH của bên bán (lib/meInvoice dsHoaDonPhatHanh).
+ * MST bên mua lấy từ cấu hình của chính cửa hàng mua — không gửi MST trên URL.
+ * GET /admin/hd-misa-ban-cho?ban=X&mua=Y&tu=YYYY-MM-DD&den=YYYY-MM-DD (≤ 31 ngày một lượt) */
+router.get('/hd-misa-ban-cho', async (req: Request, res: Response) => {
+    try {
+        const tu = String(req.query.tu || ''), den = String(req.query.den || '')
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(tu) || !/^\d{4}-\d{2}-\d{2}$/.test(den) || den < tu) return res.status(400).json({ success: false, error: 'tu/den dạng YYYY-MM-DD, den không trước tu' })
+        const tim = (ma: unknown) => registryPrisma.store.findFirst({ where: { code: String(ma || '').trim() }, select: { schema: true } })
+        const ban = await tim(req.query.ban), mua = await tim(req.query.mua)
+        if (!ban || !mua) return res.status(404).json({ success: false, error: 'Không thấy cửa hàng bán / mua' })
+        const { docKetNoi, dsHoaDonPhatHanh, docHoaDon } = await import('../lib/meInvoice')
+        const { mstCuaHang, chuanMst } = await import('../lib/hoaDonDauVao')
+        const mst = new Set((await mstCuaHang(getStorePrisma(mua.schema))).map((x: string) => chuanMst(x)).filter(Boolean))
+        if (!mst.size) return res.status(400).json({ success: false, error: 'Cửa hàng mua chưa khai mã số thuế' })
+        const sp = getStorePrisma(ban.schema)
+        const kn = await docKetNoi(sp)
+        if (!kn) return res.status(400).json({ success: false, error: 'Cửa hàng bán chưa nhập kết nối meInvoice' })
+        const ph = await dsHoaDonPhatHanh(sp, kn, tu, den)
+        const tat = ph.tho.map(docHoaDon)
+        const dong = tat.filter(h => h.mst && mst.has(chuanMst(h.mst)))
+            .map(h => ({ ngay: h.ngay, kyHieu: h.kyHieu, so: h.so, tongTien: h.tongTien, trangThai: h.trangThai }))
+        res.json({ success: true, data: {
+            tu, den, tongHd: tat.length, khongMst: tat.filter(h => !h.mst).length, soHd: dong.length,
+            tongTien: dong.reduce((s, d) => s + (Number(d.tongTien) || 0), 0), dong,
+            // ba dấu «đọc thiếu» — có là KHÔNG được kết luận tháng đó đủ
+            khongDocDuoc: ph.khongDocDuoc, ngayCat: ph.ngayCat, thieu: ph.thieu,
+        } })
+    } catch (e) {
+        res.status(500).json({ success: false, error: moTaLoi(e) })
+    }
+})
+
 /* HOÁ ĐƠN QUẢNG CÁO TIKTOK TRONG HỘP THƯ (08/12/2026) — services/hoaDonTikTokEmail.ts.
  * GET  /admin/do-hoa-don-tiktok-email?storeCode=X&soNgay=90[&vanBan=1] — CHẠY THỬ, không ghi;
  *      vanBan=1 kèm chữ PDF của tệp đọc HỎNG (≤3 tệp) để sửa bộ đọc mà không phải đoán.
