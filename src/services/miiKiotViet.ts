@@ -44,6 +44,8 @@ export interface KvMii {
     tao(than: Record<string, any>): Promise<any>
     huy(id: number): Promise<any>
     hoaDonTheoMa(ma: string): Promise<any | null>
+    /** KiotViet có cho bán khi hết hàng không (GET /settings → AllowSellWhenOutStock) */
+    choBanAm(): Promise<boolean>
 }
 
 const la404 = (e: any) => e instanceof KiotVietError && e.status === 404
@@ -53,6 +55,8 @@ export function kvMiiThat(creds: KiotVietCreds): KvMii {
         tao: than => KV.createInvoice(creds, than),
         huy: id => KV.cancelInvoice(creds, id),
         hoaDonTheoMa: async ma => { try { return await KV.invoiceByCode(creds, ma) } catch (e) { if (la404(e)) return null; throw e } },
+        // Đo 22/12/2026: /settings trả object phẳng { AllowSellWhenOutStock, AllowOrderWhenOutStock, … }
+        choBanAm: async () => { const s: any = await KV.raw(creds, '/settings'); return s?.AllowSellWhenOutStock === true },
     }
 }
 
@@ -137,6 +141,26 @@ function gonKhoKiem(x: any): Record<string, string> {
     return ra
 }
 export const khoKiemTu = (r: Record<string, string>): K.KhoKiem => new Map(Object.entries(r).map(([k, v]) => [k, new Date(v)]))
+
+/**
+ * MỞ LẠI đơn đã 'bo_qua' CHỈ vì các mã cho trước (chủ shop quyết trừ — vd đã bật cho bán khi hết hàng bên KiotViet): bỏ chốt các mã
+ * đó + xoá dòng bo_qua mà MỌI dòng bỏ đều thuộc các mã đó ⇒ lượt sau xét lại như đơn mới. Dòng bo_qua có mã khác, dòng 'xong'
+ * (đã có hoá đơn) giữ nguyên. Gọi dưới khoá việc nền `khoaViecKvMii(con)`.
+ */
+export async function moLaiBoQuaKvMii(db: DbRaw, con: string, ma: string[]): Promise<{ sn: string[]; khoKiem: Record<string, string> | null }> {
+    await damBaoBangKvMii(db)
+    const ds = [...new Set(ma.map(m => String(m).trim()).filter(Boolean))]
+    if (!ds.length) return { sn: [], khoKiem: null }
+    const khoKiem = await ghiKhoKiemKvMii(db, con, {}, ds)
+    const r: any[] = await db.$queryRawUnsafe(
+        `DELETE FROM ${BANG_HD} h
+          WHERE h."con" = $1 AND h."trangThai" = 'bo_qua'
+            AND jsonb_typeof(h."chiTiet"->'boQua') = 'array' AND jsonb_array_length(h."chiTiet"->'boQua') > 0
+            AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(h."chiTiet"->'boQua') b
+                             WHERE (b->>'sku') IS NULL OR (b->>'sku') NOT IN (SELECT jsonb_array_elements_text($2::jsonb)))
+          RETURNING h."sn"`, con, JSON.stringify(ds))
+    return { sn: (r || []).map(x => String(x.sn)), khoKiem }
+}
 
 export async function docCauHinhKvMii(db: DbRaw, con: string): Promise<CauHinhMiiKv | null> {
     await damBaoBangKvMii(db)
@@ -354,6 +378,8 @@ export interface KetQuaKvMii {
         mau: Record<string, any>[]
         /** mã đang chốt để kho kiểm lại (mã → mốc) */
         khoKiem: Record<string, string>
+        /** KiotViet cho bán khi hết hàng ⇒ không bỏ mã thiếu tồn */
+        choBanAm?: boolean
     }
     /** CHỈ khi ghi thật: mã vừa chốt thêm trong lượt này (tổng cần > tồn) */
     chotThem?: string[]
@@ -467,7 +493,15 @@ export async function chayHoaDonKvMii(o: TuyChonKvMii): Promise<KetQuaKvMii> {
         hang.set(m, h)
     }
 
-    const kh = K.keHoachHoaDonKv(canLap, hang, khoKiemTu(ch.khoKiem || {}))
+    // KiotViet cho bán khi hết hàng ⇒ trừ cả mã thiếu tồn (tồn âm, kho kiểm sau). Đọc hỏng thì DỪNG: đoán «không cho» là chốt oan
+    // mã thiếu tồn vĩnh viễn, đoán «cho» là KiotViet từ chối hàng loạt.
+    let choAm = false
+    if (ma.length) {
+        try { choAm = await kv.choBanAm() } catch (e) {
+            return { ...kq, ok: false, loi: `đọc cài đặt KiotViet (cho bán khi hết hàng) hỏng: ${loiKv(e)}` }
+        }
+    }
+    const kh = K.keHoachHoaDonKv(canLap, hang, khoKiemTu(ch.khoKiem || {}), choAm)
     const boQuaGom = new Map<string, { sku: string; sl: number; lyDo: string }>()
     for (const h of kh.hoaDon) for (const b of h.boQua) {
         const khoa = `${b.sku}|${b.lyDo}`
@@ -487,6 +521,7 @@ export async function chayHoaDonKvMii(o: TuyChonKvMii): Promise<KetQuaKvMii> {
         }).sort((a, b) => b.tru - a.tru),
         mau: kh.hoaDon.filter(h => h.dong.length).slice(0, 2).map(h => K.thanHoaDonKv(h, ch)),
         khoKiem: ch.khoKiem || {},
+        choBanAm: choAm,
     }
     if (!o.apply) {
         kq.danhSach = kh.hoaDon.map(h => ({

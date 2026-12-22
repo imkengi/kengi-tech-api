@@ -28,7 +28,7 @@ import { detectOnlinePlatform } from '../src/lib/autoJournal'
 import { sanCuaDon } from '../src/lib/ghiSoDongBo'
 import { DAU_CHO_HANG_VE, DAU_DA_CONG_KHO, DAU_DAO_HOAN_TIEN, hangVeTuGhiChu } from '../src/lib/donHoanTienSan'
 import * as KVM from '../src/lib/miiKiotViet'
-import { chayHoaDonKvMii, tinChotKhoKiem, type CauHinhMiiKv, type DbRaw, type KvMii } from '../src/services/miiKiotViet'
+import { chayHoaDonKvMii, tinChotKhoKiem, moLaiBoQuaKvMii, type CauHinhMiiKv, type DbRaw, type KvMii } from '../src/services/miiKiotViet'
 import { KiotVietError } from '../src/services/kiotviet'
 
 let dat = 0, hong = 0
@@ -1173,6 +1173,16 @@ function taoDbKv(cauHinh: CauHinhMiiKv) {
         async $queryRawUnsafe(sql: string, ...v: any[]): Promise<any> {
             if (/FROM "public"\."MiiKiotVietCauHinh"/.test(sql)) return [{ ...cfg, chiNhanh: String(cfg.chiNhanh), nguoiBan: String(cfg.nguoiBan), kenh: cfg.kenh === null ? null : String(cfg.kenh), doiTacGiao: cfg.doiTacGiao === null ? null : String(cfg.doiTacGiao) }]
             if (/SELECT "sn","trangThai"/.test(sql)) return [...dong.values()].filter(d => d.con === v[0]).map(d => ({ ...d, kvId: d.kvId === null ? null : String(d.kvId) }))
+            if (/^\s*DELETE FROM "public"\."MiiHoaDonKiotViet" h/.test(sql)) {
+                // giống SQL thật: chỉ dòng bo_qua mà MỌI dòng bỏ đều thuộc danh sách mã
+                const ds: string[] = JSON.parse(v[1]), ra: { sn: string }[] = []
+                for (const [k, d] of [...dong]) {
+                    const bq = d.chiTiet?.boQua
+                    if (d.con === v[0] && d.trangThai === 'bo_qua' && Array.isArray(bq) && bq.length && bq.every((b: any) => b?.sku && ds.includes(b.sku))) { dong.delete(k); ra.push({ sn: d.sn }) }
+                }
+                ghi.push('molai ' + ra.length)
+                return ra
+            }
             if (/INSERT INTO "public"\."MiiHoaDonKiotViet" AS h/.test(sql) && /'dang_lap'/.test(sql)) {
                 ghi.push('giu ' + v[1])
                 const k = `${v[0]}|${v[1]}`, d = dong.get(k)
@@ -1237,7 +1247,7 @@ function taoSpKv(phieu: { sn: string; status?: string; notes?: string; ngay: Dat
     }
 }
 
-function taoKvGia(ton: Record<string, number>, o: { loi?: (than: any, lan: number) => any; trangThai?: number } = {}) {
+function taoKvGia(ton: Record<string, number>, o: { loi?: (than: any, lan: number) => any; trangThai?: number; choAm?: boolean | 'loi' } = {}) {
     const lap: any[] = [], huy: number[] = []
     let lan = 0
     const kv: KvMii = {
@@ -1254,6 +1264,7 @@ function taoKvGia(ton: Record<string, number>, o: { loi?: (than: any, lan: numbe
         },
         async huy(id) { huy.push(id); return { status: 2 } },
         async hoaDonTheoMa(ma) { const h = lap.find(x => x.code === ma); return h ? { id: 5000 + lap.indexOf(h) + 1, code: ma, status: 3 } : null },
+        async choBanAm() { if (o.choAm === 'loi') throw new KiotVietError('KiotViet /settings lỗi HTTP 503', 503, 'bận'); return o.choAm === true },
     }
     return { kv, lap, huy }
 }
@@ -1407,7 +1418,38 @@ async function phanK() {
             /tinChotKhoKiem\(kq\)/.test(nhip) && /type: 'warning'/.test(nhip) && /sendPushToStore\(sp, tin\.title, tin\.message, \{ id: n\.id, type: 'warning' \}\)/.test(nhip)
             && /catch \(e: any\) \{ console\.warn\(`\[MII→KiotViet\] \$\{con\}: không gửi được tin/.test(nhip))
     }
+    {
+        // KiotViet CHO BÁN KHI HẾT HÀNG (chủ shop bật 22/12/2026) ⇒ không bỏ mã thiếu tồn; mã KiotViet không có vẫn bỏ
+        const hai = [p('A1', vn(2026, 12, 1, 9), [['SP-B', 5, 50000], ['SP-C', 1, 10000]])]
+        const khong = KVM.keHoachHoaDonKv(hai, hang, new Map(), false), co = KVM.keHoachHoaDonKv(hai, hang, new Map(), true)
+        ca('K30 cho bán âm ⇒ mã thiếu tồn vẫn lập (không maThieuTon); tắt ⇒ bỏ như cũ; mã KiotViet không có vẫn bỏ',
+            khong.maThieuTon.length === 1 && khong.soHoaDon === 0 && co.maThieuTon.length === 0 && co.soCai === 5
+            && co.hoaDon[0].boQua.some(b => b.sku === 'SP-C' && /không có mã/.test(b.lyDo)), J({ khong: khong.maThieuTon, co: co.hoaDon[0] }))
+        const ds = [{ sn: 'Q1', ngay: vn(2026, 12, 1, 9), dong: [['SP-B', 9, 90000]] as [string, number, number][] }]
+        const g1 = taoDbKv(ch), k1 = taoKvGia({ 'SP-B': 3 }, { choAm: true })
+        const a = await chayHoaDonKvMii({ con: 'CON', sp: taoSpKv(ds), db: g1.db, kv: k1.kv, ch: { ...g1.cfg }, apply: true, nghi: async () => { } })
+        ca('K31 lượt thật đọc cài đặt KiotViet: cho bán âm ⇒ lập đủ 9 cái dù tồn 3, không chốt mã', a.ok && a.keHoach.choBanAm === true
+            && k1.lap.length === 1 && k1.lap[0].invoiceDetails[0].quantity === 9 && !a.chotThem && !Object.keys(g1.cfg.khoKiem).length, J({ kh: a.keHoach, chot: a.chotThem }))
+        const g2 = taoDbKv(ch), k2 = taoKvGia({ 'SP-B': 3 }, { choAm: 'loi' })
+        const b = await chayHoaDonKvMii({ con: 'CON', sp: taoSpKv(ds), db: g2.db, kv: k2.kv, ch: { ...g2.cfg }, apply: true, nghi: async () => { } })
+        ca('K32 đọc cài đặt KiotViet hỏng ⇒ DỪNG, không lập, không chốt mã (không đoán)', !b.ok && /cài đặt KiotViet/.test(String(b.loi))
+            && k2.lap.length === 0 && g2.dong.size === 0 && !Object.keys(g2.cfg.khoKiem).length, String(b.loi))
+        // Mở lại: chỉ dòng bo_qua mà MỌI dòng bỏ thuộc mã cho trước; bỏ chốt đúng mã đó
+        const g3 = taoDbKv({ ...ch, khoKiem: { 'SP-B': '2026-12-19T09:23:00.000Z', 'SP-C': '2026-12-19T09:23:00.000Z' } })
+        const dat = (sn: string, trangThai: string, skus: string[]) => g3.dong.set(`CON|${sn}`, { con: 'CON', sn, me: 'ME', trangThai, kvId: trangThai === 'xong' ? 77 : null, kvMa: null, soLanThu: 0, loi: null, chiTiet: { boQua: skus.map(sku => ({ sku, sl: 1, lyDo: 'x' })) } })
+        dat('R1', 'bo_qua', ['SP-B']); dat('R2', 'bo_qua', ['SP-C']); dat('R3', 'bo_qua', ['SP-B', 'SP-C']); dat('R4', 'xong', ['SP-B']); dat('R5', 'bo_qua', [])
+        const m = await moLaiBoQuaKvMii(g3.db, 'CON', ['SP-B'])
+        ca('K33 mở lại: xoá ĐÚNG dòng bo_qua chỉ vì mã đó (R1), giữ dòng có mã khác / đã có hoá đơn / không dòng; bỏ chốt đúng mã',
+            J(m.sn) === J(['R1']) && !g3.dong.has('CON|R1') && ['R2', 'R3', 'R4', 'R5'].every(sn => g3.dong.has(`CON|${sn}`))
+            && !g3.cfg.khoKiem['SP-B'] && !!g3.cfg.khoKiem['SP-C'], J({ sn: m.sn, kk: g3.cfg.khoKiem }))
+    }
     const doc = (f: string) => fs.readFileSync(path.join(__dirname, '..', f), 'utf8')
+    {
+        const ad = doc('src/routes/admin.ts')
+        const mo = ad.slice(ad.indexOf('if (b.moLai) {'), ad.indexOf('if (b.xem === true) {'))
+        ca('K34 đường quản trị moLai giữ CÙNG khoá việc nền với lượt lập (không xoá dòng giữa lúc nhịp phút 41 đang lập)',
+            /giuKhoaViec\(S\.khoaViecKvMii\(con\)/.test(mo) && /finally \{ await khoaViec\.tra\(\) \}/.test(mo))
+    }
     ca('K19 dây: đồng bộ hoá đơn KiotViet vẫn CHỈ nhận hoá đơn hoàn thành — hoá đơn MII «Đang xử lý» không vào sổ cửa hàng mẹ',
         /if \(Number\(kv\?\.status\) !== 1\)/.test(doc('src/services/kiotvietSync.ts')))
     ca('K20 nhịp riêng phút 41 gọi bước KiotViet (không chen vào ngân sách lượt đọc bảng MII phút 11)',

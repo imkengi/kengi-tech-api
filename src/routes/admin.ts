@@ -15748,6 +15748,7 @@ router.post('/mii-doi-hang-phieu/gia-von', async (req: Request, res: Response) =
  *                                                    là con số chủ shop đã gật — khác kế hoạch hiện tại ⇒ 409, không ghi
  *   { con, khoKiem: { ma?: [], xoa?: [], den? } }    chốt / bỏ chốt «mã để kho kiểm lại» (phiếu tạo trước mốc thì không trừ mã đó;
  *                                                     bỏ chốt chỉ tác động phiếu CHƯA có dòng trong bảng — đơn đã 'bo_qua'/'xong' giữ nguyên)
+ *   { con, moLai: { ma: [] } }                       MỞ LẠI đơn bo_qua chỉ vì các mã này (bỏ chốt + xoá dòng bo_qua) để lượt sau lập
  *   { con, bat: true | false }                       bật / tắt tự lập trong nhịp phút 41 mỗi giờ
  *   { con, xem: true }                               bảng: đếm theo trạng thái + các dòng cần người xem
  */
@@ -15794,6 +15795,19 @@ router.post('/mii-kiotviet', async (req: Request, res: Response) => {
             if (!moi) { res.status(404).json({ success: false, error: 'chưa có cấu hình — gửi cauHinh trước' }); return }
             console.log(`[MII→KiotViet] ${con}: chốt để kho kiểm lại ${ma.join(', ') || '—'}${xoa.length ? ` · bỏ chốt ${xoa.join(', ')}` : ''}`)
             res.json({ success: true, data: { khoKiem: moi } }); return
+        }
+        if (b.moLai) {
+            // Mở lại đơn bo_qua chỉ vì các mã này (bỏ chốt + xoá dòng bo_qua) — chạy thử sau đó mới thấy hoá đơn sẽ lập
+            const ma = Array.isArray(b.moLai.ma) ? b.moLai.ma.map((m: any) => String(m).trim()).filter(Boolean).slice(0, 200) : []
+            if (!ma.length) { res.status(400).json({ success: false, error: 'moLai cần ma[]' }); return }
+            const { giuKhoaViec } = await import('../lib/khoaViecNen')
+            const khoaViec = await giuKhoaViec(S.khoaViecKvMii(con), { hanMs: 60_000, kienNhanMs: 3_000 })
+            if (!khoaViec) { res.status(409).json({ success: false, error: 'đang có lượt lập hoá đơn KiotViet khác chạy — đợi vài phút' }); return }
+            try {
+                const kq = await S.moLaiBoQuaKvMii(db, con, ma)
+                console.log(`[MII→KiotViet] ${con}: mở lại ${kq.sn.length} đơn bo_qua của ${ma.join(', ')} (bỏ chốt)`)
+                res.json({ success: true, data: { soDon: kq.sn.length, sn: kq.sn, khoKiem: kq.khoKiem } }); return
+            } finally { await khoaViec.tra() }
         }
         if (b.xem === true) {
             res.json({ success: true, data: { cauHinh: await S.docCauHinhKvMii(db, con), ...(await S.xemBangKvMii(db, con)) } }); return

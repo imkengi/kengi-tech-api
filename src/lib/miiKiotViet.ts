@@ -108,7 +108,11 @@ export interface KeHoachKv {
  * Lập kế hoạch hoá đơn cho các phiếu MII CHƯA có hoá đơn KiotViet. THUẦN.
  * `hang`: sku → hàng KiotViet; `null` = KiotViet trả lời KHÔNG có mã đó (khác với đọc hỏng — đọc hỏng thì bên gọi phải dừng).
  */
-export function keHoachHoaDonKv(phieu: readonly PhieuMiiKv[], hang: ReadonlyMap<string, HangKv | null>, khoKiem: KhoKiem = new Map()): KeHoachKv {
+/**
+ * `choAm` = KiotViet đang CHO BÁN KHI HẾT HÀNG (cài đặt AllowSellWhenOutStock): luật «tổng cần > tồn ⇒ bỏ cả mã» không áp — trừ đủ,
+ * tồn KiotViet được âm, kho kiểm sau (chủ shop bật 22/12/2026: «t mở cho phép giao dịch khi hết tồn đó, trừ đi»). Mã chốt vẫn bỏ.
+ */
+export function keHoachHoaDonKv(phieu: readonly PhieuMiiKv[], hang: ReadonlyMap<string, HangKv | null>, khoKiem: KhoKiem = new Map(), choAm = false): KeHoachKv {
     // Không có lúc tạo ⇒ coi là phiếu CŨ (an toàn: bỏ, không trừ nhầm)
     const chot = (p: PhieuMiiKv, sku: string) => {
         const den = khoKiem.get(sku)
@@ -125,7 +129,7 @@ export function keHoachHoaDonKv(phieu: readonly PhieuMiiKv[], hang: ReadonlyMap<
         if (!hang.has(sku)) continue // bên gọi chưa tra mã này ⇒ không kết luận (dòng bị bỏ ở dưới với lý do riêng)
         const h = hang.get(sku)
         if (!h) { maKhongCo.push(sku); continue }
-        if (n > h.ton) { const t = { sku, can: n, ton: h.ton }; maThieuTon.push(t); thieu.set(sku, t) }
+        if (!choAm && n > h.ton) { const t = { sku, can: n, ton: h.ton }; maThieuTon.push(t); thieu.set(sku, t) }
     }
 
     const xep = [...phieu].sort((a, b) => a.ngay.getTime() - b.ngay.getTime() || a.sn.localeCompare(b.sn))
