@@ -1258,6 +1258,10 @@ router.post('/go-chung-tu', async (req: Request, res: Response) => {
  * Expense (khoá `sourceRef`). Không cần bảng staging — hai bảng đích có sẵn
  * khoá chống trùng và màn Thu Chi đọc thẳng chúng.
  *
+ * Phiếu chi đối ứng TK 331 = TRẢ NHÀ CUNG CẤP (23/12/2026): loại supplier_payment để Dòng Tiền xếp đúng nhóm và báo
+ * cáo lãi lỗ không tính là chi phí. KHÔNG sinh bút toán — phiếu nhập từ MISA đã ghi trả đủ (lib/autoJournalPurchase
+ * traNccDaCoTrenSo).
+ *
  * RÀO chống đếm trùng: từ chối khi cửa hàng đã có phiếu thu/chi KHÔNG mang mã
  * MISA- (cửa hàng thật ghi sổ quỹ qua POS/Thu Chi — đổ thêm là tiền đếm đôi).
  */
@@ -1313,6 +1317,7 @@ router.post('/import-cash-journal', uploadExcel.single('file'), async (req: Requ
         }
 
         let moi = 0, capNhat = 0, tongTien = 0
+        const traNcc = { so: 0, tien: 0, coTen: 0 }
         const mapKhach = new Map<string, string | null>()
         const mapTenKhach = new Map<string, string>()
         let tuNgay: string | null = null, denNgay: string | null = null
@@ -1359,13 +1364,16 @@ router.post('/import-cash-journal', uploadExcel.single('file'), async (req: Requ
                     else { await sp.cashReceipt.create({ data: { ...duLieu, createdAt: e.ngay || new Date() } }); moi++ }
                 } else { if (cu) capNhat++; else moi++ }
             } else {
+                if (e.traNcc) { traNcc.so++; traNcc.tien += e.soTien; if (e.doiTac) traNcc.coTen++ }
                 const cu = await sp.expense.findFirst({ where: { sourceRef: khoa }, select: { id: true } })
                 if (apply) {
                     const duLieu = {
                         description: e.dienGiai || `Chi tiền ${e.soHieu} (sổ MISA)`,
-                        amount: e.soTien, category: 'other',
-                        date: e.ngay || new Date(), paidBy: 'Sổ MISA',
+                        amount: e.soTien, category: e.traNcc ? 'supplier_payment' : 'other',
+                        date: e.ngay || new Date(),
+                        paidBy: e.traNcc ? (kq.kenh === 'nganhang' ? 'transfer' : 'cash') : 'Sổ MISA',
                         sourceRef: khoa, status: 'active',
+                        ...(e.doiTac ? { supplierName: e.doiTac } : {}),
                     }
                     if (cu) { await sp.expense.update({ where: { id: cu.id }, data: duLieu }); capNhat++ }
                     else { await sp.expense.create({ data: { ...duLieu, createdAt: e.ngay || new Date() } }); moi++ }
@@ -1380,7 +1388,7 @@ router.post('/import-cash-journal', uploadExcel.single('file'), async (req: Requ
                 errors: kq.boQua.length ? `Bỏ ${kq.boQua.length} dòng: ${kq.boQua.slice(0, 5).map(x => x.lyDo).join(' · ')}`.slice(0, 4000) : null,
                 fetched: kq.tongDong, created: apply ? moi : 0, updated: apply ? capNhat : 0,
                 skipped: kq.boQua.length, failed: 0,
-                details: JSON.stringify({ loai: kq.loai, tongTien, tuNgay, denNgay, boQua: kq.boQua.slice(0, 50) }),
+                details: JSON.stringify({ loai: kq.loai, tongTien, traNcc, tuNgay, denNgay, boQua: kq.boQua.slice(0, 50) }),
                 startedAt: new Date(), finishedAt: new Date(),
             },
         }).catch(() => { })
@@ -1391,6 +1399,7 @@ router.post('/import-cash-journal', uploadExcel.single('file'), async (req: Requ
             tongDong: kq.tongDong, docDuoc: kq.entries.length, boQua: kq.boQua.length,
             boQuaChiTiet: kq.boQua.slice(0, 10),
             moi, capNhat, tongTien, tuNgay, denNgay,
+            ...(kq.loai === 'chi' ? { traNcc, lanTraNcc: kq.lanTraNcc.slice(0, 50) } : {}),
         })
     } catch (e: any) {
         console.error('[misa] import-cash-journal:', e?.message || e)

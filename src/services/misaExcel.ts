@@ -490,6 +490,10 @@ export interface DongNhatKyTien {
     dienGiai: string
     soTien: number
     dongSo: number
+    /** Sổ chi: TOÀN BỘ số tiền đối ứng TK 331 — trả nợ nhà cung cấp, không phải chi phí */
+    traNcc: boolean
+    /** Cột «Tên đối tượng / Tên nhà cung cấp» nếu file có (mẫu gốc của MISA không có) */
+    doiTac: string
 }
 
 export interface KetQuaNhatKyTien {
@@ -499,12 +503,14 @@ export interface KetQuaNhatKyTien {
     entries: DongNhatKyTien[]
     tongDong: number
     boQua: Array<{ dong: number; lyDo: string }>
+    /** Số hiệu phiếu chi vừa trả NCC (331) vừa chi khoản khác — không tách được, để người đọc biết */
+    lanTraNcc: string[]
     kyBaoCao: string
     tieuDeThieu: string[]
 }
 
 export function docNhatKyTien(rows: any[][]): KetQuaNhatKyTien {
-    const kq: KetQuaNhatKyTien = { loai: null, kenh: 'tienmat', entries: [], tongDong: 0, boQua: [], kyBaoCao: '', tieuDeThieu: [] }
+    const kq: KetQuaNhatKyTien = { loai: null, kenh: 'tienmat', entries: [], tongDong: 0, boQua: [], lanTraNcc: [], kyBaoCao: '', tieuDeThieu: [] }
     if (!rows?.length) { kq.tieuDeThieu = ['(file rỗng)']; return kq }
 
     const dauFile = chuanHoa(rows.slice(0, 6).flat().join(' '))
@@ -535,6 +541,17 @@ export function docNhatKyTien(rows: any[][]): KetQuaNhatKyTien {
     // "Ngày, tháng ghi sổ" cùng hàng trên — dự phòng khi cột ngày chứng từ trống
     const cNgayGhiSo = hangA.findIndex((o: any) => /ghi so/.test(chuanHoa(o)))
     if (cTien < 0) { kq.tieuDeThieu = ['ghi no/co tk 111 (cột số tiền)']; return kq }
+    /* TÀI KHOẢN ĐỐI ỨNG (23/12/2026). Hàng dưới của tiêu đề liệt kê từng TK đối ứng (1331, 331…), cuối bảng là cặp
+     * «Số tiền / Số hiệu» cho các TK không đủ chỗ. Chỉ cần biết phiếu chi có phải TRẢ NHÀ CUNG CẤP (331) không: xếp nó
+     * vào chi phí là tính tiền hàng hai lần (đã nằm trong giá vốn). */
+    const hangTK = (rows[hangB] || []).map((o: any) => chuanHoa(o))
+    const cot331 = hangTK.map((t: string, c: number) => (/^331\d*$/.test(t) ? c : -1)).filter((c: number) => c >= 0)
+    const cTKKhac = hangTK.lastIndexOf('so hieu')
+    const cTienKhac = cTKKhac > cSoHieu ? hangTK.lastIndexOf('so tien') : -1
+    const tien331 = (hang: any[]) => cot331.reduce((s: number, c: number) => s + (docSo(hang[c]) ?? 0), 0)
+        + (cTienKhac >= 0 && /^331\d*$/.test(String(hang[cTKKhac] ?? '').trim()) ? docSo(hang[cTienKhac]) ?? 0 : 0)
+    const timDoiTac = (hang: any[]) => hang.findIndex((o: any) => /^ten (doi tuong|nha cung cap|ncc)/.test(chuanHoa(o)))
+    const cDoiTac = timDoiTac(hangA) >= 0 ? timDoiTac(hangA) : timDoiTac(rows[hangB] || [])
 
     for (let r = hangB + 1; r < rows.length; r++) {
         const hang = rows[r] || []
@@ -548,12 +565,17 @@ export function docNhatKyTien(rows: any[][]): KetQuaNhatKyTien {
         }
         kq.tongDong++
         if (!((soTien ?? 0) > 0)) { kq.boQua.push({ dong: r + 1, lyDo: `${soHieu}: số tiền 0/trống` }); continue }
+        const t331 = kq.loai === 'chi' ? tien331(hang) : 0
+        const traNcc = t331 > 0 && Math.abs(t331 - soTien!) < 1
+        if (t331 > 0 && !traNcc) kq.lanTraNcc.push(soHieu)
         kq.entries.push({
             soHieu,
             ngay: docNgay(cNgayCT >= 0 ? hang[cNgayCT] : undefined) || docNgay(cNgayGhiSo >= 0 ? hang[cNgayGhiSo] : undefined),
             dienGiai: String(cDienGiai >= 0 ? hang[cDienGiai] ?? '' : '').trim(),
             soTien: soTien!,
             dongSo: r + 1,
+            traNcc,
+            doiTac: String(cDoiTac >= 0 ? hang[cDoiTac] ?? '' : '').trim(),
         })
     }
     return kq

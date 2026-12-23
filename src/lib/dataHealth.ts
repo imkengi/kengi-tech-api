@@ -20,6 +20,8 @@
  * vấn đề". Người dùng không sửa một cảnh báo mà họ không hiểu hậu quả.
  */
 
+import { DIEU_KIEN_CHI_PHI_HIEU_LUC } from './luatThueHKD'
+
 export type MucDo = 'nang' | 'vua' | 'on'
 
 export interface MucSucKhoe {
@@ -264,7 +266,8 @@ export async function sucKhoeDuLieu(
         _sum: { total: true },
     }), null)
     const cp: any = await thu('chiPhi', thieu, () => prisma.expense.aggregate({
-        where: { date: { gte: ky.start, lt: ky.end }, status: 'active' }, _sum: { amount: true },
+        // Bỏ trả nợ NCC: tiền hàng làm tỷ lệ «chi phí / doanh thu» trông đủ trong khi thuê, lương chưa ghi đồng nào
+        where: { date: { gte: ky.start, lt: ky.end }, ...DIEU_KIEN_CHI_PHI_HIEU_LUC }, _sum: { amount: true },
     }), null)
     /* CHI PHÍ CHỜ DUYỆT LÀ CHUYỆN KHÁC HẲN VỚI KHÔNG CÓ CHI PHÍ.
      *

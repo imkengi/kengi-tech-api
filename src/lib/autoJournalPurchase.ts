@@ -248,7 +248,16 @@ export interface ExpenseForJournal {
     bankAccountId?: string | null
     supplierName?: string | null
     branchId?: string | null
+    sourceRef?: string | null
 }
+
+/**
+ * Phiếu chi TRẢ NCC đổ từ MISA (cửa hàng gương) ĐÃ có trên sổ: phiếu nhập từ MISA vào sổ với «đã trả đủ» (IMPPAY-,
+ * Nợ 331). Ghi thêm từ phiếu chi — bấm «Ghi bù», sửa phiếu ở Thu Chi — là trả một món nợ hai lần, TK 331 lật sang dư
+ * Nợ. Phiếu chi loại này chỉ phục vụ Dòng Tiền; Đối chiếu sổ cũng không được kêu «chưa vào sổ». (23/12/2026)
+ */
+export const traNccDaCoTrenSo = (e: { category?: string | null; sourceRef?: string | null }): boolean =>
+    e.category === 'supplier_payment' && String(e.sourceRef || '').startsWith('MISA-')
 
 /**
  * Nợ 641|642 / Có 111|112, tách VAT đầu vào sang 1331.
@@ -260,7 +269,7 @@ export async function postExpenseJournal(
     client: any, e: ExpenseForJournal, opts: JournalOpts & { vatKhauTru?: boolean } = {},
 ): Promise<JournalResult> {
     const result: JournalResult = { created: [] }
-    if (!e?.id) return result
+    if (!e?.id || traNccDaCoTrenSo(e)) return result
 
     const date = fmtDate(e.date || new Date())
     const branchId = opts.branchId ?? e.branchId ?? null

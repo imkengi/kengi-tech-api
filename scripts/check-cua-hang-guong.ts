@@ -6,7 +6,9 @@
  * xoá là không lấy lại được nên mỗi rào một ca. Dữ liệu GIẢ hoàn toàn (repo công khai), không đụng CSDL.
  */
 import { khopPhieuThu, canDoiTonDauKyGuong, goChungTuMisa, LoiGoChungTu, type DonCanKhop, type PhieuThuKhop } from '../src/lib/cuaHangGuong'
-import { postImportReceiptJournal } from '../src/lib/autoJournalPurchase'
+import { postImportReceiptJournal, postExpenseJournal } from '../src/lib/autoJournalPurchase'
+import { docNhatKyTien } from '../src/services/misaExcel'
+import { nhomTheoLoaiChi, phuongThucPhieuChi } from '../src/lib/dongTien'
 
 let dat = 0, hong = 0
 function ok(ten: string, dk: boolean, x?: any) {
@@ -201,6 +203,33 @@ async function main() {
     await chan('4k. Cửa hàng có đơn bán thật ⇒ chặn', {}, /cửa hàng gương/, k => { k.transaction!.push({ id: 't2', receiptNumber: 'HD000001' }) })
     await chan('4l. CSDL gỡ thiếu dòng ⇒ hoàn lại hết', {}, /đã hoàn lại/, undefined, { xoaHut: 'importReceipt' })
     await chan('4m. Không nêu gì ⇒ chặn', { mua: [], thu: [] }, /Chưa nêu/)
+
+    /* ── 5. Sổ chi tiền: phiếu trả nhà cung cấp (đối ứng 331) tách khỏi chi phí ── */
+    {
+        const so = (tk: string, dong: any[][], them: string[] = []) => docNhatKyTien([
+            ['SỔ NHẬT KÝ CHI TIỀN'], ['Năm 2026'], [],
+            ['Ngày, tháng ghi sổ', 'Chứng từ', '', 'Diễn giải', 'Ghi có TK ' + tk, 'Ghi nợ các TK', '', '', '', ...them],
+            ['', 'Số hiệu', 'Ngày tháng', '', '', '1331', '331', 'Số tiền', 'Số hiệu', ...them.map(() => '')], ...dong,
+        ])
+        const kq = so('112', [
+            ['05/01/2026', 'UNC1', '05/01/2026', 'Tra tien hang', '1,000,000', '', '1,000,000', '', '', 'NCC A'],
+            ['06/01/2026', 'UNC2', '06/01/2026', 'Phi ngan hang', '11,000', '1,000', '', '10,000', '6427', ''],
+            ['07/01/2026', 'UNC3', '07/01/2026', 'Tra hang kem phi', '500,000', '', '490,000', '10,000', '6427', 'NCC B'],
+            ['08/01/2026', 'UNC4', '08/01/2026', 'Tra NCC o cot TK khac', '300,000', '', '', '300,000', '331', ''],
+        ], ['Tên đối tượng'])
+        const loai = Object.fromEntries(kq.entries.map(e => [e.soHieu, e.traNcc]))
+        ok('5a. Đối ứng 331 trọn số tiền ⇒ trả NCC; phí và phiếu lẫn thì không', loai.UNC1 === true && loai.UNC2 === false && loai.UNC3 === false && loai.UNC4 === true, loai)
+        ok('5b. Phiếu lẫn 331 với khoản khác được nêu đích danh', kq.lanTraNcc.join() === 'UNC3', kq.lanTraNcc)
+        ok('5c. Có cột đối tượng thì lấy tên; số tiền, kênh giữ nguyên', kq.entries[0]!.doiTac === 'NCC A' && kq.entries[1]!.doiTac === '' && kq.kenh === 'nganhang' && kq.entries.reduce((a, e) => a + e.soTien, 0) === 1_811_000, kq.entries)
+        const cu = docNhatKyTien([['SỔ NHẬT KÝ CHI TIỀN'], [], ['Ngày, tháng ghi sổ', 'Chứng từ', '', 'Diễn giải', 'Ghi có TK 111'], ['', 'Số hiệu', 'Ngày tháng', '', ''], ['05/01/2026', 'PC1', '05/01/2026', 'Tien dien', '200,000']])
+        ok('5d. File không có cột đối ứng vẫn đọc như cũ (chi phí)', cu.entries.length === 1 && !cu.entries[0]!.traNcc && cu.entries[0]!.soTien === 200_000 && !cu.lanTraNcc.length, cu)
+        const thu = docNhatKyTien([['SỔ NHẬT KÝ THU TIỀN'], [], ['Ngày, tháng ghi sổ', 'Chứng từ', '', 'Diễn giải', 'Ghi nợ TK 112', 'Ghi có các TK'], ['', 'Số hiệu', 'Ngày tháng', '', '', '331'], ['05/01/2026', 'NTTK1', '05/01/2026', 'NCC hoan tien', '200,000', '200,000']])
+        ok('5e. Sổ THU đối ứng 331 (NCC hoàn tiền) không bị coi là trả NCC', thu.loai === 'thu' && !thu.entries[0]!.traNcc, thu)
+        ok('5f. Loại + cách trả mà route ghi ra đúng nhóm trên Dòng Tiền', nhomTheoLoaiChi('supplier_payment') === 'tra-ncc' && phuongThucPhieuChi('transfer') === 'chuyen-khoan' && phuongThucPhieuChi('cash') === 'tien-mat')
+        const ghiChi = async (e: any) => { const kho: Record<string, Bang> = { journalEntry: [] }; const r = await postExpenseJournal(taoDb(kho), { id: 'e1', description: 'x', amount: 100, date: D('2026-01-05'), paidBy: 'transfer', ...e }); return [r.created.length, kho.journalEntry!.length].join() }
+        ok('5g. Trả NCC từ MISA KHÔNG sinh bút toán (phiếu nhập đã ghi trả đủ)', await ghiChi({ category: 'supplier_payment', sourceRef: 'MISA-UNC1' }) === '0,0')
+        ok('5h. Trả NCC lập ở Kengi và chi phí từ MISA vẫn ghi sổ như trước', await ghiChi({ category: 'supplier_payment', sourceRef: null }) === '1,1' && await ghiChi({ category: 'other', sourceRef: 'MISA-UNC2' }) === '1,1')
+    }
 
     console.log(`\n${dat} đạt, ${hong} hỏng`)
     if (hong) process.exitCode = 1

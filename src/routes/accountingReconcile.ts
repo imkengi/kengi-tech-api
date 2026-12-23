@@ -20,7 +20,7 @@ import { Router, Response } from 'express'
 import { authMiddleware, AuthRequest } from '../middleware/auth'
 import { errMsg } from '../lib/errorResponse'
 import { createJournalEntriesForTransaction } from '../lib/autoJournal'
-import { postImportReceiptJournal, postExpenseJournal, postReturnJournal, postReturnCashOut, postStockAdjustJournal } from '../lib/autoJournalPurchase'
+import { postImportReceiptJournal, postExpenseJournal, traNccDaCoTrenSo, postReturnJournal, postReturnCashOut, postStockAdjustJournal } from '../lib/autoJournalPurchase'
 import { soatSoSach, LOAI_KHO_DA_CO_BUT_TOAN } from '../lib/reconcile'
 import { TRANG_THAI_TRA_VAO_SO, canButToanChiTien, cachChiTienCuaPhieuTra } from '../lib/traHangPhieu'
 import { requirePermission } from '../middleware/permissionMiddleware'
@@ -156,7 +156,7 @@ router.post('/reconcile/fix', authMiddleware, GHI_BU, async (req: AuthRequest, r
         // Chi phí
         const exps = await prisma.expense.findMany({ where: { date: { gte: start, lte: end } } })
         const expsLo = conNguyen(
-            exps.filter((e: any) => e.status !== 'cancelled' && e.status !== 'pending'),
+            exps.filter((e: any) => e.status !== 'cancelled' && e.status !== 'pending' && !traNccDaCoTrenSo(e)),
             (e: any) => daGhi(`EXP-${e.id}`), Math.max(0, quota))
         quota -= expsLo.length
         for (const e of expsLo) {

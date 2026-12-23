@@ -221,6 +221,16 @@ async function main() {
         const kq = await soatSoSach(fakePrisma(k), KHOANG)
         kiemTra('Phiếu chi đã hủy — không báo thiếu', !co(kq, 'chi-chua-ghi'))
     }
+    {
+        // Trả NCC đổ từ MISA: phiếu nhập đã ghi trả đủ, đòi «ghi bù» là xúi ghi hai lần
+        const k = khoSach()
+        k.expenses.push({ id: 'e2', description: 'Trả NCC', amount: 700_000, status: 'active', date: NGAY('2026-08-05'), category: 'supplier_payment', sourceRef: 'MISA-UNC1' })
+        const kq = await soatSoSach(fakePrisma(k), KHOANG)
+        kiemTra('Trả NCC từ MISA — không đòi ghi bù', !co(kq, 'chi-chua-ghi'), JSON.stringify(lay(kq, 'chi-chua-ghi')))
+        k.expenses[1]!.sourceRef = null
+        const kq2 = await soatSoSach(fakePrisma(k), KHOANG)
+        kiemTra('Trả NCC lập ở Kengi mà thiếu bút toán — vẫn báo', lay(kq2, 'chi-chua-ghi')?.tien === 700_000, JSON.stringify(lay(kq2, 'chi-chua-ghi')))
+    }
 
     // ── 4. Bút toán đã bị ĐẢO thì phải coi như chưa ghi ────────────────────
     {

@@ -9,6 +9,7 @@
  * ngược với hóa đơn / phiếu nhập / phiếu chi / phiếu trả mới lòi ra chỗ thiếu.
  */
 import { conLaiPhieu } from './congNoNcc'
+import { traNccDaCoTrenSo } from './autoJournalPurchase'
 import { TRANG_THAI_TRA_VAO_SO, canButToanChiTien } from './traHangPhieu'
 import { laHoKinhDoanh as laHoKinhDoanhLoaiHinh } from './luatThueHKD'
 import { theoNgayChungTu } from './soHoKinhDoanh'
@@ -166,10 +167,10 @@ export async function soatSoSach(
     {
         const exps = await prisma.expense.findMany({
             where: { date: { gte: start, lte: end } },
-            select: { id: true, description: true, amount: true, status: true },
+            select: { id: true, description: true, amount: true, status: true, category: true, sourceRef: true },
         })
         for (const e of exps) {
-            if (e.status === 'cancelled' || e.status === 'pending') continue
+            if (e.status === 'cancelled' || e.status === 'pending' || traNccDaCoTrenSo(e)) continue
             if (!daGhi(`EXP-${e.id}`)) chiChuaGhi.push(e)
         }
         const tien = chiChuaGhi.reduce((s, e) => s + (e.amount || 0), 0)

@@ -329,7 +329,8 @@ export async function moPhongThanhTra(
     // ══ NHÓM 3 — CHI PHÍ ═════════════════════════════════════════════════════
     const NHOM_CP = 'Chi phí'
     const chiHoatDong = phieuChi.filter(c => c.status !== 'cancelled')
-    const chiKhongHd = chiHoatDong.filter(c => !c.invoiceNo)
+    // Trả nợ NCC không phải chi phí — hoá đơn nằm ở phiếu nhập; tính vào đây là doạ truy thu oan trên tiền hàng
+    const chiKhongHd = chiHoatDong.filter(c => !c.invoiceNo && c.category !== 'supplier_payment')
     const tienChiKhongHd = r0(chiKhongHd.reduce((s, c) => s + (c.amount || 0), 0))
     const nhapKhongHd = phieuNhap.filter(n => !n.hasVatInvoice)
     const tienNhapKhongHd = r0(nhapKhongHd.reduce((s, n) => s + (n.totalCost || 0), 0))

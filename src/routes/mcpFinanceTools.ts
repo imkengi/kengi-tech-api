@@ -8,6 +8,7 @@ import { Tool, ToolCtx, ToolError, canhBaoCat, canhBaoMau } from '../lib/mcpType
 import { conLaiPhieu, congNoHienThi, ganNoThat, noCuaPhieu } from '../lib/congNoNcc'
 import { tinhHanTraTheoQuyTac, quyTacTuSupplier, nhanQuyTac, mucHanTra } from '../lib/dieuKhoanThanhToan'
 import { kiemTraThue, type KhoangKy } from '../lib/taxAudit'
+import { DIEU_KIEN_CHI_PHI_HIEU_LUC } from '../lib/luatThueHKD'
 import { truyVetChungTu } from '../lib/auditPack'
 import { moPhongThanhTra } from '../lib/auditDrill'
 import { moPhongAnDinh } from '../lib/taxAssessment'
@@ -156,8 +157,9 @@ export const FINANCE_TOOLS: Tool[] = [
                 ) as any[]).map(r => r.name)
                 : []
 
+            // Trả nợ NCC không phải chi phí: tiền hàng đã nằm trong giá vốn, trừ thêm là lãi ròng tụt oan
             const chiPhi = await prisma.expense.aggregate({
-                where: { status: 'active', date: { gte: tu, lte: den } },
+                where: { ...DIEU_KIEN_CHI_PHI_HIEU_LUC, date: { gte: tu, lte: den } },
                 _sum: { amount: true }, _count: true,
             })
 
