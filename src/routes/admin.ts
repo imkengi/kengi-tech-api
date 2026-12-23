@@ -15239,6 +15239,81 @@ router.post('/quet-hoa-don-than-thu', async (req: Request, res: Response) => {
     try { await chayHoaDonThanThu(res, req.body, true) } catch (e) { res.status(500).json({ success: false, error: moTaLoi(e) }) }
 })
 
+/* GHI KHOẢN CHI CÒN THIẾU + DUYỆT PHIẾU CHI (23/12/2026) — chủ shop xem danh sách rồi bảo ghi và duyệt luôn.
+ * POST /admin/ghi-khoan-chi {storeCode, bankAccountId, branchId?, khoan:[…], lyDo?} — CHẠY THỬ: từng khoản mới / đã có /
+ *      nghi trùng. Ghi thật cần `apply:true` + `kyVong` đúng con số vừa thấy (lib/ghiKhoanChi); phiếu ra ở trạng thái CHỜ.
+ * POST /admin/duyet-phieu-chi {storeCode} — liệt kê phiếu đang chờ. Kèm `ids` + `kyVong {so, tong}` + `apply:true` ⇒ duyệt
+ *      đúng các phiếu đó bằng chính hàm của nút «Duyệt» (lib/duyetPhieuChi: đổi trạng thái + ghi sổ cùng khối). */
+router.post('/ghi-khoan-chi', async (req: Request, res: Response) => {
+    try {
+        const b = req.body || {}
+        const store = await registryPrisma.store.findFirst({ where: { code: String(b.storeCode || '').trim() }, select: { schema: true } })
+        if (!store) return res.status(404).json({ success: false, error: 'Không thấy cửa hàng' })
+        const sp = getStorePrisma(store.schema)
+        const branchId = String(b.branchId || '').trim() || null
+        if (branchId && !await sp.branch.findUnique({ where: { id: branchId }, select: { id: true } })) {
+            return res.status(400).json({ success: false, error: 'Không thấy chi nhánh' })
+        }
+        const ghi = b.apply === true
+        const { ghiKhoanChi } = await import('../lib/ghiKhoanChi')
+        const kq = await ghiKhoanChi(sp, { khoan: b.khoan, bankAccountId: String(b.bankAccountId || ''), branchId, ghi, kyVong: b.kyVong })
+        if (ghi) {
+            const { cacheDel } = await import('../lib/cache')
+            await cacheDel(`${store.schema}:expenses:*`)
+            await sp.auditLog.create({
+                data: {
+                    userName: 'admin (theo yêu cầu chủ shop)', action: 'ghi-khoan-chi', entity: 'Expense',
+                    details: JSON.stringify({ lyDo: String(b.lyDo || '').slice(0, 200), phieu: kq.phieu, noi: kq.noi, loi: kq.loi }),
+                },
+            })
+        }
+        res.json({ success: true, data: { ghi, ...kq } })
+    } catch (e: any) {
+        res.status(e?.status || 500).json({ success: false, error: moTaLoi(e) })
+    }
+})
+router.post('/duyet-phieu-chi', async (req: Request, res: Response) => {
+    try {
+        const b = req.body || {}
+        const store = await registryPrisma.store.findFirst({ where: { code: String(b.storeCode || '').trim() }, select: { schema: true } })
+        if (!store) return res.status(404).json({ success: false, error: 'Không thấy cửa hàng' })
+        const sp = getStorePrisma(store.schema)
+        const ids: string[] | null = Array.isArray(b.ids) ? [...new Set<string>(b.ids.map((x: unknown) => String(x)).filter(Boolean))] : null
+        if (ids && (!ids.length || ids.length > 500)) return res.status(400).json({ success: false, error: '`ids` từ 1 đến 500 phiếu' })
+        const cho = await sp.expense.findMany({
+            where: { status: 'pending', ...(ids ? { id: { in: ids } } : {}) }, orderBy: { date: 'asc' },
+            select: { id: true, date: true, amount: true, category: true, paidBy: true, description: true, sourceRef: true },
+        })
+        const tong = Math.round(cho.reduce((s, e) => s + (Number(e.amount) || 0), 0))
+        const { ngayButToan } = await import('../lib/vnTime')
+        const phieu = cho.map(e => ({ ...e, date: ngayButToan(e.date) }))
+        if (b.apply !== true) return res.json({ success: true, data: { chayThu: true, so: cho.length, tong, thieu: ids ? ids.length - cho.length : 0, phieu } })
+        if (!ids) return res.status(400).json({ success: false, error: 'Duyệt thật phải gửi `ids`: chạy thử trước, rồi gửi đúng các phiếu cần duyệt' })
+        if (b.kyVong?.so !== cho.length || b.kyVong?.tong !== tong || cho.length !== ids.length) {
+            return res.status(409).json({ success: false, error: `Danh sách khác con số đã duyệt — KHÔNG duyệt phiếu nào. Đang chờ ${cho.length}/${ids.length} phiếu, ${tong}đ` })
+        }
+        const { duyetPhieuChi, loaiHinhCuaHang } = await import('../lib/duyetPhieuChi')
+        const loaiHinh = await loaiHinhCuaHang(sp)
+        const xong: string[] = [], loi: Array<{ id: string; loi: string }> = []
+        // Tuần tự, mỗi phiếu một khối — hỏng phiếu nào phiếu đó vẫn chờ (pool prod = 1)
+        for (const e of cho) {
+            try { await duyetPhieuChi(sp, e.id, { loaiHinh, schema: store.schema }); xong.push(e.id) }
+            catch (err) { loi.push({ id: e.id, loi: moTaLoi(err).slice(0, 200) }) }
+        }
+        const daDuyet = new Set(xong)
+        const tongXong = Math.round(cho.filter(e => daDuyet.has(e.id)).reduce((s, e) => s + (Number(e.amount) || 0), 0))
+        await sp.auditLog.create({
+            data: {
+                userName: 'admin (theo yêu cầu chủ shop)', action: 'duyet-phieu-chi', entity: 'Expense',
+                details: JSON.stringify({ lyDo: String(b.lyDo || '').slice(0, 200), so: xong.length, tong: tongXong, loi: loi.length, ids: xong }),
+            },
+        })
+        res.json({ success: true, data: { daDuyet: xong.length, tong: tongXong, loi } })
+    } catch (e) {
+        res.status(500).json({ success: false, error: moTaLoi(e) })
+    }
+})
+
 /* TÌM THƯ THEO NGƯỜI GỬI / TIÊU ĐỀ (22/12/2026) — CHỈ ĐỌC, mở hộp readOnly: dò khoản chi định kỳ chưa vào sổ
  * (biên nhận không có hoá đơn XML, không có mẫu bóc sẵn). BẮT BUỘC có nguoiGui hoặc tieuDe — không lật thư chung chung.
  * GET /admin/tim-thu?storeCode=X&nguoiGui=…&tieuDe=…&tuNgay=&denNgay=[&n=20 (≤80)][&chars=600 (≤4000)] */
