@@ -21,6 +21,9 @@
  *       · lần trả nợ ở Kengi (PUT /transactions/:id/pay-debt) ⇒ đếm ở dòng «Thu nợ» đúng lúc trả (giờ bút toán).
  *     Phiếu KHÔNG có dòng thanh toán nào: lấy tiền khách đưa − tiền thối (kẹp trong [0, tổng]) — KHÔNG suy diễn
  *     "completed là đã thu đủ".
+ *     Đơn đổ từ sổ MISA (cửa hàng gương, MISA-…): «đã thu» trên đơn CHÍNH LÀ phiếu thu MISA-… khớp được, mà phiếu thu
+ *     đã có dòng riêng ở đúng ngày thu ⇒ KHÔNG lấy từ đơn nữa (23/12/2026: từng cộng cả hai). Phiếu thu trùng số với
+ *     đơn trong kỳ xếp vào «Bán hàng», còn lại ở «Thu khác».
  *   - Thu nợ: phiếu thu riêng KiotViet theo ngày thu (lib/phieuThuKiotViet), lần trả nợ Kengi, phiếu thu Kengi
  *     loại 'debt_collection'.
  *   - Thu khác: phiếu thu Kengi loại khác (thuê, góp vốn, hoàn lại…, cả sổ quỹ KiotViet chiều thu không phải khách).
@@ -34,6 +37,7 @@
  * KHÔNG có trong dòng tiền (chỉ báo số): đơn sàn — tiền về qua quyết toán của sàn, Kengi chưa có bảng quyết toán;
  * bán chịu còn nợ — tiền vào khi khách trả (dòng «Thu nợ»).
  */
+import { laChungTuMisa } from './cuaHangGuong'
 import { docNgayThuPhieuRiengKV, docPhieuThuRiengKV, laPhieuThuRiengKV, type PhieuThuRiengKV } from './phieuThuKiotViet'
 
 export type Chieu = 'thu' | 'chi'
@@ -291,6 +295,7 @@ export function tinhDongTien(v: DauVaoDongTien): KetQuaDongTien {
     const maPhieuKV = new Set((v.phieuThuKV || []).filter(p => trongKy(ngayVNCua(p.ngay))).map(p => p.ma))
     const traNoTheoId = new Map(v.traNo.map(t => [t.paymentId, t]))
     const banChiu = { soDon: 0, tien: 0 }
+    const donMisa = new Set<string>()
 
     // ── 1. Bán hàng (+ hoàn tiền RF-)
     for (const hd of v.hoaDon) {
@@ -316,7 +321,10 @@ export function tinhDongTien(v: DauVaoDongTien): KetQuaDongTien {
         let tien = 0
         let ghiChu: string | undefined
         const coThanhToan = hd.payments.length > 0
-        if (coThanhToan) {
+        const thuQuaPhieuMisa = !coThanhToan && laChungTuMisa(hd.receiptNumber)
+        if (thuQuaPhieuMisa) {
+            donMisa.add(hd.receiptNumber)                           // tiền đếm ở phiếu thu MISA-…, đúng ngày thu
+        } else if (coThanhToan) {
             for (const p of hd.payments) {
                 const a = Number(p.amount) || 0
                 if (p.type === 'credit' || !(a > 0)) continue
@@ -400,7 +408,7 @@ export function tinhDongTien(v: DauVaoDongTien): KetQuaDongTien {
         if (huy) { daHuy.soDong++; daHuy.tien += a }
         const pt = phuongThucPhieuThu(r.receivedVia)
         dong.push({
-            id: `pt:${r.id}`, chieu: 'thu', nhom: r.category === 'debt_collection' ? 'thu-no' : 'thu-khac', ngay,
+            id: `pt:${r.id}`, chieu: 'thu', nhom: r.category === 'debt_collection' ? 'thu-no' : donMisa.has(String(r.reference || '')) ? 'ban-hang' : 'thu-khac', ngay,
             luc: r.date.toISOString(), tien: a,
             moTa: r.customerName && !String(r.description || '').includes(r.customerName) ? `${r.description} — ${r.customerName}` : (r.description || 'Phiếu thu'),
             doiTac: r.customerName, ma: r.reference || maNgan(r.id), phuongThuc: pt, theoPhuongThuc: motPT(pt, a),

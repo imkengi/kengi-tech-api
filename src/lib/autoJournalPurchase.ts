@@ -132,7 +132,9 @@ export interface ImportReceiptForJournal {
 export async function postImportReceiptJournal(
     client: any,
     r: ImportReceiptForJournal,
-    opts: JournalOpts & { vatKhauTru?: boolean } = {},
+    /** phieuAm: phiếu ÂM (chiết khấu / giảm giá / trả hàng NCC lập thành phiếu riêng — sổ MISA) ghi bút toán ĐẢO VẾ thay
+     *  vì bị bỏ qua. Chỉ cửa hàng gương bật: thiếu nó thì 156/1331 phồng đúng phần giảm trừ. */
+    opts: JournalOpts & { vatKhauTru?: boolean; phieuAm?: boolean } = {},
 ): Promise<JournalResult> {
     const result: JournalResult = { created: [] }
     if (!r?.code) return result
@@ -141,6 +143,13 @@ export async function postImportReceiptJournal(
     const branchId = opts.branchId ?? r.branchId ?? null
     const userId = opts.userId ?? null
     await chanKhoaSo(client, opts, branchId, date, `phiếu nhập ${r.code}`)
+    const ghiCoDau = (d: Parameters<typeof ghi>[1]) => opts.phieuAm && d.amount < 0
+        ? ghi(client, {
+            ...d, amount: -d.amount, description: `${d.description} (giảm trừ)`,
+            debitAccount: d.creditAccount, debitAccountName: d.creditAccountName,
+            creditAccount: d.debitAccount, creditAccountName: d.debitAccountName,
+        })
+        : ghi(client, d)
     const vat = Math.round(Number(r.vatAmount) || 0)
     const vatKhauTru = opts.vatKhauTru !== false
     const phiKhac = (Number(r.shippingFee) || 0) + (Number(r.importTax) || 0)
@@ -148,14 +157,14 @@ export async function postImportReceiptJournal(
     const giaTriKho = Math.round((Number(r.totalCost) || 0) + phiKhac + (vatKhauTru ? 0 : vat))
     const ncc = r.supplierName ? ` - NCC: ${r.supplierName}` : ''
 
-    if (await ghi(client, {
+    if (await ghiCoDau({
         date, description: `Nhập hàng ${r.code}${ncc}`,
         debitAccount: '156', debitAccountName: 'Hàng hóa',
         creditAccount: '331', creditAccountName: 'Phải trả người bán',
         amount: giaTriKho, reference: `IMP-${r.code}`, referenceType: 'import', branchId, userId,
     })) result.created.push({ type: 'import', ref: `IMP-${r.code}`, amount: giaTriKho })
 
-    if (vatKhauTru && vat > 0 && await ghi(client, {
+    if (vatKhauTru && vat !== 0 && await ghiCoDau({
         date, description: `Thuế GTGT đầu vào ${r.code}${ncc}`,
         debitAccount: '1331', debitAccountName: 'Thuế GTGT được khấu trừ của hàng hóa, dịch vụ',
         creditAccount: '331', creditAccountName: 'Phải trả người bán',
@@ -163,9 +172,9 @@ export async function postImportReceiptJournal(
     })) result.created.push({ type: 'import-vat', ref: `IMPVAT-${r.code}`, amount: vat })
 
     const daTra = Math.round(Number(r.paidAmount) || 0)
-    if (daTra > 0) {
+    if (daTra > 0 || (opts.phieuAm && daTra < 0)) {
         const tien = tkTien(null)
-        if (await ghi(client, {
+        if (await ghiCoDau({
             date, description: `Trả tiền NCC phiếu ${r.code}${ncc}`,
             debitAccount: '331', debitAccountName: 'Phải trả người bán',
             creditAccount: tien.code, creditAccountName: tien.name,

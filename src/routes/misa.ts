@@ -23,6 +23,7 @@ import { cacheDel } from '../lib/cache'
 import { docNhatKyTien, votTenKhach } from '../services/misaExcel'
 import { createJournalEntriesForTransaction } from '../lib/autoJournal'
 import { postImportReceiptJournal, refsOfImport } from '../lib/autoJournalPurchase'
+import { khopPhieuThu, canDoiTonDauKyGuong, goChungTuMisa, LoiGoChungTu } from '../lib/cuaHangGuong'
 import { doMuaHangMisa, tomTatMuaDeGhiLog } from '../services/misaImportMuaHang'
 import {
     MISA, MISA_DATA_TYPE, MISA_DEBT_TYPE, misaTime, testMisaConnection, clearMisaToken,
@@ -68,6 +69,7 @@ export const MISA_ENTITY_LABEL: Record<string, string> = {
     salesExcel: 'Bán hàng (đổ Excel)',
     purchasesExcel: 'Mua hàng (đổ Excel)',
     cashExcel: 'Thu/Chi tiền (đổ Excel)',
+    goChungTu: 'Gỡ chứng từ MISA không còn',
 }
 
 function safeEqual(a: string, b: string): boolean {
@@ -713,67 +715,6 @@ router.get('/sales', async (req: Request, res: Response) => {
  *     nhập từ KiotViet nên hai cái lệch nhau. Trả về CẢ HAI cách cắt kỳ để nhìn thấy độ lệch
  *     thay vì chọn hộ một cái rồi giấu cái kia.
  */
-/**
- * CÂN ĐỐI TỒN ĐẦU KỲ cho cửa hàng GƯƠNG (26/08/2026, chủ shop: "khi có phiếu
- * bán hàng thì tồn kho phải trừ vào").
- *
- * Bài toán: Product.stock của cửa hàng gương là ẢNH CHỤP tồn từ đồng bộ MISA
- * (thẩm quyền), và chứng từ tháng đang đổ ĐÃ NẰM TRONG ảnh chụp đó — cộng/trừ
- * thẳng vào stock là đếm trùng. Nhưng thẻ kho vẫn phải kể được chuyện nhập/bán.
- *
- * Lời giải kế toán: mỗi sản phẩm một dòng "Tồn đầu kỳ" = stock − Σ(biến động
- * chứng từ). Thẻ kho thành: tồn đầu kỳ + nhập − bán = ĐÚNG tồn hiện tại. Đổ
- * thêm tháng cũ (data 7 sau data 8) → Σ đổi → dòng đầu kỳ TỰ co lại, tổng bất
- * biến. Product.stock KHÔNG bị đụng — MISA vẫn là thẩm quyền tồn.
- */
-async function canDoiTonDauKyGuong(sp: any): Promise<{ taoMoi: number; capNhat: number }> {
-    const kq = { taoMoi: 0, capNhat: 0 }
-    // Tuần tự — PROD PRISMA_POOL_SIZE=1
-    const products = await sp.product.findMany({ select: { id: true, sku: true, name: true, stock: true } })
-    /* Tru MOI dong tru chinh dong ton dau ky — cua hang guong co the mang
-     * dong 'adjustment' cu cua dong bo ton MISA; chi tru sale+import la plug
-     * dem thieu va tong the kho phong gap doi (do 26/08: 645.963 vs 322.983). */
-    const sums = await sp.inventoryTransaction.groupBy({
-        by: ['productId'], _sum: { quantity: true },
-        where: { referenceType: { not: 'misa_opening' } },
-    }).catch(() => [] as any[])
-    const dauKyCu = await sp.inventoryTransaction.findMany({
-        where: { referenceType: 'misa_opening' },
-        select: { id: true, productId: true, quantity: true },
-    })
-    const minRow = await sp.inventoryTransaction.findFirst({
-        where: { referenceType: { not: 'misa_opening' } },
-        orderBy: { createdAt: 'asc' }, select: { createdAt: true },
-    })
-    const mapSum = new Map<string, number>((sums as any[]).map((x: any) => [String(x.productId), Number(x._sum?.quantity) || 0]))
-    const mapCu = new Map<string, { id: string; quantity: number }>(dauKyCu.map((x: any) => [String(x.productId), x]))
-    // Mốc: một ngày trước chứng từ sớm nhất — luỹ kế thẻ kho mở màn bằng tồn đầu kỳ
-    const mocTDK = minRow ? new Date(new Date(minRow.createdAt).getTime() - 86400000) : new Date()
-
-    for (const p of products) {
-        const mong = (Number(p.stock) || 0) - (mapSum.get(p.id) ?? 0)
-        const cu = mapCu.get(p.id)
-        if (!cu) {
-            if (mong === 0) continue
-            await sp.inventoryTransaction.create({
-                data: {
-                    type: 'adjustment', productId: p.id, productName: p.name, productSku: p.sku,
-                    quantity: mong, reason: 'Tồn đầu kỳ (cân đối với tồn MISA)',
-                    referenceId: 'MISA-TDK', referenceType: 'misa_opening',
-                    userName: 'Sổ MISA', createdAt: mocTDK,
-                },
-            })
-            kq.taoMoi++
-        } else if (Number(cu.quantity) !== mong) {
-            await sp.inventoryTransaction.update({
-                where: { id: cu.id }, data: { quantity: mong, createdAt: mocTDK },
-            })
-            kq.capNhat++
-        }
-    }
-    return kq
-}
-
 // ─── POST /api/misa/do-thanh-don-ban ────────────────────────────────────────
 /**
  * ĐỔ SỔ MISA THÀNH ĐƠN BÁN THẬT của một cửa hàng GƯƠNG (25/08/2026, chủ shop
@@ -828,7 +769,7 @@ router.post('/do-thanh-don-ban', async (req: Request, res: Response) => {
 
         const docs = await sp.misaSaleDoc.findMany({
             include: { lines: true },
-            orderBy: { ngayChungTu: 'asc' },
+            orderBy: [{ ngayChungTu: 'asc' }, { soChungTu: 'asc' }],
         })
         if (!docs.length) { res.json({ success: true, store: store.code, thongBao: 'Chưa có chứng từ MISA nào — đổ Excel trước đã' }); return }
 
@@ -838,42 +779,17 @@ router.post('/do-thanh-don-ban', async (req: Request, res: Response) => {
             categoryId = (await sp.category.create({ data: { name: 'MISA' }, select: { id: true } })).id
         }
 
-        /* BẰNG CHỨNG THU TIỀN (26/08/2026, chủ shop: "tất cả phải có phiếu thu
-         * mới tính"): đơn CHỈ được ghi nhận đã thu đúng bằng phần phiếu thu khớp
-         * được — ba tầng khớp, chặt trước lỏng sau:
-         *   1. trùng số chứng từ (PT bán lẻ = chính phiếu thu của nó)
-         *   2. diễn giải phiếu thu nhắc số hoá đơn/số chứng từ của đơn
-         *   3. cùng ngày + cùng số tiền, và cặp (ngày, tiền) là DUY NHẤT ở cả
-         *      hai phía — trùng lặp thì thà bỏ khớp còn hơn khớp bừa
-         * Không khớp được thì đơn là BÁN CHỊU: status partial, treo công nợ 131. */
+        /* BẰNG CHỨNG THU TIỀN (26/08/2026, chủ shop: "tất cả phải có phiếu thu mới tính"): đơn CHỈ được ghi đã thu
+         * bằng phần phiếu thu khớp được; không khớp thì là BÁN CHỊU (partial, treo 131). Luật khớp ba tầng ở
+         * lib/cuaHangGuong — khớp trọn bộ một lượt trước vòng ghi để kết quả không phụ thuộc thứ tự dòng. */
+        const ngayCua = (d: any): Date => d.ngayChungTu || d.ngayHachToan || d.createdAt
+        const tienCua = (d: any): number => (d.tongDoanhSo || 0) - (d.tongChietKhau || 0) - (d.tongTra || 0) + (d.tongThue || 0)
         const dsThuBc = await sp.cashReceipt.findMany({
-            where: { reference: { startsWith: 'MISA-' } },
+            where: { reference: { startsWith: 'MISA-' }, status: { not: 'cancelled' } },
             select: { reference: true, amount: true, date: true, description: true },
         })
-        const thuTheoRef = new Map<string, any>()
-        const thuTheoSo = new Map<string, any[]>()
-        const thuTheoNgayTien = new Map<string, any[]>()
-        const reSo = /\b(BH\d{4,}|PT\d{4,}|\d{5,8})\b/g
-        for (const t of dsThuBc) {
-            ;(t as any).daDung = false
-            thuTheoRef.set(String(t.reference), t)
-            for (const m of String(t.description || '').match(reSo) || []) {
-                const k = m.replace(/^0+/, '')
-                if (!thuTheoSo.has(k)) thuTheoSo.set(k, [])
-                thuTheoSo.get(k)!.push(t)
-            }
-            const kNT = `${new Date(t.date).toISOString().slice(0, 10)}|${Math.round(Number(t.amount) || 0)}`
-            if (!thuTheoNgayTien.has(kNT)) thuTheoNgayTien.set(kNT, [])
-            thuTheoNgayTien.get(kNT)!.push(t)
-        }
-        // Cặp (ngày, tiền) phía ĐƠN cũng phải duy nhất mới được khớp tầng 3
-        const demDonNgayTien = new Map<string, number>()
-        for (const d of docs) {
-            const ng = d.ngayChungTu || d.ngayHachToan || d.createdAt
-            const t = (d.tongDoanhSo || 0) - (d.tongChietKhau || 0) - (d.tongTra || 0) + (d.tongThue || 0)
-            const k = `${ng.toISOString().slice(0, 10)}|${Math.round(t)}`
-            demDonNgayTien.set(k, (demDonNgayTien.get(k) || 0) + 1)
-        }
+        const khopThu = khopPhieuThu(
+            docs.map((d: any) => ({ soChungTu: d.soChungTu, soHoaDon: d.soHoaDon, ngay: ngayCua(d), tien: tienCua(d) })), dsThuBc)
 
         const kq = {
             donMoi: 0, donCapNhat: 0, donCoHoaDon: 0, khachMoi: 0, khachDaCo: 0, spMoi: 0, spDaCo: 0,
@@ -887,8 +803,8 @@ router.post('/do-thanh-don-ban', async (req: Request, res: Response) => {
 
         for (const doc of docs) {
             const rn = `MISA-${doc.soChungTu}`
-            const ngay = doc.ngayChungTu || doc.ngayHachToan || doc.createdAt
-            const tien = (doc.tongDoanhSo || 0) - (doc.tongChietKhau || 0) - (doc.tongTra || 0) + (doc.tongThue || 0)
+            const ngay = ngayCua(doc)
+            const tien = tienCua(doc)
             kq.tongTien += tien
             const iso = ngay.toISOString().slice(0, 10)
             if (!kq.tuNgay || iso < kq.tuNgay) kq.tuNgay = iso
@@ -960,22 +876,8 @@ router.post('/do-thanh-don-ban', async (req: Request, res: Response) => {
                 })
             }
 
-            // ── Khớp phiếu thu (3 tầng — xem chú thích đầu hàm) ──
-            const bangChung: any[] = []
-            const tw = thuTheoRef.get(rn)
-            if (tw && !tw.daDung) { bangChung.push(tw); tw.daDung = true }
-            for (const kSo of [String(doc.soHoaDon || '').replace(/^0+/, ''), doc.soChungTu]) {
-                if (!kSo) continue
-                for (const t of thuTheoSo.get(kSo) || []) {
-                    if (!t.daDung) { bangChung.push(t); t.daDung = true }
-                }
-            }
-            if (!bangChung.length) {
-                const kNT = `${ngay.toISOString().slice(0, 10)}|${Math.round(tien)}`
-                const ung = (thuTheoNgayTien.get(kNT) || []).filter((t: any) => !t.daDung)
-                if (ung.length === 1 && demDonNgayTien.get(kNT) === 1) { bangChung.push(ung[0]); ung[0].daDung = true }
-            }
-            const daThu = Math.min(tien, bangChung.reduce((a, t) => a + (Number(t.amount) || 0), 0))
+            // ── Phiếu thu đã khớp ở đầu lượt ──
+            const { bangChung, daThu } = khopThu.get(doc.soChungTu)!
             const thuDu = daThu >= tien - 1
             if (bangChung.length) { kq.donThuKhop++; kq.tienThuKhop += daThu } else { kq.donBanChiu++ }
 
@@ -1301,7 +1203,7 @@ router.post('/do-thanh-phieu-nhap', async (req: Request, res: Response) => {
                 }).catch(() => null)
                 const phieuBt = await sp.importReceipt.findUnique({ where: { code } })
                 if (phieuBt) {
-                    const bt = await postImportReceiptJournal(sp, phieuBt as any, { userId: user.id, vatKhauTru })
+                    const bt = await postImportReceiptJournal(sp, phieuBt as any, { userId: user.id, vatKhauTru, phieuAm: true })
                         .catch((e: any) => { console.error('[misa] but toan phieu', code, e?.message); return { created: [] } })
                     kq.butToanMoi += bt.created.length
                 }
@@ -1320,6 +1222,31 @@ router.post('/do-thanh-phieu-nhap', async (req: Request, res: Response) => {
         res.json({ success: true, store: store.code, apply, soChungTu: docs.length, ...kq })
     } catch (e: any) {
         console.error('[misa] do-thanh-phieu-nhap:', e?.message || e, e?.stack?.split('\n')[1] || '')
+        res.status(500).json({ success: false, error: errMsg(e) })
+    }
+})
+
+// ─── POST /api/misa/go-chung-tu ─────────────────────────────────────────────
+/**
+ * GỠ CHỨNG TỪ CŨ MISA KHÔNG CÒN khỏi cửa hàng GƯƠNG (23/12/2026). Đổ lại sổ chỉ thêm và sửa, nên phiếu MISA đã xoá
+ * hoặc đánh số lại nằm lại và bị tính đôi với phiếu thay nó. Chỉ gỡ đúng danh sách nêu ra, sau các rào ở
+ * lib/cuaHangGuong.goChungTuMisa. Không khôi phục được ⇒ mặc định CHẠY THỬ.
+ * Body: { storeCode, mua?: string[], thu?: string[], kyVong: { tienMua, thueMua, tienThu }, apply?: true }
+ */
+router.post('/go-chung-tu', async (req: Request, res: Response) => {
+    try {
+        const b: any = req.body || {}
+        const store = await resolveStore(String(b.storeCode || ''))
+        if (!store) { res.status(404).json({ success: false, error: 'Không tìm thấy cửa hàng' }); return }
+        const kq = await goChungTuMisa(store.sp, {
+            mua: Array.isArray(b.mua) ? b.mua : [], thu: Array.isArray(b.thu) ? b.thu : [],
+            kyVong: b.kyVong || {}, apply: b.apply === true,
+        })
+        if (kq.apply) await cacheDel(`${store.schema}:*:dashboard:*`).catch(() => { })
+        res.json({ success: true, store: store.name, ...kq })
+    } catch (e: any) {
+        if (e instanceof LoiGoChungTu) { res.status(400).json({ success: false, error: e.message }); return }
+        console.error('[misa] go-chung-tu:', e?.message || e)
         res.status(500).json({ success: false, error: errMsg(e) })
     }
 })

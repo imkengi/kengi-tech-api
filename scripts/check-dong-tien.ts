@@ -193,6 +193,29 @@ async function main() {
     }
     ok('5g. Trả hàng hoàn tiền (RF-, tổng âm) ⇒ Chi «Hoàn tiền khách»', tim(kq, 'rf:rf-0001')?.chieu === 'chi' && tim(kq, 'rf:rf-0001')?.tien === 150_000)
 
+    console.log('\n5b. Cửa hàng gương (đơn + phiếu thu đổ từ sổ MISA)')
+    {
+        // Đơn MISA- ghi «đã thu» bằng chính phiếu thu MISA- khớp được ⇒ cộng cả hai là đếm đôi (23/12/2026)
+        const m = tinhDongTien(dauVao({
+            hoaDon: [
+                hd('m1', { receiptNumber: 'MISA-PT00001', ngayBan: D('2026-11-05T03:00:00Z'), total: 500_000, amountReceived: 500_000 }),
+                hd('m2', { receiptNumber: 'MISA-BH00002', ngayBan: D('2026-11-06T03:00:00Z'), status: 'partial', total: 900_000, amountReceived: 200_000 }),
+                hd('m3', { receiptNumber: 'MISA-BH00003', ngayBan: D('2026-11-07T03:00:00Z'), status: 'partial', total: 100_000 }),
+                hd('m4', { receiptNumber: 'HD000004', ngayBan: D('2026-11-08T03:00:00Z'), total: 70_000, amountReceived: 70_000 }),
+            ],
+            phieuThu: [
+                pt('mt1', { reference: 'MISA-PT00001', amount: 500_000, description: 'Bán hàng' }),
+                pt('mt2', { reference: 'MISA-NT00009', amount: 200_000, receivedVia: 'Chuyển khoản', description: 'Khách chuyển khoản', date: D('2026-11-20T03:00:00Z') }),
+            ],
+            phieuThuKV: [], traNo: [], phieuChi: [],
+        }))
+        ok('5l. Mỗi đồng một lần: 500.000 + 200.000 từ phiếu thu + 70.000 đơn thường = 770.000', m.tongHop.tongThu === 770_000, m.tongHop.tongThu)
+        ok('5m. Đơn MISA- không đẻ dòng thu riêng; đơn thường vẫn lấy tiền khách đưa', !tim(m, 'hd:m1') && !tim(m, 'hd:m2') && tim(m, 'hd:m4')?.tien === 70_000)
+        ok('5n. Phiếu thu trùng số đơn ⇒ Bán hàng; không trùng ⇒ Thu khác, đúng ngày thu',
+            tim(m, 'pt:mt1')?.nhom === 'ban-hang' && tim(m, 'pt:mt2')?.nhom === 'thu-khac' && tim(m, 'pt:mt2')?.ngay === '2026-11-20')
+        ok('5o. Phần còn nợ vẫn tính theo số đã thu ghi trên đơn: 700.000 + 100.000', m.tongHop.khongTinh.banChiu.soDon === 2 && m.tongHop.khongTinh.banChiu.tien === 800_000, m.tongHop.khongTinh.banChiu)
+    }
+
     console.log('\n6. Tổng')
     const th = kq.tongHop
     ok('6a. Tổng thu = 6.360.000 (đúng một lần mỗi đồng)', th.tongThu === 6_360_000, th.tongThu)
