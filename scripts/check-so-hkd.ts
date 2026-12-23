@@ -17,7 +17,7 @@ import fs from 'fs'
 import path from 'path'
 import {
     docTheoLo, xepTheoNgayChungTu, tinhSoS2c, nhomChiPhiS2c, soLuongGoc,
-    docPhiSanTheoMaDon, maDonCuaPhieu, phiSanRong, TY_LE_THUE_SAN_TRONG_PHI,
+    docPhiSanTheoMaDon, maDonCuaPhieu, phiSanRong, tachTienSanGiu, phiSanKy, TY_LE_THUE_SAN_TRONG_PHI, type QuyetToanDon,
     CHON_PHIEU_S2C, CHON_PHIEU_S2D, CHON_PHIEU_TON, CHON_HANG_DONG_NHAP, LO_PHIEU_SO,
     theoNgayChungTu, sqlNgayChungTuTrongKy,
 } from '../src/lib/soHoKinhDoanh'
@@ -258,10 +258,13 @@ async function soatPhiSan() {
         p('ONLINE-SPE-C3', 150_000),                    // chưa quyết toán ⇒ không có trong Map
         p('ONLINE-MII-D4', 500_000),                    // Shopee MII: không có phí sàn, không phải "thiếu phí"
         p('HD0001', 300_000),                           // bán quầy
-        p('ONLINE-SPE-E5', 200_000),                    // hoàn tiền: phí 350.000 > tiền phiếu ⇒ kẹp 200.000
+        p('ONLINE-SPE-E5', 200_000),                    // đơn trả, thực nhận âm: phí 350.000 > tiền phiếu ⇒ kẹp 200.000
         p('ONLINE-SPE-F6', 80_000),                     // đã quyết toán, phí thật = 0 ⇒ không dòng, KHÔNG phải thiếu
     ]
-    const phi = new Map<string, number>([['SPE-A1', 30_000], ['TIK-B2', 20_000], ['SPE-E5', 350_000], ['SPE-F6', 0], ['MII-D4', 99_999]])
+    const phi = new Map<string, QuyetToanDon>([
+        ['SPE-A1', { phi: 30_000, nhan: 170_000 }], ['TIK-B2', { phi: 20_000, nhan: 80_000 }], ['SPE-E5', { phi: 350_000, nhan: -150_000 }],
+        ['SPE-F6', { phi: 0, nhan: 80_000 }], ['MII-D4', { phi: 99_999, nhan: 1 }],
+    ])
     const kq = tinhSoS2c(txs, [{ id: 'x1', category: 'd', description: 'Nạp ví quảng cáo Shopee', amount: 1000, date: ngay }], fmtDate, phi)
     const dongPhi = kq.rows.filter((r: any) => r.soChungTu === 'PHI-SAN')
     ca('phí sàn: MỘT dòng cho cả ngày, nhóm (d)', dongPhi.length === 1 && dongPhi[0].nhom === 'd', JSON.stringify(dongPhi))
@@ -273,6 +276,7 @@ async function soatPhiSan() {
     ca('summary.phiSan: thuế trong phí = 3.000 + 1.500 + 3.000', Math.abs((s?.thueTrongPhi ?? 0) - 7_500) < 1e-6, String(s?.thueTrongPhi))
     ca('summary.phiSan: đếm phiếu chi mang tên sàn để nhắc soát trùng', s?.phieuChiMangTenSan === 1)
     ca('tổng chi phí cộng đủ phí sàn', kq.summary.tongChiPhi === 245_500 + 1000)
+    ca('phải im: phí + thực nhận khớp tiền phiếu, đơn trả thực nhận âm ⇒ không dòng giảm giá', !kq.rows.some((r: any) => r.soChungTu === 'GIAM-GIA') && s?.giamGia === 0 && s?.sanBu === 0)
     const khongSan = tinhSoS2c([p('HD9', 100_000)], [], fmtDate, new Map())
     ca('phải im: không bán sàn ⇒ không dòng phí, phiSan báo 0 đơn', !khongSan.rows.some((r: any) => r.soChungTu === 'PHI-SAN') && khongSan.summary.phiSan?.soDonSan === 0)
     const hong = tinhSoS2c(txs, [], fmtDate, null)
@@ -290,12 +294,12 @@ async function soatPhiSan() {
             if (sql.includes('to_regclass')) return [{ co: coBang }]
             if (sql.includes('FROM "OnlineOrder"')) {
                 if (!sql.includes('"netRevenue" <> 0') || !sql.includes('"platformFeeRate"')) throw new Error('đọc phí KHÔNG lọc đơn đã quyết toán')
-                return (ds || []).filter(m => m.endsWith('1')).map(m => ({ ma: m, phi: 1000 }))
+                return (ds || []).filter(m => m.endsWith('1')).map(m => ({ ma: m, phi: 1000, nhan: 9000 }))
             }
             if (sql.includes('FROM "PhiSanDon"')) {
                 if (!sql.includes('"netRevenue" <> 0')) throw new Error('PhiSanDon phải bỏ dòng netRevenue = 0 (chưa lấy được)')
                 if ((ds || []).some(m => m.endsWith('1'))) throw new Error('hỏi PhiSanDon cả mã đã có phí')
-                return (ds || []).filter(m => m.endsWith('2')).map(m => ({ ma: m, phi: 2000 }))
+                return (ds || []).filter(m => m.endsWith('2')).map(m => ({ ma: m, phi: 2000, nhan: 8000 }))
             }
             throw new Error('câu SQL lạ: ' + sql.slice(0, 60))
         },
@@ -303,12 +307,64 @@ async function soatPhiSan() {
     const ma = Array.from({ length: 2500 }, (_, i) => `SPE-${i}`)
     const m1 = await docPhiSanTheoMaDon(gia(true), [...ma, 'SPE-1', ''])
     ca('docPhiSanTheoMaDon: OnlineOrder đọc 3 lô (2500 mã, bỏ trùng/rỗng)', cau.filter(c => c.includes('FROM "OnlineOrder"')).length === 3, String(cau.length))
-    ca('… mã đuôi 1 lấy từ OnlineOrder, đuôi 2 từ PhiSanDon, còn lại KHÔNG có', m1.get('SPE-1') === 1000 && m1.get('SPE-2') === 2000 && !m1.has('SPE-3'))
+    ca('… mã đuôi 1 lấy từ OnlineOrder, đuôi 2 từ PhiSanDon, còn lại KHÔNG có', m1.get('SPE-1')?.phi === 1000 && m1.get('SPE-2')?.phi === 2000 && !m1.has('SPE-3'))
+    ca('… kèm tiền thực nhận (thiếu nó thì không biết shop giảm bao nhiêu)', m1.get('SPE-1')?.nhan === 9000 && m1.get('SPE-2')?.nhan === 8000)
     cau.length = 0
     const m2 = await docPhiSanTheoMaDon(gia(false), ['SPE-2', 'SPE-11'])
-    ca('… cửa hàng chưa có bảng PhiSanDon: không hỏi bảng đó', !cau.some(c => c.includes('FROM "PhiSanDon"')) && m2.get('SPE-11') === 1000 && !m2.has('SPE-2'))
+    ca('… cửa hàng chưa có bảng PhiSanDon: không hỏi bảng đó', !cau.some(c => c.includes('FROM "PhiSanDon"')) && m2.get('SPE-11')?.phi === 1000 && !m2.has('SPE-2'))
     cau.length = 0
     ca('… danh sách rỗng: không chạy câu nào', (await docPhiSanTheoMaDon(gia(true), [])).size === 0 && cau.length === 0)
+}
+
+/* ── 3c. Shop giảm giá trên đơn sàn là chi phí (nhóm e) — 23/12/2026 ─────────────────────────
+ * Phiếu Shopee ghi giá trước giảm giá combo, phí Shopee tính trên giá sau giảm ⇒ phần giảm nằm ngoài cả hai và sổ cũ coi
+ * là lãi. Phải kêu: phiếu hụt so với phí + thực nhận. Phải im: khớp, chưa quyết toán, đơn trả. Doanh thu KHÔNG đổi. */
+async function soatGiamGia() {
+    const n1 = new Date('2026-05-02T03:00:00Z'), n2 = new Date('2026-05-03T03:00:00Z')
+    const p = (so: string, total: number, ngay: Date, giaVon = 0) => ({ id: so, receiptNumber: so, transactionDate: ngay, subtotal: total, discount: 0, total, items: giaVon ? [{ quantity: 1, product: { costPrice: giaVon } }] : [] })
+    const bang = (a: { phi: number; giam: number; thue: number; bu: number }, phi: number, giam: number, thue: number, bu: number) =>
+        [a.phi - phi, a.giam - giam, a.thue - thue, a.bu - bu].every(x => Math.abs(x) < 1e-6)
+
+    ca('combo: phiếu 400.000, giá sau giảm 300.000 (phí 60.000, nhận 240.000) ⇒ giảm 100.000, phí 54.000, thuế 6.000', bang(tachTienSanGiu(400_000, { phi: 60_000, nhan: 240_000 }), 54_000, 100_000, 6_000, 0))
+    ca('khớp đủ: giảm = 0', bang(tachTienSanGiu(200_000, { phi: 30_000, nhan: 170_000 }), 27_000, 0, 3_000, 0))
+    ca('sàn bù giá 20.000 (phiếu ghi giá khách trả) ⇒ bớt vào phí, không thành giảm giá', bang(tachTienSanGiu(100_000, { phi: 30_000, nhan: 90_000 }), 8_500, 0, 1_500, 20_000))
+    ca('sàn bù nhiều hơn phí ⇒ phí âm (ghi giảm chi phí), không kẹp về 0', bang(tachTienSanGiu(50_000, { phi: 5_000, nhan: 60_000 }), -10_750, 0, 750, 15_000))
+    ca('sàn báo phí 0 mà trả thiếu 25.000 ⇒ tính vào phí sàn, KHÔNG gọi là giảm giá', bang(tachTienSanGiu(100_000, { phi: 0, nhan: 75_000 }), 23_500, 0, 1_500, 0))
+    ca('đơn trả (thực nhận âm) ⇒ không giảm giá, phí kẹp ≤ tiền phiếu', bang(tachTienSanGiu(200_000, { phi: 350_000, nhan: -150_000 }), 200_000, 0, 3_000, 0) && bang(tachTienSanGiu(200_000, { phi: 20_000, nhan: -5_000 }), 17_000, 0, 3_000, 0))
+    let lech = 0
+    for (let tien = 0; tien <= 300_000; tien += 37_000) for (let phi = 0; phi <= 90_000; phi += 11_000) for (let nhan = 1_000; nhan <= 330_000; nhan += 41_000) {
+        const x = tachTienSanGiu(tien, { phi, nhan })
+        if (Math.abs(tien - x.phi - x.giam - x.thue - nhan) > 1e-6 || x.giam < 0 || x.thue < 0 || x.thue > tien * TY_LE_THUE_SAN_TRONG_PHI + 1e-6) lech++
+    }
+    ca('thực nhận dương: tiền phiếu = phí + giảm + thuế sàn + thực nhận, mọi tổ hợp', lech === 0, String(lech))
+
+    const txs = [p('ONLINE-SPE-1', 400_000, n1, 150_000), p('ONLINE-SPE-2', 250_000, n1), p('ONLINE-TIK-3', 100_000, n1), p('ONLINE-SPE-4', 90_000, n1), p('ONLINE-SPE-5', 500_000, n2), p('HD1', 70_000, n2)]
+    const qt = new Map<string, QuyetToanDon>([
+        ['SPE-1', { phi: 60_000, nhan: 240_000 }],      // giảm 100.000
+        ['SPE-2', { phi: 40_000, nhan: 180_000 }],      // giảm 30.000
+        ['TIK-3', { phi: 30_000, nhan: 90_000 }],       // sàn bù 20.000
+        ['SPE-5', { phi: 100_000, nhan: 350_000 }],     // giảm 50.000 — SPE-4 chưa quyết toán
+    ])
+    const kq = tinhSoS2c(txs, [], fmtDate, qt), khong = tinhSoS2c(txs, [], fmtDate)
+    const giam = kq.rows.filter((r: any) => r.soChungTu === 'GIAM-GIA')
+    ca('giảm giá: MỘT dòng mỗi ngày, nhóm (e), 130.000 và 50.000', giam.length === 2 && giam.every((r: any) => r.nhom === 'e' && r.doanhThu === 0) && giam[0].chiPhi === 130_000 && giam[1].chiPhi === 50_000, JSON.stringify(giam))
+    ca('… nói rõ số đơn', /2 đơn sàn/.test(giam[0]?.dienGiai || '') && /1 đơn sàn/.test(giam[1]?.dienGiai || ''))
+    ca('… summary: 180.000 của 3 đơn, nằm trong nhóm (e) và tổng chi phí', kq.summary.phiSan?.giamGia === 180_000 && kq.summary.phiSan?.soDonGiamGia === 3 && kq.summary.chiPhiTheoNhom.e.soTien === 180_000)
+    ca('… dòng phí sàn nói phần sàn bù giá đã bớt', /đã bớt 20\.000đ sàn bù giá/.test(kq.rows.find((r: any) => r.soChungTu === 'PHI-SAN')?.dienGiai || '') && kq.summary.phiSan?.sanBu === 20_000)
+    ca('doanh thu và số phiếu GIỮ NGUYÊN', kq.summary.tongDoanhThu === khong.summary.tongDoanhThu && kq.rows.filter((r: any) => r.doanhThu > 0).length === txs.length)
+    const nhan = 240_000 + 180_000 + 90_000 + 350_000, thue = (400_000 + 250_000 + 100_000 + 500_000) * TY_LE_THUE_SAN_TRONG_PHI
+    ca('lãi sổ = tiền sàn trả + thuế sàn giữ hộ + phiếu chưa quyết toán + bán quầy − giá vốn', Math.abs(kq.summary.chenhLech - (nhan + thue + 90_000 + 70_000 - 150_000)) < 1e-6, String(kq.summary.chenhLech))
+    const buLon = tinhSoS2c([p('ONLINE-TIK-9', 50_000, n1)], [], fmtDate, new Map([['TIK-9', { phi: 5_000, nhan: 60_000 }]]))
+    ca('ngày sàn bù nhiều hơn phí: dòng phí âm vẫn vào sổ, tổng đúng', buLon.rows.some((r: any) => r.soChungTu === 'PHI-SAN' && r.chiPhi === -10_750) && buLon.summary.tongChiPhi === -10_750)
+    ca('đọc hỏng (null): không dòng giảm giá nào', !tinhSoS2c(txs, [], fmtDate, null).rows.some((r: any) => r.soChungTu === 'GIAM-GIA'))
+
+    /* phiSanKy (SQL) — cùng luật; phí và thực nhận phải lấy từ CÙNG một nguồn cho mỗi đơn. */
+    let sql = ''
+    const ky = await phiSanKy({ $queryRawUnsafe: async (s: string) => { if (s.includes('to_regclass')) return [{ co: true }]; sql = s; return [{ so: 9, thieu: 2, gop: 100, giam: 40, rong: 60 }] } }, n1, n2)
+    ca('phiSanKy trả riêng phần giảm giá', ky.giamGia === 40 && ky.phiRong === 60 && ky.phiGop === 100 && ky.soDon === 9 && ky.soDonChuaCoPhi === 2, JSON.stringify(ky))
+    const chon = [...sql.matchAll(/CASE WHEN ([\s\S]*?) THEN o\."(\w+)" ELSE f\."(\w+)" END/g)].map(m => [m[1], m[2], m[3]])
+    ca('… phí và thực nhận chọn OnlineOrder/PhiSanDon theo CÙNG điều kiện', chon.length === 2 && chon[0][0] === chon[1][0] && chon[0][1] === 'platformFee' && chon[0][2] === 'platformFee' && chon[1][1] === 'netRevenue' && chon[1][2] === 'netRevenue', JSON.stringify(chon.map(c => c.slice(1))))
+    ca('… giảm giá chỉ khi thực nhận dương VÀ sàn có báo phí', /WHEN nhan > 0 AND phi > 0 THEN GREATEST\(tien - nhan - phi, 0\) ELSE 0 END AS giam/.test(sql))
 }
 
 /* ── 4. Cột trong CHON_* có thật trong schema-store.prisma, không quan hệ nào xin nguyên hàng ── */
@@ -374,6 +430,8 @@ function soatRoute() {
         ca(`${duong}: không còn p.transaction.findMany( một lượt`, !/p\.transaction\.findMany\(/.test(t))
         ca(`${duong}: không Promise.all (pool 1 kết nối)`, !/Promise\.all\(/.test(t))
     }
+    ca('tờ khai 01/CNKD: chi phí cộng CẢ phí sàn lẫn phần shop giảm giá, và nói ra trong lời giải thích',
+        /chiPhiKy: cp \? cp\.giaVon \+ cp\.chiPhi \+ cp\.phiSan\.phiRong \+ cp\.phiSan\.giamGia : 0/.test(src) && /shop giảm giá trên đơn sàn \$\{vnd\(cp\.phiSan\.giamGia/.test(src))
     ca('/hkd/s3: dùng tinhSoS2c', /tinhSoS2c\(/.test(than('/hkd/s3')))
     ca('/hkd/s3: đọc phí sàn và truyền vào tinhSoS2c', /docPhiSanTheoMaDon\(/.test(than('/hkd/s3')) && /tinhSoS2c\([^)]*phiSan\)/.test(than('/hkd/s3')))
     ca('chiPhiHkdKy: giá vốn theo đơn vị gốc + phí sàn', /baseQuantity/.test(src.slice(src.indexOf('async function chiPhiHkdKy'), src.indexOf('async function doanhThuSanKy'))) && /phiSanKy\(/.test(src.slice(src.indexOf('async function chiPhiHkdKy'), src.indexOf('async function doanhThuSanKy'))))
@@ -453,6 +511,7 @@ async function main() {
     soatXep()
     soatS2c()
     await soatPhiSan()
+    await soatGiamGia()
     soatCot()
     soatRoute()
     soatNgayChungTu()

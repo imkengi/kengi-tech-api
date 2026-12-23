@@ -39,6 +39,8 @@ interface Gia {
     soNgayCoBan?: number
     /** Phí sàn ròng (đã trừ thuế sàn) của đơn đã quyết toán; số đơn sàn chưa có số phí */
     phiSan?: number
+    /** Phần shop giảm giá cho khách trên đơn sàn đã quyết toán */
+    giamGiaSan?: number
     donChuaCoPhi?: number
     loi?: { tx?: boolean; san?: boolean; chiPhi?: boolean; phiSan?: boolean }
 }
@@ -57,7 +59,7 @@ function fake(g: Gia) {
                 if (!sql.includes("NOT LIKE 'ONLINE-MII-%'") || !sql.includes('"netRevenue" <> 0')) {
                     throw new Error('phí sàn phải bỏ đơn MII và CHỈ lấy đơn đã quyết toán')
                 }
-                return [{ so: 10, thieu: g.donChuaCoPhi ?? 0, gop: (g.phiSan ?? 0) * 1.1, rong: g.phiSan ?? 0 }]
+                return [{ so: 10, thieu: g.donChuaCoPhi ?? 0, gop: (g.phiSan ?? 0) * 1.1, giam: g.giamGiaSan ?? 0, rong: g.phiSan ?? 0 }]
             }
             if (sql.includes('COUNT(DISTINCT')) return [{ n: g.soNgayCoBan ?? 400 }]
             if (sql.includes('"OnlineOrder"')) {
@@ -182,6 +184,11 @@ async function main() {
     ok('… TNCN 17% × 300tr = 51tr (bỏ quên phí sàn ⇒ 136tr)', coPhiSan.phaiNop.tncn === 51 * TR, coPhiSan.phaiNop.tncn)
     ok('… nói rõ chi phí đã gồm phí sàn + nhắc lấy hoá đơn phí sàn', coPhiSan.ghiChu.some(g => /phí sàn TMĐT/.test(g) && /hoá đơn phí sàn/.test(g)), coPhiSan.ghiChu)
     ok('… phải im về phí sàn khi không bán sàn', !lon.ghiChu.some(g => /phí sàn/.test(g)), lon.ghiChu)
+    ok('… phải im về giảm giá khi shop không giảm giá trên sàn', !coPhiSan.ghiChu.some(g => /shop giảm giá/.test(g)), coPhiSan.ghiChu)
+    const coGiam = await tinhChuyenDoiHKD(fake({ doanhThu: 4 * TY, giaVon: 3 * TY, chiPhi: 200 * TR, phiSan: 500 * TR, giamGiaSan: 100 * TR }), KY_NAM, { nam: 2026 })
+    ok('shop giảm giá trên đơn sàn là chi phí: thu nhập 300tr − 100tr = 200tr, TNCN 34tr', coGiam.cachTinhTncn.thuNhapQuyNam === 200 * TR && coGiam.phaiNop.tncn === 34 * TR, coGiam.cachTinhTncn)
+    ok('… GTGT không đổi (doanh thu giữ nguyên)', coGiam.phaiNop.gtgt === coPhiSan.phaiNop.gtgt, coGiam.phaiNop.gtgt)
+    ok('… nói rõ chi phí đã gồm phần shop giảm giá + nhắc giữ báo cáo của sàn', coGiam.ghiChu.some(g => /shop giảm giá/.test(g) && /báo cáo quyết toán/.test(g)), coGiam.ghiChu)
     const chuaQt = await tinhChuyenDoiHKD(fake({ doanhThu: 4 * TY, giaVon: 3 * TY, phiSan: 100 * TR, donChuaCoPhi: 12 }), KY_NAM, { nam: 2026 })
     ok('đơn sàn chưa quyết toán: KHÔNG ước tính phí, nói ra TNCN có thể cao hơn', chuaQt.ghiChu.some(g => /12 đơn sàn chưa có số phí/.test(g)), chuaQt.ghiChu)
     const hongPhi = await tinhChuyenDoiHKD(fake({ doanhThu: 4 * TY, giaVon: 3 * TY, loi: { phiSan: true } }), KY_NAM, { nam: 2026 })

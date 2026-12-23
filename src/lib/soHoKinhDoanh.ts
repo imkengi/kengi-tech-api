@@ -143,7 +143,7 @@ const NHAN_NHOM_S2C: Record<string, string> = {
     e: '(e) Chi phí khác',
 }
 
-/* ── Phí sàn TMĐT — chi phí dịch vụ mua ngoài (nhóm d) ───────────────────────────────────
+/* ── Phí sàn TMĐT (nhóm d) và phần shop giảm giá trên đơn sàn (nhóm e) ───────────────────
  * Phiếu ONLINE-<mã đơn> ghi doanh thu theo GIÁ KHÁCH TRẢ (services/orderSync), còn phí sàn (hoa hồng, thanh toán,
  * dịch vụ, vận chuyển shop chịu, affiliate…) bị sàn trừ lúc trả tiền nên KHÔNG nằm trong phiếu chi nào. Trước
  * 03/12/2026 sổ S2c và phần tính TNCN trên thu nhập bỏ quên nó: thu nhập chịu thuế phình đúng bằng phí sàn — với
@@ -153,6 +153,12 @@ const NHAN_NHOM_S2C: Record<string, string> = {
  * CHỈ lấy phí của đơn ĐÃ QUYẾT TOÁN — cùng luật thẻ Lãi/Lỗ (lib/phiSanGiuLai.daQuyetToanSql): chủ shop đã chốt KHÔNG
  * ước tính phí (06/09/2026). Đơn chưa có số phí thật ⇒ đếm vào `soDonChuaCoPhi` để sổ NÓI chi phí còn thiếu phần
  * đó, không tự điền. Đơn Shopee MII (S-Retail mua theo giá nhập) không có phí sàn ⇒ không tính là đơn sàn.
+ *
+ * SHOP GIẢM GIÁ (chủ shop duyệt trừ 23/12/2026). Phiếu và hoá đơn Shopee ghi giá hàng TRƯỚC giảm giá combo (chốt
+ * 06/09/2026: hoá đơn theo giá hàng, khoản giảm là chi phí khuyến mãi), còn phí Shopee = giá SAU giảm − tiền trả shop.
+ * Phần giảm nằm ngoài cả hai số đó nên sổ cũ coi nó là lãi. Nó đúng bằng tiền phiếu − phí − thực nhận của đơn đã quyết
+ * toán (tachTienSanGiu) ⇒ nhóm (e) «các khoản chi khác phục vụ trực tiếp» (điểm e khoản 1 Điều 6 NĐ 68/2026).
+ * Doanh thu, phiếu bán và hoá đơn GIỮ NGUYÊN — đừng sửa bằng cách hạ doanh thu.
  */
 
 /**
@@ -175,6 +181,37 @@ export function phiSanRong(phiGop: number, tienPhieu: number): number {
     return Math.min(tien, Math.max(0, phi - tien * TY_LE_THUE_SAN_TRONG_PHI))
 }
 
+/** Số sàn báo cho một đơn ĐÃ quyết toán. */
+export interface QuyetToanDon {
+    /** Phí gộp sàn trừ — lẫn cả thuế sàn khấu trừ */
+    phi: number
+    /** Tiền shop thực nhận; ÂM = đơn trả, sàn đòi lại tiền */
+    nhan: number
+}
+
+/**
+ * Phần tiền phiếu shop KHÔNG nhận được của một đơn đã quyết toán, tách thành chi phí: `phi` = phí sàn (nhóm d, đã trừ
+ * `thue` = thuế sàn khấu trừ), `giam` = shop giảm giá cho khách (nhóm e). Thực nhận dương thì luôn có
+ * tiền phiếu = phi + giam + thue + thực nhận:
+ *  - phí + thực nhận < tiền phiếu ⇒ phần hụt là shop giảm giá (combo Shopee: phiếu ghi giá trước giảm);
+ *  - phí + thực nhận > tiền phiếu ⇒ sàn BÙ giá cho khách rồi trả lại shop (đơn TikTok cũ ghi giá khách trả) — `bu`, đã
+ *    bớt vào `phi`: không bỏ qua (chi phí sẽ khai thừa) và không đẻ thêm doanh thu ngoài phiếu;
+ *  - sàn không báo phí (0) mà trả thiếu ⇒ tiền sàn giữ, tính vào phí sàn; chưa có gì cho biết đó là giảm giá.
+ * Thực nhận âm (đơn trả) ⇒ phần hụt là tiền trả lại khách, không phải giảm giá: chỉ tính phí, kẹp như phiSanRong.
+ * ⚠ phiSanKy viết lại đúng luật này bằng SQL — sửa một bên phải sửa cả hai.
+ */
+export function tachTienSanGiu(tienPhieu: number, qt: QuyetToanDon): { phi: number; giam: number; thue: number; bu: number } {
+    const tien = Math.max(0, Number(tienPhieu) || 0)
+    const phiGop = Math.max(0, Number(qt.phi) || 0)
+    const nhan = Number(qt.nhan) || 0
+    const thueToiDa = tien * TY_LE_THUE_SAN_TRONG_PHI
+    if (nhan <= 0) return { phi: phiSanRong(phiGop, tien), giam: 0, thue: Math.min(phiGop, thueToiDa), bu: 0 }
+    const giu = tien - nhan
+    const thue = Math.min(phiGop > 0 ? phiGop : Math.max(0, giu), thueToiDa)
+    const giam = phiGop > 0 ? Math.max(0, giu - phiGop) : 0
+    return { phi: giu - giam - thue, giam, thue, bu: Math.max(0, phiGop - giu) }
+}
+
 /** Mã đơn sàn của phiếu `ONLINE-<mã đơn>`; phiếu khác và phiếu Shopee MII ⇒ null. */
 export function maDonCuaPhieu(soPhieu: string | null | undefined): string | null {
     const s = String(soPhieu || '')
@@ -185,13 +222,13 @@ export function maDonCuaPhieu(soPhieu: string | null | undefined): string | null
 const DO_BANG_GIU = `SELECT to_regclass('"PhiSanDon"') IS NOT NULL AS co`
 
 /**
- * Phí sàn GỘP theo mã đơn, CHỈ đơn đã quyết toán: đơn còn ở OnlineOrder và đã có số thật thì lấy ở đó, không thì lấy
- * phí giữ lại ở PhiSanDon (đơn cron đã dọn; netRevenue = 0 ở đó là "đã hỏi mà sàn chưa có số"). Không có số ⇒ không
- * có trong Map. Đọc THEO LÔ 1000 mã (sổ cả năm có hàng chục nghìn đơn). Lỗi thì ném ra — nơi gọi phải NÓI là chưa
- * đọc được phí, không được coi như phí = 0.
+ * Phí sàn GỘP + tiền thực nhận theo mã đơn, CHỈ đơn đã quyết toán: đơn còn ở OnlineOrder và đã có số thật thì lấy ở
+ * đó, không thì lấy số giữ lại ở PhiSanDon (đơn cron đã dọn; netRevenue = 0 ở đó là "đã hỏi mà sàn chưa có số"). Không
+ * có số ⇒ không có trong Map. Đọc THEO LÔ 1000 mã (sổ cả năm có hàng chục nghìn đơn). Lỗi thì ném ra — nơi gọi phải
+ * NÓI là chưa đọc được phí, không được coi như phí = 0.
  */
-export async function docPhiSanTheoMaDon(p: any, maDon: string[]): Promise<Map<string, number>> {
-    const phi = new Map<string, number>()
+export async function docPhiSanTheoMaDon(p: any, maDon: string[]): Promise<Map<string, QuyetToanDon>> {
+    const phi = new Map<string, QuyetToanDon>()
     const ds = [...new Set(maDon.filter(Boolean))]
     if (!ds.length) return phi
     /* Dò bảng trước thay vì bắt lỗi: Prisma vẫn in lỗi ra log dù đã bắt (cửa hàng chưa migrate PhiSanDon). */
@@ -200,19 +237,19 @@ export async function docPhiSanTheoMaDon(p: any, maDon: string[]): Promise<Map<s
     for (let i = 0; i < ds.length; i += 1000) {
         const lo = ds.slice(i, i + 1000)
         const don: any[] = await p.$queryRawUnsafe(
-            `SELECT o."orderNumber" AS ma, o."platformFee"::float8 AS phi FROM "OnlineOrder" o
+            `SELECT o."orderNumber" AS ma, o."platformFee"::float8 AS phi, o."netRevenue"::float8 AS nhan FROM "OnlineOrder" o
              WHERE o."orderNumber" = ANY($1::text[]) AND ${daQuyetToanSql('o')}`,
             lo,
         )
-        for (const o of don) phi.set(String(o.ma), Number(o.phi) || 0)
+        for (const o of don) phi.set(String(o.ma), { phi: Number(o.phi) || 0, nhan: Number(o.nhan) || 0 })
         const thieu = lo.filter(m => !phi.has(m))
         if (!thieu.length || !coBangGiu) continue
         const giu: any[] = await p.$queryRawUnsafe(
-            `SELECT f."orderNumber" AS ma, f."platformFee"::float8 AS phi FROM "PhiSanDon" f
+            `SELECT f."orderNumber" AS ma, f."platformFee"::float8 AS phi, f."netRevenue"::float8 AS nhan FROM "PhiSanDon" f
              WHERE f."orderNumber" = ANY($1::text[]) AND f."netRevenue" <> 0`,
             thieu,
         )
-        for (const d of giu) phi.set(String(d.ma), Number(d.phi) || 0)
+        for (const d of giu) phi.set(String(d.ma), { phi: Number(d.phi) || 0, nhan: Number(d.nhan) || 0 })
     }
     return phi
 }
@@ -235,8 +272,10 @@ export const sqlNgayChungTuTrongKy = (bi = 't') =>
     `((${bi}."transactionDate" >= $1 AND ${bi}."transactionDate" <= $2) OR (${bi}."transactionDate" IS NULL AND ${bi}."createdAt" >= $1 AND ${bi}."createdAt" <= $2))`
 
 export interface PhiSanCuaKy {
-    /** Phí tính vào chi phí (đã trừ thuế sàn, kẹp ≤ tiền phiếu) */
+    /** Phí tính vào chi phí nhóm (d): đã trừ thuế sàn khấu trừ và phần sàn bù giá */
     phiRong: number
+    /** Shop giảm giá cho khách trên đơn sàn — chi phí nhóm (e), KHÔNG nằm trong phiRong */
+    giamGia: number
     /** Phí gộp sàn báo (gồm cả thuế sàn khấu trừ) */
     phiGop: number
     soDon: number
@@ -245,33 +284,43 @@ export interface PhiSanCuaKy {
 }
 
 /**
- * TỔNG phí sàn của các phiếu ONLINE- BÁN trong [tu, den] (ngày chứng từ — sqlNgayChungTuTrongKy, cùng mốc doanh thu
- * và giá vốn của tờ khai) — cùng luật với sổ S2c (đơn đã quyết toán, `phiSanRong`), trong MỘT câu SQL: cho tờ khai
- * 01/CNKD và bảng chuyển đổi HKD.
+ * TỔNG phí sàn và phần shop giảm giá của các phiếu ONLINE- BÁN trong [tu, den] (ngày chứng từ — sqlNgayChungTuTrongKy,
+ * cùng mốc doanh thu và giá vốn của tờ khai) — cùng luật với sổ S2c (đơn đã quyết toán, `tachTienSanGiu`), trong MỘT
+ * câu SQL: cho tờ khai 01/CNKD và bảng chuyển đổi HKD. Nơi gọi PHẢI cộng cả `phiRong` lẫn `giamGia` vào chi phí.
  */
 export async function phiSanKy(p: any, tu: Date, den: Date): Promise<PhiSanCuaKy> {
     const r0: any[] = await p.$queryRawUnsafe(DO_BANG_GIU)
     const coBangGiu = !!r0?.[0]?.co
     const dq = daQuyetToanSql('o')
     const coSo = coBangGiu ? `((${dq}) OR COALESCE(f."netRevenue", 0) <> 0)` : `(${dq})`
-    const phi = coBangGiu ? `COALESCE(CASE WHEN ${dq} THEN o."platformFee" ELSE f."platformFee" END, 0)` : `COALESCE(o."platformFee", 0)`
-    const tien = `GREATEST(COALESCE(t.total, 0), 0)`
+    const lay = (cot: string) => coBangGiu ? `COALESCE(CASE WHEN ${dq} THEN o."${cot}" ELSE f."${cot}" END, 0)` : `COALESCE(o."${cot}", 0)`
     const r: any[] = await p.$queryRawUnsafe(
-        `SELECT COUNT(*)::int AS so,
-                COUNT(*) FILTER (WHERE NOT ${coSo})::int AS thieu,
-                COALESCE(SUM(GREATEST(${phi}, 0)) FILTER (WHERE ${coSo}), 0)::float8 AS gop,
-                COALESCE(SUM(LEAST(${tien}, GREATEST(${phi} - ${tien} * ${TY_LE_THUE_SAN_TRONG_PHI}, 0)))
-                         FILTER (WHERE ${coSo} AND ${phi} > 0), 0)::float8 AS rong
-         FROM "Transaction" t
-         LEFT JOIN "OnlineOrder" o ON o."orderNumber" = substring(t."receiptNumber" from 8)
-         ${coBangGiu ? `LEFT JOIN "PhiSanDon" f ON f."orderNumber" = substring(t."receiptNumber" from 8)` : ''}
-         WHERE t.status IN ('completed','partial')
-           AND t."receiptNumber" LIKE 'ONLINE-%' AND t."receiptNumber" NOT LIKE 'ONLINE-MII-%'
-           AND ${sqlNgayChungTuTrongKy('t')}`,
+        `WITH d AS (
+             SELECT ${coSo} AS co, GREATEST(COALESCE(t.total, 0), 0)::float8 AS tien,
+                    GREATEST(${lay('platformFee')}, 0)::float8 AS phi, ${lay('netRevenue')}::float8 AS nhan
+             FROM "Transaction" t
+             LEFT JOIN "OnlineOrder" o ON o."orderNumber" = substring(t."receiptNumber" from 8)
+             ${coBangGiu ? `LEFT JOIN "PhiSanDon" f ON f."orderNumber" = substring(t."receiptNumber" from 8)` : ''}
+             WHERE t.status IN ('completed','partial')
+               AND t."receiptNumber" LIKE 'ONLINE-%' AND t."receiptNumber" NOT LIKE 'ONLINE-MII-%'
+               AND ${sqlNgayChungTuTrongKy('t')}
+         ), g AS (
+             SELECT d.*, CASE WHEN nhan > 0 AND phi > 0 THEN GREATEST(tien - nhan - phi, 0) ELSE 0 END AS giam FROM d
+         )
+         SELECT COUNT(*)::int AS so,
+                COUNT(*) FILTER (WHERE NOT co)::int AS thieu,
+                COALESCE(SUM(phi) FILTER (WHERE co), 0)::float8 AS gop,
+                COALESCE(SUM(giam) FILTER (WHERE co), 0)::float8 AS giam,
+                COALESCE(SUM(CASE
+                    WHEN nhan > 0 THEN tien - nhan - giam
+                         - LEAST(CASE WHEN phi > 0 THEN phi ELSE GREATEST(tien - nhan, 0) END, tien * ${TY_LE_THUE_SAN_TRONG_PHI})
+                    ELSE LEAST(tien, GREATEST(phi - tien * ${TY_LE_THUE_SAN_TRONG_PHI}, 0)) END) FILTER (WHERE co), 0)::float8 AS rong
+         FROM g`,
         tu, den,
     )
     return {
         phiRong: Number(r?.[0]?.rong) || 0,
+        giamGia: Number(r?.[0]?.giam) || 0,
         phiGop: Number(r?.[0]?.gop) || 0,
         soDon: Number(r?.[0]?.so) || 0,
         soDonChuaCoPhi: Number(r?.[0]?.thieu) || 0,
@@ -281,15 +330,16 @@ export async function phiSanKy(p: any, tu: Date, den: Date): Promise<PhiSanCuaKy
 /**
  * Dựng sổ S2c từ phiếu bán (đã xếp theo ngày chứng từ) + phiếu chi trong kỳ.
  * Mỗi phiếu bán: 1 dòng doanh thu (tiền hàng − chiết khấu) + 1 dòng giá vốn nếu > 0.
- * Phiếu đơn sàn: phí sàn ròng gom thành MỘT dòng mỗi ngày, nhóm (d) — `phiSan` = phí gộp theo mã đơn
- * (docPhiSanTheoMaDon). null = ĐÃ thử mà không đọc được phí ⇒ không thêm dòng, summary.phiSan = null để giao diện
- * nói chi phí đang thiếu phí sàn; không truyền (undefined) ⇒ không có khoá phiSan (dùng ở bộ kiểm khớp bản cũ).
+ * Phiếu đơn sàn: mỗi ngày MỘT dòng phí sàn ròng, nhóm (d), và MỘT dòng shop giảm giá, nhóm (e) — tachTienSanGiu;
+ * `phiSan` = phí gộp + thực nhận theo mã đơn (docPhiSanTheoMaDon). null = ĐÃ thử mà không đọc được ⇒ không thêm dòng
+ * nào, summary.phiSan = null để giao diện nói chi phí đang thiếu phần đó; không truyền (undefined) ⇒ không có khoá
+ * phiSan (dùng ở bộ kiểm khớp bản cũ).
  * `fmtDate` truyền từ route để ngày in ra y hệt các sổ khác.
  */
-export function tinhSoS2c(txs: any[], expenses: any[], fmtDate: (d: any) => string, phiSan?: Map<string, number> | null): { rows: any[]; summary: any } {
+export function tinhSoS2c(txs: any[], expenses: any[], fmtDate: (d: any) => string, phiSan?: Map<string, QuyetToanDon> | null): { rows: any[]; summary: any } {
     const rows: any[] = []
-    let soDonSan = 0, soDonChuaCoPhi = 0, phiGop = 0, phiRong = 0, thueTrongPhi = 0
-    const phiTheoNgay = new Map<string, { tien: number; soDon: number }>()
+    let soDonSan = 0, soDonChuaCoPhi = 0, phiGop = 0, phiRong = 0, thueTrongPhi = 0, giamGia = 0, soDonGiamGia = 0, sanBu = 0
+    const sanTheoNgay = new Map<string, { phi: number; soDonPhi: number; bu: number; giam: number; soDonGiam: number }>()
     for (const t of txs) {
         const ngay = fmtDate(t.transactionDate || t.createdAt)
         const soChungTu = t.receiptNumber || ''
@@ -304,23 +354,30 @@ export function tinhSoS2c(txs: any[], expenses: any[], fmtDate: (d: any) => stri
         const maDon = phiSan ? maDonCuaPhieu(t.receiptNumber) : null
         if (maDon) {
             soDonSan++
-            const gop = phiSan!.get(maDon)
-            if (gop == null) { soDonChuaCoPhi++; continue }   // chưa quyết toán: KHÔNG ước tính (chốt 06/09/2026)
-            const tien = Math.max(0, Number(t.total ?? dtBan) || 0)
-            const rong = phiSanRong(gop, tien)
-            if (rong <= 0) continue
-            phiGop += gop
-            phiRong += rong
-            thueTrongPhi += Math.min(gop, tien * TY_LE_THUE_SAN_TRONG_PHI)
-            const b = phiTheoNgay.get(ngay) || { tien: 0, soDon: 0 }
-            b.tien += rong
-            b.soDon++
-            phiTheoNgay.set(ngay, b)
+            const qt = phiSan!.get(maDon)
+            if (!qt) { soDonChuaCoPhi++; continue }   // chưa quyết toán: KHÔNG ước tính (chốt 06/09/2026)
+            const tach = tachTienSanGiu(Number(t.total ?? dtBan) || 0, qt)
+            phiGop += Math.max(0, qt.phi)
+            phiRong += tach.phi
+            thueTrongPhi += tach.thue
+            sanBu += tach.bu
+            const b = sanTheoNgay.get(ngay) || { phi: 0, soDonPhi: 0, bu: 0, giam: 0, soDonGiam: 0 }
+            b.phi += tach.phi
+            b.bu += tach.bu
+            if (tach.phi !== 0) b.soDonPhi++
+            if (tach.giam > 0) { giamGia += tach.giam; soDonGiamGia++; b.giam += tach.giam; b.soDonGiam++ }
+            sanTheoNgay.set(ngay, b)
         }
     }
-    for (const [ngay, b] of phiTheoNgay) {
-        if (b.tien <= 0) continue
-        rows.push({ ngay, soChungTu: 'PHI-SAN', dienGiai: `Phí sàn TMĐT của ${b.soDon} đơn (đã trừ thuế sàn khấu trừ)`, doanhThu: 0, chiPhi: b.tien, loiNhuan: -b.tien, nhom: 'd', loaiChiPhi: '(d) Dịch vụ mua ngoài — phí sàn TMĐT' })
+    for (const [ngay, b] of sanTheoNgay) {
+        /* Ngày sàn bù giá nhiều hơn phí thì dòng này ÂM (ghi giảm chi phí) — bỏ nó đi là chi phí cả kỳ khai thừa. */
+        if (b.phi !== 0) {
+            const bu = b.bu > 0 ? `, đã bớt ${Math.round(b.bu).toLocaleString('vi-VN')}đ sàn bù giá` : ''
+            rows.push({ ngay, soChungTu: 'PHI-SAN', dienGiai: `Phí sàn TMĐT của ${b.soDonPhi} đơn (đã trừ thuế sàn khấu trừ${bu})`, doanhThu: 0, chiPhi: b.phi, loiNhuan: -b.phi, nhom: 'd', loaiChiPhi: '(d) Dịch vụ mua ngoài — phí sàn TMĐT' })
+        }
+        if (b.giam > 0) {
+            rows.push({ ngay, soChungTu: 'GIAM-GIA', dienGiai: `Shop giảm giá cho khách trên ${b.soDonGiam} đơn sàn (combo, mã giảm giá)`, doanhThu: 0, chiPhi: b.giam, loiNhuan: -b.giam, nhom: 'e', loaiChiPhi: '(e) Chi phí khác — shop giảm giá trên đơn sàn' })
+        }
     }
     /* Phiếu chi mang tên sàn: nếu đó là HOÁ ĐƠN PHÍ SÀN nhập tay thì đang trùng dòng phí sàn tự động ở trên (phí quảng
      * cáo / nạp ví quảng cáo thì KHÔNG nằm trong phí sàn — được giữ). Chỉ đếm để giao diện nhắc soát, không tự bỏ. */
@@ -348,9 +405,10 @@ export function tinhSoS2c(txs: any[], expenses: any[], fmtDate: (d: any) => stri
     }
     const chenhLech = tongDoanhThu - tongChiPhi // Dòng (3) = (1) − (2)
     const summary: any = { tongDoanhThu, tongChiPhi, tongLoiNhuan: chenhLech, chenhLech, chiPhiTheoNhom }
-    /* null = chưa đọc được phí sàn (chi phí THIẾU phần đó); có số thì `chiPhi` đã nằm trong nhóm (d). */
+    /* null = chưa đọc được phí sàn và phần giảm giá (chi phí THIẾU cả hai); có số thì `chiPhi` đã nằm trong nhóm (d),
+     * `giamGia` đã nằm trong nhóm (e). */
     if (phiSan !== undefined) {
-        summary.phiSan = phiSan ? { soDonSan, soDonChuaCoPhi, phiGop, thueTrongPhi, chiPhi: phiRong, phieuChiMangTenSan } : null
+        summary.phiSan = phiSan ? { soDonSan, soDonChuaCoPhi, phiGop, thueTrongPhi, sanBu, chiPhi: phiRong, giamGia, soDonGiamGia, phieuChiMangTenSan } : null
     }
     return { rows, summary }
 }

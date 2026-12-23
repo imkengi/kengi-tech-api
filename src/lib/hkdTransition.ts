@@ -222,10 +222,10 @@ export async function tinhChuyenDoiHKD(
                 where: { date: { gte: ky.tu, lte: ky.den }, ...DIEU_KIEN_CHI_PHI_HIEU_LUC },
                 _sum: { amount: true },
             })
-            /* Phí sàn TMĐT (đơn đã quyết toán, đã trừ thuế sàn khấu trừ — lib/soHoKinhDoanh.phiSanKy): sàn trừ thẳng
-             * vào tiền trả nên không có phiếu chi; thiếu nó thì thu nhập phình đúng bằng phí sàn. */
+            /* Phí sàn TMĐT (đã trừ thuế sàn khấu trừ) và phần shop giảm giá của đơn đã quyết toán (lib/soHoKinhDoanh.
+             * phiSanKy): sàn trừ thẳng vào tiền trả nên không có phiếu chi; thiếu thì thu nhập phình đúng bằng hai khoản đó. */
             const ps = await phiSanKy(prisma, ky.tu, ky.den)
-            chiPhiQuyNam = (so(gv?.[0]?.gv) + so(cp?._sum?.amount) + ps.phiRong) * heSoNam
+            chiPhiQuyNam = (so(gv?.[0]?.gv) + so(cp?._sum?.amount) + ps.phiRong + ps.giamGia) * heSoNam
             thuNhapQuyNam = Math.max(0, quyNam - chiPhiQuyNam)
             tncn = thuNhapQuyNam * (cach.thueSuatThuNhap || 0)
             const dtThieuGiaVon = so(gv?.[0]?.thieu)
@@ -235,8 +235,11 @@ export async function tinhChuyenDoiHKD(
             if (ps.phiRong > 0) {
                 ghiChu.push(`Chi phí đã gồm ${tien(ps.phiRong * heSoNam)} phí sàn TMĐT (đã trừ phần thuế sàn khấu trừ). Lấy hoá đơn phí sàn hằng tháng trên trang người bán để khoản này được trừ khi quyết toán.`)
             }
+            if (ps.giamGia > 0) {
+                ghiChu.push(`Chi phí đã gồm ${tien(ps.giamGia * heSoNam)} shop giảm giá cho khách trên đơn sàn (combo, mã giảm giá): phiếu bán ghi giá trước giảm, sàn trả theo giá sau giảm. Giữ báo cáo quyết toán đơn hàng của sàn làm chứng từ cho khoản này.`)
+            }
             if (ps.soDonChuaCoPhi > 0) {
-                ghiChu.push(`${ps.soDonChuaCoPhi} đơn sàn chưa có số phí (sàn chưa quyết toán) nên chưa trừ phí của các đơn đó — TNCN ở đây có thể CAO hơn thực tế.`)
+                ghiChu.push(`${ps.soDonChuaCoPhi} đơn sàn chưa có số phí (sàn chưa quyết toán) nên chưa trừ phí và phần giảm giá của các đơn đó — TNCN ở đây có thể CAO hơn thực tế.`)
             }
         } catch (e: any) {
             tncn = null
