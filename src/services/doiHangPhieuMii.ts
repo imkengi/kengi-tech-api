@@ -34,10 +34,12 @@ export interface KetQuaDoiHang {
     loiGhi?: { soPhieu: string; loi: string }[]
 }
 
-interface Viec {
-    phieuId: string; soPhieu: string; ghiChu: string; ngay: string | null; soLuong: number
-    cuId: string; dongPhieuId: string; dongDonId: string; theId: string; theGhiChu: string
+/** `dongDonId` null = đơn online của phiếu không còn (cron dọn xoá đơn đã xong sau 18 ngày). */
+export interface ViecDoiHang {
+    phieuId: string; soPhieu: string; ghiChu: string; soLuong: number
+    cuId: string; dongPhieuId: string; dongDonId: string | null; theId: string; theGhiChu: string
 }
+interface Viec extends ViecDoiHang { ngay: string | null }
 
 interface KeHoach { moi: { id: string; sku: string; name: string }; viec: Viec[]; boQua: PhieuDoiHang[] }
 
@@ -116,6 +118,40 @@ export async function xemDoiHangPhieuMii(sp: SP, modelId: string, phu: Phu = PHU
     return tomTat(modelId, kh, hang, p => p.stock + viec.reduce((s, v) => s + (p.id === v.cuId ? v.soLuong : 0) - (p.id === moi.id ? v.soLuong : 0), 0))
 }
 
+/** Đổi hàng MỘT phiếu trong MỘT giao dịch CSDL — dùng chung với services/doiHangPhieu. `ghiThem` chạy cuối, cùng giao dịch đó. */
+export async function doiMotPhieu(
+    sp: SP, v: ViecDoiHang, skuCu: string, moi: { id: string; sku: string; name: string },
+    nhan: { nhatKy: string; nguoi: string; lyDoTon: string }, phu: Pick<Phu, 'chinhTon'>, ghiThem?: (tx: SP) => Promise<void>,
+): Promise<void> {
+    await sp.$transaction(async (tx: SP) => {
+        // Giành phiếu TRƯỚC: huỷ đơn / trả hàng cũng cập nhật dòng này rồi mới đọc thẻ kho ⇒ hai bên nối đuôi nhau
+        const gianh = await tx.transaction.updateMany({
+            where: { id: v.phieuId, status: { notIn: ['voided', 'returned'] } },
+            data: { notes: [v.ghiChu, `Đổi hàng ${ngayVN().split('-').reverse().join('/')}: ${skuCu} → ${moi.sku}`].filter(Boolean).join(' — ') },
+        })
+        if (gianh.count !== 1) throw new Error('phiếu vừa bị huỷ')
+        if (await tx.eInvoice.count({ where: { transactionId: v.phieuId } })) throw new Error('phiếu vừa có hoá đơn điện tử')
+        const dem = [
+            await tx.transactionItem.updateMany({ where: { id: v.dongPhieuId, productId: v.cuId }, data: { productId: moi.id, productName: moi.name, sku: moi.sku } }),
+            ...(v.dongDonId ? [await tx.onlineOrderItem.updateMany({ where: { id: v.dongDonId, productId: v.cuId }, data: { productId: moi.id, sku: moi.sku } })] : []),
+            await tx.inventoryTransaction.updateMany({
+                where: { id: v.theId, productId: v.cuId, quantity: -v.soLuong },
+                data: { productId: moi.id, productName: moi.name, productSku: moi.sku, note: `${v.theGhiChu} — trước ghi nhầm ${skuCu}` },
+            }),
+        ]
+        if (dem.some(x => x.count !== 1)) throw new Error('dữ liệu phiếu vừa đổi')
+        await phu.chinhTon(tx, v.cuId, null, v.soLuong, nhan.lyDoTon)
+        await phu.chinhTon(tx, moi.id, null, -v.soLuong, nhan.lyDoTon)
+        await tx.auditLog.create({
+            data: {
+                userName: nhan.nguoi, action: nhan.nhatKy, entity: 'Transaction', entityId: v.phieuId,
+                details: JSON.stringify({ soPhieu: v.soPhieu, soLuong: v.soLuong, tu: { id: v.cuId, sku: skuCu }, sang: { id: moi.id, sku: moi.sku } }),
+            },
+        })
+        await ghiThem?.(tx)
+    }, { timeout: 30_000 })
+}
+
 /** GHI. `soPhieu` + `sangSku` là con số chủ shop đã gật; khác thực tế lúc này ⇒ `lech`, không ghi gì. */
 export async function doiHangPhieuMii(
     sp: SP, o: { modelId: string; soPhieu: number; sangSku: string }, phu: Phu = PHU_THUOC_THAT,
@@ -129,35 +165,10 @@ export async function doiHangPhieuMii(
     const ids = [...new Set([...viec.map(v => v.cuId), moi.id])]
     const truoc = await docHang(sp, ids)
     const loiGhi: { soPhieu: string; loi: string }[] = []
+    const nhan = { nhatKy: NHAT_KY, nguoi: 'admin (sửa phiếu Shopee MII)', lyDoTon: 'Phiếu Shopee MII ghi nhầm hàng' }
     for (const v of viec) {
-        const skuCu = truoc.get(v.cuId)?.sku
         try {
-            await sp.$transaction(async (tx: SP) => {
-                // Giành phiếu TRƯỚC: huỷ đơn / trả hàng cũng cập nhật dòng này rồi mới đọc thẻ kho ⇒ hai bên nối đuôi nhau
-                const gianh = await tx.transaction.updateMany({
-                    where: { id: v.phieuId, status: { notIn: ['voided', 'returned'] } },
-                    data: { notes: [v.ghiChu, `Đổi hàng ${ngayVN().split('-').reverse().join('/')}: ${skuCu} → ${moi.sku}`].filter(Boolean).join(' — ') },
-                })
-                if (gianh.count !== 1) throw new Error('phiếu vừa bị huỷ')
-                if (await tx.eInvoice.count({ where: { transactionId: v.phieuId } })) throw new Error('phiếu vừa có hoá đơn điện tử')
-                const dem = [
-                    await tx.transactionItem.updateMany({ where: { id: v.dongPhieuId, productId: v.cuId }, data: { productId: moi.id, productName: moi.name, sku: moi.sku } }),
-                    await tx.onlineOrderItem.updateMany({ where: { id: v.dongDonId, productId: v.cuId }, data: { productId: moi.id, sku: moi.sku } }),
-                    await tx.inventoryTransaction.updateMany({
-                        where: { id: v.theId, productId: v.cuId, quantity: -v.soLuong },
-                        data: { productId: moi.id, productName: moi.name, productSku: moi.sku, note: `${v.theGhiChu} — trước ghi nhầm ${skuCu}` },
-                    }),
-                ]
-                if (dem.some(x => x.count !== 1)) throw new Error('dữ liệu phiếu vừa đổi')
-                await phu.chinhTon(tx, v.cuId, null, v.soLuong, 'Phiếu Shopee MII ghi nhầm hàng')
-                await phu.chinhTon(tx, moi.id, null, -v.soLuong, 'Phiếu Shopee MII ghi nhầm hàng')
-                await tx.auditLog.create({
-                    data: {
-                        userName: 'admin (sửa phiếu Shopee MII)', action: NHAT_KY, entity: 'Transaction', entityId: v.phieuId,
-                        details: JSON.stringify({ soPhieu: v.soPhieu, soLuong: v.soLuong, tu: { id: v.cuId, sku: skuCu }, sang: { id: moi.id, sku: moi.sku } }),
-                    },
-                })
-            }, { timeout: 30_000 })
+            await doiMotPhieu(sp, v, truoc.get(v.cuId)?.sku, moi, nhan, phu)
         } catch (e) { loiGhi.push({ soPhieu: v.soPhieu, loi: moTaLoi(e) }) }
     }
     const hong = new Set(loiGhi.map(l => l.soPhieu))

@@ -15930,6 +15930,38 @@ router.post('/mii-doi-hang-phieu/gia-von', async (req: Request, res: Response) =
 })
 
 /**
+ * ĐỔI HÀNG TRÊN MỘT PHIẾU ĐƠN SÀN ĐÃ LÊN (25/12/2026, services/doiHangPhieu.ts) — POST /admin/doi-hang-phieu
+ *   { storeCode, soPhieu, tuSku, sangSku }                                    chạy thử, CHỈ ĐỌC: số lượng, tồn hai mã trước/sau, giá vốn ghi thêm vào sổ
+ *   { storeCode, soPhieu, tuSku, sangSku, apply: true, soLuong, giaVonThem }  GHI — hai số cuối là con số chủ shop đã gật; khác số hiện tại ⇒ 409, không ghi
+ * Dùng cho phiếu ONLINE-… lên nhầm mã hàng, kể cả khi đơn online đã bị dọn. Phiếu đã có hoá đơn điện tử thì từ chối.
+ */
+router.post('/doi-hang-phieu', async (req: Request, res: Response) => {
+    try {
+        const b = req.body || {}
+        const [soPhieu, tuSku, sangSku] = [b.soPhieu, b.tuSku, b.sangSku].map(x => String(x || '').trim())
+        if (!soPhieu || !tuSku || !sangSku) { res.status(400).json({ success: false, error: 'cần soPhieu, tuSku (mã đang ghi trên phiếu), sangSku (mã đúng)' }); return }
+        const store = await prisma.store.findFirst({ where: { code: String(b.storeCode || '').trim() }, select: { code: true, schema: true } })
+        if (!store) { res.status(404).json({ success: false, error: 'store?' }); return }
+        const sp: any = getStorePrisma(store.schema)
+        const D = await import('../services/doiHangPhieu')
+        if (b.apply !== true) {
+            const thu = await D.xemDoiHangPhieu(sp, { soPhieu, tuSku, sangSku })
+            if ('loi' in thu) { res.status(400).json({ success: false, error: thu.loi }); return }
+            res.json({ success: true, cheDo: 'CHẠY THỬ', data: thu }); return
+        }
+        if (!Number.isSafeInteger(b.soLuong) || b.soLuong < 1 || !Number.isSafeInteger(b.giaVonThem)) {
+            res.status(400).json({ success: false, error: 'ghi thật cần soLuong và giaVonThem — con số chủ shop đã gật' }); return
+        }
+        const kq = await D.doiHangPhieu(sp, { soPhieu, tuSku, sangSku, soLuong: b.soLuong, giaVonThem: b.giaVonThem })
+        if ('loi' in kq) { res.status(kq.lech ? 409 : 400).json({ success: false, error: kq.loi }); return }
+        console.log(`[Đổi hàng phiếu] ${store.code}: ${soPhieu} ${tuSku} → ${sangSku}`)
+        res.json({ success: true, cheDo: 'GHI THẬT', data: kq })
+    } catch (err: any) {
+        res.status(500).json({ success: false, error: moTaLoi(err) })
+    }
+})
+
+/**
  * ĐƠN SHOPEE MII → HOÁ ĐƠN KIOTVIET ĐỂ TRỪ TỒN (21/12/2026, services/miiKiotViet.ts) — POST /admin/mii-kiotviet
  *   { con, cauHinh: { me, chiNhanh, nguoiBan, kenh?, doiTacGiao?, tuNgay } }   lưu cấu hình, KHÔNG bật — soát chi nhánh và người
  *                                                    bán có thật bên KiotViet của cửa hàng mẹ
