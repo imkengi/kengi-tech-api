@@ -12,6 +12,7 @@
  */
 
 import { shopeeServiceTokenMoi } from '../routes/flashSales'
+import { coBangMiiLuoi } from '../services/giaKhachMii'
 
 export const BI_CHE = /\*{2,}/
 
@@ -83,8 +84,24 @@ export async function layHoaDonKhachPhieuMoi(prisma: any, tuLuc: Date, opts: { d
 }
 
 /**
+ * ĐƠN ĐÃ BỊ DỌN (cron/autoSync runCleanup) thì không còn biết của gian nào. PhiSanDon nhớ gian đã trả số phí; dòng chép ra trước khi xoá
+ * thì không nhớ ⇒ null: phải hỏi lần lượt từng gian (cacGianShopee) — hỏi nhầm gian, Shopee báo không thấy đơn chứ không trả nhầm đơn khác.
+ * Đơn không có trong PhiSanDon ⇒ không có trong Map.
+ */
+export async function gianCuaDonDaDon(prisma: any, maDon: string[]): Promise<Map<string, string | null>> {
+    if (!maDon.length || !(await coBangMiiLuoi(prisma, 'PhiSanDon'))) return new Map()
+    const ds: any[] = await prisma.$queryRawUnsafe(`SELECT "orderNumber", "kenhId" FROM "PhiSanDon" WHERE "orderNumber" = ANY($1::text[])`, maDon)
+    return new Map(ds.map(d => [String(d.orderNumber), d.kenhId ?? null]))
+}
+
+export async function cacGianShopee(prisma: any): Promise<any[]> {
+    return prisma.onlineChannel.findMany({ where: { platform: 'shopee', accessToken: { not: null } }, orderBy: { createdAt: 'asc' } })
+}
+
+/**
  * Hỏi Shopee thông tin xuất HĐ cho các PHIẾU đơn Shopee (receiptNumber `ONLINE-SPE-…`), ghi thông tin DÙNG ĐƯỢC lên phiếu đang
  * TRỐNG vatBuyerInfo (không đè thông tin nhân viên gõ tay / đã lấy trước). Lỗi Shopee không ném ra ngoài — gom ở `loi`.
+ * Đơn đã bị dọn vẫn hỏi được (gianCuaDonDaDon), nhưng chỉ khi phiếu CHƯA có hoá đơn: lượt soát hoá đơn đã xuất chỉ xét đơn còn trong bảng.
  */
 export async function layHoaDonKhachShopee(prisma: any, phieu: { id: string; receiptNumber: string }[],
     opts: { ghi?: boolean; dichVu?: (kenh: any) => Promise<any> } = {}): Promise<KetQuaLayHoaDon> {
@@ -100,13 +117,35 @@ export async function layHoaDonKhachShopee(prisma: any, phieu: { id: string; rec
         select: { orderNumber: true, externalOrderId: true, channelId: true },
     })
     const theoKenh = new Map<string, any[]>()
-    for (const d of dons) if (d.channelId) theoKenh.set(d.channelId, [...(theoKenh.get(d.channelId) || []), d])
-    for (const [channelId, ds] of theoKenh) {
-        const kenh = await prisma.onlineChannel.findUnique({ where: { id: channelId } })
-        if (!kenh?.accessToken || String(kenh.platform).toLowerCase() !== 'shopee') continue
+    const xepKenh = (kenhId: string, d: any) => theoKenh.set(kenhId, [...(theoKenh.get(kenhId) || []), d])
+    for (const d of dons) if (d.channelId) xepKenh(d.channelId, d)
+
+    const conDon = new Set(dons.map(d => String(d.orderNumber)))
+    let chuaRoGian: any[] = []
+    const mat = [...maDonCuaPhieu.keys()].filter(ma => !conDon.has(ma))
+    if (mat.length) {
+        try {
+            const coHd: any[] = await prisma.eInvoice.findMany({
+                where: { transactionId: { in: mat.map(ma => maDonCuaPhieu.get(ma)!) }, status: { in: ['ISSUING', 'issued', 'SIGNED', 'SENT'] } },
+                select: { transactionId: true },
+            })
+            const daCoHd = new Set(coHd.map(h => String(h.transactionId)))
+            for (const [ma, kenhId] of await gianCuaDonDaDon(prisma, mat.filter(ma => !daCoHd.has(maDonCuaPhieu.get(ma)!)))) {
+                const d = { orderNumber: ma }
+                if (kenhId) xepKenh(kenhId, d)
+                else chuaRoGian.push(d)
+            }
+        } catch (e: any) { kq.loi.push(`đơn đã dọn: ${String(e?.message || e).slice(0, 160)}`) }     // đơn còn trong bảng vẫn hỏi
+    }
+
+    const daHoi = new Set<string>()
+    /** Hỏi MỘT gian; trả mã những đơn gian đó có thông tin (khách có khai). */
+    const hoiGian = async (kenh: any, ds: any[]): Promise<Set<string>> => {
+        const coTin = new Set<string>()
+        if (!kenh?.accessToken || String(kenh.platform).toLowerCase() !== 'shopee') return coTin
         let svc: any
         // dichVu: bộ kiểm chứng (scripts/check-hoa-don-khach-shopee.ts) truyền Shopee giả; đường thật dùng token còn hạn
-        try { svc = opts.dichVu ? await opts.dichVu(kenh) : await shopeeServiceTokenMoi(prisma, kenh) } catch (e: any) { kq.loi.push(`${kenh.name}: ${String(e?.message || e).slice(0, 160)}`); continue }
+        try { svc = opts.dichVu ? await opts.dichVu(kenh) : await shopeeServiceTokenMoi(prisma, kenh) } catch (e: any) { kq.loi.push(`${kenh.name}: ${String(e?.message || e).slice(0, 160)}`); return coTin }
         for (let i = 0; i < ds.length; i += 50) {
             const lo = ds.slice(i, i + 50)
             const sn = (d: any) => String(d.externalOrderId || d.orderNumber).replace(/^SPE-/i, '')
@@ -115,10 +154,11 @@ export async function layHoaDonKhachShopee(prisma: any, phieu: { id: string; rec
                 kq.loi.push(`${kenh.name}: ${String(e?.message || e).slice(0, 160)}`)
                 continue
             }
-            kq.daHoi += lo.length
             for (const d of lo) {
+                daHoi.add(d.orderNumber)
                 const info = r.thongTin.get(sn(d))
                 if (!info) continue
+                coTin.add(d.orderNumber)
                 kq.coKhai++
                 const dd = thongTinDungDuoc(info)
                 if (!dd) { if (info.invoiceType === 'personal') kq.caNhanBiChe++; continue }
@@ -130,6 +170,16 @@ export async function layHoaDonKhachShopee(prisma: any, phieu: { id: string; rec
                 if (n?.count) { kq.daGhiPhieu.push(txId); kq.daGhiDon.push(d.orderNumber) }
             }
         }
+        return coTin
     }
+    for (const [channelId, ds] of theoKenh) await hoiGian(await prisma.onlineChannel.findUnique({ where: { id: channelId } }), ds)
+    if (chuaRoGian.length) {
+        for (const kenh of await cacGianShopee(prisma)) {
+            const coTin = await hoiGian(kenh, chuaRoGian)
+            chuaRoGian = chuaRoGian.filter(d => !coTin.has(d.orderNumber))
+            if (!chuaRoGian.length) break
+        }
+    }
+    kq.daHoi = daHoi.size
     return kq
 }

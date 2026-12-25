@@ -30,8 +30,9 @@ export const SQL_TAO_GIA_KHACH = `CREATE TABLE IF NOT EXISTS "MiiGiaKhach" (
 
 const DA_CO_BANG = new WeakMap<object, Set<string>>()
 /** Bảng MII tạo lười (lượt đọc tệp đầu tiên tạo) — cửa hàng không bán MII thì không có. Đã thấy thì nhớ, chưa thấy thì lần sau
- *  hỏi lại. Đọc hỏng ⇒ NÉM: không coi là «chưa có bảng», vì như vậy là bỏ qua khiếu nại trả hàng. */
-export async function coBangMiiLuoi(sp: SP, ten: 'MiiTraHang' | 'MiiGiaKhach' | 'MiiDoiSoat' | 'MiiNguonDoiSoat' | 'MiiXinHoaDon'): Promise<boolean> {
+ *  hỏi lại. Đọc hỏng ⇒ NÉM: không coi là «chưa có bảng», vì như vậy là bỏ qua khiếu nại trả hàng.
+ *  PhiSanDon (lib/phiSanGiuLai): cửa hàng chưa chạy /admin/migrate thì chưa có. */
+export async function coBangMiiLuoi(sp: SP, ten: 'MiiTraHang' | 'MiiGiaKhach' | 'MiiDoiSoat' | 'MiiNguonDoiSoat' | 'MiiXinHoaDon' | 'PhiSanDon'): Promise<boolean> {
     if (DA_CO_BANG.get(sp)?.has(ten)) return true
     const r: any[] = await sp.$queryRawUnsafe(`SELECT to_regclass('"${ten}"') IS NOT NULL AS co`)
     if (r?.[0]?.co !== true) return false

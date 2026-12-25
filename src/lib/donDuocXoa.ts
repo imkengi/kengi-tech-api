@@ -10,9 +10,11 @@
  * sáng. Mỗi đơn mất đi là một khoản doanh thu không bao giờ đòi lại được.
  *
  * LUẬT: chỉ xoá khi
- *   (a) đơn ĐÃ có phiếu bán — dữ liệu đã vào sổ, bảng OnlineOrder chỉ còn bản
- *       sao; hoặc
+ *   (a) đơn ĐÃ có phiếu bán VÀ phiếu không còn chờ xuất hoá đơn điện tử — dữ liệu
+ *       đã vào sổ, bảng OnlineOrder chỉ còn bản sao; hoặc
  *   (b) đơn HUỶ / TRẢ — loại này không bao giờ lên phiếu nên giữ lại vô nghĩa.
+ * "Không còn chờ hoá đơn" thêm 25/12/2026: hàng đợi hoá đơn nối phiếu với đơn, nên
+ * xoá đơn là phiếu rớt khỏi hàng đợi, không bao giờ được xuất, không ai báo.
  * Ngoài hai nhóm đó thì GIỮ, kể cả đã rất cũ. Đĩa rẻ hơn doanh thu mất trắng.
  */
 
@@ -92,20 +94,28 @@ export interface DonUngVien {
 /**
  * @param ungVien   đơn đã lọc theo trạng thái + tuổi ở tầng truy vấn
  * @param daCoPhieu tập receiptNumber ('ONLINE-<mã đơn>') đã tồn tại trong sổ
+ * @param choHoaDon tập receiptNumber đang nằm trong hàng đợi xuất hoá đơn (routes/einvoice phieuDangChoHoaDon). BẮT BUỘC:
+ *                  quên truyền là xoá mất đơn còn chờ hoá đơn
+ * @returns giuLai = đã bán mà chưa lên phiếu; giuChoHoaDon = đã lên phiếu, còn chờ hoá đơn
  */
 export function chonDonDuocXoa(
     ungVien: DonUngVien[],
     daCoPhieu: Set<string>,
-): { duocXoa: DonUngVien[]; giuLai: DonUngVien[] } {
+    choHoaDon: Set<string>,
+): { duocXoa: DonUngVien[]; giuLai: DonUngVien[]; giuChoHoaDon: DonUngVien[] } {
     const duocXoa: DonUngVien[] = []
     const giuLai: DonUngVien[] = []
+    const giuChoHoaDon: DonUngVien[] = []
     for (const d of ungVien) {
         const daBan = (TRANG_THAI_DA_BAN as readonly string[]).includes(String(d?.status))
-        // Đơn đã bán thì phải CÓ PHIẾU mới được xoá; đơn huỷ/trả thì xoá thoải mái.
-        if (!daBan || daCoPhieu.has(`ONLINE-${d.orderNumber}`)) duocXoa.push(d)
-        else giuLai.push(d)
+        const phieu = `ONLINE-${d.orderNumber}`
+        // Đơn huỷ/trả thì xoá thoải mái; đơn đã bán thì phải CÓ PHIẾU và phiếu không còn chờ hoá đơn.
+        if (!daBan) duocXoa.push(d)
+        else if (!daCoPhieu.has(phieu)) giuLai.push(d)
+        else if (choHoaDon.has(phieu)) giuChoHoaDon.push(d)
+        else duocXoa.push(d)
     }
-    return { duocXoa, giuLai }
+    return { duocXoa, giuLai, giuChoHoaDon }
 }
 
 /** Mã phiếu tương ứng một đơn sàn — khoá idempotent dùng khắp hệ. */

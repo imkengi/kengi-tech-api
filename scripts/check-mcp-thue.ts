@@ -272,7 +272,7 @@ async function main() {
             $queryRawUnsafe: async (sql: string) => {
                 sqlDaChay.push(sql)
                 if (hong) throw hong
-                if (/to_regclass\('"Mii(TraHang|DoiSoat)"'\)/.test(sql)) return [{ co: false }]   // cửa hàng không bán Shopee MII
+                if (/to_regclass\('"(Mii(TraHang|DoiSoat)|PhiSanDon)"'\)/.test(sql)) return [{ co: false }]   // cửa hàng không bán Shopee MII, chưa dọn đơn nào
                 if (/JOIN "ReturnOrder" ro/.test(sql)) return [
                     { invoiceSymbol: 'C26TAA', invoiceNumber: '00012', receiptNumber: 'ONLINE-SPE-1', returnCode: 'RTN-SH-1', refundAmount: 100_000, totalAmount: 100_000, txTotal: 100_000 },
                     { invoiceSymbol: 'C26TAA', invoiceNumber: '00013', receiptNumber: 'ONLINE-SPE-2', returnCode: 'RTN-SH-2', refundAmount: 30_000, totalAmount: 100_000, txTotal: 100_000 },

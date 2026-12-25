@@ -318,8 +318,8 @@ function csdlGia(n: number, khi: Khi = () => { }, o: { combo?: boolean; cauHinh?
                     id: p.id, receiptNumber: p.receiptNumber, total: 10000, deliveredAt: new Date(Date.now() - 86400_000), hasReturn: false, hasBuyerInfo: false, platform: 'test',
                 }))
             }
-            // Cửa hàng không bán Shopee MII: chưa có bảng khiếu nại riêng của kênh này
-            if (/to_regclass\('"Mii(TraHang|DoiSoat)"'\)/.test(sql)) { await khi('dò bảng MII', ''); return [{ co: false }] }
+            // Cửa hàng không bán Shopee MII: chưa có bảng khiếu nại riêng của kênh này; cũng chưa có bảng giữ số phí của đơn đã dọn
+            if (/to_regclass\('"(Mii(TraHang|DoiSoat)|PhiSanDon)"'\)/.test(sql)) { await khi('dò bảng MII', ''); return [{ co: false }] }
             if (sql.includes('"ImportReceiptItem"')) { await khi('tồn nhập', ''); return [{ k: 'test-x', q: 10_000 }] }
             if (sql.includes('FROM "TransactionItem" i JOIN "Transaction" t') || sql.includes(`adj."invoiceType" = 'ADJUSTMENT'`)) return []
             if (sql.includes(`LIKE 'ONLINE-SPE-%'`)) { await khi('soát HĐ đã xuất', ''); return [] }

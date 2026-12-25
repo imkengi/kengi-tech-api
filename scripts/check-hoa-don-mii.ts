@@ -462,7 +462,7 @@ async function chay() {
         ca('bật tự xuất của sàn khác KHÔNG kéo theo đơn MII', mocTuXuatMii({ autoIssueOnDelivery: true, autoIssueSince: luc }) === null)
         const nghe = (coBang: boolean, thieu = '') => {
             const cau: { sql: string; p: any[] }[] = []
-            return { cau, sp: { $queryRawUnsafe: async (sql: string, ...p: any[]) => { if (sql.includes('to_regclass')) return [{ co: coBang && !(thieu && sql.includes(thieu)) }]; cau.push({ sql, p }); return [] } } }
+            return { cau, sp: { eInvoiceConfig: { findFirst: async () => null }, $queryRawUnsafe: async (sql: string, ...p: any[]) => { if (sql.includes('to_regclass')) return [{ co: coBang && !(thieu && sql.includes(thieu)) }]; cau.push({ sql, p }); return [] } } }
         }
         const gon = (s: string) => s.replace(/\s+/g, ' ')
         const tat = nghe(true), bat = nghe(false), batCoBang = nghe(true), chuaCoDs = nghe(true, 'MiiXinHoaDon')

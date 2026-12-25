@@ -924,9 +924,21 @@ async function runCleanup() {
                     })
                     for (const t of co) daCoPhieu.add(String(t.receiptNumber))
                 }
-                const { duocXoa, giuLai } = chonDonDuocXoa(oldOrders as any, daCoPhieu)
+                /* PHIẾU CÒN CHỜ XUẤT HOÁ ĐƠN ⇒ giữ đơn (25/12/2026). Hàng đợi hoá đơn nối phiếu với đơn: xoá đơn là phiếu rớt khỏi
+                 * hàng đợi, không bao giờ được xuất, không ai báo. Đọc hỏng ⇒ lượt này không xoá gì của cửa hàng này. */
+                let choHoaDon: Set<string>
+                try {
+                    choHoaDon = await (await import('../routes/einvoice')).phieuDangChoHoaDon(storePrisma)
+                } catch (e: any) {
+                    console.error(`[Cleanup] ${store.name}: KHÔNG xoá ${oldOrders.length} đơn — chưa đọc được phiếu chờ hoá đơn: ${fmtErr(e)}`)
+                    continue
+                }
+                const { duocXoa, giuLai, giuChoHoaDon } = chonDonDuocXoa(oldOrders as any, daCoPhieu, choHoaDon)
                 if (giuLai.length > 0) {
                     console.log(`[Cleanup] ${store.name}: GIỮ ${giuLai.length} đơn đã bán mà chưa lên phiếu (không xoá)`)
+                }
+                if (giuChoHoaDon.length > 0) {
+                    console.log(`[Cleanup] ${store.name}: GIỮ ${giuChoHoaDon.length} đơn còn chờ xuất hoá đơn (không xoá)`)
                 }
                 if (duocXoa.length === 0) continue
 
