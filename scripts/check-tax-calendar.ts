@@ -154,6 +154,7 @@ async function main() {
         toKhaiTheoKy: new Map([['2026-Q1', 12_000_000]]),
         tncnTheoKy: new Map([['2026-Q1', 3_500_000]]),
         laiTheoQuy: new Map([[1, 100_000_000], [2, -20_000_000]]),
+        thueSuatTndn: 0.2,
     }
     const gtgtQ1 = ganTienChoMoc(loai(dnQuy, '01_GTGT_Q').find(m => m.period === 'Q1/2026')!, nguon)
     ok('GTGT lấy số từ tờ khai đã lập', gtgtQ1.soTien === 12_000_000 && gtgtQ1.tuToKhai, gtgtQ1)
@@ -169,6 +170,9 @@ async function main() {
     ok('tạm nộp TNDN ước = lãi quý × 20%', tnQ1.soTien === 20_000_000, tnQ1)
     ok('nói rõ số thật có thể CAO hơn vì chưa trừ khoản bị loại',
         /CAO hơn/.test(tnQ1.dienGiai), tnQ1.dienGiai)
+    const tnQ1Muc17 = ganTienChoMoc(loai(dnQuy, 'TNDN_TAM_NOP').find(m => m.period === 'TN-Q1/2026')!, { ...nguon, thueSuatTndn: 0.17 })
+    ok('năm đang ở mức 17%: ước tính và câu giải thích đều theo 17%',
+        tnQ1Muc17.soTien === 17_000_000 && tnQ1Muc17.dienGiai.includes('× 17%') && tnQ1.dienGiai.includes('× 20%'), tnQ1Muc17)
     const tnQ2 = ganTienChoMoc(loai(dnQuy, 'TNDN_TAM_NOP').find(m => m.period === 'TN-Q2/2026')!, nguon)
     ok('quý lỗ thì tạm nộp 0 nhưng vẫn nhắc mức 80%',
         tnQ2.soTien === 0 && tnQ2.dienGiai.includes('80%'), tnQ2)

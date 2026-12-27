@@ -19,6 +19,7 @@ import { mocChuaXong } from './taxCalendar'
 import { giamTruThangToiDa } from './giamTruGiaCanh'
 import { lechVoiToKhai, tongChenhMii } from './chenhHoaDonMii'
 import { nguongChiuThueHKD, canCuNguongHKD, cachTinhTncnHKD, laHoKinhDoanh as laHoKinhDoanhLoaiHinh } from './luatThueHKD'
+import { docThueSuatTndn, THUE_SUAT_TNDN } from './thueSuatTndn'
 
 export type MucRuiRo = 'cao' | 'vua' | 'thap'
 
@@ -91,8 +92,10 @@ export interface HoSoThue {
         dong: KhoanBiLoai[]
         tongChiPhiBiLoai: number
         tongVatBiLoai: number
-        /** Thuế TNDN phải nộp thêm ước tính theo thuế suất 20% */
+        /** Thuế TNDN phải nộp thêm, ước tính theo thuế suất của năm đó */
         thueTndnUocTinh: number
+        /** Thuế suất (%) đã dùng để ước tính — web in kèm nhãn */
+        thueSuat: number
         ghiChu: string
     }
 }
@@ -240,7 +243,7 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
     const canhBao: CanhBaoThue[] = []
 
     /* Số gốc dùng để lập bảng kê khoản bị loại. Phải giữ riêng thay vì suy ngược
-     * từ `tienRuiRo` của cảnh báo — tienRuiRo là số đã quy đổi (vd đã nhân 20%),
+     * từ `tienRuiRo` của cảnh báo — tienRuiRo là số đã quy đổi (vd đã nhân thuế suất TNDN),
      * suy ngược là chỗ rất dễ sai mà không ai phát hiện. */
     let _chiKhongHd = 0, _soChiKhongHd = 0
     let _chiTienMat = 0, _vatTienMat = 0, _soTienMat = 0
@@ -301,6 +304,9 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
         where: { date: { lt: from } },
         select: { debitAccount: true, creditAccount: true, amount: true },
     }))
+
+    // Chỉ để ƯỚC TÍNH thuế trên khoản bị loại ⇒ đọc hỏng thì lấy mức phổ thông, không làm hỏng cả bộ soát
+    const thueSuatTndn = await docThueSuatTndn(prisma, Number(from.slice(0, 4))).catch(() => THUE_SUAT_TNDN)
 
     // ── Số liệu trên SỔ ──────────────────────────────────────────────────────
     const butToan: Array<{ debitAccount: string; creditAccount: string; amount: number; date: string }> =
@@ -581,7 +587,7 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
                 chiTiet: `Tổng ${vnd(chiMat)} ₫, trong đó ${vnd(vatMat)} ₫ thuế GTGT có nguy cơ bị loại khỏi khấu trừ, và phần chi phí tương ứng bị loại khi tính thuế TNDN.`,
                 canCu: `Điều 14 Luật Thuế GTGT 48/2024 và NĐ 181/2025 — mua vào từ ${vnd(NGUONG_KHONG_TIEN_MAT)} ₫ phải có chứng từ thanh toán không dùng tiền mặt mới được khấu trừ; Điều 4 TT 96/2015 với chi phí được trừ.`,
                 canLam: 'Tìm lại chứng từ chuyển khoản nếu thực tế đã chuyển khoản mà ghi nhầm; khoản nào đúng là trả tiền mặt thì chủ động loại khỏi khấu trừ trước, đừng để đoàn thanh tra loại rồi phạt kê khai sai.',
-                tienRuiRo: Math.round(vatMat + chiMat * 0.2),
+                tienRuiRo: Math.round(vatMat + chiMat * thueSuatTndn),
                 soLuong: tienMatVuot.length,
                 viDu: tienMatVuot.slice(0, 5).map((e: any) => `${(e.description || '').slice(0, 32)} · ${vnd(e.amount)} ₫`),
             })
@@ -599,10 +605,10 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
             canhBao.push({
                 code: 'chi-khong-hoa-don', muc: 'vua',
                 tieuDe: `${khongHoaDon.length} khoản chi từ ${vnd(NGUONG_CHI_CAN_HOA_DON)} ₫ chưa có số hóa đơn`,
-                chiTiet: `Tổng ${vnd(tong)} ₫. Chi phí không có hóa đơn hợp lệ sẽ bị loại khi quyết toán thuế TNDN — thuế phải nộp thêm ước tính ${vnd(tong * 0.2)} ₫ theo thuế suất 20%.`,
+                chiTiet: `Tổng ${vnd(tong)} ₫. Chi phí không có hóa đơn hợp lệ sẽ bị loại khi quyết toán thuế TNDN — thuế phải nộp thêm ước tính ${vnd(tong * thueSuatTndn)} ₫ theo thuế suất ${Math.round(thueSuatTndn * 100)}%.`,
                 canCu: 'Điều 4 TT 96/2015/TT-BTC — điều kiện chi phí được trừ: có đủ hóa đơn, chứng từ hợp pháp.',
                 canLam: 'Bổ sung số hóa đơn cho các khoản đã có hóa đơn giấy/điện tử; khoản nào thực sự không có hóa đơn thì tách riêng để loại khi quyết toán, tránh bị phạt kê khai sai.',
-                tienRuiRo: Math.round(tong * 0.2),
+                tienRuiRo: Math.round(tong * thueSuatTndn),
                 soLuong: khongHoaDon.length,
                 viDu: khongHoaDon.slice(0, 5).map((e: any) => `${(e.description || '').slice(0, 32)} · ${vnd(e.amount)} ₫`),
             })
@@ -1390,10 +1396,10 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
             if (treo >= 1_000_000 && tyLe >= 0.5) canhBao.push({
                 code: 'hao-hut-vuot-muc', muc: 'vua',
                 tieuDe: `Hàng thiếu chờ xử lý ${vnd(treo)} ₫ đang treo trên sổ`,
-                chiTiet: `Bằng ${tyLe.toFixed(1)}% doanh thu kỳ. Hao hụt trong định mức được tính chi phí; phần vượt định mức mà không quy được trách nhiệm bồi thường sẽ bị loại khi tính thuế TNDN (ước tính ${vnd(treo * 0.2)} ₫ thuế).`,
+                chiTiet: `Bằng ${tyLe.toFixed(1)}% doanh thu kỳ. Hao hụt trong định mức được tính chi phí; phần vượt định mức mà không quy được trách nhiệm bồi thường sẽ bị loại khi tính thuế TNDN (ước tính ${vnd(treo * thueSuatTndn)} ₫ thuế).`,
                 canCu: 'Điều 4 TT 96/2015/TT-BTC — hao hụt trong định mức được trừ; Điều 50 Luật Quản lý thuế 38/2019.',
                 canLam: 'Ban hành định mức hao hụt cho từng nhóm hàng, lập biên bản xử lý hàng thiếu và kết chuyển 1381 sang 632 (trong định mức) hoặc quy trách nhiệm bồi thường (vượt định mức) — đừng để treo qua kỳ.',
-                tienRuiRo: Math.round(treo * 0.2), soLuong: 0, viDu: [],
+                tienRuiRo: Math.round(treo * thueSuatTndn), soLuong: 0, viDu: [],
             })
         }
     }
@@ -1411,10 +1417,10 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
             canhBao.push({
                 code: 'nhap-khong-hoa-don', muc: 'vua',
                 tieuDe: `${khongHd.length} phiếu nhập không có hóa đơn GTGT đầu vào`,
-                chiTiet: `Tổng giá trị ${vnd(tong)} ₫. Mua của hộ/cá nhân không kinh doanh vẫn được tính chi phí NẾU có Bảng kê 01/TNDN kèm chứng từ chi; không có bảng kê thì toàn bộ khoản này bị loại khi quyết toán (thuế TNDN tương ứng khoảng ${vnd(tong * 0.2)} ₫).`,
+                chiTiet: `Tổng giá trị ${vnd(tong)} ₫. Mua của hộ/cá nhân không kinh doanh vẫn được tính chi phí NẾU có Bảng kê 01/TNDN kèm chứng từ chi; không có bảng kê thì toàn bộ khoản này bị loại khi quyết toán (thuế TNDN tương ứng khoảng ${vnd(tong * thueSuatTndn)} ₫).`,
                 canCu: 'Điều 4 TT 96/2015/TT-BTC — Bảng kê thu mua hàng hóa, dịch vụ mua vào không có hóa đơn (mẫu 01/TNDN).',
                 canLam: 'Lập Bảng kê 01/TNDN cho từng phiếu, có chữ ký người bán và chứng từ thanh toán; lưu cùng phiếu nhập để xuất trình.',
-                tienRuiRo: Math.round(tong * 0.2), soLuong: khongHd.length,
+                tienRuiRo: Math.round(tong * thueSuatTndn), soLuong: khongHd.length,
                 viDu: khongHd.slice(0, 5).map((r: any) => `${r.code}${r.supplierName ? ' · ' + r.supplierName : ''}`),
             })
         }
@@ -1676,7 +1682,8 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
             const tongVatBiLoai = dong.reduce((s, d) => s + d.vatBiLoai, 0)
             return {
                 dong, tongChiPhiBiLoai, tongVatBiLoai,
-                thueTndnUocTinh: Math.round(tongChiPhiBiLoai * 0.2),
+                thueTndnUocTinh: Math.round(tongChiPhiBiLoai * thueSuatTndn),
+                thueSuat: Math.round(thueSuatTndn * 100),
                 ghiChu: 'Bảng kê để lập quyết toán thuế TNDN (chỉ tiêu "các khoản chi không được trừ" trên tờ khai 03/TNDN). Doanh nghiệp CHỦ ĐỘNG loại các khoản này trước khi nộp thì chỉ phải nộp thuế; để cơ quan thuế phát hiện thì còn bị phạt khai sai 20% và tiền chậm nộp.',
             }
         })(),

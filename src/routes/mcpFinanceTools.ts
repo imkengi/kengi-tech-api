@@ -16,6 +16,7 @@ import { doiChieuBaChieu } from '../lib/revenueReconcile'
 import { tinhChuyenDoiHKD } from '../lib/hkdTransition'
 import { lapKeHoachKhacPhuc } from '../lib/remediationPlan'
 import { quyetToanTndn, layLaiLoTheoNam, layThueDaTamNop } from '../lib/citAdjustment'
+import { docThueSuatTndn } from '../lib/thueSuatTndn'
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -993,6 +994,7 @@ export const FINANCE_TOOLS: Tool[] = [
                 khoanBiLoai: hoSo.khoanBiLoai?.dong ?? [],
                 laiLoTheoNam,
                 daTamNop,
+                thueSuat: await docThueSuatTndn(prisma, nam),
             })
             return {
                 nam: kq.nam,
@@ -1002,6 +1004,7 @@ export const FINANCE_TOOLS: Tool[] = [
                 thuNhapChiuThue: kq.thuNhapChiuThue,
                 loDuocChuyen: kq.loChuyen,
                 thuNhapTinhThue: kq.thuNhapTinhThue,
+                thueSuatPhanTram: Math.round(kq.thueSuat * 100),
                 thueTndnPhaiNop: kq.thueTndnPhaiNop,
                 daTamNop: kq.daTamNop,
                 conPhaiNop: kq.conPhaiNop,

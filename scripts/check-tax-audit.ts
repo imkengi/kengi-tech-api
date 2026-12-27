@@ -945,6 +945,27 @@ async function main() {
             JSON.stringify({ dong: b.dong.length, cp: b.tongChiPhiBiLoai, vat: b.tongVatBiLoai, tndn: b.thueTndnUocTinh }))
     }
     {
+        // Năm đang ở mức 17%: chi 10tr + phiếu nhập 50tr không hóa đơn, thiếu hàng 5tr treo 1381, mua 11tr (1tr VAT) trả tiền mặt
+        const k = khoSach()
+        k.expenses = [
+            { id: 'x1', description: 'Chi tiếp khách', amount: 10_000_000, paidBy: 'cash', date: new Date('2026-08-10'), status: 'active', category: 'food' },
+            { id: 'x2', description: 'Mua kệ', amount: 11_000_000, vatAmount: 1_000_000, invoiceNo: 'HD9', supplierTaxCode: '0101', invoiceDate: new Date('2026-08-11'), paidBy: 'cash', date: new Date('2026-08-11'), status: 'active', category: 'equipment' },
+        ]
+        k.imports = [{ code: 'NH01', totalCost: 50_000_000, paidAmount: 0, status: 'completed', paymentStatus: 'unpaid', hasVatInvoice: false, createdAt: new Date('2026-08-04') }]
+        k.journal.push({ reference: 'ADJ-1', date: '2026-08-10', debitAccount: '1381', creditAccount: '156', amount: 5_000_000 })
+        const soat = (rate?: number) => kiemTraThue(Object.assign(fakePrisma(k), { taxConfig: { findUnique: async ({ where }: any) => rate && where.id === 'TNDN-2026' ? { rate } : null } }), KY)
+        const tien = (h: any) => ['chi-khong-hoa-don', 'nhap-khong-hoa-don', 'hao-hut-vuot-muc', 'tien-mat-vuot-nguong'].map(ma => lay(h, ma)?.tienRuiRo)
+        const h17 = await soat(17), h20 = await soat()
+        kiemTra('Năm ở mức 17%: bốn cảnh báo và bảng kê bị loại đều quy theo 17%',
+            JSON.stringify(tien(h17)) === JSON.stringify([1_700_000, 8_500_000, 850_000, 2_870_000]) && h17.khoanBiLoai.thueTndnUocTinh === 3_400_000 && h17.khoanBiLoai.thueSuat === 17,
+            JSON.stringify([tien(h17), h17.khoanBiLoai]))
+        kiemTra('Năm chưa chọn mức: vẫn quy theo 20%',
+            JSON.stringify(tien(h20)) === JSON.stringify([2_000_000, 10_000_000, 1_000_000, 3_200_000]) && h20.khoanBiLoai.thueTndnUocTinh === 4_000_000 && h20.khoanBiLoai.thueSuat === 20,
+            JSON.stringify([tien(h20), h20.khoanBiLoai]))
+        const chu = lay(h17, 'chi-khong-hoa-don')!.chiTiet
+        kiemTra('Câu cảnh báo nói đúng mức 17%', chu.includes('17%') && !chu.includes('20%'), chu)
+    }
+    {
         const h = await kiemTraThue(fakePrisma(khoSach()), KY)
         kiemTra('Sổ sạch thì bảng kê khoản bị loại rỗng',
             h.khoanBiLoai.dong.length === 0 && h.khoanBiLoai.thueTndnUocTinh === 0)

@@ -104,9 +104,6 @@ export interface QuyetToanTndn {
     ghiChu: string
 }
 
-/** Thuế suất phổ thông — Điều 10 Luật Thuế TNDN */
-export const THUE_SUAT_TNDN = 0.2
-
 /** Lỗ được chuyển liên tục, tối đa 5 năm kể từ năm TIẾP SAU năm phát sinh lỗ */
 export const SO_NAM_DUOC_CHUYEN_LO = 5
 
@@ -183,9 +180,10 @@ export function quyetToanTndn(dl: {
     laiLoTheoNam: Map<number, number>
     /** Thuế TNDN đã tạm nộp trong năm */
     daTamNop: number
-    thueSuat?: number
+    /** Mức của năm quyết toán — docThueSuatTndn (lib/thueSuatTndn). Bắt buộc: thiếu mà tự lấy 20% là tính sai cho công ty đang 15% / 17%. */
+    thueSuat: number
 }): QuyetToanTndn {
-    const thueSuat = dl.thueSuat ?? THUE_SUAT_TNDN
+    const thueSuat = dl.thueSuat
     const canhBao: string[] = []
 
     // ── Điều chỉnh tăng: chi không được trừ ──────────────────────────────────

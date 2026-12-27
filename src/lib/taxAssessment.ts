@@ -17,6 +17,7 @@
  */
 
 import { laHoKinhDoanh } from './luatThueHKD'
+import { docThueSuatTndn, THUE_SUAT_TNDN } from './thueSuatTndn'
 
 export type MucCanCu = 'ro-rang' | 'co-dau-hieu'
 
@@ -79,9 +80,6 @@ export const TY_LE_TT40: Record<string, { gtgt: number; tncn: number; ten: strin
     'khac': { gtgt: 0.02, tncn: 0.01, ten: 'Hoạt động kinh doanh khác' },
 }
 
-/** Thuế suất thuế TNDN phổ thông — Điều 10 Luật Thuế TNDN */
-export const THUE_SUAT_TNDN = 0.2
-
 /**
  * Tỷ suất lợi nhuận trên doanh thu dùng khi ấn định với doanh nghiệp.
  * Cơ quan thuế lấy từ cơ sở dữ liệu doanh nghiệp cùng ngành, cùng quy mô
@@ -134,6 +132,9 @@ export async function moPhongAnDinh(
         where: { status: 'completed', createdAt: { gte: start, lte: end } },
         select: { totalCost: true, hasVatInvoice: true },
     }), [])
+
+    const thueSuat = await an(() => docThueSuatTndn(prisma, Number(from.slice(0, 4))), THUE_SUAT_TNDN)
+    const phanTram = `${Math.round(thueSuat * 100)}%`
 
     const laHkd = laHoKinhDoanh(cauHinh?.businessType)   // 'individual' cũng là HKD
 
@@ -291,7 +292,7 @@ export async function moPhongAnDinh(
         : gtgtTheoSo
     const p632 = ps(butToan, '632'), p641 = ps(butToan, '641'), p642 = ps(butToan, '642')
     const laiSo = doanhThuSo - r0(p632.no - p632.co) - r0(p641.no - p641.co) - r0(p642.no - p642.co)
-    const tndnTheoSo = laiSo > 0 ? r0(laiSo * THUE_SUAT_TNDN) : 0
+    const tndnTheoSo = laiSo > 0 ? r0(laiSo * thueSuat) : 0
     const thueDaKeKhai = gtgtDaKhai + (laHkd ? 0 : tndnTheoSo)
 
     const kichBan: KichBanAnDinh[] = []
@@ -312,10 +313,10 @@ export async function moPhongAnDinh(
     } else {
         // Kịch bản 1: chỉ loại chi phí không đủ điều kiện, vẫn dùng doanh thu sổ
         const thuNhapAnDinh1 = Math.max(0, laiSo) + tienNhapKhongHd
-        const tndn1 = r0(thuNhapAnDinh1 * THUE_SUAT_TNDN)
+        const tndn1 = r0(thuNhapAnDinh1 * thueSuat)
         kichBan.push({
             ten: 'Loại chi phí không có hóa đơn, giữ nguyên doanh thu sổ',
-            cachTinh: `(Lãi trên sổ ${vnd(Math.max(0, laiSo))}đ + chi phí bị loại ${vnd(tienNhapKhongHd)}đ) × 20%`,
+            cachTinh: `(Lãi trên sổ ${vnd(Math.max(0, laiSo))}đ + chi phí bị loại ${vnd(tienNhapKhongHd)}đ) × ${phanTram}`,
             canCu: 'Điều 4 Thông tư 96/2015/TT-BTC; Điều 10 Luật Thuế TNDN',
             doanhThuAnDinh: doanhThuSo,
             thueGtgt: gtgtDaKhai,
@@ -326,11 +327,11 @@ export async function moPhongAnDinh(
 
         // Kịch bản 2: ấn định theo tỷ suất lợi nhuận ngành trên doanh thu gốc
         const thuNhapAnDinh2 = r0(doanhThuGocAnDinh * tySuat)
-        const tndn2 = r0(thuNhapAnDinh2 * THUE_SUAT_TNDN)
+        const tndn2 = r0(thuNhapAnDinh2 * thueSuat)
         const gtgt2 = r0(doanhThuGocAnDinh * 0.1) - r0(p133.no - p133.co)
         kichBan.push({
             ten: 'Ấn định theo tỷ suất lợi nhuận ngành',
-            cachTinh: `Doanh thu ${vnd(doanhThuGocAnDinh)}đ × tỷ suất lợi nhuận ${(tySuat * 100).toFixed(1)}% × thuế suất 20%`,
+            cachTinh: `Doanh thu ${vnd(doanhThuGocAnDinh)}đ × tỷ suất lợi nhuận ${(tySuat * 100).toFixed(1)}% × thuế suất ${phanTram}`,
             canCu: 'Điều 15 Nghị định 126/2020/NĐ-CP — ấn định theo cơ sở dữ liệu doanh nghiệp cùng ngành, cùng quy mô',
             doanhThuAnDinh: doanhThuGocAnDinh,
             thueGtgt: Math.max(0, gtgt2),
@@ -362,7 +363,7 @@ export async function moPhongAnDinh(
         kichBan,
         tyLeApDung: {
             gtgt: laHkd ? tl.gtgt : 0.1,
-            tndnHoacTncn: laHkd ? tl.tncn : THUE_SUAT_TNDN,
+            tndnHoacTncn: laHkd ? tl.tncn : thueSuat,
             nganh: tl.ten,
             canCu: laHkd
                 ? 'Phụ lục I Thông tư 40/2021/TT-BTC'

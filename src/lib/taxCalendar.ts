@@ -293,6 +293,7 @@ export function monBaiHoKinhDoanh(doanhThuNamTruoc: number | null): TienMoc {
  * @param toKhaiTheoKy  mã kỳ của tờ khai ("2026-08", "2026-Q3") → số phải nộp
  * @param tncnTheoKy    mã kỳ → tổng TNCN đã khấu trừ trên bảng lương
  * @param laiTheoQuy    quý (1-4) → lãi kế toán lũy kế dùng để ước tạm nộp TNDN
+ * @param thueSuatTndn  mức TNDN của năm đó, dạng 0,17 (lib/thueSuatTndn)
  */
 export function ganTienChoMoc(
     moc: MocNghiaVu,
@@ -302,6 +303,7 @@ export function ganTienChoMoc(
         toKhaiTheoKy: Map<string, number>
         tncnTheoKy: Map<string, number>
         laiTheoQuy: Map<number, number>
+        thueSuatTndn: number
     },
 ): TienMoc {
     const { period, taxType } = moc
@@ -353,10 +355,10 @@ export function ganTienChoMoc(
             return { soTien: null, tuToKhai: false, dienGiai: 'Chưa đủ số liệu quý để ước tính' }
         }
         return {
-            soTien: lai > 0 ? Math.round(lai * 0.2) : 0,
+            soTien: lai > 0 ? Math.round(lai * nguon.thueSuatTndn) : 0,
             tuToKhai: false,
             dienGiai: lai > 0
-                ? `Ước tính: lãi kế toán quý ${q} ${Math.round(lai).toLocaleString('vi-VN')}đ × 20%. Chưa trừ khoản chi không được trừ nên số thật có thể CAO hơn.`
+                ? `Ước tính: lãi kế toán quý ${q} ${Math.round(lai).toLocaleString('vi-VN')}đ × ${Math.round(nguon.thueSuatTndn * 100)}%. Chưa trừ khoản chi không được trừ nên số thật có thể CAO hơn.`
                 : `Quý ${q} lỗ theo sổ nên tạm nộp 0đ — nhưng vẫn phải theo dõi mức 80% cả năm (Điều 55 NĐ 126/2020).`,
         }
     }

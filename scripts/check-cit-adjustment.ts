@@ -9,9 +9,11 @@
  * riêng ở đây.
  */
 
-import {
-    quyetToanTndn, phanBoLoChuyen, THUE_SUAT_TNDN, SO_NAM_DUOC_CHUYEN_LO,
-} from '../src/lib/citAdjustment'
+import { quyetToanTndn as quyetToan, phanBoLoChuyen, SO_NAM_DUOC_CHUYEN_LO } from '../src/lib/citAdjustment'
+import { THUE_SUAT_TNDN } from '../src/lib/thueSuatTndn'
+
+/** Các ca dưới tính ở mức phổ thông 20%, trừ ca ghi rõ mức khác. */
+const quyetToanTndn = (dl: Omit<Parameters<typeof quyetToan>[0], 'thueSuat'> & { thueSuat?: number }) => quyetToan({ thueSuat: THUE_SUAT_TNDN, ...dl })
 
 let dat = 0, hong = 0
 function ok(ten: string, dk: boolean, thucTe?: any) {
@@ -50,6 +52,15 @@ async function main() {
     ok('mỗi dòng điều chỉnh đều có căn cứ', a.dieuChinhTang.every(d => !!d.canCu))
     ok('điều chỉnh giảm để 0 và nói rõ lý do',
         a.tongDieuChinhGiam === 0 && a.ghiChu.includes('điều chỉnh giảm'))
+
+    console.log('\n▸ Công ty đang ở mức 17%: cùng số liệu trên')
+    const a17 = quyetToanTndn({
+        nam: 2026, loiNhuanKeToan: 100_000_000, khoanBiLoai, thueSuat: 0.17,
+        laiLoTheoNam: new Map([[2026, 100_000_000]]), daTamNop: 10_000_000,
+    })
+    ok('thu nhập tính thuế không đổi, thuế = 172tr × 17%', a17.thuNhapTinhThue === 172_000_000 && a17.thueTndnPhaiNop === 29_240_000, a17.thueTndnPhaiNop)
+    ok('phần khai thiếu cũng tính theo 17%', a17.chenhSoVoiCachTinhThieu === 12_240_000, a17.chenhSoVoiCachTinhThieu)
+    ok('trả lại đúng mức đã dùng', a17.thueSuat === 0.17 && a.thueSuat === 0.2)
 
     console.log('\n▸ Sổ sạch, không có gì để điều chỉnh')
     const b = quyetToanTndn({

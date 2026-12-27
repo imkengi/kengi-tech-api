@@ -10,9 +10,8 @@
  *  - phần ghi chú luôn nói rõ đây là ước tính minh họa.
  */
 
-import {
-    moPhongAnDinh, TY_LE_TT40, THUE_SUAT_TNDN, TY_SUAT_LOI_NHUAN_MAC_DINH,
-} from '../src/lib/taxAssessment'
+import { moPhongAnDinh, TY_LE_TT40, TY_SUAT_LOI_NHUAN_MAC_DINH } from '../src/lib/taxAssessment'
+import { THUE_SUAT_TNDN } from '../src/lib/thueSuatTndn'
 
 const KY = {
     from: '2026-08-01', to: '2026-08-31',
@@ -161,6 +160,13 @@ async function main() {
     ok('kịch bản 2 dẫn Điều 15 NĐ 126/2020', kb2.canCu.includes('126/2020'))
     ok('kịch bản 2 tính đúng: 220tr × 5% × 20% = 2,2tr',
         kb2.thueTndnHoacTncn === 2_200_000, kb2.thueTndnHoacTncn)
+    // Lãi trên sổ 200 − 150 − 20 = 30tr. Ở 17%: kịch bản 1 = 5,1tr; kịch bản 2 = 220tr × 5% × 17% = 1,87tr
+    const muc17 = await moPhongAnDinh({ ...fakePrisma(khoSach()), taxConfig: { findUnique: async ({ where }: any) => where.id === 'TNDN-2026' ? { rate: 17 } : null } }, KY)
+    ok('năm đang ở mức 17%: cả hai kịch bản và thuế đã khai đều theo 17%',
+        muc17.kichBan[0]!.thueTndnHoacTncn === 5_100_000 && muc17.kichBan[1]!.thueTndnHoacTncn === 1_870_000
+        && sach.thueDaKeKhai - muc17.thueDaKeKhai === 900_000 && muc17.tyLeApDung.tndnHoacTncn === 0.17, muc17.kichBan)
+    ok('câu giải thích nói 17%, không còn 20%',
+        muc17.kichBan.every(k => k.cachTinh.includes('17%') && !k.cachTinh.includes('20%')) && sach.kichBan.every(k => k.cachTinh.includes('20%')), muc17.kichBan.map(k => k.cachTinh))
     ok('mọi kịch bản đều ghi cách tính bằng lời', sach.kichBan.every(k => k.cachTinh.length > 20))
     ok('chênh lệch = tổng thuế ấn định − thuế đã kê khai',
         sach.kichBan.every(k => k.chenhLech === k.tongThue - sach.thueDaKeKhai))

@@ -24,7 +24,8 @@ import { doiChieuBaChieu } from '../lib/revenueReconcile'
 import { tinhChuyenDoiHKD } from '../lib/hkdTransition'
 import { moPhongAnDinh, TY_LE_TT40 } from '../lib/taxAssessment'
 import { lapKeHoachKhacPhuc } from '../lib/remediationPlan'
-import { quyetToanTndn, layLaiLoTheoNam, layThueDaTamNop, THUE_SUAT_TNDN } from '../lib/citAdjustment'
+import { quyetToanTndn, layLaiLoTheoNam, layThueDaTamNop } from '../lib/citAdjustment'
+import { docThueSuatTndn } from '../lib/thueSuatTndn'
 
 const router = Router()
 
@@ -680,7 +681,7 @@ router.get('/audit-plan', authMiddleware, XEM_THUE, async (req: AuthRequest, res
 /**
  * GET /api/tax/cit-adjustment?year= — quyết toán thuế TNDN CÓ ĐIỀU CHỈNH.
  *
- * Phép tính quyết toán sẵn có lấy thẳng lãi kế toán × 20%. Endpoint này bù đúng
+ * Phép tính quyết toán sẵn có lấy thẳng lãi kế toán × thuế suất. Endpoint này bù đúng
  * hai dòng bị bỏ qua: cộng các khoản chi không được trừ (Điều 4 TT 96/2015) và
  * trừ lỗ được chuyển (Điều 9 TT 78/2014) — hai dòng đó chính là chỗ chênh lệch
  * lớn nhất giữa số tự khai và số cơ quan thuế tính.
@@ -703,7 +704,7 @@ router.get('/cit-adjustment', authMiddleware, XEM_THUE, async (req: AuthRequest,
             khoanBiLoai: hoSo.khoanBiLoai?.dong ?? [],
             laiLoTheoNam,
             daTamNop,
-            thueSuat: THUE_SUAT_TNDN,
+            thueSuat: await docThueSuatTndn(prisma, nam),
         })
 
         res.json({

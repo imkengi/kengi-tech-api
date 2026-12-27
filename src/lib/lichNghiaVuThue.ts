@@ -10,6 +10,7 @@
 import { ganTienChoMoc, type MocNghiaVu } from './taxCalendar'
 import { suyHoSoThue, gieoLichNghiaVu } from './taxCalendarStore'
 import { tinhLaiLo } from './baoCaoTaiChinh'
+import { docThueSuatTndn } from './thueSuatTndn'
 import { ngayVN } from './vnTime'
 
 /* Bảng CHƯA MIGRATE (P2021) thì coi như rỗng — cửa hàng chưa bật tính năng đó, đúng là không có
@@ -139,9 +140,10 @@ export async function docLichNghiaVu(prisma: any, q: ThamSoLich) {
                 - (String(e.debitAccount || '').startsWith('511') ? e.amount : 0), 0)
             : null
 
+        const thueSuatTndn = await docThueSuatTndn(prisma, year)
         for (const m of seeds) {
             tienTheoKhoa.set(`${m.taxType}|${m.period}`, ganTienChoMoc(m, {
-                loaiHinh, doanhThuNamTruoc, toKhaiTheoKy, tncnTheoKy, laiTheoQuy,
+                loaiHinh, doanhThuNamTruoc, toKhaiTheoKy, tncnTheoKy, laiTheoQuy, thueSuatTndn,
             }))
         }
     } catch (e: any) {

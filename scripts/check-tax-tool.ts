@@ -48,6 +48,7 @@ function fakePrisma() {
         payrollEntry: { findMany: async () => [] },
         employee: { findMany: async () => [] },
         storeSettings: { findFirst: async () => ({ businessType: 'company' }) },
+        taxConfig: { findUnique: async ({ where }: any) => where.id === 'TNDN-2026' ? { rate: 17 } : null },
         hkdRevenueEntry: { findMany: async () => [] },
         inventoryTransaction: { findMany: async () => [] },
         customer: { aggregate: async () => ({ _sum: { debt: 0 } }) },
@@ -149,6 +150,8 @@ async function main() {
         cit && 'loiNhuanKeToan' in cit && 'thuNhapChiuThue' in cit
         && 'thuNhapTinhThue' in cit && 'thueTndnPhaiNop' in cit,
         JSON.stringify(Object.keys(cit || {})))
+    // Số tiền ở mức 17% kiểm trong check-lai-tndn (sổ giả ở đây không có câu gom lãi theo năm nên lãi = 0)
+    kiemTra('Nói rõ mức thuế đã dùng: 17% như cửa hàng đã chọn', cit?.thueSuatPhanTram === 17, String(cit?.thueSuatPhanTram))
     kiemTra('Nêu rõ tính theo lãi kế toán sẽ khai thiếu bao nhiêu',
         typeof cit?.neuTinhTheoLaiKeToanSeKhaiThieu === 'number')
     kiemTra('Ghi chú nhắc đối chiếu phụ lục chuyển lỗ đã nộp',

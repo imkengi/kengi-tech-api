@@ -18,6 +18,7 @@
  *  J. Bảng kê mua vào / bán ra: kỳ theo ngày chứng từ, tiền thuế chỉ lấy từ chứng từ, tổng thuế bằng chỉ tiêu [25] / [35] của tờ khai.
  *  K. Số dư tài khoản, cân đối phát sinh.   L. Ngân sách.   M. Tỷ giá và đánh giá lại ngoại tệ.
  *  N. Hoá đơn điều chỉnh.   O. Nhật ký kiểm toán.   P. Thêm / xoá tài khoản.
+ *  Q. Thuế suất TNDN chọn theo từng cửa hàng, từng năm: mọi nơi cùng đổi, lãi giữ nguyên, năm khác và cửa hàng khác vẫn 20%.
  *
  * Express thật, đúng thứ tự mount ở src/index.ts; prisma giả theo select/where. Mọi số tiền ở đây là số bịa.
  */
@@ -181,7 +182,10 @@ function bang(ten: string, rows: Dong[] = []) {
         findUnique: async (a: any = {}) => { const r = tim(a.where)[0]; return r ? chon(r, a.select) : null },
         create: async (a: any) => chon(them(a.data), a.select),
         createMany: async (a: any) => { a.data.forEach(them); return { count: a.data.length } },
-        upsert: async (a: any) => { const r = tim(Object.values(a.where)[0])[0]; return r ? Object.assign(r, a.update) : them(a.create) }, // khoá ghép: { taxType_period: {…} }
+        upsert: async (a: any) => { // where là một cột ({ id }) hoặc khoá ghép ({ taxType_period: {…} })
+            const [w] = Object.values(a.where), r = tim(w && typeof w === 'object' ? w : a.where)[0]
+            return r ? Object.assign(r, a.update) : them(a.create)
+        },
         updateMany: async (a: any = {}) => { const ds = tim(a.where); ds.forEach(r => Object.assign(r, a.data)); return { count: ds.length } },
         deleteMany: async (a: any = {}) => { const bo = new Set(tim(a.where)); const giu = rows.filter(r => !bo.has(r)); rows.splice(0, rows.length, ...giu); return { count: bo.size } },
         count: async (a: any = {}) => tim(a.where).length,
@@ -959,6 +963,66 @@ async function main() {
         dung('tài khoản đã có bút toán: không xoá được', (await xoa('6411')).status === 400 && tk.cacBang.chartOfAccount.rows.find((a: any) => a.code === '6411').isActive === true)
         const da = await xoa('1129'), laiThem = await them('1129', 'Asset', 'Debit', 'Thêm lại')
         dung('xoá rồi thêm lại được, vẫn một dòng', da.status === 200 && laiThem.status === 201 && JSON.stringify(tk.cacBang.chartOfAccount.rows.filter((a: any) => a.code === '1129').map((a: any) => [a.name, a.isActive])) === '[["Thêm lại",true]]', tk.cacBang.chartOfAccount.rows)
+    }
+
+    nhom('Q. Thuế suất TNDN theo cửa hàng, theo năm')
+    {
+        const ch = taoPrisma(taoSo()), khac = taoPrisma(taoSo())
+        const datMuc = (year: unknown, rate: unknown) => goi('/api/tax/cit-rate', { year, rate }, 'PUT')
+        const thue = async (nam = NAM) => {
+            const lay = async (duoi: string) => (await goi(`/api/tax/${duoi}`)).data
+            const tab = await Promise.all([1, 2, 3, 4].map(q => lay(`cit-declaration/calculate?year=${nam}&quarter=${q}`)))
+            const trang = await Promise.all([1, 2, 3, 4].map(q => lay(`cit-return?year=${nam}&quarter=${q}`)))
+            const caNam = await lay(`cit-return?year=${nam}`), quyet = await lay(`cit-adjustment?year=${nam}`), soat = await lay(`audit-check?year=${nam}`)
+            const moc: any[] = (await lay(`deadlines?year=${nam}`)) || []
+            const ai: any = await FINANCE_TOOLS.find(t => t.name === 'tax_cit_settlement')!.run({ year: nam }, { prisma: hienTai } as any)
+            const xml: string = (await goi('/api/tax/export-xml', { type: 'cit', year: nam, quarter: 4 })).data?.xml || ''
+            const the = (t: string) => Number(new RegExp(`<${t}>(.*?)</${t}>`).exec(xml)?.[1])
+            return {
+                muc: [...tab.map(t => t?.taxRate), ...trang.map(t => t?.taxRate), caNam?.taxRate, quyet?.thueSuat * 100, soat?.khoanBiLoai?.thueSuat, ai.thueSuatPhanTram, the('ctC7')],
+                tab: tab.map(t => t?.ct07), trang: trang.map(t => t?.citPayable), bang: (await lay(`cit-quarterly?year=${nam}`))?.quarters.map((q: any) => q.citPayable),
+                tamNop: [1, 2, 3, 4].map(q => moc.find(m => m.taxType === 'TNDN_TAM_NOP' && m.period === `TN-Q${q}/${nam}`)?.estimatedAmount),
+                caNam: caNam?.citPayable, quyet: quyet?.thueTndnPhaiNop, ai: ai.thueTndnPhaiNop, xml: the('ctD1'),
+                lai: JSON.stringify([tab.map(t => [t?.ct01, t?.ct02, t?.ct03, t?.ct04, t?.ct05, t?.ct06]), quyet?.thuNhapTinhThue]),
+            }
+        }
+        const moiMuc = (t: { muc: number[] }, muc: number) => t.muc.length === 13 && t.muc.every(m => m === muc)
+
+        hienTai = ch.prisma
+        const luc20 = await thue()
+        dung('chưa chọn mức: mọi nơi 20%', moiMuc(luc20, 20), luc20.muc)
+
+        for (const [ten, nam, muc] of [['mức lạ 18%', NAM, 18], ['mức dạng 0,17', NAM, 0.17], ['17% cho năm 2024', 2024, 17], ['thiếu năm', undefined, 17], ['thiếu mức', NAM, undefined]] as const) {
+            const r = await datMuc(nam, muc)
+            dung(`${ten} ⇒ 400, không lưu`, r.status === 400 && !!r.error && !ch.cacBang.taxConfig?.rows.length, r)
+        }
+
+        dung('chọn 17% ⇒ 200', (await datMuc(NAM, 17)).status === 200)
+        const luc17 = await thue()
+        dung('mọi nơi cùng sang 17%', moiMuc(luc17, 17), luc17.muc)
+        // 3.000.000 · lỗ · 399.999 · 3.240.000 nhân 17%; cả năm 4.139.999, lỗ năm trước 300.000 chỉ trừ khi quyết toán
+        const QUY_17 = [510_000, 0, 68_000, 550_800]
+        khopSo('thuế 17% từng quý đúng số tính tay ở tab, trang, bảng bốn quý và mốc tạm nộp', luc17, { tab: QUY_17, trang: QUY_17, bang: QUY_17, tamNop: QUY_17, xml: 550_800 })
+        khopSo('cả năm và quyết toán đúng số tính tay, trợ lý AI cùng số', luc17, { caNam: 703_800, quyet: 652_800, ai: 652_800 })
+        dung('lãi và mọi chỉ tiêu trước thuế giữ nguyên', luc17.lai === luc20.lai, [luc17.lai, luc20.lai])
+        khopSo('nhật ký ghi năm, mức cũ, mức mới', ch.cacBang.taxAuditLog?.rows.at(-1) || {}, { action: 'cit_rate.update', entityId: `TNDN-${NAM}`, changes: JSON.stringify({ year: NAM, citRate: 17, citRateTruoc: 20 }) })
+
+        dung('năm khác của chính cửa hàng đó vẫn 20%', moiMuc(await thue(NAM + 1), 20))
+        dung('không lẫn vào danh sách thuế suất GTGT', (await goi('/api/tax')).data?.length === 0 && ch.cacBang.taxConfig.rows.length === 1, ch.cacBang.taxConfig.rows)
+        hienTai = khac.prisma
+        dung('cửa hàng khác vẫn 20%', moiMuc(await thue(), 20))
+
+        hienTai = ch.prisma
+        await datMuc(NAM, 15)
+        dung('đổi tiếp sang 15%: vẫn một dòng cho mỗi năm', moiMuc(await thue(), 15) && ch.cacBang.taxConfig.rows.length === 1)
+        await datMuc(NAM, 20)
+        const ve20 = await thue()
+        dung('đổi về 20%: mọi số trở lại như lúc đầu', JSON.stringify(ve20) === JSON.stringify(luc20), ve20)
+
+        await datMuc(NAM, 17)
+        ch.cacBang.taxConfig.findUnique = async () => { throw new Error(LOI_KET_NOI) }
+        const hong = await Promise.all(['cit-return?', 'cit-quarterly?', 'cit-adjustment?', 'cit-declaration/calculate?quarter=1&'].map(d => goi(`/api/tax/${d}year=${NAM}`)))
+        dung('đọc mức thuế hỏng ⇒ báo lỗi, không lặng lẽ tính 20%', hong.every(r => r.status === 500 && !r.data), hong.map(r => [r.status, r.data?.taxRate]))
     }
 
     sv.close()

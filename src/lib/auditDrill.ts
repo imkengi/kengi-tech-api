@@ -18,6 +18,7 @@
 import { giamTruThangToiDa } from './giamTruGiaCanh'
 import { lechVoiToKhai, tongChenhMii } from './chenhHoaDonMii'
 import { laHoKinhDoanh } from './luatThueHKD'
+import { docThueSuatTndn, THUE_SUAT_TNDN } from './thueSuatTndn'
 
 export type MucSanSang = 'an-toan' | 'can-chuan-bi' | 'nguy-hiem' | 'khong-du-lieu'
 
@@ -135,6 +136,7 @@ export async function moPhongThanhTra(
         select: { businessType: true, taxCode: true },
     }), null)
 
+    const thueSuatTndn = await an(() => docThueSuatTndn(prisma, Number(from.slice(0, 4))), THUE_SUAT_TNDN)
     const laHkd = laHoKinhDoanh(cauHinh?.businessType)   // 'individual' cũng là HKD
 
     // ══ NHÓM 1 — DOANH THU ═══════════════════════════════════════════════════
@@ -339,10 +341,10 @@ export async function moPhongThanhTra(
         ma: 'cp-khong-hoa-don',
         nhom: NHOM_CP,
         cauHoi: 'Những khoản chi nào không có hóa đơn? Vì sao vẫn hạch toán vào chi phí?',
-        vaSao: 'Điều 4 TT 96/2015 loại thẳng khoản chi không có hóa đơn khỏi chi phí được trừ — mỗi đồng bị loại là 20% thuế TNDN truy thu.',
+        vaSao: `Điều 4 TT 96/2015 loại thẳng khoản chi không có hóa đơn khỏi chi phí được trừ — mỗi đồng bị loại là ${Math.round(thueSuatTndn * 100)}% thuế TNDN truy thu.`,
         traLoi: tongKhongHd === 0
             ? 'Mọi khoản chi và phiếu nhập trong kỳ đều có hóa đơn.'
-            : `${chiKhongHd.length} khoản chi (${vnd(tienChiKhongHd)}đ) và ${nhapKhongHd.length} phiếu nhập (${vnd(tienNhapKhongHd)}đ) không có hóa đơn. Tổng ${vnd(tongKhongHd)}đ, thuế TNDN có nguy cơ ${vnd(tongKhongHd * 0.2)}đ.`,
+            : `${chiKhongHd.length} khoản chi (${vnd(tienChiKhongHd)}đ) và ${nhapKhongHd.length} phiếu nhập (${vnd(tienNhapKhongHd)}đ) không có hóa đơn. Tổng ${vnd(tongKhongHd)}đ, thuế TNDN có nguy cơ ${vnd(tongKhongHd * thueSuatTndn)}đ.`,
         muc: tongKhongHd === 0 ? 'an-toan' : 'nguy-hiem',
         chungTu: ['Bảng kê hóa đơn mua vào', 'Hợp đồng, bảng kê 01/TNDN (nếu mua của cá nhân không kinh doanh)'],
         canLam: tongKhongHd > 0

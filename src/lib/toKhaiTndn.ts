@@ -10,10 +10,10 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { tinhLaiLo, type DongSo } from './baoCaoTaiChinh'
-import { THUE_SUAT_TNDN } from './citAdjustment'
+import { docThueSuatTndn } from './thueSuatTndn'
 
-/** Số liệu TNDN của một kỳ, từ các bút toán trong kỳ đó (hàm thuần). */
-export function tinhTndn(dong: DongSo[]) {
+/** Số liệu TNDN của một kỳ, từ các bút toán trong kỳ đó (hàm thuần). thueSuat: 0,15 / 0,17 / 0,2 — của NĂM chứa kỳ đó. */
+export function tinhTndn(dong: DongSo[], thueSuat: number) {
     const s = tinhLaiLo(dong)
     const taxableIncome = s.loiNhuanTruocThue // âm = lỗ; vẫn trả số âm để màn hình nói đúng là lỗ
     return {
@@ -30,8 +30,8 @@ export function tinhTndn(dong: DongSo[]) {
         adminExpense: s.chiPhiQuanLy,
         otherExpense: s.chiPhiKhac,
         taxableIncome,
-        citRate: THUE_SUAT_TNDN,
-        citPayable: Math.round(Math.max(taxableIncome, 0) * THUE_SUAT_TNDN), // không tính thuế trên số lỗ
+        citRate: thueSuat,
+        citPayable: Math.round(Math.max(taxableIncome, 0) * thueSuat), // không tính thuế trên số lỗ
     }
 }
 
@@ -39,22 +39,24 @@ export type SoTndn = ReturnType<typeof tinhTndn>
 
 /** Đọc sổ một khoảng ngày rồi tính. Đọc hỏng thì NÉM — tờ khai «phải nộp 0đ» vì mất kết nối là số sai, không phải số 0. */
 export async function docTndn(prisma: any, gte: string, lte: string): Promise<SoTndn> {
+    const thueSuat = await docThueSuatTndn(prisma, Number(gte.slice(0, 4)))
     const dong: DongSo[] = await prisma.journalEntry.findMany({
         where: { date: { gte, lte } },
         select: { debitAccount: true, creditAccount: true, amount: true },
     })
-    return tinhTndn(dong)
+    return tinhTndn(dong, thueSuat)
 }
 
 /** Bốn quý của một năm, đọc sổ MỘT lượt (pool prod = 1 kết nối). */
 export async function docTndnBonQuy(prisma: any, nam: number): Promise<Array<{ quarter: number } & SoTndn>> {
+    const thueSuat = await docThueSuatTndn(prisma, nam)
     const dong: Array<DongSo & { date: string }> = await prisma.journalEntry.findMany({
         where: { date: { gte: `${nam}-01-01`, lte: `${nam}-12-31` } },
         select: { date: true, debitAccount: true, creditAccount: true, amount: true },
     })
     return [1, 2, 3, 4].map(quarter => ({
         quarter,
-        ...tinhTndn(dong.filter(e => Math.ceil(Number(String(e.date).slice(5, 7)) / 3) === quarter)),
+        ...tinhTndn(dong.filter(e => Math.ceil(Number(String(e.date).slice(5, 7)) / 3) === quarter), thueSuat),
     }))
 }
 

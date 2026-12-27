@@ -215,6 +215,8 @@ async function main() {
     ok('bắt phiếu nhập không hóa đơn', tim(khongHd.cauHoi, 'cp-khong-hoa-don').muc === 'nguy-hiem')
     ok('quy ra thuế TNDN 20%', tim(khongHd.cauHoi, 'cp-khong-hoa-don').traLoi.includes('14.000.000'),
         tim(khongHd.cauHoi, 'cp-khong-hoa-don').traLoi)
+    const khongHd17 = tim((await moPhongThanhTra({ ...fakePrisma(kKhongHd), taxConfig: { findUnique: async () => ({ rate: 17 }) } }, KY)).cauHoi, 'cp-khong-hoa-don')
+    ok('năm đang ở mức 17%: tiền và lời giải thích đều theo 17%', khongHd17.traLoi.includes('11.900.000') && khongHd17.vaSao.includes('17%') && !khongHd17.vaSao.includes('20%'), khongHd17)
 
     console.log('\n▸ Tồn kho âm & quỹ âm')
     const kAm = khoSach()

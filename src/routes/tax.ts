@@ -15,6 +15,7 @@ import { enforcePeriodLock, assertNotLocked } from '../lib/periodLock'
 import { ngayVN, ngayButToan, ngayVNCuaMoc, mocNgayLoc } from '../lib/vnTime'
 import { tinhB01, tinhB02, tinhB03, tinhLuuChuyenTien, tinhLaiLo, laKetChuyen, duNo, duCo } from '../lib/baoCaoTaiChinh'
 import { docTndn, chiTieuTndn, dongChiTieuTndn } from '../lib/toKhaiTndn'
+import { luuThueSuatTndn, docThueSuatTndn, MUC_TNDN, NAM_CO_MUC_THAP, TRANG_THAI_TNDN } from '../lib/thueSuatTndn'
 import { tongHopNam, phanTichNam, doPhuSo, doanhThuTheoPhieu } from '../lib/laiLoNam'
 import { kyKetChuyen, duKienKetChuyen, ghiKetChuyen } from '../lib/ketChuyen'
 import { giaiTrinhKhaiBoSung } from '../lib/amendmentExplain'
@@ -85,7 +86,8 @@ const thayCccdChuHo = (req: AuthRequest) => coQuyen(req, 'settings.edit_store', 
 router.get('/', authMiddleware, XEM_CAU_HINH_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
-        const data = await prisma.taxConfig.findMany({ where: { ...getBranchFilter(req as any) } })
+        // Dòng thuế suất TNDN nằm chung bảng nhưng có chỗ chọn riêng (PUT /cit-rate) — lẫn vào danh sách này là có người đặt nó làm thuế GTGT mặc định
+        const data = await prisma.taxConfig.findMany({ where: { ...getBranchFilter(req as any), status: { not: TRANG_THAI_TNDN } } })
         res.json({ success: true, data })
     } catch (err) { res.status(500).json({ success: false, error: 'Internal server error' }) }
 })
@@ -100,6 +102,30 @@ router.post('/', authMiddleware, SUA_THUE, async (req: AuthRequest, res: Respons
         const data = await prisma.taxConfig.create({ data: { name, rate: Number(rate) || 0, description, isDefault: isDefault || false } })
         res.status(201).json({ success: true, data })
     } catch (err) { res.status(500).json({ success: false, error: 'Internal server error' }) }
+})
+
+// PUT /api/tax/cit-rate { year, rate } — thuế suất TNDN của một năm (15 / 17 / 20%). Phải đứng TRƯỚC PUT /:id.
+router.put('/cit-rate', authMiddleware, KHAI_TNDN, async (req: AuthRequest, res: Response) => {
+    try {
+        const prisma: any = req.storePrisma!
+        const year = Number(req.body?.year), rate = Number(req.body?.rate)
+        if (!Number.isInteger(year) || year < 2000 || year > 2100) {
+            return res.status(400).json({ success: false, error: 'Năm tính thuế không hợp lệ' })
+        }
+        if (!MUC_TNDN.includes(rate)) {
+            return res.status(400).json({ success: false, error: 'Thuế suất TNDN chỉ có ba mức 15%, 17% và 20%' })
+        }
+        if (rate !== 20 && year < NAM_CO_MUC_THAP) {
+            return res.status(400).json({ success: false, error: `Mức ${rate}% chỉ có từ kỳ tính thuế ${NAM_CO_MUC_THAP}` })
+        }
+        const truoc = Math.round((await docThueSuatTndn(prisma, year)) * 100)
+        await luuThueSuatTndn(prisma, year, rate)
+        await logTaxAction(prisma, req, { action: 'cit_rate.update', entityType: 'TaxConfig', entityId: `TNDN-${year}`, changes: { year, citRate: rate, citRateTruoc: truoc } })
+        res.json({ success: true, data: { year, taxRate: rate } })
+    } catch (err) {
+        console.error('PUT /cit-rate error:', err)
+        res.status(500).json({ success: false, error: 'Không lưu được thuế suất TNDN, thử lại sau ít phút' })
+    }
 })
 
 // ─── Store Info (for tax declarations) ──────────────────────────────────────
