@@ -60,6 +60,23 @@ class StockConflictError extends Error { }
 class XungDotSuaPhieu extends StockConflictError { }
 
 /**
+ * Cập nhật phiếu mà phiếu gốc không còn như máy bán đang nhìn (28/12/2026): đang sửa thì khách trả nợ ở máy khác, phiếu thu bị huỷ trên web…
+ * Lưu theo số cũ là khoản vừa thu nằm lại trên phiếu đã huỷ, khách nợ lại lần hai. Máy bán gửi `phieuGocThay` (số đã thu + trạng thái nó đang
+ * thấy); lệch ⇒ 409 kèm số mới nhất để người bán xem lại. Máy không gửi trường này (web, app Android) ⇒ không so.
+ */
+class PhieuGocDaDoi extends XungDotSuaPhieu {
+    readonly data: { daThu: number; trangThai: string }
+    constructor(soPhieu: string, nay: { amountReceived: number | null; status: string }) {
+        super(['voided', 'returned'].includes(nay.status)
+            ? `Phiếu ${soPhieu} đã bị huỷ, đã trả hàng hoặc đã được cập nhật ở thao tác khác — tải lại danh sách phiếu.`
+            : `Phiếu ${soPhieu} vừa thu thêm tiền / đổi trạng thái — xem lại số tiền rồi lưu lại.`)
+        this.data = { daThu: Number(nay.amountReceived) || 0, trangThai: nay.status }
+    }
+}
+const phieuGocKhac = (nay: { amountReceived: number | null; status: string }, thay: { daThu: number; trangThai: string }) =>
+    Math.abs((Number(nay.amountReceived) || 0) - thay.daThu) >= 1 || nay.status !== thay.trangThai
+
+/**
  * Xoá phần NỢ còn treo của một phiếu bị huỷ vì "Cập nhật phiếu" — GIỐNG HỆT nút Huỷ (PUT /:id/void): nợ = total − đã
  * thu khi 'partial', trừ tối đa số nợ khách đang có, ghi DebtEntry 'return' cùng mô tả "Hủy đơn <số> - xóa nợ" (sổ chi
  * tiết công nợ nhận diện mô tả này là phát sinh gắn hoá đơn). Trước 10/11/2026 sửa phiếu ghi nợ thì nợ phiếu gốc ở lại
@@ -1100,6 +1117,7 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
         // Bản gốc đầy đủ (kèm dòng hàng) — dùng để hoàn kho atomic bên trong
         // $transaction phía dưới, không chỉ để đặt số phiếu.
         let revisionSource: any = null
+        const gocThay: { daThu: number; trangThai: string } | null = (txData.revisionOfId && txData.phieuGocThay) || null
         if (txData.revisionOfId) {
             try {
                 const sourceTransaction = await prisma.transaction.findUnique({
@@ -1118,7 +1136,12 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
                     receiptNumber = `${revisionBaseReceipt}.${revisionSuffix}`
                 }
             } catch (revErr) {
+                if (gocThay) throw revErr // không so được với phiếu gốc thì không bán: bán tiếp là một đơn MỚI nằm cạnh phiếu gốc
                 console.warn('[Revision] Could not generate revision receipt number:', revErr)
+            }
+            if (gocThay && !revisionSource) {
+                res.status(404).json({ success: false, error: 'Không tìm thấy phiếu gốc cần cập nhật — tải lại danh sách phiếu.' })
+                return
             }
         }
 
@@ -1138,6 +1161,7 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
                 res.status(409).json({ success: false, error: chanSua, code: 'PHIEU_DONG_BO' })
                 return
             }
+            if (gocThay && phieuGocKhac(revisionSource, gocThay)) throw new PhieuGocDaDoi(revisionSource.receiptNumber, revisionSource)
             if (revisionSource.status === 'voided') {
                 res.status(409).json({ success: false, error: `Phiếu ${revisionSource.receiptNumber} đã bị huỷ hoặc đã được cập nhật ở thao tác khác — tải lại danh sách phiếu.` })
                 return
@@ -1374,7 +1398,14 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
                      */
                     if (revisionSource) {
                         const gianhQuyenHuy = await tx.transaction.updateMany({
-                            where: { id: revisionSource.id, status: { notIn: ['voided', 'returned'] }, returnedAt: null },
+                            where: {
+                                id: revisionSource.id, status: { notIn: ['voided', 'returned'] }, returnedAt: null,
+                                // một lần thu nợ xen vào giữa lúc so ở trên và lúc này ⇒ không giành được
+                                ...(gocThay ? {
+                                    status: { equals: gocThay.trangThai, notIn: ['voided', 'returned'] },
+                                    amountReceived: { gt: gocThay.daThu - 1, lt: gocThay.daThu + 1 },
+                                } : {}),
+                            },
                             data: {
                                 status: 'voided',
                                 notes: (revisionSource.notes ? revisionSource.notes + '\n' : '') + `[Cập nhật] → ${receiptNumber}`,
@@ -1383,6 +1414,10 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
                         // Không giành được = phiếu gốc vừa bị huỷ / cập nhật ở thao tác khác (bấm hai lần, máy khác) — trước
                         // đây vẫn lập phiếu .N như đơn bán MỚI mà không hoàn kho ⇒ bán trùng. Huỷ cả đơn này, trả 409.
                         if (gianhQuyenHuy.count !== 1) {
+                            if (gocThay) {
+                                const nay = await tx.transaction.findUnique({ where: { id: revisionSource.id }, select: { amountReceived: true, status: true } })
+                                if (nay && phieuGocKhac(nay, gocThay)) throw new PhieuGocDaDoi(revisionSource.receiptNumber, nay)
+                            }
                             throw new XungDotSuaPhieu(`Phiếu ${revisionSource.receiptNumber} vừa bị huỷ hoặc được cập nhật ở thao tác khác — tải lại danh sách phiếu.`)
                         }
                         if (gianhQuyenHuy.count === 1) {
@@ -1833,7 +1868,7 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
     } catch (err) {
         // Hết hàng khi trừ kho trong transaction → đã rollback toàn bộ, trả 409
         if (err instanceof StockConflictError) {
-            res.status(409).json({ success: false, error: err.message })
+            res.status(409).json({ success: false, error: err.message, ...(err instanceof PhieuGocDaDoi ? { code: 'PHIEU_GOC_DA_DOI', data: err.data } : {}) })
             return
         }
         console.error('Create transaction error:', err)

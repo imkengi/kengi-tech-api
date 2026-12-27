@@ -10,6 +10,9 @@
  * Thêm: bấm hai lần ⇒ lần hai lập phiếu .2 như đơn bán MỚI (không hoàn kho) ⇒ bán trùng; /:id/revise (web gọi sau khi
  * bán) gặp phiếu gốc 'voided' là 400 ⇒ không nối revisionOfId, bảo hành ở lại phiếu đã huỷ; không chặn chéo chi nhánh.
  *
+ * 28/12/2026: đang sửa phiếu thì khách trả nợ ở máy khác ⇒ lưu theo số cũ là mất khoản vừa thu. Máy bán gửi `phieuGocThay` (số đã thu +
+ * trạng thái nó đang thấy); lệch — kể cả lệch ngay trước lúc giành phiếu gốc — ⇒ 409 PHIEU_GOC_DA_DOI, không ghi gì.
+ *
  * Không DB: chạy requirePermission + validate + handler THẬT với storePrisma giả (bỏ authMiddleware, gắn sẵn req.user).
  */
 import transactionsRouter from '../src/routes/transactions'
@@ -26,8 +29,16 @@ const cacBuoc = (router: any, method: string, duong: string): Function[] =>
 
 type Ghi = { ten: string; a: any }
 
-/** `goc` = phiếu gốc (findUnique trả về); `huyDuoc` = updateMany giành quyền huỷ có được không (false = máy khác vừa huỷ). */
-function taoPrismaGia(goc: any, o: { huyDuoc?: boolean; traTruoc?: any; khach?: any; butToanGoc?: any[]; phieuMoi?: any; daThuSauGianh?: number } = {}) {
+/** `where` của updateMany giành phiếu gốc, so thật như Postgres. */
+const khopWhere = (p: any, where: any) => Object.entries(where || {}).every(([k, v]: [string, any]) => {
+    const x = p?.[k] ?? null
+    if (v === null || typeof v !== 'object') return x === v
+    return (!('equals' in v) || x === v.equals) && (!('notIn' in v) || !v.notIn.includes(x)) && (!('gt' in v) || x > v.gt) && (!('lt' in v) || x < v.lt)
+})
+
+/** `goc` = phiếu gốc (findUnique trả về); `huyDuoc` = updateMany giành quyền huỷ có được không (false = máy khác vừa huỷ);
+ *  `gocLucGianh` = phiếu gốc đã đổi SAU lúc đọc, ngay trước lúc giành; `docGocHong` = đọc phiếu gốc hỏng. */
+function taoPrismaGia(goc: any, o: { huyDuoc?: boolean; traTruoc?: any; khach?: any; butToanGoc?: any[]; phieuMoi?: any; daThuSauGianh?: number; gocLucGianh?: any; docGocHong?: boolean } = {}) {
     const ghi: Ghi[] = []
     const SP = { id: 'p1', name: 'Hàng A', sku: 'A1', productType: 'goods', stock: 10, baseUnit: 'Cái', costPrice: 50000, unitConversions: [] }
     const ham: Record<string, Record<string, (a?: any) => any>> = {
@@ -37,11 +48,13 @@ function taoPrismaGia(goc: any, o: { huyDuoc?: boolean; traTruoc?: any; khach?: 
                 // /revise tra phiếu MỚI theo id; đọc lại số đã thu sau khi giành (một lần thu nợ xen vào) ⇒ daThuSauGianh
                 if (a?.where?.id === 't-moi' && 'phieuMoi' in o) return o.phieuMoi
                 if (a?.select?.amountReceived && Object.keys(a.select).length === 1 && o.daThuSauGianh !== undefined) return { amountReceived: o.daThuSauGianh }
+                if (a?.select?.status && o.gocLucGianh) return o.gocLucGianh
+                if (o.docGocHong) throw new Error('CSDL chập chờn')
                 return goc
             },
             count: () => 0,
             create: (a: any) => ({ id: 't-moi', ...a.data, items: (a.data.items?.create || []).map((i: any) => ({ ...i, product: { costPrice: 50000 } })), payments: a.data.payments?.create || [], createdAt: new Date() }),
-            updateMany: () => ({ count: o.huyDuoc === false ? 0 : 1 }),
+            updateMany: (a: any) => ({ count: o.huyDuoc !== false && khopWhere(o.gocLucGianh || goc, a.where) ? 1 : 0 }),
             update: (a: any) => ({ ...goc, ...a.data }),
         },
         product: {
@@ -82,7 +95,7 @@ function taoPrismaGia(goc: any, o: { huyDuoc?: boolean; traTruoc?: any; khach?: 
             if (model === '$queryRawUnsafe' || model === '$queryRaw') return async () => []
             if (model === '$transaction') return async (fn: any) => {
                 ghi.push({ ten: '$transaction', a: null })
-                return fn(new Proxy({}, { get: (_t, m: string) => (m === 'then' ? undefined : moHinh(m)) }))
+                try { return await fn(new Proxy({}, { get: (_t, m: string) => (m === 'then' ? undefined : moHinh(m)) })) } catch (e) { ghi.push({ ten: 'LÙI', a: null }); throw e }
             }
             return moHinh(model)
         },
@@ -216,6 +229,65 @@ async function main() {
     dung('phiếu còn hiệu lực: sửa ghi chú bình thường ⇒ 200, ghi ghi chú mới', u4.ma === 200 && u4.co('transaction.update', (x) => x?.data?.notes === 'Giao trước 10h'), { ma: u4.ma, than: u4.than })
     const u5 = await goi('put', '/:id', { notes: 'x' }, phieuGoc({ status: 'voided', notes: DAU, branchId: 'b2' }), {}, { role: 'cashier', branchId: 'b1', isMainBranch: false })
     dung('phiếu chi nhánh khác ⇒ 404 như GET (không lộ là phiếu huỷ)', u5.ma === 404 && !u5.co('transaction.update'), { ma: u5.ma, than: u5.than })
+
+    // 8. 28/12/2026 — phieuGocThay: máy bán nói nó đang nhìn phiếu gốc đã thu bao nhiêu, trạng thái gì (`no`: ghi nợ, đã thu 50.000)
+    const sua = (thay: any, o: Parameters<typeof taoPrismaGia>[1] = {}, gocNay: any = no, user: any = {}) =>
+        goi('post', '/', banSua({ customerId: 'c1', customerName: 'Chị Lan', phieuGocThay: thay }), gocNay, { khach: { id: 'c1', name: 'Chị Lan', phone: '090', debt: 400000 }, ...o }, user)
+    const tuChoi = (x: Awaited<ReturnType<typeof goi>>, daThu: number, trangThai: string) => x.ma === 409 && x.than?.success === false && x.than?.code === 'PHIEU_GOC_DA_DOI'
+        && JSON.stringify(x.than?.data) === JSON.stringify({ daThu, trangThai })
+    const thay = { daThu: 50000, trangThai: 'partial' }
+    const DA_THU_DU = { ...no, amountReceived: 200000, status: 'completed' }
+    const CAU = 'Phiếu HD-0001 vừa thu thêm tiền / đổi trạng thái — xem lại số tiền rồi lưu lại.'
+    const v1 = await sua(thay)
+    dung('phieuGocThay đúng như sổ ⇒ 201, phiếu gốc huỷ + xoá nợ như thường', v1.ma === 201 && v1.than?.data?.receiptNumber === 'HD-0001.1' && v1.co('debtEntry.create', (x) => x?.data?.amount === 150000), { ma: v1.ma, than: v1.than })
+    dung('… và trường này không lọt vào dữ liệu phiếu mới', !JSON.stringify(v1.ghi.find((g2) => g2.ten === 'transaction.create')?.a?.data || {}).includes('phieuGocThay'))
+    const v2 = await sua(thay, {}, DA_THU_DU)
+    dung('máy khác vừa thu nốt 150.000 ⇒ 409 PHIEU_GOC_DA_DOI kèm số mới, đúng câu, không mở giao dịch', tuChoi(v2, 200000, 'completed') && v2.than?.error === CAU && !v2.co('$transaction'), { ma: v2.ma, than: v2.than })
+    const v3 = await sua(thay, {}, { ...no, amountReceived: 80000 })
+    dung('… vừa thu thêm 30.000, vẫn còn nợ (trạng thái không đổi) ⇒ 409', tuChoi(v3, 80000, 'partial') && !v3.co('$transaction'), { ma: v3.ma, than: v3.than })
+    const v4 = await sua({ daThu: 200000, trangThai: 'completed' }, {}, { ...no, amountReceived: 0 })
+    dung('phiếu thu bị huỷ trên web (đã thu GIẢM) ⇒ 409', tuChoi(v4, 0, 'partial'), { ma: v4.ma, than: v4.than })
+    const v5 = await sua({ daThu: 50000, trangThai: 'completed' })
+    dung('tiền không đổi, chỉ trạng thái khác ⇒ 409', tuChoi(v5, 50000, 'partial') && v5.than?.error === CAU, { ma: v5.ma, than: v5.than })
+    for (const [lech, nhan] of [[0.4, true], [-0.4, true], [1, false], [-1, false]] as const) {
+        const x = await sua({ daThu: 50000 + lech, trangThai: 'partial' })
+        dung(`daThu lệch ${lech}đ ⇒ ${nhan ? 'coi là khớp, 201' : '409'}`, nhan ? x.ma === 201 : tuChoi(x, 50000, 'partial'), { ma: x.ma, than: x.than })
+    }
+    const v6 = await sua(thay, {}, { ...no, status: 'voided' })
+    dung('phiếu gốc đã huỷ / đã cập nhật ở máy khác ⇒ 409 cùng mã, câu nói tải lại danh sách (không xui «lưu lại»)', tuChoi(v6, 50000, 'voided') && /tải lại danh sách phiếu/.test(v6.than?.error) && !v6.co('$transaction'), { ma: v6.ma, than: v6.than })
+    // giữa lúc so và lúc giành: updateMany so `where` thật với phiếu gốc đã đổi
+    const khongGhiSau = (x: Awaited<ReturnType<typeof goi>>) => x.co('LÙI') && !x.co('inventoryTransaction.create') && !x.co('debtEntry.create') && !x.co('product.update') && !x.co('customer.update') && !x.co('journalEntry.create')
+    const w1 = await sua(thay, { gocLucGianh: DA_THU_DU, butToanGoc: BUT_TOAN_GOC })
+    dung('đua: thu nợ xen vào SAU lúc so, TRƯỚC lúc giành ⇒ 409 PHIEU_GOC_DA_DOI kèm số mới, cả giao dịch lùi lại', tuChoi(w1, 200000, 'completed') && w1.than?.error === CAU && khongGhiSau(w1), { ma: w1.ma, than: w1.than, ten: w1.ten })
+    const w2 = await sua(thay, { gocLucGianh: { ...no, amountReceived: 80000 } })
+    dung('đua: thu thêm 30.000 vẫn còn nợ ⇒ 409, lùi lại', tuChoi(w2, 80000, 'partial') && khongGhiSau(w2), { ma: w2.ma, than: w2.than })
+    const w3 = await sua(thay, { gocLucGianh: { ...no, status: 'voided' } })
+    dung('đua: máy khác vừa huỷ / cập nhật ⇒ 409 kèm trạng thái mới, lùi lại', tuChoi(w3, 50000, 'voided') && khongGhiSau(w3), { ma: w3.ma, than: w3.than })
+    const w4 = await sua(thay, { gocLucGianh: { ...no, returnedAt: new Date() } })
+    dung('đua: trả hàng một phần xen vào (tiền + trạng thái không đổi) ⇒ vẫn 409 như cũ, lùi lại', w4.ma === 409 && !w4.than?.code && /tải lại danh sách phiếu/.test(w4.than?.error) && khongGhiSau(w4), { ma: w4.ma, than: w4.than })
+    const w5 = await sua(thay, { gocLucGianh: { ...no, status: 'completed' } })
+    dung('đua: chỉ trạng thái đổi ⇒ 409, lùi lại', tuChoi(w5, 50000, 'completed') && khongGhiSau(w5), { ma: w5.ma, than: w5.than })
+    // không so được thì không bán
+    const y1 = await sua(thay, { docGocHong: true })
+    dung('đọc phiếu gốc hỏng ⇒ 500, KHÔNG lập đơn mới cạnh phiếu gốc', y1.ma === 500 && !y1.co('$transaction'), { ma: y1.ma, than: y1.than })
+    const y2 = await goi('post', '/', banSua({ phieuGocThay: thay }), null)
+    dung('không thấy phiếu gốc ⇒ 404, KHÔNG lập đơn mới', y2.ma === 404 && !y2.co('$transaction'), { ma: y2.ma, than: y2.than })
+    const y3 = await sua(thay, {}, { ...DA_THU_DU, branchId: 'b2' }, { role: 'cashier', branchId: 'b1', isMainBranch: false })
+    dung('phiếu của chi nhánh khác ⇒ 404, không lộ số đã thu', y3.ma === 404 && !y3.than?.data && !y3.co('$transaction'), { ma: y3.ma, than: y3.than })
+    const y4 = await sua(thay, {}, { ...DA_THU_DU, createdByName: 'KiotViet Sync' })
+    dung('phiếu đồng bộ KiotViet ⇒ vẫn 409 PHIEU_DONG_BO (lý do dứt khoát nói trước)', y4.ma === 409 && y4.than?.code === 'PHIEU_DONG_BO', { ma: y4.ma, than: y4.than })
+    for (const [ten, sai] of [['daThu là chữ', { daThu: '50000', trangThai: 'partial' }], ['thiếu trangThai', { daThu: 50000 }]] as [string, any][]) {
+        const x = await sua(sai)
+        dung(`phieuGocThay ${ten} ⇒ 400, không âm thầm bỏ qua việc so`, x.ma === 400 && !x.co('$transaction'), { ma: x.ma, than: x.than })
+    }
+    // máy không gửi trường này (web, app Android) ⇒ y như cũ
+    for (const boQua of [undefined, null]) {
+        const x = await sua(boQua, { gocLucGianh: DA_THU_DU })
+        dung(`không gửi phieuGocThay (${boQua}) ⇒ không so: phiếu gốc vừa đổi tiền vẫn cập nhật được, điều kiện giành như cũ`, x.ma === 201
+            && x.co('transaction.updateMany', (g2) => JSON.stringify(g2?.where) === JSON.stringify({ id: 'g1', status: { notIn: ['voided', 'returned'] }, returnedAt: null })), { ma: x.ma, than: x.than })
+    }
+    const z1 = await goi('post', '/', { ...banSua(), revisionOfId: undefined, phieuGocThay: thay }, phieuGoc())
+    dung('đơn bán thường mà lỡ kèm phieuGocThay ⇒ bán như thường', z1.ma === 201 && !z1.co('transaction.updateMany'), { ma: z1.ma, than: z1.than })
 
     console.log(`\n${tong - loi}/${tong} ca đạt${loi ? ` — ${loi} HỎNG` : ''}`)
     process.exit(loi ? 1 : 0)
