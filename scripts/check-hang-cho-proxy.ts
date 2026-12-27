@@ -11,6 +11,7 @@
  *  C. docHetPhanHoi giữ nguyên byte / status / header; 204 không vỡ.
  *  D. ShopeeService (fetch giả qua proxy): trần đồng thời giữ đúng; ngắt mạch ⇒ không gọi, không thử lại, không đếm thêm.
  *  E. Lazada dùng CHUNG hàng với Shopee (cùng một hosting Tino).
+ *     D + E tắt đường gọi thẳng (GOI_THANG_SAN=tat) để mọi lời gọi phải qua proxy; chọn đường nào là việc của check-goi-san.
  *  F. trangThaiCsdl: cửa sổ nghỉ, tốt lại ngay khi truy vấn được, đang có request ⇒ không nghỉ.
  *  G. chayNeuLanhDao: lịch ngắn bỏ lượt, lịch dài / hằng ngày VẪN chạy (ca phải im), có request ⇒ chạy.
  *  H. bocThuLai (client giả): P1001 hết lượt ⇒ ghi mất; P2024 ⇒ ghi mất, KHÔNG thử lại; lỗi dữ liệu ⇒ không ghi.
@@ -127,6 +128,7 @@ async function main() {
         process.env.SHOPEE_FORWARD_PROXY = 'https://proxy.gia/ai-livestream/shopee-forward.php'
         process.env.SHOPEE_FORWARD_SECRET = 'bi-mat-gia'
         delete process.env.PLATFORM_FORWARD_PROXY
+        process.env.GOI_THANG_SAN = 'tat'
         let dang = 0, dinh = 0, soLanGoi = 0
         const dichDen: string[] = []
         globalThis.fetch = (async (dich: any, init: any) => {
@@ -196,7 +198,7 @@ async function main() {
         if (proxyGoc.s === undefined) delete process.env.SHOPEE_FORWARD_PROXY; else process.env.SHOPEE_FORWARD_PROXY = proxyGoc.s
         if (proxyGoc.l === undefined) delete process.env.PLATFORM_FORWARD_PROXY; else process.env.PLATFORM_FORWARD_PROXY = proxyGoc.l
         if (proxyGoc.sec === undefined) delete process.env.SHOPEE_FORWARD_SECRET; else process.env.SHOPEE_FORWARD_SECRET = proxyGoc.sec
-        delete process.env.PROXY_DONG_THOI_TOI_DA
+        delete process.env.PROXY_DONG_THOI_TOI_DA; delete process.env.GOI_THANG_SAN
         moLog()
     }
 
@@ -368,9 +370,9 @@ async function main() {
             JSON.stringify(nhanh) === '[0,1,2,3,4,5,6,7]' && sauTK.tuChoiDay === truocTK.tuChoiDay && sauTK.tuChoiLau === truocTK.tuChoiLau && sauTK.soLanTreo === truocTK.soLanTreo,
             JSON.stringify({ truocTK, sauTK }))
 
-        // J16. Lượt quét hộp thư đọc proxyDangQuaTai (soát nguồn)
+        // J16. Lượt quét hộp thư hỏi đường sàn có nghẽn không (câu trả lời: check-goi-san mục E) (soát nguồn)
         const nguon = require('fs').readFileSync(require('path').join(__dirname, '../src/services/hopThuWebhook.ts'), 'utf8')
-        ca('J16 quetHopThu để yên push qua proxy khi hàng chờ quá tải (proxyCircuitOpen() || proxyDangQuaTai())', /proxyCircuitOpen\(\)\s*\|\|\s*proxyDangQuaTai\(\)/.test(nguon))
+        ca('J16 quetHopThu để yên push Shopee khi đường tới sàn đang nghẽn', /"platform" IN \(\$\{NEN_TANG_QUA_PROXY[\s\S]*?duongSanNghen\('shopee'\),\s*\/\/ Push đơn/.test(nguon))
 
         xoaEnv()
         moLog()

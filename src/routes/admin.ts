@@ -14,6 +14,7 @@ import { thongKeHopThu, tuKiemHopThu, chayLaiPushHong } from '../services/hopThu
 import { thongKeGom } from '../services/gomTinShopee'
 import { xemKhoaViec } from '../lib/khoaViecNen'
 import { doiMay } from '../lib/doiMay'
+import { trangThaiDuongRa } from '../lib/goiSan'
 import { moTaLoi } from '../lib/gomLoi'
 import { apLocTon, lapBaoCaoTonKho } from '../lib/tonKho'
 import { canhWebhookKiotViet } from '../cron/kiotvietWebhookWatchdog'
@@ -15003,13 +15004,14 @@ router.post('/thu-tao-schema', async (req: Request, res: Response) => {
 /* HỘP THƯ WEBHOOK SÀN (13/09/2026) — xem services/hopThuWebhook.ts.
  * GET  /do-hop-thu-webhook          : 24 h theo trạng thái, thời gian xử lý, dòng đang chờ, lỗi gần đây; lượt gom push Shopee
  *                                     (đếm từ lúc bản máy TRẢ LỜI khởi động) + khoá việc nền đang giữ + đường tới Tino của máy đó
+ *                                     + từng app Shopee / Lazada đang gọi thẳng hay phải qua Tino (lib/goiSan.ts)
  * POST /doi-may                     : ra một bản mới y hệt bản đang chạy để có máy khác (lib/doiMay.ts), không ai phải chờ. ?cach=tat-may :
  *                                     máy nhận yêu cầu này tự tắt lúc yên; tắt thật thì yêu cầu đứt (503). 409 = CHƯA đổi, kèm lý do
  * POST /thu-hop-thu-webhook         : chạy dòng GIẢ qua mọi câu SQL trên DB thật rồi xoá (chạy ngay sau deploy)
  * POST /hop-thu-webhook/chay-lai-hong {platform?} : đưa push đã bỏ cuộc về hàng đợi (sau khi chữa nguyên nhân) */
 router.get('/do-hop-thu-webhook', async (_req: Request, res: Response) => {
     try {
-        res.json({ success: true, data: { ...(await thongKeHopThu()), gomShopee: thongKeGom(), khoaViecNen: await xemKhoaViec(), doiMay: doiMay.trangThai() } })
+        res.json({ success: true, data: { ...(await thongKeHopThu()), gomShopee: thongKeGom(), khoaViecNen: await xemKhoaViec(), doiMay: doiMay.trangThai(), duongRaSan: trangThaiDuongRa() } })
     } catch (e: any) {
         res.status(500).json({ success: false, error: moTaLoi(e) })
     }

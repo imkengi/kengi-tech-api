@@ -35,7 +35,8 @@
 import crypto from 'crypto'
 import registryPrisma, { laLoiMatKetNoi } from '../lib/prisma'
 import { moTaLoi } from '../lib/gomLoi'
-import { laLoiNgatMachProxy, laLoiChuaNoiDuoc, proxyCircuitOpen, proxyDangQuaTai } from '../lib/proxyBreaker'
+import { duongSanNghen } from '../lib/goiSan'
+import { laLoiNgatMachProxy, laLoiChuaNoiDuoc } from '../lib/proxyBreaker'
 import { BANG_KHOA, damBaoBangKhoa } from '../lib/khoaViecNen'
 
 /** 'shopee-video' = push của APP Shopee Video (Set Push riêng, khoá riêng — lib/pushShopeeVideo.ts, 11/10/2026)
@@ -100,7 +101,7 @@ export function xuLyTinNgatMach(nhanLucMs: number, bayGio = Date.now()): { loai:
         : { loai: 'cho', sauGiay: HOAN_NGAT_MACH_GIAY }
 }
 
-/** Push nào phải gọi ngược sàn QUA proxy Tino — ngắt mạch đang mở thì lượt quét để yên, khỏi nhặt ra rồi hoãn. */
+/** Push nào phải gọi ngược sàn mà có thể phải qua proxy Tino — đường đó đang nghẽn thì lượt quét để yên, khỏi nhặt ra rồi hoãn. */
 const NEN_TANG_QUA_PROXY = ['shopee', 'shopee-video']
 
 let bangSan: Promise<void> | null = null
@@ -477,10 +478,10 @@ export async function quetHopThu(tuyChon: { epDon?: boolean; chiNenTang?: NenTan
                      FOR UPDATE SKIP LOCKED)
           RETURNING w."id"::text AS id, w."platform", w."than", w."coThanTho", w."chuKy", w."pushUrl", w."nhanLuc", w."soLanThu"`,
             tuyChon.chiNenTang ?? null,
-            // Xét lại MỖI vòng: hết 2' nghỉ thì proxyCircuitOpen() tự đóng và cho một tin đi thử. Hàng chờ proxy của bản
+            // Xét lại MỖI vòng: hết 2' nghỉ thì ngắt mạch tự đóng và cho một tin đi thử. Hàng chờ proxy của bản
             // này đang đầy / vừa từ chối (19/11/2026) ⇒ cũng để yên push qua proxy: nhặt ra chỉ để bị từ chối rồi hoãn,
-            // mỗi vòng hai câu ghi CSDL mà không tiến được gì.
-            proxyCircuitOpen() || proxyDangQuaTai(),
+            // mỗi vòng hai câu ghi CSDL mà không tiến được gì. Còn app gọi thẳng được thì Tino hỏng không giữ tin lại.
+            duongSanNghen('shopee'),
             // Push đơn Shopee là phần của lượt gom; quá hạn 3 phút vẫn chưa ai nhặt (không đánh thức được lượt gom) thì làm ở đây.
             gomTinShopeeBat(),
         )

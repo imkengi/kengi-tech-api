@@ -681,6 +681,7 @@ async function main() {
         const { thongKeHangChoProxy } = await import('../src/lib/proxyBreaker')
         const fetchGoc = globalThis.fetch
         process.env.SHOPEE_FORWARD_PROXY = 'https://trung-chuyen.test/x.php'
+        process.env.GOI_THANG_SAN = 'tat'   // mọi lời gọi phải qua proxy
         imLog()
         const goiDich: string[] = []
         let treoLuot = 1, treMs = 0
@@ -705,7 +706,7 @@ async function main() {
         await ngu(20)
         ca('I9 cùng một cổng chậm: lệnh ĐỌC được hỏi thêm, lệnh GHI thì không bao giờ', soDoc === 2 && goiDich.length === 1, { soDoc, ghi: goiDich.length })
         globalThis.fetch = fetchGoc
-        delete process.env.SHOPEE_FORWARD_PROXY
+        delete process.env.SHOPEE_FORWARD_PROXY; delete process.env.GOI_THANG_SAN
         moLog()
         ca('I10 không lời hứa nào hỏng mà bỏ rơi', chua.length === 0, chua.map(x => String(x)))
         process.off('unhandledRejection', batNem)

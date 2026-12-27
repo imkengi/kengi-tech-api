@@ -173,7 +173,7 @@ async function main() {
         const s = { do: 0, doRieng: 0, thoat: [] as number[], keo: [] as number[], ra: [] as number[], xin: 0, tra: 0, t: () => (nay - goc) / 1000, qua: (giay: number) => { nay += giay * 1000 } }
         const { duong: dg = () => CHAN, viec = () => [], nen = () => [], dem = () => [], yen = () => 60_000, raBan = () => ({ kq: 'khong-duoc', chiTiet: 'HTTP 403' }), ...thay } = o
         const pt: PhuThuocDoiMay = {
-            dungDuoc: () => true, bat: () => true,
+            dungDuoc: () => true, bat: () => true, chiConTino: () => true,
             xem: async () => { s.do++; const d = dg(s.t()); if (!d.tino.thong) nay += 5_000; return d },
             noiTino: async () => { s.doRieng++; return dg(s.t()).tino.thong },
             ipRa: async () => '192.0.2.9',
@@ -227,6 +227,7 @@ async function main() {
         await thuKhong('C11 hết lượt của cả dịch vụ ⇒ giữ nguyên máy, không ra bản mới, ngắt mạch vẫn mở', { xinLuot: async () => 'đã đổi đủ' }, (s, kq) => /giữ nguyên máy vì đã đổi đủ/.test(kq) && s.ra.length === 0 && pb.proxyCircuitOpen())
         await thuKhong('C12 máy vừa bật chưa đủ 30 giây ⇒ nhịp sau, chưa xin lượt', { tuoiMs: () => 20_000 }, (s, kq) => s.xin === 0 && s.ra.length === 0 && /vừa bật/.test(kq))
         await thuKhong('C13 công tắc tắt ⇒ không thoát, không ra bản mới nhưng vẫn ngắt mạch', { bat: () => false }, (s, kq) => s.xin === 0 && s.ra.length === 0 && /DOI_MAY_KHI_BI_CHAN/.test(kq) && pb.proxyCircuitOpen())
+        await thuKhong('C13b máy gọi thẳng sàn được ⇒ giữ máy, chưa xin lượt, đường Tino vẫn ngắt mạch', { chiConTino: () => false }, (s, kq) => s.xin === 0 && s.ra.length === 0 && /giữ nguyên máy vì không chỉ trông vào Tino/.test(kq) && pb.proxyCircuitOpen())
         await thuKhong('C14 không chạy trên Cloud Run / không dùng proxy ⇒ không đo gì', { dungDuoc: () => false }, (s, kq) => s.do === 0 && kq === '')
         await thuKhong('C15 máy đang tắt (SIGTERM) ⇒ không đo gì', { dangTat: () => true }, (s, kq) => s.do === 0 && kq === '')
         await thuKhong('C16 đo mà ném lỗi ⇒ nuốt, báo lại', { xem: async () => { throw new Error('hỏng máy đo') } }, (_s, kq) => /lượt này hỏng: .*hỏng máy đo/.test(kq))
@@ -440,7 +441,7 @@ async function main() {
         ca('E5 tin chưa nối được: hẹn lại 2 phút, không ăn lượt; quá 24 giờ mới bỏ cuộc', k.trangThai === 'cho' && k.sauGiay === 120 && k.traLuot === true && /chưa nối được — hoãn, không tính lượt/.test(k.ghiChu!) && k24.trangThai === 'hong', [k, k24])
         ca('E6 lỗi mạng khác vẫn theo lịch thử lại cũ', ketLuanTin(tin(2), { loai: 'nem', loi: lan }, nay).trangThai === 'loi')
 
-        // Qua đúng lớp gọi sàn thật, fetch giả: mỗi sàn ba lượt đều không nối được
+        // Qua đúng lớp gọi sàn thật, fetch giả: không nối được tới đâu cả. Lượt đầu của mỗi sàn thử đường thẳng rồi Tino, hai lượt sau chỉ Tino
         process.env.SHOPEE_FORWARD_PROXY = 'http://127.0.0.1:1/x.php'
         const { ShopeeService } = await import('../src/services/platforms/shopee')
         const { LazadaService } = await import('../src/services/platforms/lazada')
@@ -453,7 +454,7 @@ async function main() {
             (new LazadaService(khoa) as any).lazadaFetch('https://vi-du.test/a', 'GET').catch((e: any) => e),
         ])
         globalThis.fetch = fetchGoc; delete process.env.SHOPEE_FORWARD_PROXY
-        ca('E7 Shopee và Lazada: ba lượt không nối được ⇒ lỗi có dấu, vẫn đếm là proxy hỏng', soGoi === 6 && s.chuaNoiDuoc === true && l.chuaNoiDuoc === true && pb.soLanProxyHong() === 2, [soGoi, s?.message, l?.message])
+        ca('E7 Shopee và Lazada: ba lượt không nối được ⇒ lỗi có dấu, vẫn đếm là proxy hỏng', soGoi === 8 && s.chuaNoiDuoc === true && l.chuaNoiDuoc === true && pb.soLanProxyHong() === 2, [soGoi, s?.message, l?.message])
         pb.moNgatMachNgay()
         ca('E8 ngắt mạch ngay: mở liền; nơi đo lại thấy thông thì đóng liền', pb.proxyCircuitOpen() && (pb.noteProxySuccess(), !pb.proxyCircuitOpen()) && pb.soLanProxyHong() === 0)
     }

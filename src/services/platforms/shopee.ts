@@ -1,7 +1,6 @@
 import { PlatformService, PlatformCredentials, PlatformOrder, PlatformOrderItem, PlatformProduct, TokenResponse, DanhMucSan } from './base'
-import { proxyCircuitOpen, proxyCircuitError, noteProxySuccess, noteProxyFailure, goiQuaProxy, docHetPhanHoi, loiHetLuotGoi } from '../../lib/proxyBreaker'
+import { goiSan, taiTepSan } from '../../lib/goiSan'
 import { moTaLoi } from '../../lib/gomLoi'
-import { hoiKep } from '../../lib/hoiKep'
 import { guiJsonKemBase64, CHO_BASE64 } from '../../lib/khoiVideo'
 // flashSaleKiemGia không import gì ⇒ không vòng import
 import { tonNguoiBan } from '../../lib/flashSaleKiemGia'
@@ -13,6 +12,7 @@ import { tonNguoiBan } from '../../lib/flashSaleKiemGia'
 
 const SHOPEE_HOST = 'https://partner.shopeemobile.com'
 const SHOPEE_API = `${SHOPEE_HOST}/api/v2`
+const HAN_TAI_TEP_MS = 200_000
 
 // Kênh HỎA TỐC (Instant Delivery — giao ≤4h): get_channel_list đánh dấu bằng
 // service_type_identifier='instant'. Cache theo shop vì fetchOrders chạy mỗi
@@ -137,109 +137,21 @@ export class ShopeeService extends PlatformService {
         return this.hmacSha256(baseString, apiSecret)
     }
 
-    // ─── Egress qua proxy Tino (IP tĩnh đã whitelist) ─────────────────────────────
-    // Cloud Run có IP egress ĐỘNG → Shopee chặn source_ip_undeclared. Nếu có
-    // SHOPEE_FORWARD_PROXY thì mọi call Shopee đi qua proxy chuyển tiếp câm trên
-    // Tino (backend VẪN tự ký, proxy chỉ forward). Chưa cấu hình → gọi thẳng như
-    // cũ (fallback an toàn, không đổi hành vi). Chỉ override cho Shopee, các sàn
-    // khác (TikTok/Lazada) dùng httpGet/httpPost gốc ở base.
-    // Proxy Tino là hosting dùng chung: request lớn (batch 50 đơn, catalog sản
-    // phẩm) hay bị treo tới khi undici bỏ cuộc và ném "fetch failed" trần trụi —
-    // route sync bắt được thì đã 500, không bắt thì chạm trần 300s của Cloud Run.
-    // Nên phải TỰ đặt hạn giờ + thử lại, và nói rõ đã treo ở đâu.
+    // ─── Gọi mạng: thẳng trước, Tino dự phòng — xem lib/goiSan.ts ─────────────────
+    // Request lớn (batch 50 đơn, catalog sản phẩm) có lúc treo tới khi undici bỏ cuộc
+    // và ném "fetch failed" trần trụi — route sync bắt được thì đã 500, không bắt thì
+    // chạm trần 300s của Cloud Run. Nên phải TỰ đặt hạn giờ + thử lại, và nói rõ đã treo ở đâu.
     private static readonly FETCH_TIMEOUT_MS = 30_000
     private static readonly FETCH_RETRIES = 3
 
     /* soLan: số lần thử. Lệnh TẠO (add_item, add_discount) gọi với 1 — đứt mạng sau khi Shopee đã nhận mà
      * thử lại là tạo TRÙNG; bên gọi tự báo "không rõ" để người kiểm trước. hanMs: hạn của MỖI lần thử.
      * kepSauMs (CHỈ lệnh đọc): gửi đi quá chừng này mà chưa có trả lời thì hỏi thêm một lượt y hệt song song — xem lib/hoiKep. */
-    private async shopeeFetch(
+    private shopeeFetch(
         url: string, method: 'GET' | 'POST', body?: any, soLan: number = ShopeeService.FETCH_RETRIES, hanMs: number = ShopeeService.FETCH_TIMEOUT_MS,
         kepSauMs = 0,
     ): Promise<Response> {
-        const proxy = process.env.SHOPEE_FORWARD_PROXY
-        const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
-        // Proxy đang chết → hỏng ngay, đừng để mỗi đơn treo 30s (xem proxyBreaker)
-        if (proxy && proxyCircuitOpen()) throw proxyCircuitError()
-
-        /** Tín hiệu dừng của một lần gọi: hết hạn, hoặc lượt hỏi song song đã có trả lời trước. */
-        const hanGio = (huy?: AbortSignal) => {
-            const ac = new AbortController()
-            const cat = () => ac.abort()
-            const timer = setTimeout(cat, hanMs)
-            if (huy?.aborted) cat()
-            else huy?.addEventListener('abort', cat, { once: true })
-            return { signal: ac.signal, thoi: () => { clearTimeout(timer); huy?.removeEventListener('abort', cat) } }
-        }
-
-        const attempt = async (huy?: AbortSignal, coCho?: () => void): Promise<Response> => {
-            if (!proxy) {
-                const han = hanGio(huy)
-                coCho?.()
-                try {
-                    return await fetch(url, {
-                        method,
-                        headers: { 'Content-Type': 'application/json' },
-                        body: method === 'POST' ? JSON.stringify(body ?? {}) : undefined,
-                        signal: han.signal,
-                    })
-                } finally {
-                    han.thoi()
-                }
-            }
-            /* Qua proxy Tino: XẾP HÀNG — mỗi bản tối đa PROXY_DONG_THOI_TOI_DA lời gọi cùng lúc (16/11/2026
-             * ~140 push dồn một lúc làm Tino chặn IP bản chính 6 giờ — xem proxyBreaker). Hẹn giờ tính từ lúc
-             * CÓ CHỖ; đọc hết thân trong lúc giữ chỗ (hẹn giờ phủ luôn phần thân). */
-            return goiQuaProxy(async () => {
-                const han = hanGio(huy)
-                coCho?.()
-                try {
-                    const res = await fetch(proxy, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                            secret: process.env.SHOPEE_FORWARD_SECRET || '',
-                            url,
-                            method,
-                            body: method === 'POST' ? (body ?? {}) : undefined,
-                        }),
-                        signal: han.signal,
-                    })
-                    return await docHetPhanHoi(res)
-                } finally {
-                    han.thoi()
-                }
-            })
-        }
-
-        const motLan = () => (kepSauMs > 0 && method === 'GET'
-            ? hoiKep(attempt, kepSauMs, {
-                dungDuoc: r => r.ok,
-                khiKep: (luot, ms) => console.log(`[Shopee fetch] quá ${kepSauMs / 1000}s chưa trả lời, đã hỏi thêm một lượt — ${luot ? `lượt ${luot} về trước` : 'không lượt nào dùng được'}, ${(ms / 1000).toFixed(1)}s`),
-            })
-            : attempt())
-
-        const cacLoi: any[] = []
-        for (let i = 0; i < soLan; i++) {
-            try {
-                const res = await motLan()
-                if (proxy) noteProxySuccess()
-                return res
-            } catch (e: any) {
-                // Ngắt mạch mở trong lúc xếp hàng: lệnh CHƯA gửi — ném nguyên (giữ chuaGui), không thử lại,
-                // không đếm là proxy hỏng thêm lần nữa.
-                if (e?.ngatMachProxy === true) throw e
-                cacLoi.push(e)
-                const timedOut = e?.name === 'AbortError'
-                // Đợi tăng dần: proxy nghẽn vì bị bắn dồn thì thử lại ngay chỉ làm nghẽn thêm.
-                if (i < soLan - 1) {
-                    console.warn(`[Shopee fetch] lần ${i + 1} ${timedOut ? 'quá hạn' : 'lỗi'} (${moTaLoi(e)}) — thử lại`)
-                    await sleep(1000 * 2 ** i)
-                }
-            }
-        }
-        if (proxy) noteProxyFailure()
-        throw loiHetLuotGoi(proxy ? `proxy ${proxy}` : 'Shopee trực tiếp', cacLoi, hanMs)
+        return goiSan({ san: 'shopee', maApp: this.credentials.apiKey, url, method, body, soLan, hanMs, kepSauMs })
     }
 
     protected async httpGet(url: string, _headers?: Record<string, string>, hanMs?: number, kepSauMs?: number): Promise<any> {
@@ -370,7 +282,7 @@ export class ShopeeService extends PlatformService {
 
     /**
      * Gọi API kiểu USER (v2.video.*, v2.media.* cho Shopee Video). Đi qua cùng
-     * đường shopeeFetch → proxy Tino (IP whitelist). Trả về NGUYÊN body JSON —
+     * đường shopeeFetch. Trả về NGUYÊN body JSON —
      * bên gọi tự xét `error`/`message`, vì Shopee Video có lỗi nghiệp vụ nằm trong
      * `response.failure_list` mà `error` vẫn rỗng.
      */
@@ -414,9 +326,8 @@ export class ShopeeService extends PlatformService {
 
     /**
      * Tải MỘT KHỐI video (v2.media.upload_video_part) — multipart, ký kiểu PARTNER
-     * (nhóm v2.media.*, không token). KHÔNG đi được qua shopee-forward.php (JSON);
-     * có SHOPEE_FORWARD_PROXY thì đi qua bản anh em shopee-forward-upload.php cùng
-     * thư mục, không có (dev) thì gửi thẳng Shopee.
+     * (nhóm v2.media.*, không token). Phải qua Tino thì KHÔNG đi được shopee-forward.php
+     * (JSON) mà đi bản anh em shopee-forward-upload.php cùng thư mục.
      */
     async taiKhoiMedia(fields: Record<string, string | number>, khoi: Uint8Array): Promise<any> {
         return this.guiFileMultipart(this.urlCong('/api/v2/media/upload_video_part'), fields, khoi, {
@@ -441,46 +352,32 @@ export class ShopeeService extends PlatformService {
         dulieu: Uint8Array,
         opt: { tenTruong: string; tenFile: string; kieu: string },
     ): Promise<any> {
-        const proxy = process.env.SHOPEE_FORWARD_PROXY
-
-        let status: number
-        let text: string
-        if (proxy) {
-            /* Qua Tino thì gửi JSON + base64, KHÔNG multipart. Đo 08/09/2026: tường
-             * lửa hosting trả 403 HTML cho mọi yêu cầu có tệp đính kèm hoặc thân
-             * nhị phân thô, còn thân JSON lớn thì vào PHP bình thường. PHP giải mã
-             * rồi tự dựng multipart sang Shopee.
-             * Thân JSON ghi THEO LÁT (27/10/2026): bản cũ dựng chuỗi base64 + chuỗi JSON
-             * của cả khối 10MB rồi fetch mã hoá lại ⇒ ~50MB mỗi khối, góp phần làm Cloud
-             * Run giết máy chủ vì vượt 512 MiB. Byte gửi đi y hệt — xem lib/khoiVideo.ts. */
-            const dich = proxy.replace(/shopee-forward\.php$/, 'shopee-forward-upload.php')
-            if (dich === proxy) throw new Error('SHOPEE_FORWARD_PROXY không kết thúc bằng shopee-forward.php — không suy ra được đường tải tệp')
-            const r = await guiJsonKemBase64(dich, {
-                secret: process.env.SHOPEE_FORWARD_SECRET || '',
+        const thang = async () => {
+            const form = new FormData()
+            for (const [k, v] of Object.entries(fields)) form.set(k, String(v))
+            form.set(opt.tenTruong, new Blob([dulieu], { type: opt.kieu }), opt.tenFile)
+            return fetch(url, { method: 'POST', body: form, signal: AbortSignal.timeout(HAN_TAI_TEP_MS) })
+        }
+        /* Qua Tino thì gửi JSON + base64, KHÔNG multipart. Đo 08/09/2026: tường
+         * lửa hosting trả 403 HTML cho mọi yêu cầu có tệp đính kèm hoặc thân
+         * nhị phân thô, còn thân JSON lớn thì vào PHP bình thường. PHP giải mã
+         * rồi tự dựng multipart sang Shopee.
+         * Thân JSON ghi THEO LÁT (27/10/2026): bản cũ dựng chuỗi base64 + chuỗi JSON
+         * của cả khối 10MB rồi fetch mã hoá lại ⇒ ~50MB mỗi khối, góp phần làm Cloud
+         * Run giết máy chủ vì vượt 512 MiB. Byte gửi đi y hệt — xem lib/khoiVideo.ts. */
+        const { status, text } = await taiTepSan('shopee', this.credentials.apiKey, thang, async cong => {
+            const dich = cong.url.replace(/shopee-forward\.php$/, 'shopee-forward-upload.php')
+            if (dich === cong.url) throw new Error('SHOPEE_FORWARD_PROXY không kết thúc bằng shopee-forward.php — không suy ra được đường tải tệp')
+            return guiJsonKemBase64(dich, {
+                secret: cong.khoa,
                 url,
                 fields,
                 part_b64: CHO_BASE64,
                 file_field: opt.tenTruong,
                 file_name: opt.tenFile,
                 file_mime: opt.kieu,
-            }, dulieu, 200_000)
-            status = r.status
-            text = r.text
-        } else {
-            // Không proxy (dev / IP đã whitelist): multipart thẳng lên Shopee.
-            const ac = new AbortController()
-            const timer = setTimeout(() => ac.abort(), 200_000)
-            try {
-                const form = new FormData()
-                for (const [k, v] of Object.entries(fields)) form.set(k, String(v))
-                form.set(opt.tenTruong, new Blob([dulieu], { type: opt.kieu }), opt.tenFile)
-                const r = await fetch(url, { method: 'POST', body: form, signal: ac.signal })
-                status = r.status
-                text = await r.text()
-            } finally {
-                clearTimeout(timer)
-            }
-        }
+            }, dulieu, HAN_TAI_TEP_MS)
+        })
         try { return JSON.parse(text) }
         catch { throw new Error(`Đường tải tệp trả về không phải JSON (HTTP ${status}): ${text.slice(0, 200)}`) }
     }
@@ -1402,23 +1299,16 @@ export class ShopeeService extends PlatformService {
             // Try DOWNLOAD: shipping_document_type is TOP-LEVEL
             const downloadUrl = this.apiUrl('/api/v2/logistics/download_shipping_document')
             const downloadBody = { shipping_document_type: docType, order_list: [orderItem] }
-            const res = await fetch(downloadUrl, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(downloadBody),
-            })
+            const than = Buffer.from(await (await this.shopeeFetch(downloadUrl, 'POST', downloadBody)).arrayBuffer())
 
-            const contentType = res.headers.get('content-type') || 'application/pdf'
-            if (!contentType.includes('application/json')) {
-                // SUCCESS - got PDF binary
+            // Nhìn byte đầu tệp chứ không nhìn content-type: qua Tino thì tệp nào cũng mang nhãn JSON
+            if (than.subarray(0, 1024).includes('%PDF')) {
                 console.log(`[Shopee AWB] SUCCESS with ${docType} for ${orderSn}`)
-                const arrayBuf = await res.arrayBuffer()
-                return { pdf: Buffer.from(arrayBuf), contentType }
+                return { pdf: than, contentType: 'application/pdf' }
             }
 
-            // JSON = error, log and try next type
-            const errData: any = await res.json()
-            console.log(`[Shopee AWB] download ${docType} failed:`, JSON.stringify(errData).substring(0, 300))
+            // Không phải PDF = câu báo lỗi, ghi lại rồi thử kiểu tiếp theo
+            console.log(`[Shopee AWB] download ${docType} failed:`, than.toString('utf8', 0, 300))
         }
 
         // All types failed

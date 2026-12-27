@@ -4,7 +4,8 @@
  * Mỗi máy Cloud Run ra mạng bằng một địa chỉ Google ngẫu nhiên. Có lúc tường lửa Tino bỏ rơi mọi gói từ đúng địa chỉ đó: máy ấy không
  * gọi được Shopee / Lazada câu nào cho tới khi bị thay, trong khi máy khác vẫn chạy. Địa chỉ không đổi được, chỉ đổi được máy.
  *
- *  - Chỉ đổi khi đo BA lần liền thấy riêng đường tới Tino bị bỏ rơi, nơi khác vẫn tới (lib/duongTino.ts).
+ *  - Chỉ đổi khi đo BA lần liền thấy riêng đường tới Tino bị bỏ rơi, nơi khác vẫn tới (lib/duongTino.ts), và máy này chỉ còn trông vào
+ *    Tino: máy đang gọi thẳng Shopee / Lazada được (lib/goiSan.ts) thì giữ, máy thay vào chưa chắc có địa chỉ đã khai ở sàn.
  *  - Cách chính: ra một bản mới y hệt (lib/banMoi.ts). Không ai phải chờ. Việc nền trên máy này được đợi nửa phút, quá nữa thì bị cắt như
  *    ở mọi lần deploy; riêng lượt xuất hoá đơn đêm thì không cắt, xong mới đổi.
  *  - Dự phòng, khi không ra bản mới được, hoặc ra rồi mà khách vẫn vào máy này (traffic đang ghim): tắt máy lúc không ai dùng. Kém hơn: ai
@@ -20,6 +21,7 @@
 import { raBanMoi, type KetQuaRaBan } from './banMoi'
 import { dangTat } from './choXong'
 import { moTaLoi } from './gomLoi'
+import { chiConTino } from './goiSan'
 import { giuKhoaViec, type DbKhoa } from './khoaViecNen'
 import { mayDangBan, soLoiGoiDaThay, type MayBan } from './mayDangBan'
 import { moNgatMachNgay, noteProxySuccess, soLanProxyHong } from './proxyBreaker'
@@ -53,6 +55,8 @@ export interface PhuThuocDoiMay {
     /** Đang chạy trên Cloud Run và lời gọi sàn có đi qua Tino */
     dungDuoc(): boolean
     bat(): boolean
+    /** Không app nào gọi thẳng được: mất Tino là máy này không gọi được sàn câu nào */
+    chiConTino(): boolean
     xem(): Promise<DuongRa>
     /** Trong lúc chờ: Tino thông lại chưa */
     noiTino(): Promise<boolean>
@@ -198,6 +202,7 @@ export function taoDoiMay(pt: PhuThuocDoiMay) {
         if (ketLuan === 'khong-ro') return noi('chưa kết luận được đường tới Tino, nhịp sau đo lại')
         if (ketLuan === 'thong') return truoc ? thongLai() : ''
         if (!pt.bat()) return noi('máy này bị Tino chặn, nhưng tự đổi máy đang tắt (DOI_MAY_KHI_BI_CHAN=tat)')
+        if (!pt.chiConTino()) return noi('máy này không tới được Tino, giữ nguyên máy vì không chỉ trông vào Tino (còn app gọi thẳng sàn được, hoặc chưa app nào gọi)')
         if (pt.tuoiMs() < TUOI_TOI_THIEU_MS) return noi('máy này bị Tino chặn, vừa bật xong nên nhịp sau mới đổi')
         const luot = await pt.xinLuot()
         if (typeof luot === 'string') return noi(`máy này bị Tino chặn, giữ nguyên máy vì ${luot}`)
@@ -276,6 +281,7 @@ export async function xinLuotDoiMay(db?: DbKhoa): Promise<LuotDoi | string> {
 export const doiMay = taoDoiMay({
     dungDuoc: () => !!process.env.K_SERVICE && !!noiToiProxy(),
     bat: () => String(process.env.DOI_MAY_KHI_BI_CHAN || '').trim().toLowerCase() !== 'tat',
+    chiConTino,
     xem: () => xemDuong(DO_HAN_MS),
     noiTino: async () => (await noiThu(noiToiProxy()!, DO_HAN_MS)).thong,
     ipRa, ban: mayDangBan, xinLuot: () => xinLuotDoiMay(),

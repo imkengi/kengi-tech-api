@@ -1,6 +1,5 @@
 import { PlatformService, PlatformCredentials, PlatformOrder, PlatformOrderItem, PlatformProduct, TokenResponse, DanhMucSan } from './base'
-import { proxyCircuitOpen, proxyCircuitError, noteProxySuccess, noteProxyFailure, goiQuaProxy, docHetPhanHoi, loiHetLuotGoi } from '../../lib/proxyBreaker'
-import { moTaLoi } from '../../lib/gomLoi'
+import { goiSan } from '../../lib/goiSan'
 
 // ═══════════════════════════════════════════════════════════════════════════════
 //  LAZADA OPEN PLATFORM
@@ -87,83 +86,20 @@ export interface ThamSoComboLazada {
 export class LazadaService extends PlatformService {
     get platformName() { return 'lazada' }
 
-    // ─── Egress qua proxy Tino (IP tĩnh đã whitelist) ────────────────────────────
-    // App Lazada bắt buộc khai IP whitelist (open.lazada.com → App → IP Whitelist);
-    // Cloud Run đi ra bằng IP ĐỘNG nên Lazada chặn với "The binding IP whitelist of
-    // the app does not contain the source IP of the current request". Dùng chung
-    // proxy chuyển tiếp câm với Shopee (IP tĩnh 103.130.216.108 đã khai trong
-    // whitelist) — backend VẪN tự ký, proxy chỉ forward URL y nguyên.
-    // Chưa cấu hình env → gọi thẳng như cũ (fallback an toàn).
-    // Cùng chuyện với Shopee: proxy Tino là hosting dùng chung, không đặt hạn giờ
-    // thì request treo tới khi undici bỏ cuộc và ném "fetch failed" trần trụi.
+    // ─── Gọi mạng: thẳng trước, Tino dự phòng — xem lib/goiSan.ts ─────────────────
+    // App Lazada bắt buộc khai IP whitelist (open.lazada.com → App → IP Whitelist), nhận cả
+    // dải địa chỉ. App chưa khai địa chỉ máy chủ thì Lazada chặn với "The binding IP whitelist
+    // of the app does not contain the source IP of the current request" ⇒ lời gọi đó đi qua Tino.
     private static readonly FETCH_TIMEOUT_MS = 30_000
     private static readonly FETCH_RETRIES = 3
 
     /** `thuLai: false` = gửi ĐÚNG MỘT lần (08/12/2026, đăng sản phẩm mới): lời gọi TẠO không được tự gửi lại sau lỗi mạng — lần đầu
      *  có thể đã tới Lazada (hết 30 giây chờ ≠ Lazada chưa nhận), gửi lại là đẻ thêm một sản phẩm. Lỗi ⇒ ném để chỗ gọi ghi 'uncertain'. */
-    private async lazadaFetch(url: string, method: 'GET' | 'POST', body?: any, o: { thuLai?: boolean } = {}): Promise<Response> {
-        const proxy = process.env.PLATFORM_FORWARD_PROXY || process.env.SHOPEE_FORWARD_PROXY
-        const soLan = o.thuLai === false ? 1 : LazadaService.FETCH_RETRIES
-        const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
-        // Dùng CHUNG ngắt mạch với Shopee: cùng một proxy, chết là chết cả hai
-        if (proxy && proxyCircuitOpen()) throw proxyCircuitError()
-
-        const attempt = async (): Promise<Response> => {
-            if (!proxy) {
-                const ac = new AbortController()
-                const timer = setTimeout(() => ac.abort(), LazadaService.FETCH_TIMEOUT_MS)
-                try {
-                    return await fetch(url, {
-                        method,
-                        headers: { 'Content-Type': 'application/json' },
-                        body: method === 'POST' ? JSON.stringify(body ?? {}) : undefined,
-                        signal: ac.signal,
-                    })
-                } finally {
-                    clearTimeout(timer)
-                }
-            }
-            // Qua proxy Tino: CHUNG hàng chờ với Shopee (cùng một hosting, cùng tường lửa) — xem proxyBreaker.
-            return goiQuaProxy(async () => {
-                const ac = new AbortController()
-                const timer = setTimeout(() => ac.abort(), LazadaService.FETCH_TIMEOUT_MS)
-                try {
-                    const res = await fetch(proxy, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                            secret: process.env.PLATFORM_FORWARD_SECRET || process.env.SHOPEE_FORWARD_SECRET || '',
-                            url,
-                            method,
-                            body: method === 'POST' ? (body ?? {}) : undefined,
-                        }),
-                        signal: ac.signal,
-                    })
-                    return await docHetPhanHoi(res)
-                } finally {
-                    clearTimeout(timer)
-                }
-            })
-        }
-
-        const cacLoi: any[] = []
-        for (let i = 0; i < soLan; i++) {
-            try {
-                const res = await attempt()
-                if (proxy) noteProxySuccess()
-                return res
-            } catch (e: any) {
-                // Ngắt mạch mở trong lúc xếp hàng: lệnh CHƯA gửi — ném nguyên, không thử lại, không đếm thêm.
-                if (e?.ngatMachProxy === true) throw e
-                cacLoi.push(e)
-                if (i < soLan - 1) {
-                    console.warn(`[Lazada fetch] lần ${i + 1} lỗi (${moTaLoi(e)}) — thử lại`)
-                    await sleep(1000 * 2 ** i)
-                }
-            }
-        }
-        if (proxy) noteProxyFailure()
-        throw loiHetLuotGoi(proxy ? `proxy ${proxy}` : 'Lazada trực tiếp', cacLoi, LazadaService.FETCH_TIMEOUT_MS)
+    private lazadaFetch(url: string, method: 'GET' | 'POST', body?: any, o: { thuLai?: boolean } = {}): Promise<Response> {
+        return goiSan({
+            san: 'lazada', maApp: this.credentials.apiKey, url, method, body,
+            soLan: o.thuLai === false ? 1 : LazadaService.FETCH_RETRIES, hanMs: LazadaService.FETCH_TIMEOUT_MS,
+        })
     }
 
     /**

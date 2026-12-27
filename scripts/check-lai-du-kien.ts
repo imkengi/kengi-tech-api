@@ -787,15 +787,23 @@ async function main() {
             && r3.daLuu === 1 && p3.bang.get('q1')?.nguonPhi === 'cong-thuc' && p3.bang.get('q1')?.chiTiet?.lyDoKhongEscrow === undefined,
             JSON.stringify({ r1, r2, r3 }))
         // đường gọi Shopee ngắt mạch ⇒ nhường: không gọi; đơn mới hoãn, đơn quá hạn chờ tạm theo biểu phí
+        process.env.GOI_THANG_SAN = 'tat'   // mọi lời gọi phải qua proxy
         for (let i = 0; i < 5; i++) noteProxyFailure()
         const p4 = taoPrisma(mk()), es4 = docEscrowGia({ SNQ1: thuNhapGia(), SNQ2: thuNhapGia() })
         const r4 = await xetLaiDuKienDonMoi(p4, ['q1', 'q2'], { bayGio: BAY, docBang: docBangGia(nen), docEscrow: es4.f, docPhiChung: PHI_CHUNG })
         const moMach = proxyCircuitOpen()
+        // cũng lúc đó mà app gọi thẳng Shopee được thì proxy hỏng không phải chuyện của nó: vẫn đọc phí thật
+        delete process.env.GOI_THANG_SAN
+        const p5 = taoPrisma(mk()), es5 = docEscrowGia({ SNQ1: thuNhapGia(), SNQ2: thuNhapGia() })
+        const r5 = await xetLaiDuKienDonMoi(p5, ['q1', 'q2'], { bayGio: BAY, docBang: docBangGia(nen), docEscrow: es5.f, docPhiChung: PHI_CHUNG })
+        const vanMo = proxyCircuitOpen()
         noteProxySuccess()
         dung(`I13 proxy Shopee ngắt mạch / quá tải ⇒ KHÔNG gọi thêm (việc nhận đơn ưu tiên); đơn mới hoãn, đơn quá ${CHO_ESCROW_MS / 3600_000} giờ tạm theo biểu phí ghi "đường gọi Shopee đang bận"`,
             moMach && es4.goi.length === 0 && r4.choEscrow === 1 && !p4.bang.has('q1') && p4.bang.get('q2')?.chiTiet?.lyDoKhongEscrow === 'qua-tai'
             && /đường gọi Shopee đang bận/.test(p4.bang.get('q2')?.chiTiet?.moTaPhi || '') && p4.bang.get('q2')?.chiTiet?.escrowThu === undefined
             && !proxyCircuitOpen(), JSON.stringify({ r4, q2: p4.bang.get('q2') }))
+        dung('I13b proxy ngắt mạch nhưng không app nào phải đi qua nó ⇒ vẫn đọc phí thật của cả hai đơn',
+            vanMo && es5.goi.length === 2 && !r5.choEscrow && p5.bang.has('q1') && p5.bang.get('q2')?.chiTiet?.lyDoKhongEscrow === undefined, JSON.stringify({ r5, goi: es5.goi }))
     }
     {
         const ds = Array.from({ length: TRAN_ESCROW_MOI_LUOT + 2 }, (_, i) => donE(`b${i}`, `SNB${i}`, { items: [dong(`b${i}a`, 300_000, 'p2', 'A2')] }))

@@ -51,7 +51,7 @@ import { laDonKeoBu } from './dauKeoBu'
 import { phiSanCuaDon, phiSanTungDong, type MauPhi } from './giaShopee'
 import { docMauPhiTheoNganh, phamViPhi, type BangPhiNganh } from './shopeeTuQuan'
 import { docEscrowQuaDichVu, docBieuPhi, bieuPhiDungDuoc, PHI_DICH_VU_MAC_DINH, type PhiDichVu } from './bieuPhiShopee'
-import { proxyCircuitOpen, proxyDangQuaTai } from './proxyBreaker'
+import { duongSanNghen } from './goiSan'
 import { ShopeeService } from '../services/platforms/shopee'
 
 /** Chỉ xét đơn đặt trên sàn trong ngần này — "đơn MỚI". Kênh mới nối kéo lịch sử / lượt đầu sau khi bật KHÔNG được dội báo
@@ -826,7 +826,7 @@ export async function tinhLaiDuKien(prisma: any, dons: any[], o: Pick<TuyChonXet
             const sn = String(d.externalOrderId || '').trim() || String(d.orderNumber || '').replace(/^SPE-/i, '').trim()
             if (!ch?.accessToken || !ch?.shopId || !sn) lyDo = 'khong-uy-quyen'
             else if (thoiDoc || soDoc >= TRAN_ESCROW_MOI_LUOT || Date.now() - batDau > HAN_ESCROW_MOI_LUOT_MS) lyDo = 'het-luot'
-            else if (proxyCircuitOpen() || proxyDangQuaTai()) lyDo = 'qua-tai'
+            else if (duongSanNghen('shopee', ch.apiKey)) lyDo = 'qua-tai'
             else {
                 soDoc++
                 try {

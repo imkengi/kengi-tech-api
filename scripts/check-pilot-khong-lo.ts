@@ -1443,6 +1443,7 @@ async function main() {
                 dung('E19. dịch vụ thật: đứt mạng sau mọi lần thử ⇒ KHÔNG RÕ', g6?.khongRo === true && soFetch >= 1, `${soFetch} lần · ${g6?.message}`)
                 // ngắt mạch THẬT: đi qua proxy, 5 lần hỏng liên tiếp ⇒ mạch mở ⇒ shopeeFetch ném trước vòng thử, fetch không được gọi
                 process.env.SHOPEE_FORWARD_PROXY = 'http://proxy-gia.invalid/chuyen-tiep'
+                process.env.GOI_THANG_SAN = 'tat'
                 for (let i = 0; i < 5; i++) noteProxyFailure()
                 giaFetch(() => new Response(JSON.stringify({ response: {} }), { status: 200 }))
                 const g7 = await goiGia()
@@ -1450,6 +1451,7 @@ async function main() {
                     !!g7 && !g7.khongRo && g7.chuaGui === true && /^Proxy chuyển tiếp/.test(g7.message) && soFetch === 0, `${soFetch} lần · ${g7?.message}`)
             } finally {
                 noteProxySuccess()   // đóng mạch — ca sau đi proxy không bị chặn oan
+                delete process.env.GOI_THANG_SAN
                 ;(globalThis as any).fetch = fetchGoc
                 if (proxyGoc !== undefined) process.env.SHOPEE_FORWARD_PROXY = proxyGoc
                 else delete process.env.SHOPEE_FORWARD_PROXY

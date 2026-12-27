@@ -1,11 +1,11 @@
 /**
  * NGẮT MẠCH CHO PROXY CHUYỂN TIẾP (Tino)
  *
- * Mọi call Shopee và Lazada đều đi qua proxy trên kengi.vn để mượn IP tĩnh đã
- * whitelist. Khi proxy không kết nối được (01/08/2026: Cloud Run bị chặn ở tầng
- * TCP, `ConnectTimeoutError ... kengi.vn:443`), mỗi lệnh gọi vẫn thử đủ 3 lần,
- * mỗi lần chờ tới 10s trước khi undici bỏ cuộc. Một lượt đồng bộ vài trăm đơn
- * biến thành hàng nghìn kết nối chết:
+ * App Shopee / Lazada chưa khai địa chỉ máy chủ thì lời gọi đi qua proxy trên kengi.vn
+ * để mượn IP tĩnh đã whitelist (chọn đường: lib/goiSan.ts). Khi proxy không kết nối
+ * được (01/08/2026: Cloud Run bị chặn ở tầng TCP, `ConnectTimeoutError ...
+ * kengi.vn:443`), mỗi lệnh gọi vẫn thử đủ 3 lần, mỗi lần chờ tới 10s trước khi undici
+ * bỏ cuộc. Một lượt đồng bộ vài trăm đơn biến thành hàng nghìn kết nối chết:
  *
  *   - đốt sạch ngân sách 300s của Cloud Run → 504, không việc gì xong
  *   - và tệ hơn: hosting dùng chung thường TỰ BAN khi thấy dồn dập, nên chính
@@ -245,7 +245,11 @@ export async function goiQuaProxy<T>(viec: () => Promise<T>): Promise<T> {
 /** Đọc HẾT thân rồi dựng lại Response y hệt (byte nguyên vẹn, giữ status/headers) — để kết nối tới Tino
  *  rảnh ngay trong lúc còn giữ chỗ, và hẹn giờ của lời gọi phủ cả phần thân. */
 export async function docHetPhanHoi(res: Response): Promise<Response> {
-    const than = await res.arrayBuffer()
+    return dungPhanHoi(await res.arrayBuffer(), res)
+}
+
+/** `than` = thân đã đọc hết của `res`. */
+export function dungPhanHoi(than: ArrayBuffer, res: Response): Response {
     const khongThan = res.status === 204 || res.status === 205 || res.status === 304
     return new Response(khongThan ? null : than, { status: res.status, statusText: res.statusText, headers: res.headers })
 }
