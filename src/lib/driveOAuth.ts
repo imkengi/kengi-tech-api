@@ -94,8 +94,11 @@ export function driveClientFromRefreshToken(refreshToken: string): any {
  * Google trả `Access-Control-Allow-Origin: https://kengi.vn` cho phiên này).
  *
  * Token sống 1 tiếng — đừng lưu lại, mỗi lần mở phiên xin một cái mới.
+ *
+ * `docHongThiNem` (28/12/2026): đọc cài đặt hỏng (không phải thiếu cột) thì ném lỗi mã DANG_BAN thay vì dùng SA — cho nơi phải phân biệt «chưa
+ * nối Drive» với «chưa đọc được». Không khai ⇒ như cũ.
  */
-export async function layTokenGhiDrive(storePrisma: any): Promise<{ token: string; nguon: 'chu-shop' | 'service-account'; email?: string }> {
+export async function layTokenGhiDrive(storePrisma: any, o: { docHongThiNem?: boolean } = {}): Promise<{ token: string; nguon: 'chu-shop' | 'service-account'; email?: string }> {
     let refresh: string | null = null
     let email: string | undefined
     try {
@@ -104,7 +107,10 @@ export async function layTokenGhiDrive(storePrisma: any): Promise<{ token: strin
         }) as any
         refresh = st?.driveOauthToken || null
         email = st?.driveOauthEmail || undefined
-    } catch { /* cột chưa migrate → dùng SA */ }
+    } catch (e: any) {
+        if (o.docHongThiNem && e?.code !== 'P2022') throw Object.assign(new Error(`Không đọc được kết nối Drive của cửa hàng: ${e?.message || e}`), { code: 'DANG_BAN' })
+        /* cột chưa migrate → dùng SA */
+    }
 
     if (refresh && driveOAuthConfigured()) {
         const client = newOAuthClient()

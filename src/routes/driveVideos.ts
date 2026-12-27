@@ -1210,19 +1210,29 @@ router.get('/dung-luong', authMiddleware, requirePermission('packing.view', 'onl
     }
 })
 
+/** Đọc cài đặt cửa hàng HỎNG ≠ chưa khai thư mục / chưa nối Drive (28/12/2026): 409 là trạm ngừng tải và mời chủ shop nối Drive, còn 503 là trạm
+ *  giữ video lại rồi tự thử lại. Thiếu cột (P2022) vẫn là chưa khai. */
+const traDangBan = (res: Response, e: any) => {
+    console.error('[drive-videos] phiên tải lên: không đọc được cài đặt Drive của cửa hàng:', e?.message || e)
+    return res.status(503).json({ success: false, error: 'Máy chủ đang bận, chưa đọc được cài đặt Google Drive của cửa hàng. Thử lại sau ít phút.', code: 'DANG_BAN' })
+}
+
 router.post('/phien-tai-len', authMiddleware, requirePermission('packing.view', 'online_orders.view', 'orders.view'), async (req: AuthRequest, res: Response) => {
     try {
         const ten = req.body?.ten
         const co = Number(req.body?.co)
         if (!tenVideoDongHangHopLe(ten)) return res.status(400).json({ success: false, error: 'Tên tệp video không đúng khuôn DON_… / HOAN_… .webm' })
         if (!Number.isFinite(co) || co <= 0 || co > TRAN_VIDEO_BYTE) return res.status(400).json({ success: false, error: 'Cỡ tệp video không hợp lệ (tối đa 2GB)' })
-        const st = await (req.storePrisma as any).storeSettings
-            .findFirst({ select: { driveFolderId: true } as any })
-            .catch(() => null) as any
+        let st: any = null
+        try {
+            st = await (req.storePrisma as any).storeSettings.findFirst({ select: { driveFolderId: true } as any })
+        } catch (e: any) {
+            if (e?.code !== 'P2022') return traDangBan(res, e)
+        }
         const thuMuc = String(st?.driveFolderId || '').trim()
         if (!thuMuc) return res.status(409).json({ success: false, error: 'Cửa hàng chưa khai thư mục Google Drive chứa video (Cài đặt → Video đóng hàng)', code: 'CHUA_CO_THU_MUC' })
         const { layTokenGhiDrive } = await import('../lib/driveOAuth')
-        const q = await layTokenGhiDrive(req.storePrisma)
+        const q = await layTokenGhiDrive(req.storePrisma, { docHongThiNem: true })
         // Service account không có dung lượng riêng ⇒ tệp nó tạo trong My Drive của chủ shop bị Google từ chối.
         if (q.nguon !== 'chu-shop') return res.status(409).json({ success: false, error: 'Cửa hàng chưa kết nối Google Drive bằng tài khoản chủ shop (web kengi.vn → Video đóng hàng → Kết nối Drive)', code: 'CHUA_KET_NOI_DRIVE' })
         const mo = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name', {
@@ -1251,6 +1261,7 @@ router.post('/phien-tai-len', authMiddleware, requirePermission('packing.view', 
         }
         res.json({ success: true, data: { uploadUrl } })
     } catch (err: any) {
+        if (err?.code === 'DANG_BAN') return traDangBan(res, err)
         res.status(500).json({ success: false, error: errMsg(err) })
     }
 })
