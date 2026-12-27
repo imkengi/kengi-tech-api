@@ -224,6 +224,7 @@ async function main() {
     dung('so phiếu: đổi thứ tự dòng, hai dòng cùng mã ⇒ vẫn một phiếu', cung([d('p1', 2), d('p2'), d('p1', 1)], [d('p1', 1), d('p1', 2), d('p2')]))
     dung('so phiếu: đếm cả số lần một mã xuất hiện (A A B khác A B B)', !cung([d('p1'), d('p1'), d('p2')], [d('p1'), d('p2'), d('p2')]))
     dung('so phiếu: đơn giá lẻ lệch dưới 1 đồng ⇒ một phiếu; lệch từ 1 đồng ⇒ khác', cung([d('p1', 3, 33333.333333)], [d('p1', 3, 33333.33)]) && !cung([d('p1', 3, 33333)], [d('p1', 3, 33334)]))
+    dung('so phiếu: cùng hàng, cùng đơn giá, cùng tổng (một bên có giảm giá) mà khác số lượng ⇒ khác', !cung([d('p1', 2)], [d('p1', 1)]))
 
     // 8. gửi thay, sai chi nhánh
     const thay = cuaHang()
@@ -369,6 +370,8 @@ async function main() {
     docHong.phieu.set(SO, { ...p, customerId: null, id: 't1', branchId: null, createdAt: new Date() })
     const dh = await gui(docHong, phieuMay({ customerId: 'k1' }))
     dung('đang so mà CSDL hỏng ⇒ 500 (máy gửi lại sau), không kết luận «phiếu khác»', dh.ma === 500 && dh.than?.code === undefined, dh)
+    const gopHong = await laPhieuDaGhi({ product: { findMany: async () => { throw new Error('mất kết nối CSDL') } } }, { total: 1, items: [d('p1')] }, { total: 1, items: [d('p2')] }).catch((e) => e.message)
+    dung('… đọc mã đã gộp mà hỏng cũng vậy: ném ra, không kết luận «đã ghi»', gopHong === 'mất kết nối CSDL', gopHong)
     const chuaChiNhanh = cuaHang()
     await gui(chuaChiNhanh, p)
     const cn = await gui(chuaChiNhanh, p, nvCN1)
