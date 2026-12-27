@@ -3057,6 +3057,19 @@ router.post('/:id/revise', authMiddleware, requirePermission('pos.create_order')
             console.warn('[Revision] Return order transfer failed (non-critical):', moTaLoi(roErr))
         }
 
+        // 6c. Đơn giao đang gắn phiếu gốc đi theo phiếu mới — trang Giao hàng đọc số hoá đơn, món hàng, trạng thái qua transactionId;
+        // để lại thì tài xế cầm đơn của một hoá đơn đã huỷ
+        let shippingOrderCount = 0
+        try {
+            const result = await prisma.shippingOrder.updateMany({
+                where: { transactionId: sourceId },
+                data: { transactionId: phieuMoi.id },
+            })
+            shippingOrderCount = result.count
+        } catch (soErr) {
+            console.warn('[Revision] Shipping order transfer failed (non-critical):', moTaLoi(soErr))
+        }
+
         // 7. Audit log
         try {
             await prisma.auditLog.create({
@@ -3072,6 +3085,7 @@ router.post('/:id/revise', authMiddleware, requirePermission('pos.create_order')
                         newTransactionId: phieuMoi.id,
                         warrantiesTransferred: warrantyCount,
                         returnOrdersTransferred: returnOrderCount,
+                        shippingOrdersTransferred: shippingOrderCount,
                         duongCu: !daHuyKhiBan,
                     }),
                 },

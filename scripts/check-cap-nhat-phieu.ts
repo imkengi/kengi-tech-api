@@ -64,6 +64,7 @@ function taoPrismaGia(goc: any, o: { huyDuoc?: boolean; traTruoc?: any; khach?: 
         debtEntry: { create: () => ({}) },
         journalEntry: { findMany: () => o.butToanGoc || [], create: () => ({}) },
         warranty: { updateMany: () => ({ count: 2 }) },
+        shippingOrder: { updateMany: () => ({ count: 1 }) },
         auditLog: { create: () => ({}) },
         webhookEndpoint: { findMany: () => [] },
     }
@@ -168,6 +169,7 @@ async function main() {
     dung('/revise sau POST ⇒ 200 (trước đây 400 "already voided")', m.ma === 200 && m.than?.success === true, { ma: m.ma, than: m.than })
     dung('/revise sau POST ⇒ KHÔNG hoàn kho lần hai, KHÔNG trừ doanh số khách lần hai', !m.co('product.update') && !m.co('inventoryTransaction.create') && !m.co('customer.update'), m.ten)
     dung('/revise sau POST ⇒ chuyển bảo hành sang phiếu mới + nối revisionOfId', m.co('warranty.updateMany', (x) => x?.data?.transactionId === 't-moi') && m.co('transaction.update', (x) => x?.where?.id === 't-moi' && x?.data?.revisionOfId === 'g1'), m.ten)
+    dung('/revise sau POST ⇒ đơn giao của phiếu gốc gắn sang phiếu mới', m.co('shippingOrder.updateMany', (x) => x?.where?.transactionId === 'g1' && x?.data?.transactionId === 't-moi' && Object.keys(x.data).length === 1), m.ghi.filter((g2) => g2.ten.startsWith('shippingOrder')))
     const n = await goi('post', '/:id/revise', { newTransactionId: 't-moi', newReceiptNumber: 'HD-0001.1' }, phieuGoc({ status: 'voided', notes: null }))
     dung('/revise trên phiếu bị HUỶ TAY (không có dấu cập nhật) ⇒ vẫn 400', n.ma === 400, { ma: n.ma, than: n.than })
     const p = await goi('post', '/:id/revise', { newTransactionId: 't-moi', newReceiptNumber: 'HD-0001.2' }, phieuGoc({ status: 'voided', notes: '[Cập nhật] → HD-0001.1' }))
