@@ -57,16 +57,43 @@ function ngayLamViec(d: Date): Date {
 const khongKeHoaThuong = (ma: string) => ({ equals: ma.replace(/[\\%_]/g, '\\$&'), mode: 'insensitive' })
 
 /**
- * Mã để LƯU: đúng từng chữ như mã vận đơn (hoặc mã đơn) của đơn sàn — bảng điều khiển đơn online nối nhật ký với đơn bằng cách so ĐÚNG hoa
- * thường. Trạm bật Caps Lock là súng quét gõ ra «spxvn…» (28/12/2026: lưu nguyên vậy thì trạm khác quét lại không báo đã đóng, đơn mất khỏi
- * doanh số theo lúc đóng). Chưa có đơn nào mang mã này (đơn chưa đồng bộ về) ⇒ chữ HOA, như tem của mọi ĐVVC.
+ * `luu` = mã để LƯU. Một đơn một mã trong nhật ký (28/12/2026): tem in cả mã vận đơn lẫn mã đơn, quét mã nào cũng lưu MÃ VẬN ĐƠN của đơn — bảng
+ * điều khiển đơn online, tin nhắc sắp trễ và bot kiểm gói đều nối nhật ký với đơn qua mã đó. Đúng từng chữ như trong đơn: bảng điều khiển so
+ * ĐÚNG hoa thường, mà trạm bật Caps Lock là súng quét gõ ra «spxvn…». Đơn chưa có mã vận đơn ⇒ mã vừa quét; chưa có đơn nào mang mã này (đơn
+ * chưa đồng bộ về) ⇒ mã vừa quét, chữ HOA như tem của mọi ĐVVC.
+ * `cung` = mọi mã của đơn đó, để nhận ra lượt đã ghi bằng mã khác (dòng cũ, hoặc ghi lúc đơn chưa có mã vận đơn).
  */
-async function maDeLuu(prisma: any, ma: string): Promise<string> {
+async function maDeLuu(prisma: any, ma: string): Promise<{ luu: string; cung: string[] }> {
     const don = await prisma.onlineOrder.findFirst({
-        where: { OR: [{ trackingNumber: khongKeHoaThuong(ma) }, { orderNumber: khongKeHoaThuong(ma) }] },
-        select: { trackingNumber: true, orderNumber: true },
+        where: { OR: [{ trackingNumber: khongKeHoaThuong(ma) }, { orderNumber: khongKeHoaThuong(ma) }, { externalOrderId: khongKeHoaThuong(ma) }] },
+        select: { trackingNumber: true, orderNumber: true, externalOrderId: true },
+        orderBy: { createdAt: 'desc' },
     })
-    return [don?.trackingNumber, don?.orderNumber].find((x) => x?.toUpperCase() === ma.toUpperCase()) || ma.toUpperCase()
+    const vanDon = String(don?.trackingNumber || '').trim()
+    const cuaDon = [vanDon, don?.orderNumber, don?.externalOrderId].filter(Boolean) as string[]
+    return {
+        luu: vanDon || cuaDon.find((x) => x.toUpperCase() === ma.toUpperCase()) || ma.toUpperCase(),
+        cung: Array.from(new Set([ma, ...cuaDon].map((x) => x.toUpperCase()))),
+    }
+}
+
+/** Điều kiện tìm lượt đóng của một đơn, theo mọi mã của nó. */
+const theoCacMa = (cung: string[]) => cung.map((x) => ({ orderCode: khongKeHoaThuong(x) }))
+
+/** Lượt đóng KHÁC gần nhất của cùng đơn (người khác, hoặc cùng người ở ngày khác). Hai người đóng cùng lúc thì lúc quét chưa ai ghi nên
+ *  /kiem-trung không thấy; đây là chỗ báo cuối cùng trước khi kiện thứ hai rời tiệm. Đọc hỏng ⇒ null: lượt đóng đã ghi xong rồi. */
+async function lanDongKhac(prisma: any, cung: string[], userId: string, workDate: Date): Promise<{ nguoiDong: string; luc: Date } | null> {
+    try {
+        const r = await prisma.packingLog.findFirst({
+            where: { OR: theoCacMa(cung), NOT: { userId, workDate } },
+            select: { userId: true, userName: true, createdAt: true },
+            orderBy: { createdAt: 'desc' },
+        })
+        return r && { nguoiDong: (await tenNhanVien(prisma, [r.userId])).get(r.userId) || r.userName, luc: r.createdAt }
+    } catch (e: any) {
+        console.error('[packing-logs] không đọc được lượt đóng khác của đơn:', e?.message || e)
+        return null
+    }
 }
 
 const GHI_BU_TOI_DA_NGAY = 7
@@ -85,6 +112,7 @@ function docGioDong(luc: unknown, bayGio: Date): Date | string {
  * POST / đóng dấu GIỜ NHẬN, nên lượt giữ qua đêm từng không ghi được nữa: người đóng thiếu đơn, quét lại không báo đã đóng, tin nhắc hạn giao
  * kể là chưa gói. Đường bù ghi vào đúng ngày + giờ của `luc`; danh tính vẫn CHỈ lấy từ token; gửi lại bao nhiêu lần cũng một lượt.
  * `soDonHomNay` luôn là số đơn của HÔM NAY, kể cả khi ghi bù cho hôm trước (trạm hiện «hôm nay N đơn»).
+ * `lanKhac` { nguoiDong, luc } CHỈ có khi vừa ghi được (daGhi) mà đơn đã có lượt đóng khác ⇒ trạm báo giữ kiện lại. Không có thì không có khoá này.
  */
 const ghiLuotDong = (bu: boolean) =>
     async (req: AuthRequest, res: Response) => {
@@ -107,14 +135,14 @@ const ghiLuotDong = (bu: boolean) =>
             const workDate = ngayLamViec(luc)
             const branchId = getBranchId(req) || null
 
-            /* Đóng lại cùng một đơn trong ngày KHÔNG đếm thêm. Khoá duy nhất của bảng phân biệt hoa thường nên tìm trước; hai lượt gửi
-             * đua nhau thì còn khoá đó — nuốt lỗi trùng cho êm. */
-            let daGhi = !(await prisma.packingLog.findFirst({ where: { userId, workDate, orderCode: khongKeHoaThuong(maQuet) }, select: { id: true } }))
+            /* Đóng lại cùng một đơn trong ngày KHÔNG đếm thêm, dù lần này quét mã khác của đơn. Khoá duy nhất của bảng phân biệt hoa
+             * thường nên tìm trước; hai lượt gửi đua nhau thì còn khoá đó — nuốt lỗi trùng cho êm. */
+            const ma = await maDeLuu(prisma, maQuet)
+            let daGhi = !(await prisma.packingLog.findFirst({ where: { userId, workDate, OR: theoCacMa(ma.cung) }, select: { id: true } }))
             if (daGhi) {
-                const orderCode = await maDeLuu(prisma, maQuet)
                 try {
                     await prisma.packingLog.create({
-                        data: { userId, userName, orderCode, workDate, branchId, createdAt: luc },
+                        data: { userId, userName, orderCode: ma.luu, workDate, branchId, createdAt: luc },
                     })
                 } catch (e: any) {
                     if (e?.code === 'P2002') daGhi = false
@@ -156,10 +184,11 @@ const ghiLuotDong = (bu: boolean) =>
             const soDonHomNay = await prisma.packingLog.count({
                 where: { userId, workDate: ngayLamViec(bayGio) },
             }).catch(() => null)
+            const lanKhac = daGhi ? await lanDongKhac(prisma, ma.cung, userId, workDate) : null
 
             res.json({
                 success: true,
-                data: { daGhi, trungLap: !daGhi, soDonHomNay, chamCong, nguoiDong: userName },
+                data: { daGhi, trungLap: !daGhi, soDonHomNay, chamCong, nguoiDong: userName, ...(lanKhac && { lanKhac }) },
             })
         } catch (err: any) {
             guiLoi(res, err, `POST /packing-logs${bu ? '/ghi-bu' : ''} lỗi:`)
@@ -182,6 +211,9 @@ router.post('/ghi-bu', authMiddleware, requirePermission('packing.view', 'online
  * máy không biết phải hỏi ai.
  *
  * Không kể hoa thường (28/12/2026): trạm bật Caps Lock quét ra chữ thường.
+ *
+ * CHỈ so đúng mã được hỏi, KHÔNG tra đơn: trạm chờ câu trả lời này rồi mới quay, thêm một câu tra là đơn nào cũng chậm. Nhật ký lưu mã vận đơn
+ * (maDeLuu) nên trạm quét bằng mã đơn thì khi đơn về tới phải hỏi tiếp bằng các mã kia của đơn.
  *
  * CHỈ ĐỌC.
  */
