@@ -1,6 +1,6 @@
 import { Router, Response } from 'express'
 import { authMiddleware, AuthRequest } from '../middleware/auth'
-import { requirePermission } from '../middleware/permissionMiddleware'
+import { requirePermission, coQuyen } from '../middleware/permissionMiddleware'
 import { validate } from '../middleware/validate'
 import { CreateCategorySchema, UpdateCategorySchema } from '../schemas'
 import { cacheGet, cacheSet, cacheDel } from '../lib/cache'
@@ -31,13 +31,17 @@ router.get('/stats', authMiddleware, requirePermission('categories.view'), async
 })
 
 // GET /api/categories — tree or flat
-router.get('/', authMiddleware, requirePermission('categories.view'), async (req: AuthRequest, res: Response) => {
+/* Ai xem được hàng hoá (products.view: thu ngân, nhân viên, kỹ thuật) cũng đọc được danh mục (28/12/2026): app bán hàng phải biết cây nhóm hàng mới
+ * áp được khuyến mãi theo nhóm. Không có categories.view thì KHÔNG kèm tồn, giá trị kho (tính từ giá vốn), giá trung bình của nhóm. Hai bản để
+ * HAI ô đệm — chung một ô là bản có giá vốn của chủ trả thẳng cho thu ngân. */
+router.get('/', authMiddleware, requirePermission('categories.view', 'products.view'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const schema = req.user?.storeSchema || 'default'
         const { format, parentId, level } = req.query
+        const kemSoKho = await coQuyen(req, 'categories.view')
 
-        const cacheKey = `${schema}:categories:${format || 'flat'}:${parentId || ''}:${level || ''}`
+        const cacheKey = `${schema}:categories:${kemSoKho ? 'du' : 'gon'}:${format || 'flat'}:${parentId || ''}:${level || ''}`
         const cached = await cacheGet(cacheKey)
         if (cached) return res.json(cached)
 
@@ -83,12 +87,21 @@ router.get('/', authMiddleware, requirePermission('categories.view'), async (req
                 include: {
                     parent: { select: { id: true, name: true } },
                     _count: { select: { products: true, children: true } },
-                    products: {
-                        select: { stock: true, costPrice: true, sellingPrice: true, minStock: true, productType: true, mergedIntoId: true },
-                    },
+                    ...(kemSoKho && {
+                        products: {
+                            select: { stock: true, costPrice: true, sellingPrice: true, minStock: true, productType: true, mergedIntoId: true },
+                        },
+                    }),
                 },
             })
             const data = categories.map(c => {
+                const chung = {
+                    ...mapCategory(c),
+                    parentName: (c as any).parent?.name ?? null,
+                    productCount: (c as any)._count?.products ?? 0,
+                    childrenCount: (c as any)._count?.children ?? 0,
+                }
+                if (!kemSoKho) return chung
                 const prods = (c as any).products ?? []
                 /* Tồn + giá trị dùng ĐÚNG vị từ của báo cáo tồn kho (lib/tonKho.ts) và thẻ "Vốn nằm trong kho" trang Sản
                  * phẩm (03/12/2026): chỉ hàng hoá, chỉ tồn DƯƠNG, bỏ mã đã gộp. Bản cũ cộng cả tồn âm (giá trị tụt lặng
@@ -103,10 +116,7 @@ router.get('/', authMiddleware, requirePermission('categories.view'), async (req
                 // /products kẹp 1000 mã ⇒ nhóm nào nằm ngoài 1000 mã đầu ra "TB 0₫"; tính ở đây trên đủ mã.
                 const avgPrice = prods.length ? Math.round(prods.reduce((s: number, p: any) => s + (p.sellingPrice ?? 0), 0) / prods.length) : 0
                 return {
-                    ...mapCategory(c),
-                    parentName: (c as any).parent?.name ?? null,
-                    productCount: (c as any)._count?.products ?? 0,
-                    childrenCount: (c as any)._count?.children ?? 0,
+                    ...chung,
                     totalStock,
                     totalStockValue,
                     totalRetailValue,

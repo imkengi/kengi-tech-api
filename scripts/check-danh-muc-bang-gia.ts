@@ -12,6 +12,8 @@
  *  5. Bảng giá PUT items: giá ≤ 0 / không phải số / mã không tồn tại ⇒ 400 và KHÔNG ghi dòng nào; ghi theo LÔ trong giao
  *     dịch (không Promise.all hàng nghìn upsert trên pool 1 kết nối); DELETE dòng đã mất ⇒ vẫn 200; PUT bảng giá xoá đệm;
  *     GET có _count.items.
+ *  6. GET /categories (28/12/2026): ai có products.view (thu ngân, nhân viên, kỹ thuật) cũng đọc được, nhưng KHÔNG thấy tồn, giá trị kho, giá
+ *     trung bình của nhóm; hai bản không dùng chung ô đệm; thêm / sửa / xoá / thống kê vẫn 403 như cũ.
  *
  * Toàn dữ liệu GIẢ, prisma giả trong bộ nhớ — không chạm CSDL.
  * Chạy: npm run check:danh-muc-bang-gia
@@ -56,8 +58,11 @@ function luoi<T>(chay: () => Promise<T>) {
     return { __chay: chay, then(a: any, b: any) { return chay().then(a, b) } }
 }
 
+/** Như Prisma thật: có select thì chỉ trả đúng các cột được chọn. */
+const theoSelect = (r: Hang, select?: Hang): Hang => (select ? Object.fromEntries(Object.keys(select).map(k => [k, r[k] ?? null])) : { ...r })
+
 function taoPrisma() {
-    const P: any = { soUpsert: 0, loGiaoDich: [] as number[] }
+    const P: any = { soUpsert: 0, loGiaoDich: [] as number[], daDoc: [] as Hang[] }
     const bang = (ten: string, coCotChiNhanh: boolean) => {
         const rows: Hang[] = []
         let dem = 0
@@ -68,9 +73,9 @@ function taoPrisma() {
         }
         return {
             rows,
-            async findMany(a: any = {}) { chan(a.where); return rows.filter(r => khop(r, a.where)).map(r => P.dinhKem(ten, r, a.include)) },
+            async findMany(a: any = {}) { chan(a.where); P.daDoc.push({ ten, include: a.include }); return rows.filter(r => khop(r, a.where)).map(r => P.dinhKem(ten, r, a.include)) },
             async findFirst(a: any = {}) { chan(a.where); const r = rows.find(x => khop(x, a.where)); return r ? P.dinhKem(ten, r, a.include) : null },
-            async findUnique(a: any) { chan(a.where); const r = rows.find(x => khop(x, a.where)); return r ? { ...r } : null },
+            async findUnique(a: any) { chan(a.where); const r = rows.find(x => khop(x, a.where)); return r ? theoSelect(r, a.select) : null },
             async count(a: any = {}) { chan(a.where); return rows.filter(r => khop(r, a.where)).length },
             async create(a: any) { const r = { id: `${ten}-${++dem}`, createdAt: new Date(), ...a.data }; rows.push(r); return P.dinhKem(ten, r, a.include) },
             async update(a: any) {
@@ -132,7 +137,7 @@ function taoPrisma() {
                 children: P.category.rows.filter((c: Hang) => c.parentId === r.id).length,
             }
             if (include.parent) o.parent = P.category.rows.find((c: Hang) => c.id === r.parentId) ?? null
-            if (include.products) o.products = P.product.rows.filter((p: Hang) => p.categoryId === r.id)
+            if (include.products) o.products = P.product.rows.filter((p: Hang) => p.categoryId === r.id).map((p: Hang) => theoSelect(p, include.products.select))
         }
         if (ten === 'priceList') {
             if (include.rules) o.rules = []
@@ -163,11 +168,13 @@ caiModuleGia('../src/lib/prisma', {
     giuClient: async (f: () => unknown) => f(),
 })
 const xoaDem: string[] = []
+/** null = không đệm. Nhóm nào soát đệm thì đặt Map mới: khoá → chuỗi JSON, xoá theo mẫu «…*» như lib/cache thật. */
+let dem: Map<string, string> | null = null
 caiModuleGia('../src/lib/cache', {
     __esModule: true,
-    cacheGet: async () => null,
-    cacheSet: async () => { },
-    cacheDel: async (mau: string) => { xoaDem.push(mau) },
+    cacheGet: async (k: string) => (dem?.has(k) ? JSON.parse(dem.get(k)!) : null),
+    cacheSet: async (k: string, v: unknown) => { dem?.set(k, JSON.stringify(v)) },
+    cacheDel: async (mau: string) => { xoaDem.push(mau); for (const k of Array.from(dem?.keys() ?? [])) if (mau.endsWith('*') ? k.startsWith(mau.slice(0, -1)) : k === mau) dem!.delete(k) },
     withCache: async (_k: string, f: () => unknown) => f(),
     cacheInvalidateStore: async () => { },
 })
@@ -183,12 +190,12 @@ const { authMiddleware } = require('../src/middleware/auth')
 // Người dùng CHI NHÁNH PHỤ: getBranchFilter() sẽ trả { branchId } — route nào còn rải nó lên Brand/Category là prisma giả ném lỗi
 const NV_CHI_NHANH_PHU = { userId: 'u1', email: 'nv@vi-du.test', role: 'admin', storeId: 'ch1', storeSchema: 'store_thu', isMainBranch: false, branchId: 'cn-phu' }
 
-async function goi(router: any, P: any, method: string, duong: string, o: { params?: any; query?: any; body?: any } = {}) {
+async function goi(router: any, P: any, method: string, duong: string, o: { params?: any; query?: any; body?: any; ai?: Hang } = {}) {
     const buoc: Function[] = router.stack.find((l: any) => l.route?.path === duong && l.route.methods[method])?.route.stack.map((l: any) => l.handle) || []
     if (!buoc.length) throw new Error(`không thấy route ${method} ${duong}`)
     const req: any = {
         params: o.params || {}, query: o.query || {}, body: o.body === undefined ? {} : JSON.parse(JSON.stringify(o.body)),
-        headers: {}, method: method.toUpperCase(), storePrisma: P, user: { ...NV_CHI_NHANH_PHU },
+        headers: {}, method: method.toUpperCase(), storePrisma: P, user: { ...NV_CHI_NHANH_PHU, ...o.ai },
     }
     const res: any = { ma: 200, than: null, status(c: number) { this.ma = c; return this }, json(b: any) { this.than = b; return this } }
     const chay = buoc[0] === authMiddleware ? buoc.slice(1) : buoc
@@ -282,6 +289,66 @@ async function main() {
 
         const capBa = await goi(routeDanhMuc, P, 'post', '/', { body: { name: 'Nhóm cấp 4', parentId: 'C1' } })
         dung('Thêm nhóm dưới nhóm cấp 3 ⇒ 400 lời tiếng Việt', capBa.ma === 400 && /3 cấp/.test(capBa.than?.error || ''), capBa)
+    }
+
+    // ═══ 2b. Danh mục: ai đọc được gì ══════════════════════════════════════
+    nhom('Danh mục — xem được hàng hoá thì đọc được cây nhóm, KHÔNG thấy tồn / giá vốn; hai bản hai ô đệm')
+    {
+        const SO_KHO = ['totalStock', 'totalStockValue', 'totalRetailValue', 'outOfStockCount', 'lowStockCount', 'avgPrice']
+        const tao = () => {
+            const P = taoPrisma()
+            P.category.rows.push(
+                { id: 'A', name: 'Nhóm A', level: 1, parentId: null, color: 'rose' }, { id: 'A1', name: 'Nhóm A1', level: 2, parentId: 'A', color: null },
+                { id: 'B', name: 'Nhóm B', level: 1, parentId: null, color: null },
+            )
+            const sp = (id: string, stock: number, sellingPrice: number) => ({ id, categoryId: 'A1', stock, costPrice: 61_001, sellingPrice, minStock: 5, productType: 'goods', mergedIntoId: null })
+            P.product.rows.push(sp('sp1', 4, 90_000), sp('sp2', 0, 110_000))
+            for (const vai of ['admin', 'manager', 'cashier', 'staff', 'warranty', 'driver']) P.user.rows.push({ id: vai, permissions: '[]' })
+            P.user.rows.push({ id: 'rieng-hang', permissions: '["products.view"]' }, { id: 'rieng-nhom', permissions: '["categories.view"]' }, { id: 'rieng-don', permissions: '["orders.view"]' })
+            return P
+        }
+        const vai = (id: string) => ({ ai: { userId: id, role: id.startsWith('rieng') ? 'staff' : id } })
+        const xem = (P: any, id: string, query: any = {}) => goi(routeDanhMuc, P, 'get', '/', { query, ...vai(id) })
+        const daDocKho = (P: any) => P.daDoc.some((d: Hang) => d.ten === 'category' && d.include?.products)
+
+        for (const id of ['cashier', 'staff', 'warranty', 'rieng-hang']) {
+            const P = tao()
+            const r = await xem(P, id), cay = await xem(P, id, { format: 'tree' })
+            const d = r.than?.data?.find((x: Hang) => x.id === 'A1') ?? {}
+            dung(`${id}: đọc được cây nhóm (mã, tên, nhóm cha, cấp, số mã)`, r.ma === 200 && r.than.data.length === 3 && d.name === 'Nhóm A1' && d.parentId === 'A' && d.parentName === 'Nhóm A'
+                && d.level === 2 && d.productCount === 2 && d.childrenCount === 0 && cay.ma === 200 && cay.than.data[0].children[0].id === 'A1', { r, cay })
+            dung('…không có tồn, giá trị kho, giá trung bình; giá vốn không hề được đọc lên', r.ma === 200 && r.than.data.every((x: Hang) => SO_KHO.every(k => !(k in x)) && !('products' in x))
+                && !/61001|244004|costPrice/.test(JSON.stringify([r, cay])) && !daDocKho(P), r.than)
+        }
+        for (const id of ['driver', 'rieng-don']) dung(`${id}: không xem được hàng hoá ⇒ vẫn 403`, (await xem(tao(), id)).ma === 403)
+        for (const id of ['cashier', 'staff']) {
+            const P = tao()
+            const truoc = JSON.stringify(P.category.rows)
+            const kq = [
+                await goi(routeDanhMuc, P, 'post', '/', { body: { name: 'Nhóm lạ' }, ...vai(id) }), await goi(routeDanhMuc, P, 'put', '/:id', { params: { id: 'B' }, body: { name: 'Đổi tên' }, ...vai(id) }),
+                await goi(routeDanhMuc, P, 'delete', '/:id', { params: { id: 'B' }, ...vai(id) }), await goi(routeDanhMuc, P, 'get', '/stats', vai(id)), await goi(routeDanhMuc, P, 'get', '/:id', { params: { id: 'B' }, ...vai(id) }),
+            ]
+            dung(`${id}: thêm / sửa / xoá / thống kê / chi tiết nhóm vẫn 403, không đổi gì`, kq.every(r => r.ma === 403) && JSON.stringify(P.category.rows) === truoc, kq.map(r => r.ma))
+        }
+        for (const id of ['admin', 'manager', 'rieng-nhom']) {
+            const r = await xem(tao(), id)
+            const d = r.than?.data?.find((x: Hang) => x.id === 'A1') ?? {}
+            dung(`${id}: đủ số liệu kho như cũ`, r.ma === 200 && JSON.stringify(SO_KHO.map(k => d[k])) === '[4,244004,360000,1,1,100000]' && d.productCount === 2, d)
+        }
+
+        for (const [truoc, sau] of [['admin', 'cashier'], ['cashier', 'admin']] as const) {
+            const P = tao()
+            dem = new Map()
+            const r: Record<string, any> = { [truoc]: await xem(P, truoc), [sau]: await xem(P, sau) }
+            const soLanDoc = P.daDoc.length
+            const lai: Record<string, any> = { admin: await xem(P, 'admin'), cashier: await xem(P, 'cashier') }
+            dung(`${truoc} đọc trước rồi ${sau}: thu ngân không lấy nhầm bản có giá vốn, chủ không lấy nhầm bản gọn`, r.cashier.than.data?.every((d: Hang) => !('totalStockValue' in d)) === true && r.admin.than.data.every((d: Hang) => 'totalStockValue' in d), r)
+            dung('…lần sau lấy từ đệm, vẫn đúng bản của mình', P.daDoc.length === soLanDoc && ['admin', 'cashier'].every(id => JSON.stringify(lai[id]) === JSON.stringify(r[id])), lai)
+            await goi(routeDanhMuc, P, 'put', '/:id', { params: { id: 'B' }, body: { name: 'Nhóm B đổi tên' }, ...vai('admin') })
+            const moi = [await xem(P, 'admin'), await xem(P, 'cashier')]
+            dung('…sửa một nhóm ⇒ cả hai bản đều thấy tên mới ngay', moi.every(x => x.than.data?.some((d: Hang) => d.name === 'Nhóm B đổi tên')), moi.map(x => x.than))
+            dem = null
+        }
     }
 
     // ═══ 3. Bảng giá ═══════════════════════════════════════════════════════
