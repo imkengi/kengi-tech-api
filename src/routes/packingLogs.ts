@@ -5,6 +5,7 @@
 //  coi như hôm làm là chấm công luôn".
 //
 //    POST /api/packing-logs          ghi 1 đơn vừa đóng xong (+ tự chấm công)
+//    POST /api/packing-logs/ghi-bu   ghi lượt trạm giữ lại lúc mất mạng, theo giờ đóng thật (28/12/2026)
 //    GET  /api/packing-logs/thong-ke đếm theo nhân viên / theo ngày
 //
 //  HAI ĐIỀU CỐ Ý:
@@ -25,6 +26,9 @@ import { requirePermission } from '../middleware/permissionMiddleware'
 import { guiLoi } from '../lib/errorResponse'
 import { kiemTin } from '../lib/donGoiChoDvvc'
 import { docDonSapTre } from '../lib/nhacDonSapTre'
+import { gopChamCong, LECH_DONG_HO_MS } from '../lib/chamCong'
+import { khoangNgayVN, ngayVN } from '../lib/lichCa'
+import { gioVN } from '../lib/nguonPhieu'
 
 const router = Router()
 
@@ -48,13 +52,49 @@ function ngayLamViec(d: Date): Date {
     return new Date(Date.UTC(vn.getUTCFullYear(), vn.getUTCMonth(), vn.getUTCDate()))
 }
 
-// ─── POST / — ghi một đơn vừa đóng xong ──────────────────────────────────────
-router.post('/', authMiddleware, requirePermission('packing.view', 'online_orders.view', 'orders.view'),
+/** Điều kiện tìm một mã, không kể hoa thường. `equals` + insensitive của Prisma là ILIKE thô: không thoát % _ \ thì mã có gạch dưới khớp
+ *  nhầm sang mã khác, báo «đã đóng rồi» cho một đơn chưa đóng. */
+const khongKeHoaThuong = (ma: string) => ({ equals: ma.replace(/[\\%_]/g, '\\$&'), mode: 'insensitive' })
+
+/**
+ * Mã để LƯU: đúng từng chữ như mã vận đơn (hoặc mã đơn) của đơn sàn — bảng điều khiển đơn online nối nhật ký với đơn bằng cách so ĐÚNG hoa
+ * thường. Trạm bật Caps Lock là súng quét gõ ra «spxvn…» (28/12/2026: lưu nguyên vậy thì trạm khác quét lại không báo đã đóng, đơn mất khỏi
+ * doanh số theo lúc đóng). Chưa có đơn nào mang mã này (đơn chưa đồng bộ về) ⇒ chữ HOA, như tem của mọi ĐVVC.
+ */
+async function maDeLuu(prisma: any, ma: string): Promise<string> {
+    const don = await prisma.onlineOrder.findFirst({
+        where: { OR: [{ trackingNumber: khongKeHoaThuong(ma) }, { orderNumber: khongKeHoaThuong(ma) }] },
+        select: { trackingNumber: true, orderNumber: true },
+    })
+    return [don?.trackingNumber, don?.orderNumber].find((x) => x?.toUpperCase() === ma.toUpperCase()) || ma.toUpperCase()
+}
+
+const GHI_BU_TOI_DA_NGAY = 7
+/** Giờ đóng thật trạm gửi kèm khi ghi bù (mili giây epoch); không nhận được ⇒ câu nói vì sao. */
+function docGioDong(luc: unknown, bayGio: Date): Date | string {
+    if (typeof luc !== 'number' || !Number.isFinite(luc)) return 'Thiếu giờ đóng hàng (luc, mili giây).'
+    if (luc > bayGio.getTime() + LECH_DONG_HO_MS) return 'Giờ đóng hàng ở tương lai. Kiểm tra ngày giờ của máy đóng hàng.'
+    if (luc < bayGio.getTime() - GHI_BU_TOI_DA_NGAY * 86400_000) return `Lượt đóng đã quá ${GHI_BU_TOI_DA_NGAY} ngày, không ghi bù được nữa.`
+    return new Date(luc)
+}
+
+/**
+ * POST /       { orderCode }      — ghi một đơn vừa đóng xong.
+ * POST /ghi-bu { orderCode, luc } — ghi lượt đóng trạm giữ lại lúc mất mạng (28/12/2026).
+ *
+ * POST / đóng dấu GIỜ NHẬN, nên lượt giữ qua đêm từng không ghi được nữa: người đóng thiếu đơn, quét lại không báo đã đóng, tin nhắc hạn giao
+ * kể là chưa gói. Đường bù ghi vào đúng ngày + giờ của `luc`; danh tính vẫn CHỈ lấy từ token; gửi lại bao nhiêu lần cũng một lượt.
+ * `soDonHomNay` luôn là số đơn của HÔM NAY, kể cả khi ghi bù cho hôm trước (trạm hiện «hôm nay N đơn»).
+ */
+const ghiLuotDong = (bu: boolean) =>
     async (req: AuthRequest, res: Response) => {
         try {
             const prisma: any = req.storePrisma!
-            const orderCode = String(req.body?.orderCode || '').trim()
-            if (!orderCode) { res.status(400).json({ success: false, error: 'Thiếu orderCode' }); return }
+            const maQuet = String(req.body?.orderCode || '').trim()
+            if (!maQuet) { res.status(400).json({ success: false, error: 'Thiếu orderCode' }); return }
+            const bayGio = new Date()
+            const luc = bu ? docGioDong(req.body?.luc, bayGio) : bayGio
+            if (typeof luc === 'string') { res.status(400).json({ success: false, code: 'GIO_KHONG_HOP_LE', error: luc }); return }
 
             const userId = String(req.user?.userId || '')
             if (!userId) { res.status(401).json({ success: false, error: 'Chưa xác thực' }); return }
@@ -64,46 +104,47 @@ router.post('/', authMiddleware, requirePermission('packing.view', 'online_order
             const nguoi = await prisma.user.findUnique({ where: { id: userId }, select: { name: true, username: true } }).catch(() => null)
             const userName = String(nguoi?.name?.trim() || nguoi?.username?.trim() || req.user?.email || 'Không rõ')
 
-            const bayGio = new Date()
-            const workDate = ngayLamViec(bayGio)
+            const workDate = ngayLamViec(luc)
             const branchId = getBranchId(req) || null
 
-            /* Đóng lại cùng một đơn trong ngày KHÔNG đếm thêm — khoá duy nhất lo
-             * việc đó, ở đây chỉ cần nuốt lỗi trùng cho êm. */
-            let daGhi = true
-            try {
-                await prisma.packingLog.create({
-                    data: { userId, userName, orderCode, workDate, branchId },
-                })
-            } catch (e: any) {
-                if (e?.code === 'P2002') daGhi = false
-                else throw e
+            /* Đóng lại cùng một đơn trong ngày KHÔNG đếm thêm. Khoá duy nhất của bảng phân biệt hoa thường nên tìm trước; hai lượt gửi
+             * đua nhau thì còn khoá đó — nuốt lỗi trùng cho êm. */
+            let daGhi = !(await prisma.packingLog.findFirst({ where: { userId, workDate, orderCode: khongKeHoaThuong(maQuet) }, select: { id: true } }))
+            if (daGhi) {
+                const orderCode = await maDeLuu(prisma, maQuet)
+                try {
+                    await prisma.packingLog.create({
+                        data: { userId, userName, orderCode, workDate, branchId, createdAt: luc },
+                    })
+                } catch (e: any) {
+                    if (e?.code === 'P2002') daGhi = false
+                    else throw e
+                }
             }
 
-            // ─── Chấm công: đơn đầu tiên trong ngày mở công, các đơn sau đẩy giờ ra ───
+            /* ─── Chấm công: đơn đầu tiên trong ngày mở công, các đơn sau đẩy giờ ra ───
+             * Gộp như POST /attendance: cùng ngày VN một dòng, vào sớm nhất, ra muộn nhất. Lượt ghi bù nhờ vậy ra đúng dòng công như lúc đó có
+             * mạng, tới lộn thứ tự hay tới hai lần cũng thế; giờ ghi vào luôn là giờ ĐÓNG, không bao giờ là giờ gửi. */
             let chamCong: 'moi' | 'capNhat' | 'boQua' = 'boQua'
             try {
-                const dauNgay = workDate
-                const cuoiNgay = new Date(workDate.getTime() + 86400_000)
                 const daCo = await prisma.attendance.findFirst({
-                    where: { userId, date: { gte: dauNgay, lt: cuoiNgay } },
+                    where: { userId, date: khoangNgayVN(ngayVN(luc)) }, orderBy: { createdAt: 'asc' },
                 })
                 if (!daCo) {
                     await prisma.attendance.create({
                         data: {
                             userId, userName, branchId,
                             role: String(req.user?.role || '') || null,
-                            date: workDate, checkIn: bayGio, checkOut: bayGio,
+                            date: workDate, checkIn: luc, checkOut: luc,
                             status: 'present',
-                            note: 'Tự chấm công từ việc đóng gói',
+                            note: `Tự chấm công từ việc đóng gói${bu ? ` (trạm gửi bù lúc ${gioVN(bayGio)})` : ''}`,
                         },
                     })
                     chamCong = 'moi'
-                } else {
-                    await prisma.attendance.update({
-                        where: { id: daCo.id },
-                        data: { checkOut: bayGio, ...(daCo.checkIn ? {} : { checkIn: bayGio }) },
-                    })
+                } else if (!bu || !['absent', 'leave'].includes(daCo.status)) {
+                    // ghi bù không đè lên ngày quản lý đã chốt là vắng / nghỉ phép
+                    const doi = gopChamCong(daCo, { checkIn: luc, checkOut: luc })
+                    if (Object.keys(doi).length) await prisma.attendance.update({ where: { id: daCo.id }, data: doi })
                     chamCong = 'capNhat'
                 }
             } catch (e: any) {
@@ -113,7 +154,7 @@ router.post('/', authMiddleware, requirePermission('packing.view', 'online_order
             }
 
             const soDonHomNay = await prisma.packingLog.count({
-                where: { userId, workDate },
+                where: { userId, workDate: ngayLamViec(bayGio) },
             }).catch(() => null)
 
             res.json({
@@ -121,9 +162,11 @@ router.post('/', authMiddleware, requirePermission('packing.view', 'online_order
                 data: { daGhi, trungLap: !daGhi, soDonHomNay, chamCong, nguoiDong: userName },
             })
         } catch (err: any) {
-            guiLoi(res, err, 'POST /packing-logs lỗi:')
+            guiLoi(res, err, `POST /packing-logs${bu ? '/ghi-bu' : ''} lỗi:`)
         }
-    })
+    }
+router.post('/', authMiddleware, requirePermission('packing.view', 'online_orders.view', 'orders.view'), ghiLuotDong(false))
+router.post('/ghi-bu', authMiddleware, requirePermission('packing.view', 'online_orders.view', 'orders.view'), ghiLuotDong(true))
 
 /**
  * KIỂM TRÙNG TRƯỚC KHI QUAY — GET /packing-logs/kiem-trung?orderCode=
@@ -138,6 +181,8 @@ router.post('/', authMiddleware, requirePermission('packing.view', 'online_order
  * Trả về ai đóng và lúc nào — báo "trùng rồi" mà không nói ai đóng thì người đứng
  * máy không biết phải hỏi ai.
  *
+ * Không kể hoa thường (28/12/2026): trạm bật Caps Lock quét ra chữ thường.
+ *
  * CHỈ ĐỌC.
  */
 router.get('/kiem-trung', authMiddleware, requirePermission('packing.view', 'online_orders.view', 'orders.view'),
@@ -148,7 +193,7 @@ router.get('/kiem-trung', authMiddleware, requirePermission('packing.view', 'onl
             if (!orderCode) { res.status(400).json({ success: false, error: 'Thiếu orderCode' }); return }
 
             const ds = await prisma.packingLog.findMany({
-                where: { orderCode },
+                where: { orderCode: khongKeHoaThuong(orderCode) },
                 select: { userId: true, userName: true, createdAt: true, workDate: true },
                 orderBy: { createdAt: 'asc' },
                 take: 20,

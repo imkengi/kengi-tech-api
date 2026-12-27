@@ -1,0 +1,220 @@
+/**
+ * Bộ soát GHI LƯỢT ĐÓNG HÀNG — POST /api/packing-logs, POST /ghi-bu, GET /kiem-trung (28/12/2026).
+ *   npx tsx scripts/check-dong-goi-ghi-bu.ts      (chạy cả với TZ=UTC)
+ *
+ *  - GHI BÙ: POST / đóng dấu giờ NHẬN nên lượt trạm giữ lại qua đêm không ghi được nữa. /ghi-bu ghi vào đúng ngày VN + giờ của `luc`; gửi lại
+ *    bao nhiêu lần cũng một lượt; quá 7 ngày / ở tương lai ⇒ 400 GIO_KHONG_HOP_LE, không ghi gì; danh tính chỉ lấy từ token.
+ *  - CHẤM CÔNG theo lượt ghi bù: đúng dòng công như lúc đó có mạng, không lấy giờ gửi làm giờ vào ca, không đẻ dòng thứ hai, không đè lên ngày
+ *    quản lý đã chốt vắng / nghỉ phép.
+ *  - HOA THƯỜNG: trạm bật Caps Lock quét ra «spxvn…» ⇒ vẫn nhận ra đơn đã đóng, vẫn một lượt, và mã LƯU nối được với đơn sàn (chạy thật bảng
+ *    điều khiển đơn online + bot kiểm mã vận đơn trên nhật ký vừa ghi).
+ *
+ * Không DB: handler THẬT (bỏ authMiddleware) trên kho giả có khoá duy nhất như Postgres; so không kể hoa thường = ILIKE, % và _ là ký tự đại diện
+ * như Prisma gửi xuống thật. Đồng hồ ghim 08:02 sáng 28/12/2026 giờ VN. Mã đơn đều là mã giả.
+ */
+import packingRouter from '../src/routes/packingLogs'
+import onlineOrdersRouter from '../src/routes/onlineOrders'
+import { kiemTin } from '../src/lib/donGoiChoDvvc'
+
+let loi = 0, tong = 0
+const dung = (ten: string, ok: boolean, chiTiet?: unknown) => {
+    tong++
+    if (!ok) loi++
+    console.log(`${ok ? '✓' : '✗'} ${ten}${!ok && chiTiet !== undefined ? ' — ' + JSON.stringify(chiTiet) : ''}`)
+}
+
+const PHUT = 60_000, NGAY = 24 * 60 * PHUT
+const DateThat = globalThis.Date
+let bayGio = DateThat.parse('2026-12-28T08:02:00+07:00')
+globalThis.Date = new Proxy(DateThat, {
+    construct: (D, thamSo, nt) => Reflect.construct(D, thamSo.length ? thamSo : [bayGio], nt),
+    get: (D, k, nhan) => (k === 'now' ? () => bayGio : Reflect.get(D, k, nhan)),
+})
+/** Giờ VN ⇒ mili giây, vd vn('27 21:10') = 21:10 ngày 27/12/2026. */
+const vn = (s: string) => DateThat.parse(`2026-12-${s.replace(' ', 'T')}:00+07:00`)
+const iso = (d: any) => (d ? new DateThat(d).toISOString() : d)
+
+// ─── kho giả ──────────────────────────────────────────────────────────────────
+type Hang = Record<string, any>
+const NGUOI: Hang[] = [
+    { id: 'u1', name: 'Thợ Đóng', username: 'dong1', role: 'staff', permissions: '[]' },
+    { id: 'u2', name: 'Chị Hoa', username: 'hoa', role: 'staff', permissions: '[]' },
+    { id: 'u3', name: 'Thợ Sửa', username: 'sua', role: 'warranty', permissions: '[]' },
+    { id: 'chu', name: 'Chủ Shop', username: 'chu', role: 'admin', permissions: '[]' },
+]
+const thoatRe = (c: string) => c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+const ilike = (giaTri: string, mau: string) =>
+    new RegExp('^' + mau.replace(/\\([\s\S])|[\s\S]/g, (m, c) => (c !== undefined ? thoatRe(c) : m === '%' ? '[\\s\\S]*' : m === '_' ? '[\\s\\S]' : thoatRe(m))) + '$', 'i').test(giaTri)
+const so = (x: any) => (x instanceof DateThat ? x.getTime() : x)
+function khop(r: Hang, where: Hang = {}): boolean {
+    return Object.entries(where).every(([k, v]) => {
+        if (k === 'OR') return (v as Hang[]).some((w) => khop(r, w))
+        const x = r[k] ?? null
+        if (v === null || typeof v !== 'object' || v instanceof DateThat) return so(x) === so(v)
+        const o = v as Hang
+        if (o.mode === 'insensitive') return x !== null && ilike(String(x), o.equals)
+        return (!('in' in o) || o.in.includes(x)) && (!('not' in o) || x !== o.not) && (!('gte' in o) || (x !== null && so(x) >= so(o.gte)))
+            && (!('gt' in o) || (x !== null && so(x) > so(o.gt))) && (!('lt' in o) || (x !== null && so(x) < so(o.lt))) && (!('lte' in o) || (x !== null && so(x) <= so(o.lte)))
+    })
+}
+const chon = (r: Hang, select?: Hang) => (select ? Object.fromEntries(Object.keys(select).map((k) => [k, r[k] ?? null])) : { ...r })
+function taoKho(o: { don?: Hang[]; dong?: Hang[]; cong?: Hang[]; congHong?: boolean } = {}) {
+    const bang: Record<string, Hang[]> = { onlineOrder: o.don || [], packingLog: o.dong || [], attendance: o.cong || [], user: NGUOI }
+    let stt = 0
+    const lam = (ten: string) => {
+        const hong = () => { if (o.congHong && ten === 'attendance') throw new Error('bảng công hỏng') }
+        const tim = (a: any = {}) => {
+            hong()
+            const ds = (bang[ten] || []).filter((r) => khop(r, a.where))
+            const [cot, chieu] = Object.entries(a.orderBy || {})[0] || []
+            return (cot ? [...ds].sort((x, y) => (so(x[cot]) - so(y[cot])) * (chieu === 'desc' ? -1 : 1)) : ds).slice(0, a.take ?? Infinity).map((r) => chon(r, a.select))
+        }
+        return {
+            findMany: async (a: any) => tim(a), findFirst: async (a: any) => tim(a)[0] ?? null, findUnique: async (a: any) => tim(a)[0] ?? null,
+            count: async (a: any) => tim(a).length, groupBy: async () => [],
+            create: async (a: any) => {
+                hong()
+                if (ten === 'packingLog' && bang.packingLog.some((r) => r.userId === a.data.userId && r.orderCode === a.data.orderCode && so(r.workDate) === so(a.data.workDate))) {
+                    throw Object.assign(new Error('Unique constraint failed'), { code: 'P2002' })
+                }
+                const r = { id: `${ten}${++stt}`, createdAt: new Date(), ...a.data }
+                bang[ten].push(r)
+                return r
+            },
+            update: async (a: any) => { hong(); return Object.assign(bang[ten].find((r) => r.id === a.where.id)!, a.data) },
+        }
+    }
+    const prisma: any = new Proxy({}, { get: (_t, ten: string) => (ten === 'then' ? undefined : lam(ten)) })
+    return { prisma, dong: bang.packingLog, cong: bang.attendance }
+}
+type Kho = ReturnType<typeof taoKho>
+
+async function goi(kho: Kho, router: any, method: 'get' | 'post', duong: string, o: { body?: any; query?: any; ai?: string } = {}) {
+    const ai = NGUOI.find((u) => u.id === (o.ai || 'u1'))!
+    const buoc: Function[] = router.stack.find((l: any) => l.route?.path === duong && l.route.methods[method]).route.stack.map((l: any) => l.handle)
+    const req: any = { params: {}, query: o.query || {}, headers: {}, method: method.toUpperCase(), body: o.body, storePrisma: kho.prisma, user: { userId: ai.id, email: `${ai.username}@shop.vn`, role: ai.role, branchId: 'cn1' } }
+    const res: any = { ma: 200, than: null, status(c: number) { this.ma = c; return this }, json(b: any) { this.than = b; return this } }
+    for (const b of buoc.slice(1)) { let tiep = false; await b(req, res, () => { tiep = true }); if (!tiep) break }
+    return { ma: res.ma as number, than: res.than, d: res.than?.data }
+}
+const dong = (kho: Kho, orderCode: any, them: any = {}, ai?: string) => goi(kho, packingRouter, 'post', '/', { body: { orderCode, ...them }, ai })
+const bu = (kho: Kho, orderCode: any, luc: any, them: any = {}, ai?: string) => goi(kho, packingRouter, 'post', '/ghi-bu', { body: { orderCode, luc, ...them }, ai })
+const kiemTrung = (kho: Kho, orderCode: string) => goi(kho, packingRouter, 'get', '/kiem-trung', { query: { orderCode } })
+const cong = (r?: Hang) => r && [iso(r.date), iso(r.checkIn), iso(r.checkOut), r.status]
+const bang = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
+
+async function main() {
+    const HOM_NAY = '2026-12-28T00:00:00.000Z', HOM_QUA = '2026-12-27T00:00:00.000Z'
+
+    // ── POST / : như cũ ───────────────────────────────────────────────────────────────────────────────
+    const a = taoKho()
+    const a1 = await dong(a, ' TESTVN001 ')
+    const khuon = Object.keys(a1.d).sort()
+    dung('POST /: ghi một lượt vào hôm nay, giờ nhận, tên từ bảng nhân viên', a1.ma === 200 && a1.d.daGhi && !a1.d.trungLap && a1.d.soDonHomNay === 1 && a1.d.nguoiDong === 'Thợ Đóng'
+        && a.dong.length === 1 && a.dong[0].orderCode === 'TESTVN001' && iso(a.dong[0].workDate) === HOM_NAY && so(a.dong[0].createdAt) === bayGio, { a1, dong: a.dong })
+    dung('POST /: đơn đầu tiên mở công, giờ vào = lúc đóng', a1.d.chamCong === 'moi' && bang(cong(a.cong[0]), [HOM_NAY, iso(bayGio), iso(bayGio), 'present']) && a.cong[0].note === 'Tự chấm công từ việc đóng gói', a.cong)
+    bayGio += 30 * PHUT
+    const a2 = await dong(a, 'TESTVN001')
+    dung('POST /: quét lại cùng đơn trong ngày ⇒ trungLap, không đếm thêm, giờ ra vẫn đẩy tới', a2.d.trungLap && !a2.d.daGhi && a2.d.soDonHomNay === 1 && a2.d.chamCong === 'capNhat' && a.dong.length === 1
+        && a.cong.length === 1 && iso(a.cong[0].checkIn) === iso(vn('28 08:02')) && so(a.cong[0].checkOut) === bayGio, { a2, cong: a.cong })
+    bayGio = vn('28 08:02')
+    const a3 = await dong(taoKho(), 'TESTVN001', { luc: vn('27 21:10'), userId: 'u2', workDate: HOM_QUA })
+    dung('POST / kèm luc / userId ⇒ bỏ qua: đường này không lùi ngày, không đóng hộ', a3.d.soDonHomNay === 1 && a3.d.nguoiDong === 'Thợ Đóng', a3)
+    const som = taoKho({ cong: [{ id: 'c1', userId: 'u1', date: new Date(vn('28 06:30')), checkIn: new Date(vn('28 06:30')), checkOut: null, status: 'present', createdAt: new Date(vn('28 06:30')) }] })
+    await dong(som, 'TESTVN001')
+    dung('POST /: đã bấm chấm công lúc 06:30 sáng ⇒ gộp vào dòng đó, không đẻ dòng công thứ hai', som.cong.length === 1 && iso(som.cong[0].checkIn) === iso(vn('28 06:30')) && so(som.cong[0].checkOut) === bayGio, som.cong)
+    for (const duong of ['/', '/ghi-bu']) {
+        const r = await goi(taoKho(), packingRouter, 'post', duong, { body: { orderCode: 'TESTVN001', luc: bayGio }, ai: 'u3' })
+        const t = await goi(taoKho(), packingRouter, 'post', duong, { body: { orderCode: '  ', luc: bayGio } })
+        dung(`POST ${duong}: thiếu quyền ⇒ 403; thiếu mã ⇒ 400`, r.ma === 403 && t.ma === 400, [r, t])
+    }
+
+    // ── ghi bù ────────────────────────────────────────────────────────────────────────────────────────
+    const b = taoKho({ dong: ['TESTVN900', 'TESTVN901'].map((ma) => ({ id: ma, userId: 'u1', userName: 'Thợ Đóng', orderCode: ma, workDate: new Date(HOM_NAY), createdAt: new Date(bayGio) })) })
+    const b1 = await bu(b, 'TESTVN002', vn('27 21:10'))
+    dung('ghi bù 21:10 hôm qua ⇒ vào NGÀY HÔM QUA, createdAt = giờ đóng thật', b1.ma === 200 && b1.d.daGhi && b.dong.length === 3 && iso(b.dong[2].workDate) === HOM_QUA && iso(b.dong[2].createdAt) === iso(vn('27 21:10')), { b1, dong: b.dong })
+    dung('… trả lời cùng dạng với POST /; soDonHomNay vẫn là số đơn của HÔM NAY', bang(Object.keys(b1.d).sort(), khuon) && b1.d.soDonHomNay === 2 && b1.d.nguoiDong === 'Thợ Đóng', b1)
+    const lai = [await bu(b, 'TESTVN002', vn('27 21:10')), await bu(b, 'testvn002', vn('27 21:10'))]
+    dung('… gửi lại (kể cả khác hoa thường) ⇒ vẫn một lượt, báo trungLap', b.dong.length === 3 && lai.every((r) => r.ma === 200 && r.d.trungLap && !r.d.daGhi), lai)
+    const k = await kiemTrung(b, 'TESTVN002')
+    dung('… quét lại đơn đó ở trạm khác ⇒ báo đã đóng, đúng người, đúng giờ đóng', k.d.trung && k.d.soLan === 1 && k.d.lanCuoi.nguoiDong === 'Thợ Đóng' && iso(k.d.lanCuoi.luc) === iso(vn('27 21:10')), k)
+    const dua = taoKho()
+    const kqDua = await Promise.all([bu(dua, 'TESTVN003', vn('27 21:10')), bu(dua, 'TESTVN003', vn('27 21:10'))])
+    dung('… hai lượt gửi cùng lúc ⇒ một lượt', dua.dong.length === 1 && kqDua.filter((r) => r.d.daGhi).length === 1 && kqDua.every((r) => r.ma === 200), kqDua)
+    await bu(b, 'TESTVN002', vn('27 21:10'), { userId: 'u1', userName: 'Người khác' }, 'u2')
+    dung('người khác ghi bù cùng đơn ⇒ lượt riêng, danh tính theo TOKEN chứ không theo thân gửi lên', b.dong.length === 4 && b.dong[3].userId === 'u2' && b.dong[3].userName === 'Chị Hoa', b.dong[3])
+    for (const [luc, ngay] of [['27 00:00', '2026-12-27'], ['26 23:59', '2026-12-26'], ['27 06:59', '2026-12-27'], ['28 00:30', '2026-12-28']] as const) {
+        const c = taoKho()
+        await bu(c, 'TESTVN004', vn(luc))
+        dung(`đóng lúc ${luc.slice(3)} ngày ${luc.slice(0, 2)}/12 giờ VN ⇒ ngày làm việc ${ngay}`, iso(c.dong[0]?.workDate) === `${ngay}T00:00:00.000Z` && c.cong.length === 1 && iso(c.cong[0].date) === `${ngay}T00:00:00.000Z`, c)
+    }
+    for (const [ten, luc, nhan] of [
+        ['đúng 7 ngày trước', bayGio - 7 * NGAY, true], ['quá 7 ngày 1 giây', bayGio - 7 * NGAY - 1000, false],
+        ['nhanh đúng 5 phút (đồng hồ trạm lệch)', bayGio + 5 * PHUT, true], ['ở tương lai 5 phút 1 giây', bayGio + 5 * PHUT + 1000, false],
+        ['tính bằng giây thay vì mili giây', Math.round(vn('27 21:10') / 1000), false], ['không gửi', undefined, false], ['= null', null, false],
+        ['là chuỗi', '2026-12-27T21:10:00+07:00', false], ['là NaN', NaN, false],
+    ] as [string, any, boolean][]) {
+        const c = taoKho()
+        const r = await bu(c, 'TESTVN005', luc)
+        dung(`luc ${ten} ⇒ ${nhan ? 'ghi' : '400 GIO_KHONG_HOP_LE, không ghi gì'}`, nhan ? r.ma === 200 && c.dong.length === 1
+            : r.ma === 400 && r.than.code === 'GIO_KHONG_HOP_LE' && r.than.success === false && !!r.than.error && c.dong.length === 0 && c.cong.length === 0, r)
+    }
+
+    // ── chấm công theo lượt ghi bù ────────────────────────────────────────────────────────────────────
+    const c = taoKho()
+    for (const g of ['21:10', '20:45', '21:30', '21:10']) await bu(c, `TESTVN1${g.replace(':', '')}`, vn(`27 ${g}`))
+    dung('ngày chưa có dòng công: các lượt tới lộn thứ tự ⇒ MỘT dòng, vào = lượt sớm nhất, ra = lượt muộn nhất, không dính giờ gửi', c.cong.length === 1
+        && bang(cong(c.cong[0]), [HOM_QUA, iso(vn('27 20:45')), iso(vn('27 21:30')), 'present']), c.cong)
+    dung('… ghi chú nói rõ dòng này do trạm gửi bù, lúc nào', c.cong[0].note === 'Tự chấm công từ việc đóng gói (trạm gửi bù lúc 08:02 28/12/2026)', c.cong[0].note)
+    const dongCong = (them: Hang) => ({ id: 'c1', userId: 'u1', date: new Date(HOM_QUA), checkIn: new Date(vn('27 08:00')), checkOut: new Date(vn('27 20:40')), status: 'present', note: null, role: 'staff', createdAt: new Date(vn('27 08:00')), ...them })
+    const thu = async (them: Hang, luc: string) => { const x = taoKho({ cong: [dongCong(them)] }); const r = await bu(x, 'TESTVN006', vn(luc)); return { r, x, c: cong(x.cong[0]) } }
+    const t1 = await thu({}, '27 21:10')
+    dung('ngày đã có công 08:00–20:40, ghi bù lượt 21:10 ⇒ giờ vào giữ nguyên, giờ ra 21:10', t1.x.cong.length === 1 && t1.r.d.chamCong === 'capNhat' && bang(t1.c, [HOM_QUA, iso(vn('27 08:00')), iso(vn('27 21:10')), 'present']), t1.c)
+    const t2 = await thu({}, '27 15:00')
+    dung('… ghi bù lượt 15:00 ⇒ không kéo giờ ra lùi lại', bang(t2.c, [HOM_QUA, iso(vn('27 08:00')), iso(vn('27 20:40')), 'present']), t2.c)
+    const t3 = await thu({ checkOut: null }, '27 21:10')
+    dung('… công còn mở (quên chấm ra) ⇒ giờ ra = lượt đóng cuối, như lúc có mạng', iso(t3.x.cong[0].checkOut) === iso(vn('27 21:10')), t3.c)
+    for (const status of ['absent', 'leave']) {
+        const t = await thu({ status, checkIn: null, checkOut: null }, '27 21:10')
+        dung(`ngày quản lý đã chốt «${status}» ⇒ ghi lượt đóng, KHÔNG điền giờ vào ca`, t.r.d.daGhi && t.x.dong.length === 1 && t.r.d.chamCong === 'boQua' && bang(t.c, [HOM_QUA, null, null, status]), t)
+    }
+    const hong = taoKho({ congHong: true })
+    const h = await bu(hong, 'TESTVN007', vn('27 21:10'))
+    dung('bảng công hỏng ⇒ lượt đóng vẫn ghi (chamCong: boQua)', h.ma === 200 && h.d.daGhi && h.d.chamCong === 'boQua' && hong.dong.length === 1, h)
+
+    // ── hoa thường ────────────────────────────────────────────────────────────────────────────────────
+    const don = (them: Hang) => ({ id: 'd1', orderNumber: 'SPE-TEST01', trackingNumber: 'TESTVN061', externalOrderId: 'TEST01', platform: 'shopee', channelName: 'Shop thử', status: 'PROCESSED', total: 100000, netRevenue: 0, createdAt: new Date(vn('27 10:00')), shippedAt: null, shipByDate: null, shippingCarrier: 'SPX Express', ...them })
+    const luu = async (d: Hang, quet: string) => { const x = taoKho({ don: [don(d)] }); await dong(x, quet); return x.dong[0]?.orderCode }
+    dung('Caps Lock: quét ra chữ thường ⇒ lưu đúng mã vận đơn thật', await luu({}, 'testvn061') === 'TESTVN061')
+    dung('đơn thật có chữ thường trong mã ⇒ lưu đúng như đơn, dù app gửi chữ HOA', await luu({ trackingNumber: 'TestVn-061a' }, 'TESTVN-061A') === 'TestVn-061a')
+    dung('quét mã đơn thay vì mã vận đơn ⇒ lưu đúng mã đơn', await luu({ trackingNumber: null }, 'spe-test01') === 'SPE-TEST01')
+    dung('đơn chưa đồng bộ về ⇒ lưu chữ HOA', await luu({}, 'testvn999') === 'TESTVN999')
+    dung('mã có gạch dưới không khớp nhầm đơn khác', await luu({ trackingNumber: 'TESTX061' }, 'test_061') === 'TEST_061')
+    const m = taoKho({ don: [don({})] })
+    await dong(m, 'testvn061')
+    const m2 = await dong(m, 'TESTVN061')
+    dung('cùng người quét lại sau khi tắt Caps Lock ⇒ trungLap, không đếm hai đơn', m.dong.length === 1 && m2.d.trungLap && m2.d.soDonHomNay === 1, m.dong)
+    dung('trạm khác hỏi kiểu chữ nào cũng ra ĐÃ ĐÓNG', (await Promise.all(['TESTVN061', 'testvn061', 'TestVn061'].map((x) => kiemTrung(m, x)))).every((r) => r.d.trung && r.d.soLan === 1))
+    const cu = taoKho({ dong: [{ id: 'x', userId: 'u1', userName: 'Thợ Đóng', orderCode: 'testvn061', workDate: new Date(HOM_NAY), createdAt: new Date(bayGio) }] })
+    const cu1 = await kiemTrung(cu, 'TESTVN061')
+    const cu2 = await dong(cu, 'TESTVN061')
+    dung('dòng cũ đã lưu chữ thường ⇒ vẫn báo đã đóng, vẫn không đếm thêm', cu1.d.trung && cu2.d.trungLap && cu.dong.length === 1, { cu1, cu2 })
+    const dd = taoKho({ dong: [{ id: 'x', userId: 'u1', userName: 'Thợ Đóng', orderCode: 'TESTX061', workDate: new Date(HOM_NAY), createdAt: new Date(bayGio) }] })
+    dung('mã lạ có _ hoặc % ⇒ không báo nhầm đơn khác là đã đóng', !(await kiemTrung(dd, 'TEST_061')).d.trung && !(await kiemTrung(dd, '%')).d.trung && (await dong(dd, 'TEST_061')).d.daGhi)
+    const dongBo = taoKho()
+    await bu(dongBo, 'TESTVN-061A', vn('27 21:10'))
+    dongBo.prisma.onlineOrder.create({ data: don({ trackingNumber: 'TestVn-061a' }) })
+    dung('đơn đồng bộ về GIỮA hai lần gửi, mã khác hoa thường ⇒ gửi lại vẫn một lượt', (await bu(dongBo, 'TESTVN-061A', vn('27 21:10'))).d.trungLap && dongBo.dong.length === 1, dongBo.dong)
+
+    // ── các nơi đọc nhật ký nối được lượt vừa ghi ─────────────────────────────────────────────────────
+    const noi = taoKho({ don: [don({})] })
+    await dong(noi, 'testvn061')
+    const dk = await goi(noi, onlineOrdersRouter, 'get', '/bang-dieu-khien', { ai: 'chu' })
+    dung('bảng điều khiển đơn online: lượt quét bằng Caps Lock vẫn nối ra đơn và doanh số theo lúc đóng', dk.ma === 200 && dk.d.theoLucDong.khongNoiDuoc === 0 && dk.d.theoLucDong.tien === 100000 && dk.d.dongGoi.daDongHomNay === 1, dk.d?.theoLucDong ?? dk)
+    const bot = await kiemTin(noi.prisma, { ma: 'TESTVN061' }, {})
+    dung('bot kiểm mã vận đơn: đơn đó là ĐÃ GÓI', /đã gói/.test(bot.traLoi) && !/CHƯA GÓI/.test(bot.traLoi), bot.traLoi)
+
+    console.log(`\n${tong - loi}/${tong} ca đạt`)
+    process.exit(loi ? 1 : 0)
+}
+main().catch((e) => { console.error(e); process.exit(1) })
