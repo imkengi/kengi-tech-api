@@ -14,7 +14,7 @@ import { laNguoiChiNhanhPhu, demChiNhanhHoatDong } from '../lib/daChiNhanh'
 import { chuyenDangMoCuaDon, maChuyenTuHeader, maDichVuTrongDon, traHangLenXe, truSoBanChuyen, CHUYEN_DANG_BAN, nhanTrangThaiChuyen, tienMatCuaThanhToan, type DongLenXe } from '../lib/donBanTrenXe'
 import { nguonCuaPhieu, nguonThatCuaPhieu, nguonThatCuaCacPhieu, lyDoChanPhieu, lyDoChanTheoNguon, viecDuocLam, dieuKienNguon, NHAN_NGUON, gioVN, docDauHuy, mocNgayVN } from '../lib/nguonPhieu'
 import { ngayButToan } from '../lib/vnTime'
-import { BAN_LUI_TOI_DA_NGAY, SO_PHIEU_MAY, chuBoPhieu, cungMotPhieu, gioBanCuaMay } from '../lib/banNgoaiTuyen'
+import { BAN_LUI_TOI_DA_NGAY, SO_PHIEU_MAY, chuBoPhieu, gioBanCuaMay, laPhieuDaGhi } from '../lib/banNgoaiTuyen'
 import { khoaSoChan } from '../lib/periodLock'
 import { traHangTheoPhieu, noConLaiCuaPhieu, phanTruNoCuaPhieuTra, cachHoanPhieuTra, donViCuaDong, PHIEU_TRA_KHONG_TINH } from '../lib/traHangPhieu'
 import { postReturnJournal, postReturnCashOut } from '../lib/autoJournalPurchase'
@@ -871,10 +871,19 @@ const timPhieuMay = (prisma: any, receiptNumber: string) => prisma.transaction.f
     include: { items: true, payments: true },
 })
 
+/** Dòng nhật ký «bỏ phiếu» của một số do máy đặt (POST /ngoai-tuyen/bo). */
+const timPhieuMayDaBo = (prisma: any, so: string) => prisma.auditLog.findFirst({
+    where: { entity: 'Transaction', action: 'bo_phieu_may', entityId: so },
+    select: { id: true, createdAt: true },
+})
+
 /** Trả lời một phiếu ĐÃ GHI ở lượt gửi trước: đúng phiếu đó thì coi như xong, khác nội dung thì nói rõ, không bao giờ ghi thêm.
- *  `chiNhanh` = chi nhánh máy ghi trên phiếu: trùng chi nhánh của phiếu đã ghi thì người gửi đang đứng ở chi nhánh khác vẫn được trả lời. */
-const traPhieuMayDaCo = (req: AuthRequest, res: Response, daCo: any, chiNhanh?: string) => {
-    if (!(canAccessBranch(req, daCo.branchId) || (!!chiNhanh && chiNhanh === daCo.branchId)) || !cungMotPhieu(daCo, req.body)) {
+ *  `chiNhanh` = chi nhánh máy ghi trên phiếu: trùng chi nhánh của phiếu đã ghi thì người gửi đang đứng ở chi nhánh khác vẫn được trả lời.
+ *  Phiếu ghi lúc phiên chưa gắn chi nhánh (branchId null) không thuộc chi nhánh nào để mà giấu: người ở chi nhánh gửi thay mà nghe «phiếu
+ *  khác» là máy lấy số mới, ghi hai phiếu. */
+const traPhieuMayDaCo = async (req: AuthRequest, res: Response, daCo: any, chiNhanh?: string) => {
+    const duocXem = !daCo.branchId || canAccessBranch(req, daCo.branchId) || (!!chiNhanh && chiNhanh === daCo.branchId)
+    if (!duocXem || !(await laPhieuDaGhi(req.storePrisma, daCo, req.body))) {
         res.status(409).json({ success: false, code: 'TRUNG_SO', error: `Số phiếu ${daCo.receiptNumber} đã có trên máy chủ nhưng là một phiếu khác.` })
         return
     }
@@ -905,7 +914,17 @@ router.post('/ngoai-tuyen', authMiddleware, requirePermission('pos.create_order'
         }
         // Tra số TRƯỚC mọi lý do từ chối bên dưới: 409 nào của đường này cũng có nghĩa «số này chưa vào sổ», app dựa vào đó để cho bỏ phiếu
         const daCo = await timPhieuMay(prisma, req.body.receiptNumber)
-        if (daCo) return traPhieuMayDaCo(req, res, daCo, chiNhanh)
+        if (daCo) return await traPhieuMayDaCo(req, res, daCo, chiNhanh)
+        /* Số đã được báo BỎ trên máy (POST /ngoai-tuyen/bo): thu ngân bỏ hẳn, hoặc đưa lại vào giỏ rồi bán thành phiếu khác. Nó chỉ quay lại
+         * khi máy chạy từ một bản chép cũ của thư mục dữ liệu ⇒ ghi là trừ kho và tính nợ khách lần hai (28/12/2026). */
+        const daBo = await timPhieuMayDaBo(prisma, req.body.receiptNumber)
+        if (daBo) {
+            res.status(409).json({
+                success: false, code: 'DA_BO',
+                error: `Phiếu ${req.body.receiptNumber} đã được bỏ trên máy bán hàng (máy báo về lúc ${gioVN(daBo.createdAt)}), có thể đã bán lại bằng phiếu khác, nên không ghi vào sổ. Tìm trong màn Hoá đơn trước khi lập phiếu mới.`,
+            })
+            return
+        }
         // Đổi chi nhánh đúng lúc máy đang gửi: phiếu phải trừ kho và lên doanh số ở chi nhánh đã bán
         const chiNhanhPhien = getBranchId(req)
         if (chiNhanh && chiNhanhPhien && chiNhanh !== chiNhanhPhien) {
@@ -975,7 +994,7 @@ router.post('/ngoai-tuyen/bo', authMiddleware, requirePermission('pos.create_ord
             res.status(409).json({ success: false, code: 'DA_GHI', error: `Phiếu ${so} đã nằm trong sổ máy chủ.` })
             return
         }
-        const daBao = await prisma.auditLog.findFirst({ where: { entity: 'Transaction', action: 'bo_phieu_may', entityId: so }, select: { id: true } })
+        const daBao = await timPhieuMayDaBo(prisma, so)
         if (!daBao) {
             const nguoiGui = await prisma.user.findUnique({ where: { id: req.user!.userId }, select: { name: true } })
             await prisma.auditLog.create({
@@ -1669,7 +1688,7 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
                     if (txData.receiptNumber) {
                         const daCo = await timPhieuMay(prisma, txData.receiptNumber)
                         if (!daCo) throw txErr
-                        return traPhieuMayDaCo(req, res, daCo)
+                        return await traPhieuMayDaCo(req, res, daCo)
                     }
                     if (revisionBaseReceipt) {
                         revisionSuffix++

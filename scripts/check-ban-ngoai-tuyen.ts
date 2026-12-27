@@ -4,6 +4,9 @@
  *
  * App máy tính ghi phiếu vào hàng chờ trên máy rồi gửi lên sau, gửi lại nhiều lần là chuyện bình thường. Canh:
  *   - gửi lại / hai lượt gửi cùng lúc ⇒ MỘT phiếu, một lần trừ kho; trùng số mà khác nội dung ⇒ 409, không coi là đã ghi;
+ *   - hai máy trùng số, cùng tổng tiền, cùng số dòng mà khác hàng / khác khách ⇒ 409 (28/12/2026); ngược lại gửi lại ĐÚNG phiếu đó thì
+ *     hàng đã gộp mã, khách đã xoá, phiếu đã thu nợ / đã huỷ… đều vẫn nhận ra (nói nhầm «phiếu khác» là máy lấy số mới, ghi hai phiếu);
+ *   - số đã báo bỏ trên máy mà quay lại (máy chạy từ bản chép cũ) ⇒ 409 DA_BO, không ghi;
  *   - phiếu mang đúng giờ bán, không vào kỳ đã khoá sổ, không quá cũ, đồng hồ máy chạy nhanh không làm rớt phiếu;
  *   - hàng / khách đã xoá ⇒ 409 có lý do (rơi vào khoá ngoại là 500, máy bán gửi lại mãi không xong);
  *   - người khác gửi thay ⇒ phiếu vẫn đứng tên người bán, có dòng nhật ký; sai chi nhánh ⇒ 409, không ghi;
@@ -14,7 +17,7 @@
  */
 import transactionsRouter from '../src/routes/transactions'
 import customersRouter from '../src/routes/customers'
-import { BAN_LUI_TOI_DA_NGAY, SO_PHIEU_MAY, cungMotPhieu, gioBanCuaMay } from '../src/lib/banNgoaiTuyen'
+import { BAN_LUI_TOI_DA_NGAY, SO_PHIEU_MAY, cungMotPhieu, gioBanCuaMay, laPhieuDaGhi } from '../src/lib/banNgoaiTuyen'
 import { ngayVN } from '../src/lib/vnTime'
 
 let loi = 0, tong = 0
@@ -31,7 +34,13 @@ const NGUOI: Record<string, any> = {
     u2: { id: 'u2', name: 'Chị Hoa', permissions: '[]' },
 }
 
-type Tuy = { banAm?: boolean; ton?: number; khoaDen?: string; hangMat?: boolean; khachMat?: boolean; kmMat?: boolean; chenTruocKhiGhi?: (kho: Map<string, any>) => void }
+/** `khachMat`, `gop` đổi được SAU khi phiếu đã ghi (sửa thẳng đối tượng truyền vào); `gop`: mã đã gộp ⇒ mã đích. */
+type Tuy = {
+    banAm?: boolean; ton?: number; khoaDen?: string; hangMat?: boolean; khachMat?: boolean; docKhachHong?: boolean; kmMat?: boolean
+    gop?: Record<string, string>; chenTruocKhiGhi?: (kho: Map<string, any>) => void
+}
+/** Như Prisma thật: chỉ trả các cột được chọn. */
+const chon = (x: any, select?: any) => (x && select ? Object.fromEntries(Object.keys(select).filter((k) => select[k]).map((k) => [k, x[k]])) : x)
 
 /** Cửa hàng giả: phiếu nằm trong `phieu` (khoá = số phiếu), create trùng số ⇒ ném P2002 như Postgres. */
 function cuaHang(o: Tuy = {}) {
@@ -40,12 +49,14 @@ function cuaHang(o: Tuy = {}) {
     const nhatKy: any[] = []
     let ton = o.ton ?? 10
     let chen = o.chenTruocKhiGhi
-    const SP = { id: 'p1', name: 'Hàng A', sku: 'A1', productType: 'goods', baseUnit: 'Cái', costPrice: 50000, unitConversions: [] }
+    const SP = { id: 'p1', name: 'Hàng A', sku: 'A1', productType: 'goods', baseUnit: 'Cái', costPrice: 50000, unitConversions: [{ fromUnit: 'Cái', toUnit: 'Hộp', conversionRate: 10 }] }
+    const hang = () => [SP, { ...SP, id: 'p2', name: 'Hàng B', sku: 'B1' }, { ...SP, id: 'p9', name: 'Hàng A (cái)', sku: 'A9' }]
+        .map((p) => ({ ...p, stock: ton, mergedIntoId: o.gop?.[p.id] ?? null, mergedRate: o.gop?.[p.id] ? 10 : null }))
     const ham: Record<string, Record<string, (a?: any) => any>> = {
         user: { findUnique: (a: any) => NGUOI[a?.where?.id] || null, findFirst: () => null },
         auditLog: {
-            findFirst: (a: any) => nhatKy.find((n) => n.action === a.where.action && n.entityId === a.where.entityId) || null,
-            create: (a: any) => { nhatKy.push(a.data); return a.data },
+            findFirst: (a: any) => chon(nhatKy.find((n) => n.entity === a.where.entity && n.action === a.where.action && n.entityId === a.where.entityId) || null, a.select),
+            create: (a: any) => { const d = { id: `n${nhatKy.length + 1}`, createdAt: new Date(), ...a.data }; nhatKy.push(d); return d },
         },
         transaction: {
             findUnique: (a: any) => phieu.get(a?.where?.receiptNumber) || null,
@@ -60,7 +71,7 @@ function cuaHang(o: Tuy = {}) {
             },
         },
         product: {
-            findMany: () => (o.hangMat ? [] : [{ ...SP, stock: ton }]),
+            findMany: (a: any) => (o.hangMat ? [] : hang().filter((p) => a.where.id.in.includes(p.id)).map((p) => chon(p, a.select))),
             update: (a: any) => ({ ...SP, stock: (ton -= a.data.stock.decrement) }),
             updateMany: (a: any) => {
                 if (ton < a.where.stock.gte) return { count: 0 }
@@ -77,7 +88,10 @@ function cuaHang(o: Tuy = {}) {
         warehouseStock: { upsert: () => ({}), findUnique: () => null, update: () => ({}), updateMany: () => ({ count: 1 }) },
         inventoryTransaction: { create: () => ({}) },
         customer: {
-            findUnique: () => (o.khachMat ? null : { id: 'k1', name: 'Chị Lan', phone: '090', debt: 0, totalPurchases: 0, loyaltyPoints: 0, tier: 'bronze' }),
+            findUnique: (a: any) => {
+                if (o.docKhachHong) throw new Error('mất kết nối CSDL')
+                return o.khachMat ? null : chon({ id: a.where.id, name: 'Chị Lan', phone: '090', debt: 0, totalPurchases: 0, loyaltyPoints: 0, tier: 'bronze' }, a.select)
+            },
             update: (a: any) => ({ id: 'k1', name: 'Chị Lan', phone: '090', debt: 0, ...a.data }),
             count: () => 1,
             findMany: () => [{ id: 'k1', name: 'Chị Lan', debt: 150000, createdAt: new Date(), updatedAt: new Date(), lastPurchaseDate: null }],
@@ -158,7 +172,7 @@ async function main() {
     dung('phiếu cùng số ở chi nhánh khác ⇒ không trả nội dung ra', khacCN.ma === 409 && !khacCN.than?.data, khacCN)
 
     // 2. hai lượt gửi cùng lúc: lượt kia ghi xong giữa lúc lượt này đang ghi
-    const b = cuaHang({ chenTruocKhiGhi: (kho) => kho.set(SO, { ...phieuMay(), id: 't-luot-kia', branchId: null, createdAt: new Date(), transactionDate: new Date(), items: [{}], payments: [] }) })
+    const b = cuaHang({ chenTruocKhiGhi: (kho) => kho.set(SO, { ...phieuMay(), id: 't-luot-kia', branchId: null, createdAt: new Date(), transactionDate: new Date(), payments: [] }) })
     const dua = await gui(b, p)
     dung('hai lượt gửi đua nhau ⇒ trả phiếu lượt kia vừa ghi, KHÔNG đổi số ghi thêm', dua.ma === 200 && dua.than?.data?.id === 't-luot-kia' && b.phieu.size === 1, { dua, so: [...b.phieu.keys()] })
 
@@ -204,7 +218,12 @@ async function main() {
     dung('giờ bán không phải ISO ⇒ 400', (await gui(cuaHang(), phieuMay({ transactionDate: '27/12/2026' }))).ma === 400)
     dung('cập nhật phiếu cũ qua đường này ⇒ 400', (await gui(cuaHang(), phieuMay({ revisionOfId: 'g1' }))).ma === 400)
     dung('khuôn số không nhầm với số KiotViet / số web', !SO_PHIEU_MAY.test('HD025312284') && !SO_PHIEU_MAY.test(`HD${Date.now()}0001`) && SO_PHIEU_MAY.test(SO))
-    dung('so phiếu: cùng tiền nhưng khác số dòng ⇒ không phải một phiếu', !cungMotPhieu({ total: 1000, items: [1, 2] }, { total: 1000, items: [1] }) && cungMotPhieu({ total: 1000, _count: { items: 1 } }, { total: 1000, items: [1] }))
+    const d = (productId: string, quantity = 1, unitPrice = 50000) => ({ productId, quantity, unitPrice })
+    const cung = (a: any[], b: any[], doi?: any) => cungMotPhieu({ total: 1000, items: a }, { total: 1000, items: b }, doi)
+    dung('so phiếu: cùng tiền nhưng khác số dòng ⇒ không phải một phiếu', !cung([d('p1'), d('p1')], [d('p1')]) && cung([d('p1')], [d('p1')]))
+    dung('so phiếu: đổi thứ tự dòng, hai dòng cùng mã ⇒ vẫn một phiếu', cung([d('p1', 2), d('p2'), d('p1', 1)], [d('p1', 1), d('p1', 2), d('p2')]))
+    dung('so phiếu: đếm cả số lần một mã xuất hiện (A A B khác A B B)', !cung([d('p1'), d('p1'), d('p2')], [d('p1'), d('p2'), d('p2')]))
+    dung('so phiếu: đơn giá lẻ lệch dưới 1 đồng ⇒ một phiếu; lệch từ 1 đồng ⇒ khác', cung([d('p1', 3, 33333.333333)], [d('p1', 3, 33333.33)]) && !cung([d('p1', 3, 33333)], [d('p1', 3, 33334)]))
 
     // 8. gửi thay, sai chi nhánh
     const thay = cuaHang()
@@ -242,10 +261,21 @@ async function main() {
     dung('bỏ phiếu ⇒ một dòng nhật ký đủ số phiếu, tiền, ai bán, ai bỏ, giờ VN, hàng', b1.ma === 200 && bo.nhatKy.length === 1 && [SO, '212.000₫', 'Chị Hoa bán lúc 10:15 27/12/2026', 'Thu Ngân bỏ lúc 10:40 27/12/2026', '2 × Hàng A'].every((x) => chu.includes(x)), chu)
     const b2 = await guiBo(bo, thanBo)
     dung('báo lại ⇒ không thêm dòng', b2.ma === 200 && b2.than?.data?.daCo === true && bo.nhatKy.length === 1)
-    await gui(bo, p)
-    dung('số đã vào sổ ⇒ hỏi ra id', !!(await hoiSo(bo, SO)).than?.data?.phieu?.id)
-    const b3 = await guiBo(bo, thanBo)
-    dung('bỏ một phiếu đã vào sổ ⇒ 409 DA_GHI', b3.ma === 409 && b3.than?.code === 'DA_GHI', b3)
+    const b4 = await gui(bo, phieuMay({ customerId: 'k1', customerName: 'Chị Lan', status: 'partial', amountReceived: 0 }))
+    dung('phiếu đã báo bỏ mà máy gửi lên (máy chạy từ bản chép cũ) ⇒ 409 DA_BO, câu nói rõ số phiếu và lúc báo bỏ', b4.ma === 409 && b4.than?.code === 'DA_BO'
+        && b4.than.error.includes(SO) && /đã được bỏ .*lúc \d\d:\d\d \d\d\/\d\d\/\d{4}/.test(b4.than.error), b4)
+    dung('… không ghi phiếu, không trừ kho, không ghi nợ khách', bo.phieu.size === 0 && bo.ton() === 10 && !bo.ghi.some((g) => /^(transaction|debtEntry|inventoryTransaction)\.create$|^customer\.update$/.test(g.ten)), bo.ghi.map((g) => g.ten))
+    dung('… số khác của cùng máy ⇒ vẫn ghi', (await gui(bo, phieuMay({ receiptNumber: 'HDM261227-101531-K7Q' }))).ma === 201)
+    const vaoSo = cuaHang()
+    await gui(vaoSo, p)
+    dung('số đã vào sổ ⇒ hỏi ra id', !!(await hoiSo(vaoSo, SO)).than?.data?.phieu?.id)
+    const b3 = await guiBo(vaoSo, thanBo)
+    dung('bỏ một phiếu đã vào sổ ⇒ 409 DA_GHI, không thêm dòng nhật ký', b3.ma === 409 && b3.than?.code === 'DA_GHI' && vaoSo.nhatKy.length === 0, b3)
+    vaoSo.nhatKy.push({ id: 'n1', createdAt: new Date(), entity: 'Transaction', action: 'bo_phieu_may', entityId: SO })
+    dung('đã vào sổ rồi thì gửi lại vẫn là daCo, kể cả khi có dòng báo bỏ (hai việc chạy sát nhau)', (await gui(vaoSo, p)).than?.data?.daCo === true)
+    const chiGuiThay = cuaHang()
+    chiGuiThay.nhatKy.push({ id: 'n1', createdAt: new Date(), entity: 'Transaction', action: 'gui_thay_phieu', entityId: SO })
+    dung('dòng nhật ký khác của cùng số ⇒ không coi là đã bỏ', (await gui(chiGuiThay, p)).ma === 201)
     dung('thân bỏ phiếu thiếu tiền ⇒ 400', (await guiBo(cuaHang(), { ...thanBo, tong: undefined })).ma === 400)
 
     // 10. đường bán thường không đổi luật
@@ -273,6 +303,76 @@ async function main() {
     const n2 = await goi(kh2, customersRouter, 'get', '/', undefined, { req: { query: {} } })
     const cau2 = kh2.ghi.find((g) => g.ten === 'customer.findMany')?.a
     dung('không có coNo ⇒ y như cũ', !('locNo' in n2.than.data) && !cau2.where.debt && cau2.orderBy[0].createdAt === 'desc', cau2)
+
+    // 12. trùng số: phiếu KHÁC thì không nuốt…
+    const motMon = (id: string, ten: string) => phieuMay({ items: [{ productId: id, productName: ten, quantity: 1, unitPrice: 50000, lineTotal: 50000 }], subtotal: 50000, total: 50000, amountReceived: 50000 })
+    const haiMay = cuaHang()
+    await gui(haiMay, motMon('p1', 'Hàng A'))
+    const may2 = await gui(haiMay, motMon('p2', 'Hàng B'))
+    dung('hai máy cùng đuôi bán cùng giây, cùng 50.000đ một dòng mà khác hàng ⇒ 409 TRUNG_SO, không trả phiếu máy kia', may2.ma === 409 && may2.than?.code === 'TRUNG_SO' && !may2.than.data && haiMay.phieu.size === 1, may2)
+    const haiCai = await gui(haiMay, phieuMay({ items: [{ productId: 'p1', productName: 'Hàng A', quantity: 2, unitPrice: 25000, lineTotal: 50000 }], subtotal: 50000, total: 50000 }))
+    dung('… cùng hàng, cùng tiền mà khác số lượng / đơn giá ⇒ 409', haiCai.ma === 409 && haiCai.than?.code === 'TRUNG_SO', haiCai)
+    const coKhach = cuaHang()
+    await gui(coKhach, phieuMay({ customerId: 'k1', customerName: 'Chị Lan' }))
+    dung('… cùng hàng mà khác khách ⇒ 409', (await gui(coKhach, phieuMay({ customerId: 'k2', customerName: 'Anh Nam' }))).than?.code === 'TRUNG_SO')
+    dung('… phiếu đã ghi có khách, phiếu gửi là khách lẻ ⇒ 409', (await gui(coKhach, p)).than?.code === 'TRUNG_SO')
+    const khachLe = cuaHang()
+    await gui(khachLe, p)
+    dung('… phiếu đã ghi là khách lẻ, phiếu gửi có khách ⇒ 409', (await gui(khachLe, phieuMay({ customerId: 'k1', customerName: 'Chị Lan' }))).than?.code === 'TRUNG_SO')
+    const duaKhac = cuaHang({ chenTruocKhiGhi: (kho) => kho.set(SO, { ...motMon('p2', 'Hàng B'), id: 't-may-kia', branchId: null, createdAt: new Date(), transactionDate: new Date() }) })
+    const dk = await gui(duaKhac, motMon('p1', 'Hàng A'))
+    dung('… phiếu máy kia vào sổ đúng lúc phiếu này đang ghi ⇒ 409 TRUNG_SO, không nói «đã ghi»', dk.ma === 409 && dk.than?.code === 'TRUNG_SO' && duaKhac.phieu.size === 1, dk)
+
+    // … còn gửi lại ĐÚNG phiếu đó thì phải nhận ra, dữ liệu trên máy chủ có đổi sau khi ghi cũng vậy
+    const duDang = phieuMay({
+        customerId: 'k1', customerName: 'Chị Lan', customerPhone: '090', status: 'partial', amountReceived: 100000, subtotal: 1199999.999999, total: 1200000,
+        items: [
+            { productId: 'p1', productName: 'Hàng A', sku: 'A1', quantity: 1, unitPrice: 900000, lineTotal: 900000, selectedUnit: 'Hộp' },
+            { productId: 'p2', productName: 'Hàng B', sku: 'B1', quantity: 3, unitPrice: 33333.333333, lineTotal: 99999.999999, isBundle: true, bundleId: 'cb1' },
+            { productId: 'p1', productName: 'Hàng A', sku: 'A1', quantity: 2, unitPrice: 100000, lineTotal: 200000, selectedUnit: 'Cái', isBundle: true, bundleId: 'cb1' },
+            { productId: 'p2', productName: 'Hàng B', sku: 'B1', quantity: 1, unitPrice: 0, lineTotal: 0 },
+        ],
+    })
+    const tuy: Tuy = { ton: 100 }
+    const doiSau = cuaHang(tuy)
+    const d1 = await gui(doiSau, duDang)
+    const nhanRa = async (ten: string) => {
+        const r = await gui(doiSau, duDang)
+        dung(`gửi lại đúng phiếu, ${ten} ⇒ vẫn nhận ra, không ghi thêm`, r.ma === 200 && r.than?.data?.daCo === true && r.than.data.id === d1.than?.data?.id && doiSau.phieu.size === 1, r)
+    }
+    dung('phiếu đơn vị quy đổi + combo + quà 0 đồng + đơn giá lẻ ⇒ ghi, trừ kho theo đơn vị gốc', d1.ma === 201 && doiSau.ton() === 100 - 16, { ma: d1.ma, ton: doiSau.ton() })
+    await nhanRa('chưa có gì đổi')
+    const daGhi = doiSau.phieu.get(SO)
+    daGhi.items.reverse()
+    await nhanRa('máy chủ trả các dòng theo thứ tự khác')
+    Object.assign(daGhi, { amountReceived: 1200000, status: 'completed', payments: [...daGhi.payments, { type: 'transfer', amount: 1100000 }] })
+    await nhanRa('khách đã trả hết nợ')
+    Object.assign(daGhi, { customerName: 'Chị Lan (sửa tên)', customerPhone: '091', notes: 'sửa ghi chú' })
+    await nhanRa('đã sửa tên khách và ghi chú trên phiếu')
+    Object.assign(daGhi, { status: 'voided', notes: `[Cập nhật] → ${SO}.1` })
+    await nhanRa('phiếu đã được sửa thành phiếu .1')
+    Object.assign(daGhi, { status: 'returned', returnedAt: new Date() })
+    await nhanRa('phiếu đã trả hàng')
+    // như lib/mergeProduct: dòng phiếu cũ sang mã đích, số lượng × hệ số, đơn giá ÷ hệ số
+    tuy.gop = { p1: 'p9' }
+    for (const i of daGhi.items) if (i.productId === 'p1') Object.assign(i, { productId: 'p9', sku: 'A9', productName: 'Hàng A (cái)', quantity: i.quantity * 10, unitPrice: i.unitPrice / 10 })
+    await nhanRa('một mặt hàng đã gộp sang mã khác')
+    Object.assign(daGhi, { customerId: null })
+    tuy.khachMat = true
+    await nhanRa('khách đã bị xoá khỏi danh sách (phiếu mất khách)')
+    tuy.gop = { p1: 'p9', p9: 'p1' }
+    await nhanRa('con trỏ gộp mã đi vòng tròn')
+    const gopKhacHang = await laPhieuDaGhi(cuaHang({ gop: { p1: 'p9' } }).prisma, { total: 1, items: [d('p9', 10, 5000)] }, { total: 1, items: [d('p2')] })
+    dung('gộp mã không làm hai mặt hàng khác nhau thành một', gopKhacHang === false)
+
+    const docHong = cuaHang({ docKhachHong: true })
+    docHong.phieu.set(SO, { ...p, customerId: null, id: 't1', branchId: null, createdAt: new Date() })
+    const dh = await gui(docHong, phieuMay({ customerId: 'k1' }))
+    dung('đang so mà CSDL hỏng ⇒ 500 (máy gửi lại sau), không kết luận «phiếu khác»', dh.ma === 500 && dh.than?.code === undefined, dh)
+    const chuaChiNhanh = cuaHang()
+    await gui(chuaChiNhanh, p)
+    const cn = await gui(chuaChiNhanh, p, nvCN1)
+    dung('phiếu ghi lúc phiên chưa gắn chi nhánh, người ở chi nhánh gửi lại ⇒ vẫn nhận ra', cn.ma === 200 && cn.than?.data?.daCo === true, cn)
 
     console.log(`\n${tong - loi}/${tong} ca đạt`)
     process.exit(loi ? 1 : 0)

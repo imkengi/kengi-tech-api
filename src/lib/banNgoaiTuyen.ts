@@ -19,6 +19,7 @@
  * ═══════════════════════════════════════════════════════════════════════════ */
 
 import { gioVN } from './nguonPhieu'
+import { giaiConTroGop, LoiQuyDoiMaGop } from './quyDoiMaGop'
 
 export const SO_PHIEU_MAY = /^HDM\d{6}-\d{6}-[A-Z][0-9A-Z]{2}$/
 export const BAN_LUI_TOI_DA_NGAY = 30
@@ -50,15 +51,55 @@ export function chuBoPhieu(b: { receiptNumber: string; luc: string; boLuc: strin
         + `${b.nguoiBo} bỏ lúc ${gioVN(new Date(b.boLuc))}${b.vaoGio ? ' để sửa rồi thanh toán lại' : ''}. Hàng: ${hang}`
 }
 
+interface PhieuDeSo {
+    total?: number | null
+    customerId?: string | null
+    items?: { productId?: string | null; quantity?: number | null; unitPrice?: number | null }[]
+}
+
 /**
- * Phiếu đã nằm trên máy chủ có phải CHÍNH phiếu máy đang gửi lại không: cùng tổng tiền, cùng số dòng hàng. Khác ⇒ hai máy
- * trùng số (hiếm) hoặc máy gửi nhầm — không được coi là đã ghi, kẻo mất một phiếu mà không ai biết.
- * Không so giờ bán: lần đầu máy chủ có thể đã kéo giờ tương lai về giờ của nó.
+ * Phiếu đã nằm trên máy chủ có phải CHÍNH phiếu máy đang gửi lại không: cùng tổng tiền, cùng khách, cùng các dòng hàng (mã hàng, số
+ * lượng, đơn giá; thứ tự nào cũng được). Khác ⇒ hai máy trùng số — máy cài bằng cách chép cả ổ đĩa / thư mục Kengi mang cùng ba ký tự
+ * máy, bán cùng một giây là ra cùng số. Không được coi là đã ghi, kẻo mất một phiếu mà không ai biết (trước 28/12/2026 chỉ so tổng tiền
+ * và SỐ dòng: hai máy cùng bán một món 50.000đ là mất phiếu sau).
+ *
+ * Nhầm chiều ngược lại còn hại hơn: phiếu GỬI LẠI mà bảo là phiếu khác thì máy lấy số mới ⇒ ghi HAI phiếu. Nên chỉ so thứ đường bán hàng
+ * lưu y như máy gửi và về sau không ai sửa. KHÔNG so: giờ bán (máy chủ kéo giờ tương lai về giờ của nó), trạng thái, đã thu, tên khách,
+ * ghi chú, số lượng theo đơn vị gốc. `doi` = thứ đã đổi SAU khi ghi, không tính là khác — xem laPhieuDaGhi.
  */
-export function cungMotPhieu(
-    daCo: { total?: number | null; _count?: { items?: number }; items?: unknown[] },
-    gui: { total?: number | null; items?: unknown[] },
-): boolean {
-    const soDong = daCo._count?.items ?? daCo.items?.length ?? 0
-    return Math.abs((Number(daCo.total) || 0) - (Number(gui.total) || 0)) < 1 && soDong === (gui.items?.length ?? 0)
+export function cungMotPhieu(daCo: PhieuDeSo, gui: PhieuDeSo, doi: { khachMat?: boolean; gop?: Map<string, string> } = {}): boolean {
+    const gop = doi.gop ?? new Map<string, string>()
+    const maDich = new Set(gop.values())
+    const cacDong = (p: PhieuDeSo) => (p.items ?? []).map((i) => {
+        const ma = gop.get(String(i.productId)) ?? String(i.productId)
+        // gộp mã nhân số lượng, chia đơn giá của dòng đã ghi ⇒ mã dính tới gộp thì chỉ so mã
+        return maDich.has(ma) ? { ma, sl: 0, gia: 0 } : { ma, sl: Number(i.quantity), gia: Number(i.unitPrice) }
+    }).sort((x, y) => (x.ma === y.ma ? x.sl - y.sl || x.gia - y.gia : x.ma < y.ma ? -1 : 1))
+    const a = cacDong(daCo), b = cacDong(gui)
+    return Math.abs((Number(daCo.total) || 0) - (Number(gui.total) || 0)) < 1
+        && (!!doi.khachMat || (daCo.customerId || null) === (gui.customerId || null))
+        && a.length === b.length
+        && a.every((x, i) => x.ma === b[i].ma && x.sl === b[i].sl && Math.abs(x.gia - b[i].gia) < 1)
+}
+
+/**
+ * Như cungMotPhieu, có đọc thêm CSDL: so thẳng mà lệch thì trước khi nói «phiếu khác» phải loại hai thứ đổi SAU khi phiếu đã ghi:
+ *   - mặt hàng bị GỘP MÃ: lib/mergeProduct sửa cả dòng phiếu cũ (đổi sang mã đích, nhân số lượng, chia đơn giá);
+ *   - khách trên phiếu không còn (xoá, dọn trùng): khoá ngoại SET NULL ⇒ phiếu đã ghi mất khách.
+ * Đọc hỏng thì ném — chưa biết thì đừng kết luận, máy gửi lại sau.
+ */
+export async function laPhieuDaGhi(prisma: any, daCo: PhieuDeSo, gui: PhieuDeSo): Promise<boolean> {
+    if (cungMotPhieu(daCo, gui)) return true
+    const khachMat = !!gui.customerId && gui.customerId !== daCo.customerId
+        && !(await prisma.customer.findUnique({ where: { id: gui.customerId }, select: { id: true } }))
+    const ma = [...(daCo.items ?? []), ...(gui.items ?? [])].map((i) => String(i.productId))
+    let gop: Map<string, string>
+    try {
+        gop = new Map([...await giaiConTroGop(prisma, ma)].map(([id, d]) => [id, d.id]))
+    } catch (e) {
+        if (!(e instanceof LoiQuyDoiMaGop)) throw e
+        // con trỏ gộp vòng tròn / đứt ⇒ không lần ra mã nào thành mã nào: coi mọi mã như nhau, chỉ còn so số dòng
+        gop = new Map(ma.map((id) => [id, '']))
+    }
+    return cungMotPhieu(daCo, gui, { khachMat, gop })
 }
