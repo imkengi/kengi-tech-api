@@ -21,8 +21,8 @@ const ROUTE = path.resolve(__dirname, '..', 'src', 'routes', 'transactions.ts')
 
 /** Route có đọc nhưng zod đang cắt ⇒ nhánh đó CHẾT (luôn rơi về mặc định). Mở ra là đổi hành vi — quyết riêng. */
 const DANG_CAT: Record<string, string> = {
-    receiptNumber: 'số phiếu luôn do máy chủ cấp; mở cho client đặt thì phải chống trùng / giả số',
-    transactionDate: 'ngày bán = lúc máy chủ nhận; mở cho client gửi thì phải qua khoá sổ kỳ (periodLock)',
+    receiptNumber: 'số phiếu do máy chủ cấp; chỉ POST /ngoai-tuyen (BanNgoaiTuyenSchema) nhận số máy đặt, đúng một khuôn, có chống trùng',
+    transactionDate: 'ngày bán = lúc máy chủ nhận; chỉ POST /ngoai-tuyen nhận giờ bán của máy, sau khi qua khoá sổ kỳ (periodLock)',
     channel: "kênh do máy chủ suy ('van' khi bán trên xe, còn lại 'direct')",
 }
 

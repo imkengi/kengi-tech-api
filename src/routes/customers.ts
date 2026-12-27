@@ -76,7 +76,7 @@ router.get('/stats', authMiddleware, requirePermission('customers.view'), async 
 router.get('/', authMiddleware, requirePermission('customers.view'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
-        const { search, groupId, salesUserId, page = '1', pageSize = '20' } = req.query
+        const { search, groupId, salesUserId, coNo, page = '1', pageSize = '20' } = req.query
 
         /* KHÔNG đệm RAM nữa (04/12/2026). Bộ đệm 300 giây cũ chỉ bị xoá khi thêm/sửa khách, còn thu nợ
          * (/pay-debt), bán ghi nợ ở POS và đồng bộ KiotViet thì KHÔNG ⇒ thu nợ xong danh sách vẫn hiện nợ cũ
@@ -96,6 +96,11 @@ router.get('/', authMiddleware, requirePermission('customers.view'), async (req:
         }
         if (groupId) where.groupId = groupId
         if (salesUserId) where.salesUserId = salesUserId
+        /* ?coNo=1 — chỉ khách ĐANG NỢ, nợ nhiều lên trước (27/12/2026, hộp «Thu nợ» của app máy tính). Trước đó app phải gọi
+         * /debts/summary: kéo trọn phiếu bán + sổ công nợ của cả cửa hàng chỉ để lấy tên và số nợ. `locNo` trong câu trả lời báo
+         * máy chủ này có lọc — bản cũ bỏ qua tham số lạ và trả khách bất kỳ. */
+        const chiNo = coNo === '1' || coNo === 'true'
+        if (chiNo) where.debt = { gt: 0 }
 
         const pageNum = Math.max(1, parseInt(page as string))
         const size = Math.max(1, Math.min(1000, parseInt(pageSize as string)))
@@ -108,7 +113,7 @@ router.get('/', authMiddleware, requirePermission('customers.view'), async (req:
         const customers = await prisma.customer.findMany({
             where,
             include: { group: true },
-            orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
+            orderBy: chiNo ? [{ debt: 'desc' }, { id: 'asc' }] : [{ createdAt: 'desc' }, { id: 'asc' }],
             skip,
             take: size,
         })
@@ -131,6 +136,7 @@ router.get('/', authMiddleware, requirePermission('customers.view'), async (req:
                 page: pageNum,
                 pageSize: size,
                 totalPages: Math.ceil(total / size),
+                ...(chiNo ? { locNo: true } : {}),
             },
         })
     } catch (err: any) {
