@@ -7,9 +7,9 @@ import { authMiddleware, getBranchFilter, AuthRequest, getBranchId } from '../mi
 import { requireRole } from '../middleware/roleMiddleware'
 import { requirePermission, coQuyen } from '../middleware/permissionMiddleware'
 import { docTheoLo, xepTheoNgayChungTu, tinhSoS2c, soLuongGoc, docPhiSanTheoMaDon, maDonCuaPhieu, phiSanKy, type PhiSanCuaKy, type QuyetToanDon, theoNgayChungTu, sqlNgayChungTuTrongKy, CHON_PHIEU_S2C, CHON_PHIEU_S2D, CHON_PHIEU_TON, CHON_HANG_DONG_NHAP } from '../lib/soHoKinhDoanh'
-import { createJournalEntriesForTransaction, AUTO_JOURNAL_REF_TYPES, PLATFORM_AR, tienGiamGiaPhieu } from '../lib/autoJournal'
+import { createJournalEntriesForTransaction, AUTO_JOURNAL_REF_TYPES, PLATFORM_AR, tienGiamGiaPhieu, type LoiBut } from '../lib/autoJournal'
 import { postImportReceiptJournal, postExpenseJournal, postReturnJournal, postReturnCashOut } from '../lib/autoJournalPurchase'
-import { TRANG_THAI_TRA_VAO_SO, canButToanChiTien, cachChiTienCuaPhieuTra } from '../lib/traHangPhieu'
+import { TRANG_THAI_TRA_VAO_SO, boPhieuTraDonSanDaHuy, canButToanChiTien, cachChiTienCuaPhieuTra } from '../lib/traHangPhieu'
 import { COA_SEED, accountName } from '../lib/chartOfAccounts'
 import { enforcePeriodLock, assertNotLocked } from '../lib/periodLock'
 import { ngayVN, ngayButToan, ngayVNCuaMoc, mocNgayLoc } from '../lib/vnTime'
@@ -2641,14 +2641,13 @@ router.post('/auto-journal', authMiddleware, TAO_BUT_TOAN, async (req: AuthReque
         const end = mocNgayLoc(month ? ngayCuoi(year, month) : `${year}-12-31`, 'cuoi')
 
         // Get existing auto-generated references to avoid duplicates
-        let existingRefs = new Set<string>()
-        try {
-            const existing = await prisma.journalEntry.findMany({
-                where: { referenceType: { not: 'manual' } },
-                select: { reference: true },
-            })
-            existingRefs = new Set(existing.map(e => e.reference).filter(Boolean) as string[])
-        } catch (_) { /* table may not exist yet */ }
+        /* Đọc hỏng thì DỪNG cả lượt (27/12/2026), không coi như sổ trống. Khoá unique chỉ chặn được bút toán TRÙNG KHOÁ: doanh thu đã nằm
+         * dưới ADJ-SALE-, đơn sàn ghi theo khoá cũ ONLINE-, khấu hao ghi theo khoá của trang TSCĐ đều lọt và bị ghi lần thứ hai. */
+        const existing = await prisma.journalEntry.findMany({
+            where: { referenceType: { not: 'manual' } },
+            select: { reference: true },
+        })
+        const existingRefs = new Set(existing.map(e => e.reference).filter(Boolean) as string[])
 
         const created: any[] = []
         const fmtDate = (d?: unknown) => ngayButToan(d)   // ngày VN (lib/vnTime) — bản cũ cắt UTC
@@ -2676,6 +2675,7 @@ router.post('/auto-journal', authMiddleware, TAO_BUT_TOAN, async (req: AuthReque
             orderBy: { createdAt: 'asc' },
         })
 
+        const khongGhiDuoc: LoiBut[] = []   // bút toán bán hàng không ghi được, kèm lý do — trả về để người bấm biết
         for (const tx of txs) {
             // Skip when every ref for this tx has already been created.
             // The helper is idempotent on its own, but pre-skipping avoids one DB probe per tx.
@@ -2689,6 +2689,7 @@ router.post('/auto-journal', authMiddleware, TAO_BUT_TOAN, async (req: AuthReque
                 created.push(entry)
                 existingRefs.add(entry.ref)
             }
+            khongGhiDuoc.push(...result.loi)
         }
 
         // ═══ 2. EXPENSES → Operating expense journal entries ═══
@@ -2734,12 +2735,12 @@ router.post('/auto-journal', authMiddleware, TAO_BUT_TOAN, async (req: AuthReque
         // Trả hàng trước đây không hề có mặt trong backfill: doanh thu trên sổ
         // giữ nguyên dù tiền đã trả lại khách.
         try {
-            const rets = await prisma.returnOrder.findMany({
+            const rets = await boPhieuTraDonSanDaHuy<any>(prisma, await prisma.returnOrder.findMany({
                 // gồm trả ở quầy 'completed' (lib/traHangPhieu TRANG_THAI_TRA_VAO_SO)
                 where: { status: { in: TRANG_THAI_TRA_VAO_SO }, createdAt: { gte: start, lte: end } },
                 include: { items: true },
                 orderBy: { createdAt: 'asc' },
-            })
+            }))
             for (const ret of rets) {
                 // Phiếu vừa trừ nợ vừa chi tiền: phần tiền chi lại khách là bút toán riêng RETCHI-
                 if (canButToanChiTien(ret) && !existingRefs.has(`RETCHI-${ret.code}`)) {
@@ -2864,13 +2865,16 @@ router.post('/auto-journal', authMiddleware, TAO_BUT_TOAN, async (req: AuthReque
                 // Bộ ref cũ (trước khi sửa nghiệp vụ) — nếu còn thì coi như đã ghi,
                 // POST /admin/fix-online-journal sẽ chuyển chúng về bộ ref/TK mới.
                 const legacyBooked = existingRefs.has(`ONLINE-${ord.orderNumber}`)
+                /* Phiếu bán của đơn đã có bút toán điều chỉnh doanh thu ADJ-SALE- (27/12/2026) ⇒ phần còn thiếu do mục 1 ghi theo PHIẾU.
+                 * Ghi nguyên tiền của đơn ở đây là phần điều chỉnh nằm trên 511 hai lần. */
+                const coDieuChinh = existingRefs.has(`ADJ-${saleRef}`)
 
                 const date = fmtDate(ord.createdAt)
                 const revenue = ord.subtotal || (ord.total - (ord.shippingFee || 0))
                 const ar = PLATFORM_AR[ord.platform] ?? PLATFORM_AR.online!
 
                 // Revenue entry — Nợ 131-<SÀN> / Có 511
-                if (revenue > 0 && !existingRefs.has(saleRef) && !legacyBooked) {
+                if (revenue > 0 && !existingRefs.has(saleRef) && !legacyBooked && !coDieuChinh) {
                     try {
                         await prisma.journalEntry.create({
                             data: {
@@ -2973,7 +2977,7 @@ router.post('/auto-journal', authMiddleware, TAO_BUT_TOAN, async (req: AuthReque
             totalAmount: created.reduce((s, c) => s + c.amount, 0),
         }
 
-        res.json({ success: true, data: { created, summary } })
+        res.json({ success: true, data: { created, summary, soKhongGhiDuoc: khongGhiDuoc.length, khongGhiDuoc: khongGhiDuoc.slice(0, 20) } })
     } catch (err: any) {
         if (err?.code === 'PERIOD_LOCKED') {
             res.status(423).json({

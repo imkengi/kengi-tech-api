@@ -1,6 +1,7 @@
 import { khoaSoChan, loiKhoaSo } from './periodLock'
 import { moTaLoi } from './gomLoi'
 import { ngayButToan, ngayChungTuVN } from './vnTime'
+import { TIEN_TO_DOANH_THU_THEM } from './donHoanTienSan'
 
 // Helpers for auto-generating JournalEntry records from POS transactions.
 // Used by both the live POS flow (POST /api/transactions) and the
@@ -97,6 +98,34 @@ export const khoaThuTach = (receiptNumber: string): string[] => TK_THU_TACH.map(
  * Đổi khuôn khoá là hai màn đó mất ngày trả nợ.
  */
 export const khoaThuNoHoaDon = (receiptNumber: string, paymentId: string): string => `COLLECT-${receiptNumber}-${paymentId}`
+
+/** Khoá phần doanh thu ghi THÊM của một phiếu (`ADJ-SALE-<số phiếu>`) và hai khoá đảo nó: REV- của đơn sàn, VOID- của huỷ ở quầy. */
+export const khoaDieuChinhDoanhThu = (receiptNumber: string): string[] =>
+    ['', 'REV-', 'VOID-'].map(dao => `${dao}${TIEN_TO_DOANH_THU_THEM}${receiptNumber}`)
+
+/**
+ * DOANH THU ĐÃ NẰM SẴN TRÊN SỔ DƯỚI KHOÁ ADJ-SALE- (27/12/2026): số phiếu → số tiền đang ở bên Có 511 (âm khi điều chỉnh giảm).
+ * Chỉ tính bút CÒN SỐNG; đã có REV- / VOID- thì coi như không có. Bỏ qua mọi khoá khác trong `ds`.
+ *
+ * Vì sao cần: lượt sửa giá đơn TikTok cũ (lib/suaGiaSanTikTok, 06/09/2026) vừa nâng `Transaction.subtotal` lên giá mới vừa ghi phần
+ * chênh thành ADJ-SALE-, kể cả cho phiếu CHƯA TỪNG có SALE-. Ghi bù phiếu đó bằng nguyên subtotal là phần chênh nằm trên 511 hai
+ * lần. Mọi nơi hỏi «phiếu này còn thiếu bao nhiêu doanh thu trên sổ» phải trừ phần này ra.
+ */
+export function dieuChinhDoanhThuConSong(
+    ds: Array<{ reference?: string | null; debitAccount?: string | null; creditAccount?: string | null; amount?: number | null }>,
+): Map<string, number> {
+    const la511 = (tk?: string | null) => String(tk || '').startsWith('511')
+    const coKhoa = new Set(ds.map(e => String(e?.reference || '')))
+    const ra = new Map<string, number>()
+    for (const e of ds) {
+        const ref = String(e?.reference || '')
+        if (!ref.startsWith(TIEN_TO_DOANH_THU_THEM) || coKhoa.has(`REV-${ref}`) || coKhoa.has(`VOID-${ref}`)) continue
+        const tien = Number(e.amount) || 0
+        const vao511 = (la511(e.creditAccount) ? tien : 0) - (la511(e.debitAccount) ? tien : 0)
+        if (vao511 !== 0) ra.set(ref.slice(TIEN_TO_DOANH_THU_THEM.length), vao511)
+    }
+    return ra
+}
 
 export interface NhomThu { code: '111' | '112'; name: string; tien: number }
 
@@ -275,6 +304,8 @@ export interface AutoJournalResult {
     khoaSo: string | null
 }
 
+const vnd = (v: number) => Math.round(v).toLocaleString('vi-VN')
+
 /** Trùng `reference` = đã ghi rồi, đúng thiết kế chống ghi hai lần → bỏ qua im lặng */
 const laTrungKhoa = (e: any) =>
     e?.code === 'P2002' || /unique|duplicate/i.test(String(e?.message || ''))
@@ -341,20 +372,24 @@ export async function createJournalEntriesForTransaction(
     /* Dò bút toán ĐÃ CÓ của chính phiếu này — LUÔN dò, kể cả khi nơi gọi báo skipDupCheck (04/12/2026).
      * Ghi bù (/api/tax/auto-journal, đối chiếu sổ) chạy lại trên phiếu đã vào sổ theo cách CŨ: doanh thu Nợ 111/112
      * cho cả phiếu. Không biết điều đó mà ghi thêm các bút toán thu tách theo tài khoản là ĐẾM TIỀN HAI LẦN. Cần cả
-     * TK Nợ của bút toán doanh thu đã ghi, nên một câu đọc theo đúng các khoá của phiếu (rẻ, có chỉ mục unique). */
+     * TK Nợ của bút toán doanh thu đã ghi, nên một câu đọc theo đúng các khoá của phiếu (rẻ, có chỉ mục unique).
+     * Đọc cả ADJ-SALE- của phiếu: phần doanh thu đã nằm sẵn trên sổ thì SALE- chỉ được ghi phần còn lại (mục 1). */
     const existing = new Set<string>()
     const daCo = new Map<string, { debitAccount: string; debitAccountName: string | null; amount: number }>()
+    let doanhThuDaCo = 0
+    let loiDocSo: string | null = null
     try {
         const rows = await prisma.journalEntry.findMany({
-            where: { reference: { in: [saleRef, vatRef, discRef, cogsRef, collectRef, ...collectTachRefs] } },
-            select: { reference: true, debitAccount: true, debitAccountName: true, amount: true },
+            where: { reference: { in: [saleRef, vatRef, discRef, cogsRef, collectRef, ...collectTachRefs, ...khoaDieuChinhDoanhThu(tx.receiptNumber)] } },
+            select: { reference: true, debitAccount: true, debitAccountName: true, creditAccount: true, amount: true },
         })
         for (const r of rows || []) {
             if (!r?.reference) continue
             existing.add(r.reference)
             daCo.set(r.reference, { debitAccount: String(r.debitAccount || ''), debitAccountName: r.debitAccountName ?? null, amount: Number(r.amount) || 0 })
         }
-    } catch (_) { /* table may not exist yet — khoá unique vẫn chặn ghi trùng */ }
+        doanhThuDaCo = dieuChinhDoanhThuConSong(rows || []).get(tx.receiptNumber) ?? 0
+    } catch (e: any) { loiDocSo = moTaLoi(e) }
 
     const date = ngayButToanPhieuBan(tx)
     const revenue = tx.subtotal || (tx.total - (tx.tax || 0))
@@ -382,6 +417,15 @@ export async function createJournalEntriesForTransaction(
             result.khoaSo = khoa.lockDate
             throw loiKhoaSo(khoa, `chứng từ ${tx.receiptNumber} (ngày ${date})`)
         }
+    }
+
+    /* KHÔNG ĐỌC ĐƯỢC SỔ ⇒ KHÔNG GHI GÌ (27/12/2026). Bản cũ nuốt lỗi rồi ghi như phiếu chưa có bút toán nào: khoá unique chặn được
+     * SALE- trùng, nhưng không chặn được doanh thu đã nằm dưới ADJ-SALE- hay tiền thu đã ghi theo cách cũ, tức là ghi hai lần. Ghi thiếu
+     * thì ghi bù lại được, ghi thừa thì phải đi đảo. Không ném lỗi, cùng lý do với ghiBut: máy bán hàng không được từ chối chốt đơn. */
+    if (loiDocSo) {
+        result.loi.push({ ref: saleRef, loai: 'doc-so', thongBao: `Không đọc được sổ nên chưa ghi bút toán nào: ${loiDocSo}` })
+        console.error(`[autoJournal] KHÔNG đọc được sổ của ${tx.receiptNumber} nên chưa ghi bút toán nào: ${loiDocSo}`)
+        return result
     }
 
     // Choose debit account from payment mix:
@@ -422,17 +466,30 @@ export async function createJournalEntriesForTransaction(
     }
 
     // 1. Revenue entry — Nợ TK11x/131 / Có TK511
+    /* SALE- = doanh thu trên phiếu TRỪ phần đã nằm trên sổ dưới ADJ-SALE- (27/12/2026), để 511 của phiếu đúng bằng doanh thu trên
+     * phiếu. Phiếu không có ADJ-SALE- thì doanhThuDaCo = 0 ⇒ ghi đủ như cũ. */
+    const doanhThuConThieu = revenue - doanhThuDaCo
     if (revenue > 0 && !existing.has(saleRef)) {
-        await ghiBut(prisma, {
-            date,
-            description: platformAr
-                ? `Bán hàng qua ${platformAr.label} ${tx.receiptNumber}${tx.customerName ? ' - KH: ' + tx.customerName : ''}`
-                : `Bán hàng ${tx.receiptNumber}${tx.customerName ? ' - KH: ' + tx.customerName : ''}`,
-            debitAccount, debitAccountName: debitName,
-            creditAccount: '511', creditAccountName: 'Doanh thu bán hàng',
-            amount: revenue, reference: saleRef, referenceType: 'sale',
-            branchId, createdBy: userId,
-        }, 'sale', result)
+        if (doanhThuConThieu > 0) {
+            await ghiBut(prisma, {
+                date,
+                description: platformAr
+                    ? `Bán hàng qua ${platformAr.label} ${tx.receiptNumber}${tx.customerName ? ' - KH: ' + tx.customerName : ''}`
+                    : `Bán hàng ${tx.receiptNumber}${tx.customerName ? ' - KH: ' + tx.customerName : ''}`,
+                debitAccount, debitAccountName: debitName,
+                creditAccount: '511', creditAccountName: 'Doanh thu bán hàng',
+                amount: doanhThuConThieu, reference: saleRef, referenceType: 'sale',
+                ...(doanhThuDaCo !== 0 && {
+                    notes: `Doanh thu trên phiếu ${vnd(revenue)}đ, đã có ${vnd(doanhThuDaCo)}đ ở bút toán ${TIEN_TO_DOANH_THU_THEM}${tx.receiptNumber}`,
+                }),
+                branchId, createdBy: userId,
+            }, 'sale', result)
+        } else if (doanhThuConThieu < 0) {
+            // Sổ đang ghi NHIỀU hơn phiếu: không có số nào đúng để ghi thêm, phải có người xem. Bằng nhau thì sổ đã đủ, không cần SALE-.
+            const thongBao = `Sổ đã ghi ${vnd(doanhThuDaCo)}đ doanh thu ở ${TIEN_TO_DOANH_THU_THEM}${tx.receiptNumber}, nhiều hơn ${vnd(revenue)}đ trên phiếu — không ghi thêm doanh thu`
+            result.loi.push({ ref: saleRef, loai: 'sale', thongBao })
+            console.error(`[autoJournal] ${tx.receiptNumber}: ${thongBao}`)
+        }
     }
 
     // 2. VAT-out entry — Nợ TK11x/131 / Có TK3331

@@ -10,7 +10,8 @@
  */
 import { conLaiPhieu } from './congNoNcc'
 import { traNccDaCoTrenSo } from './autoJournalPurchase'
-import { TRANG_THAI_TRA_VAO_SO, canButToanChiTien } from './traHangPhieu'
+import { dieuChinhDoanhThuConSong, khoaDieuChinhDoanhThu } from './autoJournal'
+import { TRANG_THAI_TRA_VAO_SO, boPhieuTraDonSanDaHuy, canButToanChiTien } from './traHangPhieu'
 import { laHoKinhDoanh as laHoKinhDoanhLoaiHinh } from './luatThueHKD'
 import { theoNgayChungTu } from './soHoKinhDoanh'
 
@@ -132,11 +133,20 @@ export async function soatSoSach(
             select: { receiptNumber: true, total: true },
         })
         for (const t of txs) if (!daGhi(`SALE-${t.receiptNumber}`)) banChuaGhi.push(t)
-        const tien = banChuaGhi.reduce((s, t) => s + (t.total || 0), 0)
+        /* Phiếu chưa có SALE- nhưng một phần doanh thu ĐÃ nằm trên sổ dưới ADJ-SALE- (27/12/2026, autoJournal.dieuChinhDoanhThuConSong):
+         * chỉ phần còn lại là thiếu, báo nguyên tổng phiếu là báo thừa. Đọc theo TIỀN TỐ chứ không theo danh sách phiếu (thiếu hàng chục
+         * nghìn phiếu thì quá trần tham số), và không lọc ngày vì bút đảo mang ngày đảo. */
+        const daDieuChinh = banChuaGhi.length === 0 ? new Map<string, number>() : dieuChinhDoanhThuConSong(await prisma.journalEntry.findMany({
+            where: { OR: khoaDieuChinhDoanhThu('').map(tienTo => ({ reference: { startsWith: tienTo } })) },
+            select: { reference: true, debitAccount: true, creditAccount: true, amount: true },
+        }))
+        const daCoTrenSo = banChuaGhi.reduce((s, t) => s + (daDieuChinh.get(t.receiptNumber) ?? 0), 0)
+        const tien = banChuaGhi.reduce((s, t) => s + (t.total || 0), 0) - daCoTrenSo
         if (banChuaGhi.length > 0) vanDe.push({
             code: 'ban-chua-ghi', muc: soTrong ? (laHoKinhDoanh ? 'thap' : 'vua') : 'cao',
             tieuDe: `${banChuaGhi.length} hóa đơn bán chưa vào sổ`,
-            chiTiet: `Tổng ${vnd(tien)} ₫ doanh thu chưa có bút toán — Báo cáo kết quả kinh doanh đang thiếu đúng khoản này.`,
+            chiTiet: `Tổng ${vnd(tien)} ₫ doanh thu chưa có bút toán — Báo cáo kết quả kinh doanh đang thiếu đúng khoản này.`
+                + (daCoTrenSo !== 0 ? ` (Đã trừ ${vnd(daCoTrenSo)} ₫ của chính các hóa đơn này nằm sẵn trên sổ dưới dạng bút toán điều chỉnh doanh thu.)` : ''),
             tien, soLuong: banChuaGhi.length,
             viDu: banChuaGhi.slice(0, 5).map(t => t.receiptNumber),
             ghiBuDuoc: true,
@@ -189,10 +199,10 @@ export async function soatSoSach(
     const traChuaGhi: Array<{ code: string; totalRefund: number }> = []
     const chiTraChuaGhi: Array<{ code: string; refundAmount: number }> = []
     {
-        const rets = await prisma.returnOrder.findMany({
+        const rets = await boPhieuTraDonSanDaHuy<any>(prisma, await prisma.returnOrder.findMany({
             where: { status: { in: TRANG_THAI_TRA_VAO_SO }, createdAt: { gte: start, lte: end } },
-            select: { code: true, totalRefund: true, refundMethod: true, refundAmount: true },
-        })
+            select: { code: true, originalInvoice: true, totalRefund: true, refundMethod: true, refundAmount: true },
+        }))
         for (const r of rets) {
             if (!daGhi(`RET-${r.code}`)) traChuaGhi.push(r)
             else if (canButToanChiTien(r) && !daGhi(`RETCHI-${r.code}`)) chiTraChuaGhi.push({ code: r.code, refundAmount: Number(r.refundAmount) || 0 })

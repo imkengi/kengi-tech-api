@@ -6731,7 +6731,9 @@ router.get('/do-so-thue', async (req: Request, res: Response) => {
  * khoá mà hàm ghi sổ dùng (autoJournal: SALE-/VAT-/DISC-/COGS-<số phiếu>; autoJournalPurchase: IMP-/IMPVAT-/
  * IMPPAY-/PAYSUP-<mã>-, EXP-/EXPVAT-<id>, RET-/RETVAT-/RETCOGS-<mã>; đảo: VOID-<ref>, REV-<ref>). Chia theo tháng
  * (giờ VN) × trạng thái để không gộp phiếu huỷ vào "thiếu". Giá vốn: chỉ đếm phiếu có dòng hàng mà giá vốn HIỆN
- * TẠI > 0 (lúc ghi có thể là 0 — xem như dấu hiệu, không phải kết luận). Đọc hỏng ghi `loi`, KHÔNG ra 0. */
+ * TẠI > 0 (lúc ghi có thể là 0 — xem như dấu hiệu, không phải kết luận). Đọc hỏng ghi `loi`, KHÔNG ra 0.
+ * Doanh thu của phiếu trên sổ = SALE- + ADJ-SALE- còn sống (cột `dc`, 27/12/2026): cùng luật với hàm ghi bù
+ * (autoJournal.dieuChinhDoanhThuConSong), không thì phiếu ghi bù ĐÚNG lại hiện thành «lệch». */
 router.get('/do-du-but-toan', async (req: Request, res: Response) => {
     try {
         const thang = Math.max(1, Math.min(24, Number(req.query.thang) || 6))
@@ -6760,18 +6762,22 @@ router.get('/do-du-but-toan', async (req: Request, res: Response) => {
                 `WITH t AS (
                     SELECT t.id, t."receiptNumber" AS rn, t.status, ${KY('t."createdAt"')} AS ky,
                            COALESCE(NULLIF(t.subtotal, 0), t.total - COALESCE(t.tax, 0)) AS dt,
-                           COALESCE(t.tax, 0) AS thue, COALESCE(t.discount, 0) AS gg
+                           COALESCE(t.tax, 0) AS thue, COALESCE(t.discount, 0) AS gg,
+                           COALESCE((SELECT CASE WHEN a."creditAccount" LIKE '511%' THEN a.amount WHEN a."debitAccount" LIKE '511%' THEN -a.amount END
+                                       FROM "JournalEntry" a WHERE a.reference = 'ADJ-SALE-' || t."receiptNumber"
+                                        AND NOT EXISTS (SELECT 1 FROM "JournalEntry" x
+                                             WHERE x.reference IN ('REV-ADJ-SALE-' || t."receiptNumber", 'VOID-ADJ-SALE-' || t."receiptNumber"))), 0) AS dc
                       FROM "Transaction" t WHERE t."createdAt" >= $1::timestamp)
                  SELECT t.ky, t.status, count(*)::int AS so,
                         count(*) FILTER (WHERE t.dt > 0 AND s.id IS NULL)::int AS "thieuDoanhThu",
-                        round(COALESCE(sum(t.dt) FILTER (WHERE t.dt > 0 AND s.id IS NULL), 0)::numeric)::float AS "tienThieuDoanhThu",
+                        round(COALESCE(sum(t.dt - t.dc) FILTER (WHERE t.dt > 0 AND s.id IS NULL), 0)::numeric)::float AS "tienThieuDoanhThu",
                         count(*) FILTER (WHERE t.thue > 0 AND v.id IS NULL)::int AS "thieuThue",
                         count(*) FILTER (WHERE t.gg > 0 AND d.id IS NULL)::int AS "thieuGiamGia",
                         count(*) FILTER (WHERE c.id IS NULL AND EXISTS (
                             SELECT 1 FROM "TransactionItem" ti JOIN "Product" p ON p.id = ti."productId"
                              WHERE ti."transactionId" = t.id AND p."costPrice" > 0))::int AS "thieuGiaVon",
-                        count(*) FILTER (WHERE s.id IS NOT NULL AND abs(s.amount - t.dt) > 1)::int AS "lechDoanhThu",
-                        round(COALESCE(sum(s.amount - t.dt) FILTER (WHERE s.id IS NOT NULL AND abs(s.amount - t.dt) > 1), 0)::numeric)::float AS "tienLechDoanhThu",
+                        count(*) FILTER (WHERE s.id IS NOT NULL AND abs(s.amount + t.dc - t.dt) > 1)::int AS "lechDoanhThu",
+                        round(COALESCE(sum(s.amount + t.dc - t.dt) FILTER (WHERE s.id IS NOT NULL AND abs(s.amount + t.dc - t.dt) > 1), 0)::numeric)::float AS "tienLechDoanhThu",
                         count(*) FILTER (WHERE v.id IS NOT NULL AND abs(v.amount - t.thue) > 1)::int AS "lechThue",
                         count(*) FILTER (WHERE s.id IS NOT NULL AND dao.id IS NULL)::int AS "coDoanhThuChuaDao",
                         count(*) FILTER (WHERE adj.id IS NOT NULL)::int AS "coDieuChinh"

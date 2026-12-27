@@ -84,9 +84,10 @@ function chiaTheoTiLe(dong: { lineTotal: number }[], tong: number): number[] {
 
 /**
  * Bút toán doanh thu gốc của phiếu, nếu nó ĐANG nằm trên sổ (chưa bị đảo). Không có thì không có gì để điều chỉnh:
- *  · phiếu chưa lên sổ (đơn sàn cũ) — ghi bù về sau lấy thẳng số MỚI trên phiếu, thêm ADJ-SALE- là tính phần chênh hai lần;
+ *  · phiếu chưa lên sổ (đơn sàn cũ) — ghi bù về sau lấy thẳng số MỚI trên phiếu, không còn chênh nào để ghi;
  *  · SALE- đã đảo — doanh thu đã về 0, ghi thêm là doanh thu ma.
- * Bản chạy 06/09/2026 không hỏi câu này nên để lại ADJ-SALE- đứng một mình trên sổ, cả ở phiếu đã huỷ.
+ * Bản chạy 06/09/2026 không hỏi câu này nên để lại ADJ-SALE- đứng một mình trên sổ, cả ở phiếu đã huỷ. Hàm ghi bù trừ phần đó ra khỏi
+ * SALE- (autoJournal.dieuChinhDoanhThuConSong), nên đừng xoá hay sửa tay các bút ADJ-SALE- ấy.
  */
 async function doanhThuGoc(sp: any, soPhieu: string): Promise<{ date: string } | null> {
     const goc = `SALE-${soPhieu}`

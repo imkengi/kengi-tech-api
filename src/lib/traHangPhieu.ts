@@ -18,6 +18,8 @@
  *  prod 02/12/2026: phiếu RT- chỉ có ở cửa hàng demo).
  * ═══════════════════════════════════════════════════════════════════════════════ */
 
+import { maDonTuPhieuTra } from './donHoanTienSan'
+
 export const PHIEU_TRA_KHONG_TINH = ['rejected', 'cancelled']
 export const CACH_HOAN_TRU_NO = ['debt', 'mixed', 'mixed_bank']
 
@@ -36,6 +38,33 @@ export const cachChiTienCuaPhieuTra = (refundMethod: string | null | undefined):
  *  'exchanged', trả ở quầy 'completed' (transactions /:id/return — trước 03/12/2026 cả ba nơi bỏ sót, nên phiếu trả ở quầy
  *  ghi sổ hỏng thì không nơi nào báo, dù log hứa "vào Đối chiếu sổ sách để ghi bù"). Sàn 'approved' / 'pending' chưa ghi. */
 export const TRANG_THAI_TRA_VAO_SO = ['refunded', 'exchanged', 'completed']
+
+/**
+ * Bỏ các phiếu trả ĐƠN SÀN mà phiếu bán của đơn đã huỷ và sổ không còn doanh thu của đơn (27/12/2026): huỷ trước khi lên sổ, hoặc SALE- đã đảo
+ * bằng REV-/VOID-. Ghi thêm RET- (Nợ 5212) là trừ doanh thu của một đơn không có doanh thu. Lúc đồng bộ vụ trả, services/returnSync đã theo luật
+ * này (chỉ ghi RET- khi không còn đường đảo phiếu bán); đối chiếu sổ, «Ghi bù» và «Đồng bộ bút toán» thì không, nên báo thiếu và ghi oan.
+ *
+ * Giữ lại: phiếu bán còn hiệu lực (sàn hoàn một phần), phiếu đã huỷ mà SALE- chưa đảo, không tìm thấy phiếu bán, và mọi phiếu trả không phải của
+ * đơn sàn. Đọc hỏng ⇒ NÉM LỖI.
+ */
+export async function boPhieuTraDonSanDaHuy<T extends { code: string; originalInvoice?: string | null }>(prisma: any, phieuTra: T[]): Promise<T[]> {
+    const phieuBan = new Map<T, string>()
+    for (const r of phieuTra) {
+        const maDon = maDonTuPhieuTra(r.code, r.originalInvoice || '')
+        if (maDon) phieuBan.set(r, `ONLINE-${maDon}`)
+    }
+    if (phieuBan.size === 0) return phieuTra
+    const daHuy: string[] = (await prisma.transaction.findMany({
+        where: { receiptNumber: { in: [...new Set(phieuBan.values())] }, status: { in: ['voided', 'returned'] } },
+        select: { receiptNumber: true },
+    })).map((t: any) => t.receiptNumber)
+    if (daHuy.length === 0) return phieuTra
+    const so = new Set((await prisma.journalEntry.findMany({
+        where: { reference: { in: daHuy.flatMap(p => ['', 'REV-', 'VOID-'].map(dao => `${dao}SALE-${p}`)) } }, select: { reference: true },
+    })).map((b: any) => b.reference))
+    const hetDoanhThu = new Set(daHuy.filter(p => !so.has(`SALE-${p}`) || so.has(`REV-SALE-${p}`) || so.has(`VOID-SALE-${p}`)))
+    return phieuTra.filter(r => !hetDoanhThu.has(phieuBan.get(r) ?? ''))
+}
 
 /** Phiếu trả "vừa trừ nợ vừa chi tiền" ⇒ ngoài RET- (Có 131) còn phải có RETCHI- cho phần tiền chi lại khách
  *  (autoJournalPurchase.postReturnCashOut: Nợ 131 / Có 111|112, số tiền = refundAmount). */

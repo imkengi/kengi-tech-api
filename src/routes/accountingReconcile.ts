@@ -19,10 +19,10 @@
 import { Router, Response } from 'express'
 import { authMiddleware, AuthRequest } from '../middleware/auth'
 import { errMsg } from '../lib/errorResponse'
-import { createJournalEntriesForTransaction } from '../lib/autoJournal'
+import { createJournalEntriesForTransaction, type LoiBut } from '../lib/autoJournal'
 import { postImportReceiptJournal, postExpenseJournal, traNccDaCoTrenSo, postReturnJournal, postReturnCashOut, postStockAdjustJournal } from '../lib/autoJournalPurchase'
 import { soatSoSach, LOAI_KHO_DA_CO_BUT_TOAN } from '../lib/reconcile'
-import { TRANG_THAI_TRA_VAO_SO, canButToanChiTien, cachChiTienCuaPhieuTra } from '../lib/traHangPhieu'
+import { TRANG_THAI_TRA_VAO_SO, boPhieuTraDonSanDaHuy, canButToanChiTien, cachChiTienCuaPhieuTra } from '../lib/traHangPhieu'
 import { requirePermission } from '../middleware/permissionMiddleware'
 import { ROLE_PERMISSIONS } from '../lib/rolePermissions'
 import { ngayVN, mocNgayLoc } from '../lib/vnTime'
@@ -137,9 +137,13 @@ router.post('/reconcile/fix', authMiddleware, GHI_BU, async (req: AuthRequest, r
         })
         const txsLo = conNguyen(txs, (t: any) => daGhi(`SALE-${t.receiptNumber}`), quota)
         quota -= txsLo.length
+        /* Phiếu mà hàm ghi sổ TỪ CHỐI ghi (không đọc được sổ, sổ đang ghi nhiều hơn phiếu…) vẫn là phiếu chưa vào sổ: tính vào
+         * `conLai`, không thì giao diện báo «Không còn chứng từ nào chưa ghi» trong khi phiếu còn nguyên đó. */
+        const khongGhiDuoc: LoiBut[] = []
         for (const t of txsLo) {
             const r = await createJournalEntriesForTransaction(prisma, t as any, { branchId: t.branchId ?? null, userId, skipDupCheck: true, boQuaKhoaSo })
             daTao.push(...r.created)
+            if (r.loi.length > 0) { conLai++; khongGhiDuoc.push(...r.loi) }
         }
 
         // Phiếu nhập
@@ -165,10 +169,10 @@ router.post('/reconcile/fix', authMiddleware, GHI_BU, async (req: AuthRequest, r
         }
 
         // Phiếu trả hàng (gồm trả ở quầy 'completed'); phiếu vừa trừ nợ vừa chi tiền còn RETCHI- cho phần tiền chi
-        const rets = await prisma.returnOrder.findMany({
+        const rets = await boPhieuTraDonSanDaHuy<any>(prisma, await prisma.returnOrder.findMany({
             where: { status: { in: TRANG_THAI_TRA_VAO_SO }, createdAt: { gte: start, lte: end } },
             include: { items: true },
-        })
+        }))
         const thieuChi = (r: any) => canButToanChiTien(r) && !daGhi(`RETCHI-${r.code}`)
         const ghiChi = async (ret: any) => {
             const c = await postReturnCashOut(prisma, {
@@ -235,6 +239,9 @@ router.post('/reconcile/fix', authMiddleware, GHI_BU, async (req: AuthRequest, r
                  * đã xong hoặc tưởng hỏng. */
                 conLai,
                 xong: conLai === 0,
+                /** Bút toán bán hàng không ghi được trong lượt này, kèm lý do (tối đa 20 dòng; số đủ ở soKhongGhiDuoc) */
+                soKhongGhiDuoc: khongGhiDuoc.length,
+                khongGhiDuoc: khongGhiDuoc.slice(0, 20),
                 soChungTuMoiLo: MOI_LO,
             },
         })
