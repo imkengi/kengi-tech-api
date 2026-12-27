@@ -6,7 +6,7 @@ import crypto from 'crypto'
 import { execSync } from 'child_process'
 import { registryPrisma, getStorePrisma, branchIdToSchema, createBranchSchema, dropBranchSchema } from '../lib/prisma'
 import { lyDoChanChiNhanhDangNhap, docChiNhanhGuiLen, VAI_TRO_MOI_CHI_NHANH } from '../lib/chiNhanhDangNhap'
-import { authMiddleware, AuthRequest, AuthPayload, registerSseRefresh } from '../middleware/auth'
+import { authMiddleware, AuthRequest, AuthPayload, registerSseRefresh, LOI_CHUA_KIEM_DUOC_PHIEN } from '../middleware/auth'
 import { requireRole } from '../middleware/roleMiddleware'
 import { generateOtpCode, saveOtp, verifyOtp, consumeOtp, canSendOtp, OTP_CONFIG } from '../lib/otp'
 import {
@@ -1645,7 +1645,12 @@ router.put('/toggle-2fa', authMiddleware, async (req: AuthRequest, res: Response
 })
 
 // ─── POST /api/auth/refresh — Exchange refresh token for new access token ────
+/* ĐỌC HỎNG ≠ HẾT QUYỀN (28/12/2026). Lượt đọc tài khoản từng kèm .catch(() => null): CSDL chập chờn đúng lúc app đổi token (khoảng 15 phút một
+ * lần mỗi máy) ⇒ 401 «User no longer exists» và XOÁ refresh token ⇒ thu ngân bị đá ra màn đăng nhập giữa giờ bán, lúc CSDL khoẻ lại cũng
+ * không tự vào được nữa. Nay chưa đọc xong mà hỏng ⇒ 503, giữ nguyên refresh token để app thử lại, không cấp token mới; 401 / 403 và xoá
+ * token chỉ khi đã đọc được và thật sự hết quyền. */
 router.post('/refresh', async (req: Request, res: Response) => {
+    let docXong = false
     try {
         const { refreshToken } = req.body
         if (!refreshToken) {
@@ -1679,7 +1684,8 @@ router.post('/refresh', async (req: Request, res: Response) => {
         const currentUser = await storePrisma.user.findUnique({
             where: { id: stored.userId },
             select: { id: true, email: true, role: true, isLocked: true, employeeStatus: true, permissions: true },
-        }).catch(() => null)
+        })
+        docXong = true
         if (!currentUser) {
             await deleteRefreshToken(refreshToken)
             return res.status(401).json({ success: false, error: 'User no longer exists' })
@@ -1719,6 +1725,7 @@ router.post('/refresh', async (req: Request, res: Response) => {
         res.json({ success: true, data: { token: newAccessToken } })
     } catch (err) {
         console.error('Refresh token error:', err)
+        if (!docXong) return res.status(503).json({ success: false, error: LOI_CHUA_KIEM_DUOC_PHIEN })
         res.status(500).json({ success: false, error: 'Internal server error' })
     }
 })

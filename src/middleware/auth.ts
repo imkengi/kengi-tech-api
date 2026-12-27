@@ -142,6 +142,24 @@ async function tryApiKeyAuth(req: AuthRequest): Promise<boolean> {
     return false
 }
 
+/** Câu trả kèm 503 khi chưa đọc được CSDL để biết phiên còn dùng được không — dùng chung với POST /auth/refresh. */
+export const LOI_CHUA_KIEM_DUOC_PHIEN = 'Máy chủ đang bận, chưa kiểm tra được phiên đăng nhập. Thử lại sau ít phút.'
+
+/**
+ * Trạng thái cửa hàng của một JWT đã hợp lệ; undefined = đọc HỎNG và đã trả 503, người gọi dừng lại ở đó.
+ * Trước 28/12/2026 CSDL chập chờn thì lỗi rơi vào catch «JWT không hợp lệ» ⇒ 401, app tưởng hết phiên và đá người dùng ra màn đăng nhập giữa
+ * giờ bán. Vẫn KHÔNG cho qua: chưa biết cửa hàng có đang bị tạm dừng không.
+ */
+async function docTrangThaiCuaHang(storeId: string, res: Response): Promise<string | null | undefined> {
+    try {
+        return await getStoreStatus(storeId)
+    } catch (e: any) {
+        console.error('[auth] đọc trạng thái cửa hàng lỗi — trả 503:', e?.message || e)
+        res.status(503).json({ success: false, error: LOI_CHUA_KIEM_DUOC_PHIEN })
+        return undefined
+    }
+}
+
 // ─── Main Auth Middleware (JWT first, then X-API-Key fallback) ───────────────
 export const authMiddleware = async (req: AuthRequest, res: Response, next: NextFunction): Promise<void> => {
     const authHeader = req.headers.authorization
@@ -160,7 +178,8 @@ export const authMiddleware = async (req: AuthRequest, res: Response, next: Next
                 // Check store suspension (skip for superadmin) — cached to avoid
                 // hitting the registry on every authenticated request.
                 if (decoded.storeId && decoded.role !== 'superadmin') {
-                    const status = await getStoreStatus(decoded.storeId)
+                    const status = await docTrangThaiCuaHang(decoded.storeId, res)
+                    if (status === undefined) return
                     if (status === 'suspended') {
                         res.status(403).json({
                             success: false,
@@ -333,7 +352,8 @@ export const sseAuthMiddleware = async (req: AuthRequest, res: Response, next: N
                 req.storePrisma = getStorePrisma(schema)
 
                 if (decoded.storeId && decoded.role !== 'superadmin') {
-                    const status = await getStoreStatus(decoded.storeId)
+                    const status = await docTrangThaiCuaHang(decoded.storeId, res)
+                    if (status === undefined) return
                     if (status === 'suspended') {
                         res.status(403).json({ success: false, error: 'Store suspended', code: 'STORE_SUSPENDED' })
                         return
