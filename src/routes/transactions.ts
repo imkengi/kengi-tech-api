@@ -4,7 +4,7 @@ import { napPhamViBaoCao, phamViBaoCao, locChiNhanhBaoCao, khoaPhamVi } from '..
 import { thongTinHoaDonTuKhach } from '../lib/zaloNhom'
 import { requirePermission } from '../middleware/permissionMiddleware'
 import { validate } from '../middleware/validate'
-import { BanNgoaiTuyenSchema, CreateTransactionSchema } from '../schemas'
+import { BanNgoaiTuyenSchema, BoPhieuMaySchema, CreateTransactionSchema } from '../schemas'
 import { cacheGet, cacheSet, cacheDel } from '../lib/cache'
 import { publishEvent } from '../lib/pubsub'
 import { createJournalEntriesForTransaction, postDebtCollectionJournal, reverseJournalEntriesForTransaction, tienGiamGiaPhieu, khoaThuNoHoaDon } from '../lib/autoJournal'
@@ -14,7 +14,7 @@ import { laNguoiChiNhanhPhu, demChiNhanhHoatDong } from '../lib/daChiNhanh'
 import { chuyenDangMoCuaDon, maChuyenTuHeader, maDichVuTrongDon, traHangLenXe, truSoBanChuyen, CHUYEN_DANG_BAN, nhanTrangThaiChuyen, tienMatCuaThanhToan, type DongLenXe } from '../lib/donBanTrenXe'
 import { nguonCuaPhieu, nguonThatCuaPhieu, nguonThatCuaCacPhieu, lyDoChanPhieu, lyDoChanTheoNguon, viecDuocLam, dieuKienNguon, NHAN_NGUON, gioVN, docDauHuy, mocNgayVN } from '../lib/nguonPhieu'
 import { ngayButToan } from '../lib/vnTime'
-import { BAN_LUI_TOI_DA_NGAY, cungMotPhieu, gioBanCuaMay } from '../lib/banNgoaiTuyen'
+import { BAN_LUI_TOI_DA_NGAY, SO_PHIEU_MAY, chuBoPhieu, cungMotPhieu, gioBanCuaMay } from '../lib/banNgoaiTuyen'
 import { khoaSoChan } from '../lib/periodLock'
 import { traHangTheoPhieu, noConLaiCuaPhieu, phanTruNoCuaPhieuTra, cachHoanPhieuTra, donViCuaDong, PHIEU_TRA_KHONG_TINH } from '../lib/traHangPhieu'
 import { postReturnJournal, postReturnCashOut } from '../lib/autoJournalPurchase'
@@ -762,9 +762,24 @@ router.get('/by-salesperson', authMiddleware, requirePermission('pos.view'), nap
 })
 
 /* GET /api/transactions/ngoai-tuyen — app máy tính hỏi: máy chủ này nhận phiếu lập lúc mất mạng không (27/12/2026).
- * PHẢI đứng trước GET /:id. Máy chủ cũ chưa có đường này thì câu hỏi rơi vào GET /:id và ra 404 ⇒ app hiểu là chưa hỗ trợ. */
-router.get('/ngoai-tuyen', authMiddleware, requirePermission('pos.create_order'), (_req: AuthRequest, res: Response) => {
-    res.json({ success: true, data: { hoTro: true, toiDaNgay: BAN_LUI_TOI_DA_NGAY, gioMayChu: new Date().toISOString() } })
+ * PHẢI đứng trước GET /:id. Máy chủ cũ chưa có đường này thì câu hỏi rơi vào GET /:id và ra 404 ⇒ app hiểu là chưa hỗ trợ.
+ * ?so=<số phiếu của máy> ⇒ thêm `phieu`: {id} nếu số đó đã vào sổ, null nếu chưa — app chỉ cho bỏ phiếu khi chắc chắn chưa vào sổ. */
+router.get('/ngoai-tuyen', authMiddleware, requirePermission('pos.create_order'), async (req: AuthRequest, res: Response) => {
+    try {
+        const data: any = { hoTro: true, toiDaNgay: BAN_LUI_TOI_DA_NGAY, gioMayChu: new Date().toISOString() }
+        const so = String(req.query.so ?? '')
+        if (so) {
+            if (!SO_PHIEU_MAY.test(so)) {
+                res.status(400).json({ success: false, error: 'Số phiếu của máy không đúng khuôn' })
+                return
+            }
+            data.phieu = await req.storePrisma!.transaction.findUnique({ where: { receiptNumber: so }, select: { id: true } })
+        }
+        res.json({ success: true, data })
+    } catch (err) {
+        console.error('Offline sale probe error:', err)
+        res.status(500).json({ success: false, error: 'Internal server error' })
+    }
 })
 
 // GET /api/transactions/:id
@@ -856,9 +871,10 @@ const timPhieuMay = (prisma: any, receiptNumber: string) => prisma.transaction.f
     include: { items: true, payments: true },
 })
 
-/** Trả lời một phiếu ĐÃ GHI ở lượt gửi trước: đúng phiếu đó thì coi như xong, khác nội dung thì nói rõ, không bao giờ ghi thêm. */
-const traPhieuMayDaCo = (req: AuthRequest, res: Response, daCo: any) => {
-    if (!canAccessBranch(req, daCo.branchId) || !cungMotPhieu(daCo, req.body)) {
+/** Trả lời một phiếu ĐÃ GHI ở lượt gửi trước: đúng phiếu đó thì coi như xong, khác nội dung thì nói rõ, không bao giờ ghi thêm.
+ *  `chiNhanh` = chi nhánh máy ghi trên phiếu: trùng chi nhánh của phiếu đã ghi thì người gửi đang đứng ở chi nhánh khác vẫn được trả lời. */
+const traPhieuMayDaCo = (req: AuthRequest, res: Response, daCo: any, chiNhanh?: string) => {
+    if (!(canAccessBranch(req, daCo.branchId) || (!!chiNhanh && chiNhanh === daCo.branchId)) || !cungMotPhieu(daCo, req.body)) {
         res.status(409).json({ success: false, code: 'TRUNG_SO', error: `Số phiếu ${daCo.receiptNumber} đã có trên máy chủ nhưng là một phiếu khác.` })
         return
     }
@@ -881,12 +897,21 @@ const traPhieuMayDaCo = (req: AuthRequest, res: Response, daCo: any) => {
 router.post('/ngoai-tuyen', authMiddleware, requirePermission('pos.create_order'), validate(BanNgoaiTuyenSchema), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
+        const { nguoiBan, chiNhanh, ...phieu } = req.body
+        req.body = phieu
         if (req.body.revisionOfId) {
             res.status(400).json({ success: false, error: 'Cập nhật hoá đơn cũ phải làm lúc có mạng.' })
             return
         }
+        // Tra số TRƯỚC mọi lý do từ chối bên dưới: 409 nào của đường này cũng có nghĩa «số này chưa vào sổ», app dựa vào đó để cho bỏ phiếu
         const daCo = await timPhieuMay(prisma, req.body.receiptNumber)
-        if (daCo) return traPhieuMayDaCo(req, res, daCo)
+        if (daCo) return traPhieuMayDaCo(req, res, daCo, chiNhanh)
+        // Đổi chi nhánh đúng lúc máy đang gửi: phiếu phải trừ kho và lên doanh số ở chi nhánh đã bán
+        const chiNhanhPhien = getBranchId(req)
+        if (chiNhanh && chiNhanhPhien && chiNhanh !== chiNhanhPhien) {
+            res.status(409).json({ success: false, code: 'SAI_CHI_NHANH', error: 'Phiếu này bán ở chi nhánh khác. Đổi sang chi nhánh đó rồi gửi lại.' })
+            return
+        }
 
         const gio = gioBanCuaMay(req.body.transactionDate)
         if (!gio.ok) {
@@ -918,19 +943,61 @@ router.post('/ngoai-tuyen', authMiddleware, requirePermission('pos.create_order'
             const conId = new Set(con.map((p: any) => p.id))
             req.body.appliedPromotionIds = req.body.appliedPromotionIds.filter((id: string) => conId.has(id))
         }
+        // Người khác gửi thay ⇒ phiếu đứng tên NGƯỜI BÁN (báo cáo chốt ca lọc theo createdBy + giờ bán: đứng tên người gửi thì tiền của ca
+        // này rơi vào ca kia), và nhật ký ghi ai đã gửi. Tài khoản người bán không còn ⇒ đứng tên người gửi.
+        const nguoiLap = nguoiBan && nguoiBan !== req.user!.userId
+            ? await prisma.user.findUnique({ where: { id: String(nguoiBan) }, select: { id: true, name: true } })
+            : null
         req.body.transactionDate = gio.luc.toISOString()
-        await banHang(req, res)
+        await banHang(req, res, nguoiLap)
+        if (nguoiLap && res.statusCode === 201) {
+            const nguoiGui = await prisma.user.findUnique({ where: { id: req.user!.userId }, select: { name: true } })
+            await prisma.auditLog.create({
+                data: {
+                    userId: req.user!.userId, userName: nguoiGui?.name || null, action: 'gui_thay_phieu', entity: 'Transaction', entityId: req.body.receiptNumber,
+                    details: `Gửi thay phiếu ${req.body.receiptNumber} do ${nguoiLap.name} bán lúc ${gioVN(gio.luc)} (mất mạng)`,
+                },
+            })
+        }
     } catch (err) {
         console.error('Offline transaction error:', err)
         if (!res.headersSent) res.status(500).json({ success: false, error: 'Internal server error' })
     }
 })
 
-// POST /api/transactions — POS Checkout
-router.post('/', authMiddleware, requirePermission('pos.create_order'), validate(CreateTransactionSchema), banHang)
+/* POST /api/transactions/ngoai-tuyen/bo — phiếu bán lúc mất mạng bị thu ngân bỏ ngay trên máy, không bao giờ vào sổ: ghi một dòng nhật ký
+ * để chủ shop biết. Gửi lại không ghi thêm dòng; số đó đã nằm trong sổ ⇒ 409 DA_GHI (app báo người bán huỷ phiếu trên màn Hoá đơn). */
+router.post('/ngoai-tuyen/bo', authMiddleware, requirePermission('pos.create_order'), validate(BoPhieuMaySchema), async (req: AuthRequest, res: Response) => {
+    try {
+        const prisma = req.storePrisma!
+        const so = req.body.receiptNumber
+        if (await prisma.transaction.findUnique({ where: { receiptNumber: so }, select: { id: true } })) {
+            res.status(409).json({ success: false, code: 'DA_GHI', error: `Phiếu ${so} đã nằm trong sổ máy chủ.` })
+            return
+        }
+        const daBao = await prisma.auditLog.findFirst({ where: { entity: 'Transaction', action: 'bo_phieu_may', entityId: so }, select: { id: true } })
+        if (!daBao) {
+            const nguoiGui = await prisma.user.findUnique({ where: { id: req.user!.userId }, select: { name: true } })
+            await prisma.auditLog.create({
+                data: {
+                    userId: req.user!.userId, userName: nguoiGui?.name || req.body.nguoiBo, action: 'bo_phieu_may', entity: 'Transaction', entityId: so,
+                    details: chuBoPhieu(req.body),
+                },
+            })
+        }
+        res.json({ success: true, data: { daCo: !!daBao } })
+    } catch (err) {
+        console.error('Offline discard log error:', err)
+        res.status(500).json({ success: false, error: 'Internal server error' })
+    }
+})
 
-/** Ghi một phiếu bán (POST / và POST /ngoai-tuyen). Chỉ BanNgoaiTuyenSchema cho qua receiptNumber / transactionDate. */
-async function banHang(req: AuthRequest, res: Response) {
+// POST /api/transactions — POS Checkout
+router.post('/', authMiddleware, requirePermission('pos.create_order'), validate(CreateTransactionSchema), (req: AuthRequest, res: Response) => banHang(req, res))
+
+/** Ghi một phiếu bán (POST / và POST /ngoai-tuyen). Chỉ BanNgoaiTuyenSchema cho qua receiptNumber / transactionDate.
+ *  `nguoiLap` = người đứng tên phiếu khi không phải người đang gọi (gửi thay phiếu bán lúc mất mạng); thẻ kho, nợ vẫn ghi người gọi. */
+async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string; name: string } | null) {
     try {
         const prisma = req.storePrisma!
         const branchId = getBranchId(req)
@@ -992,9 +1059,9 @@ async function banHang(req: AuthRequest, res: Response) {
          * người vừa bán vừa thu tiền vẫn có số liệu đúng mà không phải thao tác
          * gì thêm. Chạy TUẦN TỰ, pool mỗi cửa hàng chỉ 5 kết nối. */
         let nvBan: { id: string; name: string } | null =
-            user ? { id: user.id, name: user.name } : null
+            nguoiLap ?? (user ? { id: user.id, name: user.name } : null)
         const nvBanId = String(txData.salespersonId || '').trim()
-        if (nvBanId && nvBanId !== req.user!.userId) {
+        if (nvBanId && nvBanId !== nvBan?.id) {
             const nv = await prisma.user.findFirst({
                 where: { id: nvBanId, employeeStatus: 'active' },
                 select: { id: true, name: true },
@@ -1184,8 +1251,8 @@ async function banHang(req: AuthRequest, res: Response) {
             amountReceived: txData.amountReceived || 0,
             change: txData.change || 0,
             status: txData.status || 'completed',
-            createdBy: req.user!.userId,
-            createdByName: user?.name || 'Admin',
+            createdBy: nguoiLap?.id ?? req.user!.userId,
+            createdByName: nguoiLap?.name ?? (user?.name || 'Admin'),
             /* NHÂN VIÊN ĐƯỢC TÍNH DOANH SỐ — do POS chọn, mặc định là chính
              * người đang bấm máy. Tên lấy TỪ DATABASE chứ không lấy tên client
              * gửi lên: client gửi gì cũng tin thì doanh số ai cũng sửa được. */

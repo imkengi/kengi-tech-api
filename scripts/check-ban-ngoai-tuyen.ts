@@ -6,6 +6,8 @@
  *   - gửi lại / hai lượt gửi cùng lúc ⇒ MỘT phiếu, một lần trừ kho; trùng số mà khác nội dung ⇒ 409, không coi là đã ghi;
  *   - phiếu mang đúng giờ bán, không vào kỳ đã khoá sổ, không quá cũ, đồng hồ máy chạy nhanh không làm rớt phiếu;
  *   - hàng / khách đã xoá ⇒ 409 có lý do (rơi vào khoá ngoại là 500, máy bán gửi lại mãi không xong);
+ *   - người khác gửi thay ⇒ phiếu vẫn đứng tên người bán, có dòng nhật ký; sai chi nhánh ⇒ 409, không ghi;
+ *   - bỏ phiếu trên máy ⇒ một dòng nhật ký cho chủ shop, không nói «đã bỏ» khi số đó đã vào sổ;
  *   - POST /api/transactions thường VẪN không cho client đặt số phiếu và ngày bán.
  *
  * Không DB: chạy requirePermission + validate + handler THẬT với storePrisma giả giữ phiếu trong bộ nhớ, khoá trùng số như unique thật.
@@ -24,17 +26,27 @@ const dung = (ten: string, ok: boolean, chiTiet?: unknown) => {
 const PHUT = 60_000, NGAY = 24 * 60 * PHUT
 const SO = 'HDM261227-101530-K7Q'
 
+const NGUOI: Record<string, any> = {
+    u1: { id: 'u1', name: 'Thu Ngân', permissions: '[]' },
+    u2: { id: 'u2', name: 'Chị Hoa', permissions: '[]' },
+}
+
 type Tuy = { banAm?: boolean; ton?: number; khoaDen?: string; hangMat?: boolean; khachMat?: boolean; kmMat?: boolean; chenTruocKhiGhi?: (kho: Map<string, any>) => void }
 
 /** Cửa hàng giả: phiếu nằm trong `phieu` (khoá = số phiếu), create trùng số ⇒ ném P2002 như Postgres. */
 function cuaHang(o: Tuy = {}) {
     const phieu = new Map<string, any>()
     const ghi: { ten: string; a: any }[] = []
+    const nhatKy: any[] = []
     let ton = o.ton ?? 10
     let chen = o.chenTruocKhiGhi
     const SP = { id: 'p1', name: 'Hàng A', sku: 'A1', productType: 'goods', baseUnit: 'Cái', costPrice: 50000, unitConversions: [] }
     const ham: Record<string, Record<string, (a?: any) => any>> = {
-        user: { findUnique: () => ({ id: 'u1', name: 'Thu Ngân', permissions: '[]' }), findFirst: () => null },
+        user: { findUnique: (a: any) => NGUOI[a?.where?.id] || null, findFirst: () => null },
+        auditLog: {
+            findFirst: (a: any) => nhatKy.find((n) => n.action === a.where.action && n.entityId === a.where.entityId) || null,
+            create: (a: any) => { nhatKy.push(a.data); return a.data },
+        },
         transaction: {
             findUnique: (a: any) => phieu.get(a?.where?.receiptNumber) || null,
             count: () => phieu.size,
@@ -99,7 +111,7 @@ function cuaHang(o: Tuy = {}) {
             return moHinh(model)
         },
     })
-    return { prisma, ghi, phieu, ton: () => ton }
+    return { prisma, ghi, phieu, nhatKy, ton: () => ton }
 }
 
 const cacBuoc = (router: any, method: string, duong: string): Function[] =>
@@ -110,7 +122,7 @@ async function goi(ch: ReturnType<typeof cuaHang>, router: any, method: string, 
         params: {}, query: {}, headers: {}, method: method.toUpperCase(), originalUrl: '/api/transactions', body: structuredClone(body),
         storePrisma: ch.prisma, user: { userId: 'u1', email: 'a@b.c', role: 'admin', storeSchema: 'store_thu', ...them.user }, ...them.req,
     }
-    const res: any = { ma: 200, than: null as any, headersSent: false, status(c: number) { this.ma = c; return this }, json(b: any) { this.than = b; this.headersSent = true; return this } }
+    const res: any = { ma: 200, get statusCode() { return this.ma }, than: null as any, headersSent: false, status(c: number) { this.ma = c; return this }, json(b: any) { this.than = b; this.headersSent = true; return this } }
     for (const b of cacBuoc(router, method, duong).slice(1)) { let tiep = false; await b(req, res, () => { tiep = true }); if (!tiep) break }
     await new Promise((r) => setTimeout(r, 10))
     return { ma: res.ma, than: res.than }
@@ -194,7 +206,49 @@ async function main() {
     dung('khuôn số không nhầm với số KiotViet / số web', !SO_PHIEU_MAY.test('HD025312284') && !SO_PHIEU_MAY.test(`HD${Date.now()}0001`) && SO_PHIEU_MAY.test(SO))
     dung('so phiếu: cùng tiền nhưng khác số dòng ⇒ không phải một phiếu', !cungMotPhieu({ total: 1000, items: [1, 2] }, { total: 1000, items: [1] }) && cungMotPhieu({ total: 1000, _count: { items: 1 } }, { total: 1000, items: [1] }))
 
-    // 8. đường bán thường không đổi luật
+    // 8. gửi thay, sai chi nhánh
+    const thay = cuaHang()
+    const g1 = await gui(thay, phieuMay({ nguoiBan: 'u2' }))
+    const dongGhi = thay.ghi.find((g) => g.ten === 'transaction.create')?.a?.data
+    dung('người khác gửi thay ⇒ phiếu đứng tên và tính doanh số cho NGƯỜI BÁN', g1.ma === 201 && dongGhi?.createdBy === 'u2' && dongGhi.createdByName === 'Chị Hoa' && dongGhi.salespersonId === 'u2', dongGhi)
+    dung('… và nhật ký ghi ai đã gửi', thay.nhatKy.length === 1 && thay.nhatKy[0].userId === 'u1' && thay.nhatKy[0].action === 'gui_thay_phieu' && thay.nhatKy[0].details.includes('Chị Hoa'), thay.nhatKy)
+    await gui(thay, phieuMay({ nguoiBan: 'u2' }))
+    dung('… gửi lại không thêm dòng nhật ký', thay.nhatKy.length === 1)
+    const minh = cuaHang()
+    await gui(minh, phieuMay({ nguoiBan: 'u1' }))
+    dung('tự gửi phiếu của mình ⇒ không có dòng «gửi thay»', minh.nhatKy.length === 0 && minh.ghi.find((g) => g.ten === 'transaction.create')?.a?.data?.createdBy === 'u1')
+    const mat = cuaHang()
+    const g2 = await gui(mat, phieuMay({ nguoiBan: 'da-xoa' }))
+    dung('tài khoản người bán không còn ⇒ vẫn ghi, đứng tên người gửi', g2.ma === 201 && mat.ghi.find((g) => g.ten === 'transaction.create')?.a?.data?.createdBy === 'u1')
+    const nvCN1 = { user: { branchId: 'cn-1', role: 'staff', permissions: ['pos.create_order'] } }
+    const saiCN = cuaHang()
+    const g3 = await gui(saiCN, phieuMay({ chiNhanh: 'cn-2' }), nvCN1)
+    dung('đang ở chi nhánh khác nơi bán ⇒ 409 SAI_CHI_NHANH, không ghi', g3.ma === 409 && g3.than?.code === 'SAI_CHI_NHANH' && saiCN.phieu.size === 0, g3)
+    dung('đúng chi nhánh ⇒ ghi', (await gui(saiCN, phieuMay({ chiNhanh: 'cn-1' }), nvCN1)).ma === 201)
+    saiCN.phieu.get(SO).branchId = 'cn-2'
+    const g4 = await gui(saiCN, phieuMay({ chiNhanh: 'cn-2' }), nvCN1)
+    dung('phiếu đã vào sổ ở chi nhánh bán, người gửi đã sang chi nhánh khác ⇒ vẫn trả daCo để máy thôi gửi', g4.ma === 200 && g4.than?.data?.daCo === true, g4)
+    dung('phiên chưa gắn chi nhánh ⇒ không chặn oan', (await gui(cuaHang(), phieuMay({ chiNhanh: 'cn-2' }))).ma === 201)
+
+    // 9. bỏ phiếu trên máy
+    const hoiSo = (ch: ReturnType<typeof cuaHang>, so: string) => goi(ch, transactionsRouter, 'get', '/ngoai-tuyen', undefined, { req: { query: { so } } })
+    const bo = cuaHang()
+    dung('hỏi một số chưa vào sổ ⇒ phieu: null', (await hoiSo(bo, SO)).than?.data?.phieu === null)
+    dung('hỏi số sai khuôn ⇒ 400', (await hoiSo(bo, 'HD1')).ma === 400)
+    const thanBo = { receiptNumber: SO, luc: '2026-12-27T03:15:30Z', boLuc: '2026-12-27T03:40:00Z', tong: 212000, nguoiBan: 'Chị Hoa', nguoiBo: 'Thu Ngân', vaoGio: false, hang: [{ ten: 'Hàng A', soLuong: 2 }] }
+    const guiBo = (ch: ReturnType<typeof cuaHang>, b: any) => goi(ch, transactionsRouter, 'post', '/ngoai-tuyen/bo', b)
+    const b1 = await guiBo(bo, thanBo)
+    const chu = bo.nhatKy[0]?.details || ''
+    dung('bỏ phiếu ⇒ một dòng nhật ký đủ số phiếu, tiền, ai bán, ai bỏ, giờ VN, hàng', b1.ma === 200 && bo.nhatKy.length === 1 && [SO, '212.000₫', 'Chị Hoa bán lúc 10:15 27/12/2026', 'Thu Ngân bỏ lúc 10:40 27/12/2026', '2 × Hàng A'].every((x) => chu.includes(x)), chu)
+    const b2 = await guiBo(bo, thanBo)
+    dung('báo lại ⇒ không thêm dòng', b2.ma === 200 && b2.than?.data?.daCo === true && bo.nhatKy.length === 1)
+    await gui(bo, p)
+    dung('số đã vào sổ ⇒ hỏi ra id', !!(await hoiSo(bo, SO)).than?.data?.phieu?.id)
+    const b3 = await guiBo(bo, thanBo)
+    dung('bỏ một phiếu đã vào sổ ⇒ 409 DA_GHI', b3.ma === 409 && b3.than?.code === 'DA_GHI', b3)
+    dung('thân bỏ phiếu thiếu tiền ⇒ 400', (await guiBo(cuaHang(), { ...thanBo, tong: undefined })).ma === 400)
+
+    // 10. đường bán thường không đổi luật
     const thuong = cuaHang()
     const t1 = await goi(thuong, transactionsRouter, 'post', '/', p)
     dung('POST / : client gửi số phiếu + ngày bán ⇒ vẫn bị bỏ', t1.ma === 201 && /^HD\d+$/.test(t1.than?.data?.receiptNumber) && thuong.ghi.find((g) => g.ten === 'transaction.create')?.a?.data?.transactionDate === null, t1.than?.data)
@@ -206,7 +260,11 @@ async function main() {
     Date.now = goc
     dung('POST / : trùng số do máy chủ cấp ⇒ vẫn tự đổi số rồi ghi', t3.ma === 201 && t2.phieu.size === 2, { ma: t3.ma, so: [...t2.phieu.keys()] })
 
-    // 9. khách đang nợ
+    const t4 = cuaHang()
+    await goi(t4, transactionsRouter, 'post', '/', phieuMay({ nguoiBan: 'u2', chiNhanh: 'cn-9' }))
+    dung('POST / : client tự khai người bán ⇒ vẫn bị bỏ', t4.ghi.find((g) => g.ten === 'transaction.create')?.a?.data?.createdBy === 'u1')
+
+    // 11. khách đang nợ
     const kh = cuaHang()
     const n1 = await goi(kh, customersRouter, 'get', '/', undefined, { req: { query: { coNo: '1', pageSize: '30' } } })
     const cau = kh.ghi.find((g) => g.ten === 'customer.findMany')?.a

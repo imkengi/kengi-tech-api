@@ -18,6 +18,8 @@
  *  không vào kỳ đã khoá sổ.
  * ═══════════════════════════════════════════════════════════════════════════ */
 
+import { gioVN } from './nguonPhieu'
+
 export const SO_PHIEU_MAY = /^HDM\d{6}-\d{6}-[A-Z][0-9A-Z]{2}$/
 export const BAN_LUI_TOI_DA_NGAY = 30
 
@@ -36,6 +38,16 @@ export function gioBanCuaMay(transactionDate: string, bayGio: Date = new Date())
         return { ok: false, loi: `Phiếu bán đã quá ${BAN_LUI_TOI_DA_NGAY} ngày — nhập lại bằng tay trên máy bán hàng để ghi vào hôm nay.` }
     }
     return { ok: true, luc: new Date(Math.min(t, bayGio.getTime())) }
+}
+
+/**
+ * Dòng nhật ký cho chủ shop khi thu ngân bỏ một phiếu bán lúc mất mạng: phiếu đó đã in cho khách, đã thu tiền mà không bao giờ vào sổ,
+ * nên đây là dấu vết duy nhất trên máy chủ.
+ */
+export function chuBoPhieu(b: { receiptNumber: string; luc: string; boLuc: string; tong: number; nguoiBan: string; nguoiBo: string; vaoGio: boolean; hang: { ten: string; soLuong: number }[] }): string {
+    const hang = b.hang.slice(0, 20).map((h) => `${h.soLuong} × ${h.ten}`).join('; ') + (b.hang.length > 20 ? `; và ${b.hang.length - 20} dòng nữa` : '')
+    return `Bỏ phiếu ${b.receiptNumber} (${Math.round(b.tong).toLocaleString('vi-VN')}₫) bán lúc mất mạng, chưa vào sổ: ${b.nguoiBan} bán lúc ${gioVN(new Date(b.luc))}, `
+        + `${b.nguoiBo} bỏ lúc ${gioVN(new Date(b.boLuc))}${b.vaoGio ? ' để sửa rồi thanh toán lại' : ''}. Hàng: ${hang}`
 }
 
 /**

@@ -105,6 +105,21 @@ export const CreateTransactionSchema = z.object({
 export const BanNgoaiTuyenSchema = CreateTransactionSchema.extend({
     receiptNumber: z.string().regex(SO_PHIEU_MAY, 'Số phiếu của máy không đúng khuôn HDM<ngày>-<giờ>-<máy>'),
     transactionDate: z.string().datetime({ offset: true, message: 'Giờ bán phải là giờ ISO' }),
+    // người bán và chi nhánh lúc bán: người khác gửi thay thì phiếu vẫn đứng tên người bán, không rơi vào ca của người gửi
+    nguoiBan: z.string().max(100).optional(),
+    chiNhanh: z.string().max(100).optional(),
+})
+
+/* Phiếu bán lúc mất mạng bị bỏ ngay trên máy, chưa hề vào sổ (POST /api/transactions/ngoai-tuyen/bo). */
+export const BoPhieuMaySchema = z.object({
+    receiptNumber: z.string().regex(SO_PHIEU_MAY, 'Số phiếu của máy không đúng khuôn HDM<ngày>-<giờ>-<máy>'),
+    luc: z.string().datetime({ offset: true }),
+    boLuc: z.string().datetime({ offset: true }),
+    tong: z.number().min(0),
+    nguoiBan: z.string().max(200),
+    nguoiBo: z.string().max(200),
+    vaoGio: z.boolean(),
+    hang: z.array(z.object({ ten: z.string().max(500), soLuong: z.number() })).max(500),
 })
 
 // ─── Customers ────────────────────────────────────────────────────────────────
