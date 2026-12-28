@@ -74,6 +74,12 @@ class PhieuGocDaDoi extends XungDotSuaPhieu {
         this.data = { daThu: Number(nay.amountReceived) || 0, trangThai: nay.status }
     }
 }
+/** Số phiếu máy bán đã báo BỎ (POST /ngoai-tuyen/bo) — 409 kèm mã DA_BO. */
+class PhieuMayDaBo extends StockConflictError {
+    constructor(so: string, luc: Date) {
+        super(`Phiếu ${so} đã được bỏ trên máy bán hàng (máy báo về lúc ${gioVN(luc)}), có thể đã bán lại bằng phiếu khác, nên không ghi vào sổ. Tìm trong màn Hoá đơn trước khi lập phiếu mới.`)
+    }
+}
 const phieuGocKhac = (nay: { amountReceived: number | null; status: string }, thay: { daThu: number; trangThai: string }) =>
     Math.abs((Number(nay.amountReceived) || 0) - thay.daThu) >= 1 || nay.status !== thay.trangThai
 
@@ -895,6 +901,9 @@ const timPhieuMayDaBo = (prisma: any, so: string) => prisma.auditLog.findFirst({
     select: { id: true, createdAt: true },
 })
 
+/** Gửi và báo bỏ CÙNG một số phải nối đuôi nhau: chạy cùng lúc thì bên nào cũng thấy số còn trống ⇒ phiếu vào sổ mà máy đã bỏ (28/12/2026). */
+const khoaSoPhieuMay = (tx: any, so: string) => tx.$queryRawUnsafe(`SELECT 1 AS ok FROM pg_advisory_xact_lock(hashtext($1))`, `phieu-may:${so}`)
+
 /** Trả lời một phiếu ĐÃ GHI ở lượt gửi trước: đúng phiếu đó thì coi như xong, khác nội dung thì nói rõ, không bao giờ ghi thêm.
  *  `chiNhanh` = chi nhánh máy ghi trên phiếu: trùng chi nhánh của phiếu đã ghi thì người gửi đang đứng ở chi nhánh khác vẫn được trả lời.
  *  Phiếu ghi lúc phiên chưa gắn chi nhánh (branchId null) không thuộc chi nhánh nào để mà giấu: người ở chi nhánh gửi thay mà nghe «phiếu
@@ -937,10 +946,7 @@ router.post('/ngoai-tuyen', authMiddleware, requirePermission('pos.create_order'
          * khi máy chạy từ một bản chép cũ của thư mục dữ liệu ⇒ ghi là trừ kho và tính nợ khách lần hai (28/12/2026). */
         const daBo = await timPhieuMayDaBo(prisma, req.body.receiptNumber)
         if (daBo) {
-            res.status(409).json({
-                success: false, code: 'DA_BO',
-                error: `Phiếu ${req.body.receiptNumber} đã được bỏ trên máy bán hàng (máy báo về lúc ${gioVN(daBo.createdAt)}), có thể đã bán lại bằng phiếu khác, nên không ghi vào sổ. Tìm trong màn Hoá đơn trước khi lập phiếu mới.`,
-            })
+            res.status(409).json({ success: false, code: 'DA_BO', error: new PhieuMayDaBo(req.body.receiptNumber, daBo.createdAt).message })
             return
         }
         // Đổi chi nhánh đúng lúc máy đang gửi: phiếu phải trừ kho và lên doanh số ở chi nhánh đã bán
@@ -1008,21 +1014,24 @@ router.post('/ngoai-tuyen/bo', authMiddleware, requirePermission('pos.create_ord
     try {
         const prisma = req.storePrisma!
         const so = req.body.receiptNumber
-        if (await prisma.transaction.findUnique({ where: { receiptNumber: so }, select: { id: true } })) {
-            res.status(409).json({ success: false, code: 'DA_GHI', error: `Phiếu ${so} đã nằm trong sổ máy chủ.` })
-            return
-        }
-        const daBao = await timPhieuMayDaBo(prisma, so)
-        if (!daBao) {
-            const nguoiGui = await prisma.user.findUnique({ where: { id: req.user!.userId }, select: { name: true } })
-            await prisma.auditLog.create({
+        const nguoiGui = await prisma.user.findUnique({ where: { id: req.user!.userId }, select: { name: true } })
+        const kq = await prisma.$transaction(async (tx) => {
+            await khoaSoPhieuMay(tx, so)
+            if (await tx.transaction.findUnique({ where: { receiptNumber: so }, select: { id: true } })) return 'da_ghi'
+            if (await timPhieuMayDaBo(tx, so)) return 'da_bao'
+            await tx.auditLog.create({
                 data: {
                     userId: req.user!.userId, userName: nguoiGui?.name || req.body.nguoiBo, action: 'bo_phieu_may', entity: 'Transaction', entityId: so,
                     details: chuBoPhieu(req.body),
                 },
             })
+            return 'moi'
+        }, { timeout: 30000 })
+        if (kq === 'da_ghi') {
+            res.status(409).json({ success: false, code: 'DA_GHI', error: `Phiếu ${so} đã nằm trong sổ máy chủ.` })
+            return
         }
-        res.json({ success: true, data: { daCo: !!daBao } })
+        res.json({ success: true, data: { daCo: kq === 'da_bao' } })
     } catch (err) {
         console.error('Offline discard log error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })
@@ -1369,6 +1378,11 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
             createData.receiptNumber = receiptNumber
             try {
                 transaction = await prisma.$transaction(async (tx) => {
+                    if (txData.receiptNumber) {
+                        await khoaSoPhieuMay(tx, txData.receiptNumber)
+                        const daBo = await timPhieuMayDaBo(tx, txData.receiptNumber)
+                        if (daBo) throw new PhieuMayDaBo(txData.receiptNumber, daBo.createdAt)
+                    }
                     const created = await tx.transaction.create({
                         data: createData,
                         include: {
@@ -1874,7 +1888,10 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
     } catch (err) {
         // Hết hàng khi trừ kho trong transaction → đã rollback toàn bộ, trả 409
         if (err instanceof StockConflictError) {
-            res.status(409).json({ success: false, error: err.message, ...(err instanceof PhieuGocDaDoi ? { code: 'PHIEU_GOC_DA_DOI', data: err.data } : {}) })
+            res.status(409).json({
+                success: false, error: err.message, ...(err instanceof PhieuMayDaBo ? { code: 'DA_BO' } : {}),
+                ...(err instanceof PhieuGocDaDoi ? { code: 'PHIEU_GOC_DA_DOI', data: err.data } : {}),
+            })
             return
         }
         console.error('Create transaction error:', err)
