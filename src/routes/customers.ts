@@ -17,6 +17,7 @@ import { COT_HOA_DON_KHACH } from '../lib/hoaDonKhach'
 import { traMst, LoiTraMst, boSungTuMst } from '../lib/traMst'
 import { docNgayPhieuThu, MA_PHIEU_THU_KV, maTuDongTraNoKV } from '../lib/phieuThuKiotViet'
 import { docGioTraNoHoaDon, coChuThanhToanNo } from '../lib/traNoTheoHoaDon'
+import { idKhachKhongDau } from '../lib/timKhachKhongDau'
 
 const router = Router()
 
@@ -93,6 +94,8 @@ router.get('/', authMiddleware, requirePermission('customers.view'), async (req:
                 { taxCode: { contains: String(search).replace(/\s+/g, '') } },
                 { invoiceCompanyName: { contains: search as string, mode: 'insensitive' } },
             ]
+            const khongDau = await idKhachKhongDau(prisma, String(search))
+            if (khongDau.length) where.OR.push({ id: { in: khongDau } })
         }
         if (groupId) where.groupId = groupId
         if (salesUserId) where.salesUserId = salesUserId
