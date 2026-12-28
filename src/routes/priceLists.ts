@@ -4,6 +4,7 @@ import { requireRole } from '../middleware/roleMiddleware'
 import { validate } from '../middleware/validate'
 import { CreatePriceListSchema, UpdatePriceListSchema, CreatePriceRuleSchema, UpdatePriceRuleSchema } from '../schemas'
 import { cacheGet, cacheSet, cacheDel } from '../lib/cache'
+import { xemGiaVon } from '../lib/anTruongTheoQuyen'
 
 const router = Router()
 
@@ -237,6 +238,8 @@ router.get('/:id/items', authMiddleware, async (req: AuthRequest, res: Response)
         const prisma = req.storePrisma!
         const plId = String(req.params.id)
         const search = String(req.query.search || '')
+        // Quầy (thu ngân không có quyền nào của mục Bảng giá) đọc đường này để tính tiền ⇒ không khoá cả đường, chỉ bỏ giá vốn
+        const xemVon = await xemGiaVon(req)
 
         const items = await prisma.priceListItem.findMany({
             where: { priceListId: plId },
@@ -263,7 +266,7 @@ router.get('/:id/items', authMiddleware, async (req: AuthRequest, res: Response)
                 productName: prod?.name || 'Sản phẩm đã xóa',
                 sku: prod?.sku || '',
                 sellingPrice: prod?.sellingPrice || 0,
-                costPrice: prod?.costPrice || 0,
+                ...(xemVon ? { costPrice: prod?.costPrice || 0 } : {}),
                 categoryName: prod?.category?.name || '',
             }
         })

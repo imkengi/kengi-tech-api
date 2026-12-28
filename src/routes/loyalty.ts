@@ -1,13 +1,38 @@
-import { Router, Response } from 'express'
+import { Router, Response, NextFunction } from 'express'
+import type { z } from 'zod'
 import { authMiddleware, AuthRequest } from '../middleware/auth'
+import { requirePermission } from '../middleware/permissionMiddleware'
 import { validate } from '../middleware/validate'
 import { CreateLoyaltyMemberSchema, UpdateLoyaltyMemberSchema, LoyaltyPointsSchema } from '../schemas'
 import { cacheGet, cacheSet, cacheDel } from '../lib/cache'
 
 const router = Router()
 
+/* QUYỀN (28/12/2026) — mỗi route đòi một ô của mục «Tích điểm» ở Cài đặt › Phân quyền. Mục đó không có ô Thêm / Sửa / Xoá nên
+ * thành viên đi theo ô gần nghĩa nhất: thêm = Cộng điểm, sửa = Đổi hạng | Cấu hình, xoá = Cấu hình. Nhân viên bán hàng có sẵn
+ * Xem + Cộng điểm + Đổi thưởng (lib/rolePermissions) nên vẫn ghi danh khách, cộng điểm, đổi thưởng; quản lý có cả mục.
+ * Điểm cộng lúc BÁN không đi qua đây (transactions.ts cộng vào Customer.loyaltyPoints) ⇒ quầy không cần ô nào. */
+const XEM = requirePermission('loyalty.view')
+const CONG_DIEM = requirePermission('loyalty.add_points')
+const SUA_THANH_VIEN = requirePermission('loyalty.adjust_tier', 'loyalty.config')
+const XOA_THANH_VIEN = requirePermission('loyalty.config')
+
+/** Mỗi việc một ô — thêm việc mới vào LoyaltyPointsSchema mà quên khai ở đây là lỗi kiểu. */
+const KHOA_DIEM: Record<z.infer<typeof LoyaltyPointsSchema>['action'], ReturnType<typeof requirePermission>> = {
+    earn: CONG_DIEM,
+    bonus: CONG_DIEM,
+    redeem: requirePermission('loyalty.redeem', 'loyalty.deduct_points'),
+    expire: requirePermission('loyalty.deduct_points'),
+}
+/** Việc nằm trong body ⇒ đứng SAU validate: tới đây action chắc chắn là một trong bốn việc trên. */
+const khoaTheoViec = (req: AuthRequest, res: Response, next: NextFunction) =>
+    KHOA_DIEM[req.body.action as keyof typeof KHOA_DIEM](req, res, next)
+/** Ghi danh thẳng vào hạng cao cũng là đổi hạng. */
+const khoaHangKhiThem = (req: AuthRequest, res: Response, next: NextFunction) =>
+    !req.body.tier || req.body.tier === 'bronze' ? next() : SUA_THANH_VIEN(req, res, next)
+
 // GET /api/loyalty/stats
-router.get('/stats', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/stats', authMiddleware, XEM, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const members = await prisma.loyaltyMember.findMany({
@@ -28,7 +53,7 @@ router.get('/stats', authMiddleware, async (req: AuthRequest, res: Response) => 
 })
 
 // GET /api/loyalty
-router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/', authMiddleware, XEM, async (req: AuthRequest, res: Response) => {
     try {
         const schema = req.user?.storeSchema || 'default'
         const cacheKey = `${schema}:loyalty:${JSON.stringify(req.query)}`
@@ -57,7 +82,7 @@ router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
 })
 
 // POST /api/loyalty — Create member
-router.post('/', authMiddleware, validate(CreateLoyaltyMemberSchema), async (req: AuthRequest, res: Response) => {
+router.post('/', authMiddleware, CONG_DIEM, validate(CreateLoyaltyMemberSchema), khoaHangKhiThem, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const { name, phone, customerId, tier } = req.body
@@ -75,7 +100,7 @@ router.post('/', authMiddleware, validate(CreateLoyaltyMemberSchema), async (req
 })
 
 // POST /api/loyalty/:id/points — Add/redeem points
-router.post('/:id/points', authMiddleware, validate(LoyaltyPointsSchema), async (req: AuthRequest, res: Response) => {
+router.post('/:id/points', authMiddleware, validate(LoyaltyPointsSchema), khoaTheoViec, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const loyaltyId = String(req.params.id)
@@ -121,7 +146,7 @@ router.post('/:id/points', authMiddleware, validate(LoyaltyPointsSchema), async 
 })
 
 // PUT /api/loyalty/:id
-router.put('/:id', authMiddleware, validate(UpdateLoyaltyMemberSchema), async (req: AuthRequest, res: Response) => {
+router.put('/:id', authMiddleware, SUA_THANH_VIEN, validate(UpdateLoyaltyMemberSchema), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const loyId = String(req.params.id)
@@ -144,7 +169,7 @@ router.put('/:id', authMiddleware, validate(UpdateLoyaltyMemberSchema), async (r
 })
 
 // DELETE /api/loyalty/:id
-router.delete('/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.delete('/:id', authMiddleware, XOA_THANH_VIEN, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         await prisma.loyaltyMember.delete({ where: { id: String(req.params.id) } })

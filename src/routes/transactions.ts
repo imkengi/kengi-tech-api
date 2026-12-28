@@ -2874,7 +2874,7 @@ router.put('/:id/lay-hoa-don', authMiddleware, requirePermission('pos.create_ord
  * Bản trước chỉ có authMiddleware: bất kỳ tài khoản đăng nhập nào (tài xế, nhân
  * viên bảo hành...) cũng sửa/xoá được số hoá đơn VAT của MỌI chi nhánh, vì hàm
  * tra phiếu ở dưới cũng không kiểm chi nhánh. */
-router.put('/:id/vat', authMiddleware, requirePermission('pos.create_order'), async (req: AuthRequest, res: Response) => {
+router.put('/:id/vat', authMiddleware, requirePermission('einvoice.issue', 'tax.edit'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const branchId = getBranchId(req)

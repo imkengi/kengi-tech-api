@@ -1,17 +1,19 @@
 import { Router, Response } from 'express'
 import { authMiddleware, AuthRequest } from '../middleware/auth'
 import { requireRole } from '../middleware/roleMiddleware'
+import { xemSoDuNganHang, boSoDu } from '../lib/anTruongTheoQuyen'
 
 const router = Router()
 
 // ─── Bank Accounts — thin wrapper around /api/tax/hkd/bank-accounts ─────────
 
 // GET /api/bank-accounts
+// MỞ cho mọi người đăng nhập: quầy (web, app PC, Android) chọn tài khoản nhận chuyển khoản + hiện QR. Số dư thì theo quyền.
 router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
         const accounts = await prisma.bankAccount.findMany({ orderBy: { createdAt: 'asc' } })
-        res.json({ success: true, data: accounts })
+        res.json({ success: true, data: (await xemSoDuNganHang(req)) ? accounts : accounts.map(boSoDu) })
     } catch (err) {
         console.error('Get bank accounts error:', err)
         res.status(500).json({ success: false, error: 'Lỗi khi lấy danh sách tài khoản ngân hàng' })

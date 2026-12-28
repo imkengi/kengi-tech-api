@@ -22,6 +22,8 @@
 import { Router, Response } from 'express'
 import { authMiddleware, AuthRequest, getBranchId, getBranchFilter } from '../middleware/auth'
 import { requireRole } from '../middleware/roleMiddleware'
+import { requirePermission } from '../middleware/permissionMiddleware'
+import { QUYEN_NGAN_HANG, xemSoDuNganHang, boSoDu } from '../lib/anTruongTheoQuyen'
 import { errMsg, guiLoi } from '../lib/errorResponse'
 import { postExpenseJournal, TK_CHI_PHI } from '../lib/autoJournalPurchase'
 import { khoaSoChan, loiKhoaSo } from '../lib/periodLock'
@@ -29,6 +31,10 @@ import { ngayButToan } from '../lib/vnTime'
 import { conLaiPhieu, neoNoTheoTongNcc, keHoachGachNo, type PhieuNeo } from '../lib/congNoNcc'
 
 const router = Router()
+
+/* Đường ĐỌC (28/12/2026) đòi đúng quyền mở trang Ngân Hàng Điện Tử trên web (tax.view). Không nhận thêm cashflow.view_balance: theo
+ * cách khớp họ quyền (lib/rolePermissions), ô «Xem» của Thu chi thoả luôn khoá đó ⇒ người chỉ ghi thu chi đọc được sao kê. */
+const XEM = requirePermission(QUYEN_NGAN_HANG)
 
 const round2 = (v: any) => Math.round((Number(v) || 0) * 100) / 100
 
@@ -143,14 +149,16 @@ const sameDay = (a: Date, b: Date) =>
 // ═════════════════════════════════════════════════════════════════════════════
 
 // GET /api/ebanking/accounts
-router.get('/accounts', authMiddleware, async (req: AuthRequest, res: Response) => {
+// Hộp thoại «Trích xuất» của Hộp thư cũng đọc đường này để chọn tài khoản ghi giao dịch vào ⇒ người quản hộp thư (đúng ô mà
+// nút đó và POST /mailbox/scan-transactions đòi) vào được, nhưng không kèm số dư
+router.get('/accounts', authMiddleware, requirePermission(QUYEN_NGAN_HANG, 'mailbox.manage'), async (req: AuthRequest, res: Response) => {
     try {
         await ensureTables(req)
         const prisma = req.storePrisma! as any
         const where: any = { ...getBranchFilter(req) }
         if (req.query.status) where.status = String(req.query.status)
         const data = await prisma.bankAccount.findMany({ where, orderBy: { createdAt: 'asc' } })
-        res.json({ success: true, data })
+        res.json({ success: true, data: (await xemSoDuNganHang(req)) ? data : data.map(boSoDu) })
     } catch (err: any) {
         console.error('GET /ebanking/accounts error:', err)
         guiLoi(res, err)
@@ -188,7 +196,7 @@ router.post('/accounts', authMiddleware, requireRole('admin', 'manager', 'supera
 })
 
 // GET /api/ebanking/accounts/:id
-router.get('/accounts/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/accounts/:id', authMiddleware, XEM, async (req: AuthRequest, res: Response) => {
     try {
         await ensureTables(req)
         const prisma = req.storePrisma! as any
@@ -248,7 +256,7 @@ router.delete('/accounts/:id', authMiddleware, requireRole('admin', 'manager', '
 })
 
 // GET /api/ebanking/accounts/:id/balance
-router.get('/accounts/:id/balance', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/accounts/:id/balance', authMiddleware, XEM, async (req: AuthRequest, res: Response) => {
     try {
         await ensureTables(req)
         const prisma = req.storePrisma! as any
@@ -278,7 +286,7 @@ router.get('/accounts/:id/balance', authMiddleware, async (req: AuthRequest, res
 // ═════════════════════════════════════════════════════════════════════════════
 
 // GET /api/ebanking/accounts/:id/transactions
-router.get('/accounts/:id/transactions', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/accounts/:id/transactions', authMiddleware, XEM, async (req: AuthRequest, res: Response) => {
     try {
         await ensureTables(req)
         const prisma = req.storePrisma! as any
@@ -778,7 +786,7 @@ function toFeTxn(t: any, accNameById?: Map<string, string>): any {
 }
 
 // GET /api/ebanking/transactions?accountId=&from=&to=&reconciled=
-router.get('/transactions', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/transactions', authMiddleware, XEM, async (req: AuthRequest, res: Response) => {
     try {
         await ensureTables(req)
         const prisma = req.storePrisma! as any
@@ -955,7 +963,7 @@ router.post('/reconcile/auto', authMiddleware, requireRole('admin', 'manager', '
 })
 
 // GET /api/ebanking/overview — tổng quan theo shape FE (kèm unreconciledAmount + series 6 tháng)
-router.get('/overview', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/overview', authMiddleware, XEM, async (req: AuthRequest, res: Response) => {
     try {
         await ensureTables(req)
         const prisma = req.storePrisma! as any
@@ -1009,7 +1017,7 @@ router.get('/overview', authMiddleware, async (req: AuthRequest, res: Response) 
 })
 
 // GET /api/ebanking/dashboard — tổng quan
-router.get('/dashboard', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/dashboard', authMiddleware, XEM, async (req: AuthRequest, res: Response) => {
     try {
         await ensureTables(req)
         const prisma = req.storePrisma! as any
@@ -1071,7 +1079,7 @@ function maskConfig(c: any) {
 }
 
 // GET /api/ebanking/connections — list configured bank connections (secrets masked)
-router.get('/connections', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/connections', authMiddleware, XEM, async (req: AuthRequest, res: Response) => {
     try {
         await ensureTables(req)
         const prisma = req.storePrisma! as any

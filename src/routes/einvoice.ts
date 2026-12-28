@@ -1136,7 +1136,7 @@ export async function issueInvoiceForTransaction(
     return { success: result.success, error: result.errorMessage || undefined, invoiceNumber: result.invoiceNumber, record, goiNcc: true, quaHan: result.quaHan }
 }
 
-router.post('/issue/:transactionId', einvoiceAuth, requireRole('admin', 'manager'), async (req: AuthRequest, res: Response) => {
+router.post('/issue/:transactionId', einvoiceAuth, requireRole('admin', 'manager', 'owner'), async (req: AuthRequest, res: Response) => {
     try {
         await ensureTables(req)
         const prisma = req.storePrisma! as any

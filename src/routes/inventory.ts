@@ -14,6 +14,7 @@ import { emitStockChanged } from '../lib/webhookDispatch'
 import { postStockAdjustJournal } from '../lib/autoJournalPurchase'
 import { docThamSoTonKho, cauTonKho } from '../lib/danhSachTonKho'
 import { quyDoiDongMaGop, LoiQuyDoiMaGop } from '../lib/quyDoiMaGop'
+import { xemGiaVonTheKho, dongGhiGiaBan, boGiaVonDongKho } from '../lib/anTruongTheoQuyen'
 
 const router = Router()
 
@@ -359,19 +360,24 @@ router.get('/transactions', authMiddleware, async (req: AuthRequest, res: Respon
 
         const conv = (v: any) => mergedRate === 1 ? v
             : (typeof v === 'number' ? Math.round((v / mergedRate) * 100) / 100 : v)
+        const xemVon = await xemGiaVonTheKho(req)
         res.json({
-            data: transactions.map(t => ({
-                ...t,
-                createdAt: t.createdAt.toISOString(),
-                ...(mergedRate === 1 ? {} : {
-                    quantity: conv((t as any).quantity),
-                    stockBefore: conv((t as any).stockBefore),
-                    stockAfter: conv((t as any).stockAfter),
-                    // Đơn giá đi ngược chiều số lượng để thành tiền không đổi
-                    unitPrice: (t as any).unitPrice ? Math.round((t as any).unitPrice * mergedRate) : (t as any).unitPrice,
-                    quyDoiTu: mergedRate,
-                }),
-            })),
+            data: transactions.map(t => {
+                const dong = {
+                    ...t,
+                    createdAt: t.createdAt.toISOString(),
+                    ...(mergedRate === 1 ? {} : {
+                        quantity: conv((t as any).quantity),
+                        stockBefore: conv((t as any).stockBefore),
+                        stockAfter: conv((t as any).stockAfter),
+                        // Đơn giá đi ngược chiều số lượng để thành tiền không đổi
+                        unitPrice: (t as any).unitPrice ? Math.round((t as any).unitPrice * mergedRate) : (t as any).unitPrice,
+                        quyDoiTu: mergedRate,
+                    }),
+                }
+                // Bỏ giá vốn SAU CÙNG — khối quy đổi mã gộp ở trên gán lại unitPrice
+                return xemVon ? dong : boGiaVonDongKho(dong)
+            }),
             total, page: pageNum, pageSize: size, totalPages: Math.ceil(total / size),
         })
     } catch (err) {
@@ -957,6 +963,7 @@ router.get('/stock-card/:productId', authMiddleware, async (req: AuthRequest, re
         const prisma = req.storePrisma!
         const { productId } = req.params
         const { startDate, endDate } = req.query
+        const xemVon = await xemGiaVonTheKho(req)
 
         const product = await prisma.product.findUnique({
             where: { id: String(productId) },
@@ -1047,7 +1054,7 @@ router.get('/stock-card/:productId', authMiddleware, async (req: AuthRequest, re
                 quantityIn: qty > 0 ? qty : 0,
                 quantityOut: qty < 0 ? Math.abs(qty) : 0,
                 balanceAfter: runningBalance,
-                unitPrice: tx.unitPrice || 0,
+                ...(xemVon || dongGhiGiaBan(tx.referenceType) ? { unitPrice: tx.unitPrice || 0 } : {}),
                 reason: tx.reason,
                 supplierName: tx.supplierName,
                 customerName: (tx as any).customerName,
@@ -1063,7 +1070,7 @@ router.get('/stock-card/:productId', authMiddleware, async (req: AuthRequest, re
                     name: product.name,
                     sku: product.sku,
                     currentStock: tonHienTai,
-                    costPrice: product.costPrice,
+                    ...(xemVon ? { costPrice: product.costPrice } : {}),
                 },
                 // chi nhánh đang xem (null = cả cửa hàng) — tồn hiện tại & số dư chạy theo chi nhánh này
                 chiNhanh: chiNhanhXem ? { id: chiNhanhXem.id, name: chiNhanhXem.name, laChiNhanhChinh: chiNhanhXem.isMainBranch } : null,
