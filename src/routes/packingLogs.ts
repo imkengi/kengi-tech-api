@@ -56,6 +56,15 @@ function ngayLamViec(d: Date): Date {
  *  nhầm sang mã khác, báo «đã đóng rồi» cho một đơn chưa đóng. */
 const khongKeHoaThuong = (ma: string) => ({ equals: ma.replace(/[\\%_]/g, '\\$&'), mode: 'insensitive' })
 
+/** Câu tra TRƯỚC khi ghi bị hỏng. POST /: vẫn ghi, như chưa tra ra gì; trạm web và app trước 0.8.0 không gửi lại nên trả lỗi là mất hẳn lượt đóng.
+ *  /ghi-bu: trạm còn giữ lượt và tự gửi lại ⇒ để lỗi, kẻo một lượt thành hai dòng mang hai mã. Thiếu cột / thiếu bảng (P2022 / P2021) thì gửi lại
+ *  cũng vậy ⇒ đường nào cũng ghi. */
+const traHong = (bu: boolean) => (e: any): null => {
+    if (bu && e?.code !== 'P2022' && e?.code !== 'P2021') throw e
+    console.error('[packing-logs] câu tra trước khi ghi bị lỗi, vẫn ghi lượt đóng:', e?.message || e)
+    return null
+}
+
 /**
  * `luu` = mã để LƯU. Một đơn một mã trong nhật ký (28/12/2026): tem in cả mã vận đơn lẫn mã đơn, quét mã nào cũng lưu MÃ VẬN ĐƠN của đơn — bảng
  * điều khiển đơn online, tin nhắc sắp trễ và bot kiểm gói đều nối nhật ký với đơn qua mã đó. Đúng từng chữ như trong đơn: bảng điều khiển so
@@ -63,12 +72,12 @@ const khongKeHoaThuong = (ma: string) => ({ equals: ma.replace(/[\\%_]/g, '\\$&'
  * chưa đồng bộ về) ⇒ mã vừa quét, chữ HOA như tem của mọi ĐVVC.
  * `cung` = mọi mã của đơn đó, để nhận ra lượt đã ghi bằng mã khác (dòng cũ, hoặc ghi lúc đơn chưa có mã vận đơn).
  */
-async function maDeLuu(prisma: any, ma: string): Promise<{ luu: string; cung: string[] }> {
+async function maDeLuu(prisma: any, ma: string, bu: boolean): Promise<{ luu: string; cung: string[] }> {
     const don = await prisma.onlineOrder.findFirst({
         where: { OR: [{ trackingNumber: khongKeHoaThuong(ma) }, { orderNumber: khongKeHoaThuong(ma) }, { externalOrderId: khongKeHoaThuong(ma) }] },
         select: { trackingNumber: true, orderNumber: true, externalOrderId: true },
         orderBy: { createdAt: 'desc' },
-    })
+    }).catch(traHong(bu))
     const vanDon = String(don?.trackingNumber || '').trim()
     const cuaDon = [vanDon, don?.orderNumber, don?.externalOrderId].filter(Boolean) as string[]
     return {
@@ -137,8 +146,8 @@ const ghiLuotDong = (bu: boolean) =>
 
             /* Đóng lại cùng một đơn trong ngày KHÔNG đếm thêm, dù lần này quét mã khác của đơn. Khoá duy nhất của bảng phân biệt hoa
              * thường nên tìm trước; hai lượt gửi đua nhau thì còn khoá đó — nuốt lỗi trùng cho êm. */
-            const ma = await maDeLuu(prisma, maQuet)
-            let daGhi = !(await prisma.packingLog.findFirst({ where: { userId, workDate, OR: theoCacMa(ma.cung) }, select: { id: true } }))
+            const ma = await maDeLuu(prisma, maQuet, bu)
+            let daGhi = !(await prisma.packingLog.findFirst({ where: { userId, workDate, OR: theoCacMa(ma.cung) }, select: { id: true } }).catch(traHong(bu)))
             if (daGhi) {
                 try {
                     await prisma.packingLog.create({

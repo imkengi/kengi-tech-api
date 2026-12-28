@@ -12,6 +12,8 @@
  *    ngày quét hai mã của một đơn vẫn là một lượt, dòng cũ lưu mã khác vẫn nhận ra. /kiem-trung giữ nguyên dạng và KHÔNG tra đơn.
  *  - LƯỢT KHÁC: ghi được mà đơn đã có người khác đóng (hoặc chính người đó, ngày khác) ⇒ trả thêm lanKhac { nguoiDong, luc } của lượt gần nhất;
  *    không có / đọc hỏng / trungLap ⇒ KHÔNG có khoá này, việc ghi vẫn xong.
+ *  - TRA TRƯỚC KHI GHI BỊ HỎNG (tìm đơn, tìm lượt cũ): POST / vẫn ghi, vì trạm web và app trước 0.8.0 không gửi lại; /ghi-bu trả lỗi cho trạm gửi
+ *    lại, trừ khi cửa hàng thiếu cột / thiếu bảng.
  *
  * Không DB: handler THẬT (bỏ authMiddleware) trên kho giả có khoá duy nhất như Postgres; so không kể hoa thường = ILIKE, % và _ là ký tự đại diện
  * như Prisma gửi xuống thật. Đồng hồ ghim 08:02 sáng 28/12/2026 giờ VN. Mã đơn đều là mã giả.
@@ -64,16 +66,17 @@ function khop(r: Hang, where: Hang = {}): boolean {
     })
 }
 const chon = (r: Hang, select?: Hang) => (select ? Object.fromEntries(Object.keys(select).map((k) => [k, r[k] ?? null])) : { ...r })
-function taoKho(o: { don?: Hang[]; dong?: Hang[]; cong?: Hang[]; congHong?: boolean; khacHong?: boolean } = {}) {
+const loiCsdl = (code?: string) => Object.assign(new Error("Can't reach database server"), code ? { code } : {})
+/** `hong` = câu nào của bảng nào ném lỗi gì (trả falsy ⇒ chạy bình thường). */
+function taoKho(o: { don?: Hang[]; dong?: Hang[]; cong?: Hang[]; hong?: (ten: string, a: Hang) => any } = {}) {
     const bang: Record<string, Hang[]> = { onlineOrder: o.don || [], packingLog: o.dong || [], attendance: o.cong || [], user: NGUOI }
     let stt = 0
     const daDoc: string[] = []
     const lam = (ten: string) => {
-        const hong = () => { if (o.congHong && ten === 'attendance') throw new Error('bảng công hỏng') }
+        const hong = (a: any) => { const e = o.hong?.(ten, a); if (e) throw e }
         const tim = (a: any = {}) => {
-            hong()
             daDoc.push(ten)
-            if (o.khacHong && ten === 'packingLog' && a.where?.NOT) throw Object.assign(new Error("Can't reach database server"), { code: 'P1001' })
+            hong(a)
             const ds = (bang[ten] || []).filter((r) => khop(r, a.where))
             const [cot, chieu] = Object.entries(a.orderBy || {})[0] || []
             return (cot ? [...ds].sort((x, y) => (so(x[cot]) - so(y[cot])) * (chieu === 'desc' ? -1 : 1)) : ds).slice(0, a.take ?? Infinity).map((r) => chon(r, a.select))
@@ -82,7 +85,7 @@ function taoKho(o: { don?: Hang[]; dong?: Hang[]; cong?: Hang[]; congHong?: bool
             findMany: async (a: any) => tim(a), findFirst: async (a: any) => tim(a)[0] ?? null, findUnique: async (a: any) => tim(a)[0] ?? null,
             count: async (a: any) => tim(a).length, groupBy: async () => [],
             create: async (a: any) => {
-                hong()
+                hong(a)
                 if (ten === 'packingLog' && bang.packingLog.some((r) => r.userId === a.data.userId && r.orderCode === a.data.orderCode && so(r.workDate) === so(a.data.workDate))) {
                     throw Object.assign(new Error('Unique constraint failed'), { code: 'P2002' })
                 }
@@ -90,7 +93,7 @@ function taoKho(o: { don?: Hang[]; dong?: Hang[]; cong?: Hang[]; congHong?: bool
                 bang[ten].push(r)
                 return r
             },
-            update: async (a: any) => { hong(); return Object.assign(bang[ten].find((r) => r.id === a.where.id)!, a.data) },
+            update: async (a: any) => { hong(a); return Object.assign(bang[ten].find((r) => r.id === a.where.id)!, a.data) },
         }
     }
     const prisma: any = new Proxy({}, { get: (_t, ten: string) => (ten === 'then' ? undefined : lam(ten)) })
@@ -187,7 +190,7 @@ async function main() {
         const t = await thu({ status, checkIn: null, checkOut: null }, '27 21:10')
         dung(`ngày quản lý đã chốt «${status}» ⇒ ghi lượt đóng, KHÔNG điền giờ vào ca`, t.r.d.daGhi && t.x.dong.length === 1 && t.r.d.chamCong === 'boQua' && bang(t.c, [HOM_QUA, null, null, status]), t)
     }
-    const hong = taoKho({ congHong: true })
+    const hong = taoKho({ hong: (ten) => ten === 'attendance' && new Error('bảng công hỏng') })
     const h = await bu(hong, 'TESTVN007', vn('27 21:10'))
     dung('bảng công hỏng ⇒ lượt đóng vẫn ghi (chamCong: boQua)', h.ma === 200 && h.d.daGhi && h.d.chamCong === 'boQua' && hong.dong.length === 1, h)
 
@@ -255,6 +258,38 @@ async function main() {
     dung('GET /kiem-trung: nguyên dạng cũ, chỉ so mã được hỏi, KHÔNG tra bảng đơn', hoiKq.every((r) => r.ma === 200 && bang(Object.keys(r.d), ['orderCode', 'trung', 'soLan', 'lanDau', 'lanCuoi']))
         && hoiKq[0].d.trung && !hoiKq[1].d.trung && !hoi.daDoc.includes('onlineOrder'), { hoiKq, daDoc: hoi.daDoc })
 
+    // ── câu tra trước khi ghi bị hỏng ─────────────────────────────────────────────────────────────────
+    for (const [ten, ma] of [['mất kết nối', 'P1001'], ['chờ kết nối quá lâu', 'P2024'], ['lỗi không có mã', undefined], ['cửa hàng thiếu cột', 'P2022'], ['cửa hàng chưa có bảng đơn sàn', 'P2021']] as const) {
+        const hongDon = (bangNao: string) => bangNao === 'onlineOrder' && loiCsdl(ma)
+        const x = taoKho({ don: [don({})], hong: hongDon })
+        const r = [await dong(x, 'testvn061'), await dong(x, 'TESTVN061')]
+        dung(`POST /, tra đơn hỏng (${ten}) ⇒ vẫn ghi bằng mã vừa quét, chấm công, quét lại vẫn trungLap`, r[0].ma === 200 && r[0].d.daGhi && bang(Object.keys(r[0].d).sort(), khuon) && r[1].d?.trungLap
+            && x.dong.length === 1 && x.dong[0].orderCode === 'TESTVN061' && x.cong.length === 1, r)
+        const y = taoKho({ don: [don({})], hong: hongDon })
+        const b = await bu(y, 'TEST01', vn('27 21:10'))
+        const guiLaiDuoc = ma !== 'P2022' && ma !== 'P2021'
+        dung(`ghi bù, tra đơn hỏng (${ten}) ⇒ ${guiLaiDuoc ? 'báo lỗi cho trạm gửi lại, chưa ghi gì' : 'ghi bằng mã vừa quét (gửi lại cũng vậy thôi)'}`, guiLaiDuoc
+            ? b.ma === 500 && b.than.success === false && !y.dong.length && !y.cong.length : b.ma === 200 && b.d.daGhi && y.dong[0]?.orderCode === 'TEST01', b)
+    }
+    let rot = false
+    const mat = taoKho({ don: [don({})], hong: (ten) => rot && ten === 'onlineOrder' && loiCsdl('P1001') })
+    const matKq = [await bu(mat, 'TEST01', vn('27 21:10'))]
+    rot = true; matKq.push(await bu(mat, 'TEST01', vn('27 21:10')))
+    rot = false; matKq.push(await bu(mat, 'TEST01', vn('27 21:10')))
+    dung('ghi bù rồi mất câu trả lời, gửi lại đúng lúc tra đơn hỏng ⇒ không đẻ dòng thứ hai mang mã khác', bang(matKq.map((r) => r.ma), [200, 500, 200]) && matKq[2].d.trungLap && mat.dong.length === 1, matKq)
+    const TRA_LUOT_CU = (ten: string, a: Hang) => ten === 'packingLog' && a.select?.id && loiCsdl('P2024')
+    const cuHong = taoKho({ dong: [DONG({})], hong: TRA_LUOT_CU })
+    const cuKq = [await dong(cuHong, 'TESTVN061'), await dong(cuHong, 'TESTVN062'), await bu(cuHong, 'TESTVN063', vn('27 21:10'))]
+    dung('tra lượt cũ hỏng ⇒ POST / vẫn ghi, mã đã có thì khoá duy nhất chặn; ghi bù thì báo lỗi', cuKq[0].d?.trungLap && cuKq[1].d?.daGhi && cuKq[2].ma === 500 && bang(cuHong.dong.map((y) => y.orderCode), ['TESTVN061', 'TESTVN062']), cuKq)
+    const chet = await dong(taoKho({ hong: (ten) => (ten === 'onlineOrder' || ten === 'packingLog') && loiCsdl('P1001') }), 'TESTVN061')
+    dung('CSDL hỏng hẳn ⇒ 500, không nói dối là đã ghi', chet.ma === 500 && chet.than.success === false, chet)
+
+    // ── số lần hỏi CSDL: pool chỉ có 1 kết nối, trạm chờ /kiem-trung xong mới quay ────────────────────
+    const demDoc = async (f: (x: Kho) => Promise<any>, o: any = {}) => { const x = taoKho({ don: [don({})], ...o }); await f(x); return x.daDoc.join(' ') }
+    const soLan = [await demDoc((x) => kiemTrung(x, 'TESTVN061')), await demDoc((x) => kiemTrung(x, 'TESTVN061'), { dong: [DONG({})] }), await demDoc((x) => dong(x, 'TESTVN061')), await demDoc((x) => dong(x, 'TESTVN061'), { dong: [DONG({})] })]
+    dung('/kiem-trung: quyền + một câu nhật ký (đã đóng rồi thì thêm tên người đóng); POST /: không thêm câu nào ngoài bảy câu này', bang(soLan, [
+        'user packingLog', 'user packingLog user', 'user user onlineOrder packingLog attendance packingLog packingLog', 'user user onlineOrder packingLog attendance packingLog']), soLan)
+
     // ── lượt đóng khác của cùng đơn ───────────────────────────────────────────────────────────────────
     const hai = taoKho({ don: [don({})] })
     const an = await dong(hai, 'TESTVN061')
@@ -279,7 +314,7 @@ async function main() {
     }
     const rieng = taoKho({ don: [don({})], dong: [DONG({ ...HOM_TRUOC, userId: 'u2', orderCode: 'TESTVN062' })] })
     dung('đơn khác đã đóng ⇒ không có khoá lanKhac', bang(Object.keys((await dong(rieng, 'TESTVN061')).d).sort(), khuon))
-    const docHong = taoKho({ don: [don({})], dong: [DONG({ ...HOM_TRUOC, userId: 'u2' })], khacHong: true })
+    const docHong = taoKho({ don: [don({})], dong: [DONG({ ...HOM_TRUOC, userId: 'u2' })], hong: (ten, a) => ten === 'packingLog' && a.where?.NOT && loiCsdl('P1001') })
     const dh = [await dong(docHong, 'TESTVN061'), await bu(docHong, 'TESTVN061', vn('27 21:10'))]
     dung('đọc lượt khác bị hỏng ⇒ bỏ khoá, hai lượt vẫn ghi xong', dh.every((r) => r.ma === 200 && r.d.daGhi && bang(Object.keys(r.d).sort(), khuon)) && docHong.dong.length === 3, dh)
     const cungLuc = taoKho({ don: [don({})] })
