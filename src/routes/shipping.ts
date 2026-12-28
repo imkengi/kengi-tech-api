@@ -33,6 +33,23 @@ async function traTaiXeVaXe(prisma: any, don: { id: string; driverId: string | n
     }
 }
 
+/**
+ * Cập nhật hoá đơn thì đơn giao của nó theo sang phiếu mới (POST /transactions/:id/revise). POS web và app máy tính cũ không biết: bật «Giao
+ * hàng» lúc cập nhật là lập thêm một đơn ⇒ phiếu mới có hai đơn đang mở, tiền thu hộ cộng hai lần (28/12/2026). Phiếu đã có đơn lập cho chính
+ * nó thì đơn còn mở của phiếu gốc quay về phiếu gốc, trang Giao hàng ghi «Hoá đơn đã huỷ» ở đơn đó.
+ * Hai lệnh tới trước sau thế nào cũng được ⇒ gọi sau khi ghi ở CẢ HAI nơi. Trả số đơn đã đưa về.
+ */
+export async function traDonGiaoVePhieuGoc(prisma: any, idPhieu: string): Promise<number> {
+    const hd = await prisma.transaction.findUnique({ where: { id: idPhieu }, select: { createdAt: true, revisionOfId: true } })
+    if (!hd?.revisionOfId) return 0
+    const don: any[] = await prisma.shippingOrder.findMany({ where: { transactionId: idPhieu }, select: { id: true, status: true, createdAt: true } })
+    const theoSang = don.filter(d => d.createdAt < hd.createdAt)
+    if (theoSang.length === don.length) return 0
+    const id = theoSang.filter(d => GIAO_DANG_MO.includes(d.status)).map(d => d.id)
+    if (!id.length) return 0
+    return (await prisma.shippingOrder.updateMany({ where: { id: { in: id } }, data: { transactionId: hd.revisionOfId } })).count
+}
+
 /** Đơn quay lại trạng thái «mở» (vd «Giao lại» sau thất bại) ⇒ tài xế/xe đang rảnh thì đánh dấu bận như lúc tạo đơn */
 async function danhDauBan(prisma: any, don: { driverId: string | null; vehicleId: string | null }) {
     // 'active' là mặc định của cột Driver.status = sẵn sàng (tài xế thêm từ app/nhập cũ chưa từng đổi trạng thái)
@@ -163,6 +180,8 @@ router.post('/', authMiddleware, async (req: AuthRequest, res: Response) => {
                 branchId: branchId || null,
             },
         })
+
+        if (data.transactionId) await traDonGiaoVePhieuGoc(prisma, data.transactionId).catch(e => console.error(`Shipping: không đưa được đơn giao cũ về phiếu gốc (${code}):`, e))
 
         // Bump driver to "on_route" if newly assigned & currently available ('active' = mặc định của cột = sẵn sàng)
         if (resolvedDriverId) {

@@ -16,6 +16,7 @@
  * Không DB: chạy requirePermission + validate + handler THẬT với storePrisma giả (bỏ authMiddleware, gắn sẵn req.user).
  */
 import transactionsRouter from '../src/routes/transactions'
+import shippingRouter from '../src/routes/shipping'
 
 let loi = 0, tong = 0
 const dung = (ten: string, ok: boolean, chiTiet?: unknown) => {
@@ -187,6 +188,42 @@ async function main() {
     dung('/revise trên phiếu bị HUỶ TAY (không có dấu cập nhật) ⇒ vẫn 400', n.ma === 400, { ma: n.ma, than: n.than })
     const p = await goi('post', '/:id/revise', { newTransactionId: 't-moi', newReceiptNumber: 'HD-0001.2' }, phieuGoc({ status: 'voided', notes: '[Cập nhật] → HD-0001.1' }))
     dung('/revise ghi số mới KHÁC số trong dấu cập nhật ⇒ 400 (không nối nhầm)', p.ma === 400, { ma: p.ma, than: p.than })
+
+    /* 4b. Đơn giao theo phiếu gốc sang phiếu mới, mà POS web (và app máy tính cũ) bật «Giao hàng» lúc cập nhật thì lập thêm một đơn ⇒ hai đơn
+     * cùng mở, tiền thu hộ cộng hai lần (28/12/2026). Đơn lập cho chính phiếu mới thắng, hai lệnh tới trước sau thế nào cũng vậy. */
+    const LUC = (phut: number) => new Date(Date.UTC(2026, 11, 28, 3, phut))
+    const giaoHang = async (donCu: string, lapThem: boolean, noiTruoc: boolean) => {
+        const hd = [{ id: 'g1', receiptNumber: 'HD-0001', status: 'voided', branchId: null, notes: '[Cập nhật] → HD-0001.1', revisionOfId: null, items: [], createdAt: LUC(0) }, { ...phieuMoiGia({ revisionOfId: 'g1' }), createdAt: LUC(10) }]
+        const don: any[] = [{ id: 's1', code: 'SH-0001', transactionId: 'g1', status: donCu, createdAt: LUC(1) }]
+        const khop = (d: any, w: any) => Object.entries(w || {}).every(([k, v]: [string, any]) => (v && typeof v === 'object' ? v.in.includes(d[k]) : d[k] === v))
+        const that: any = {
+            transaction: { findUnique: async (a: any) => hd.find((t) => t.id === a.where.id) ?? null, update: async () => ({}) },
+            shippingOrder: {
+                create: async (a: any) => { const d = { id: 's2', createdAt: LUC(11), ...a.data }; don.push(d); return d },
+                findMany: async (a: any) => don.filter((d) => khop(d, a.where)),
+                updateMany: async (a: any) => { const x = don.filter((d) => khop(d, a.where)); x.forEach((d) => Object.assign(d, a.data)); return { count: x.length } },
+            },
+            $queryRawUnsafe: async () => [{ n: 2, nextval: 2 }], $executeRawUnsafe: async () => 0,
+        }
+        const rong: any = new Proxy({}, { get: (_t, f) => async () => (f === 'updateMany' ? { count: 0 } : /Many$/.test(String(f)) ? [] : null) })
+        const prisma: any = new Proxy({}, { get: (_t, m: string) => (m === 'then' ? undefined : that[m] ?? rong) })
+        const chay = async (router: any, duong: string, body: any, params: any = {}) => {
+            const h = cacBuoc(router, 'post', duong).pop() as Function
+            const res: any = { ma: 200, status(c: number) { this.ma = c; return this }, json(b: any) { this.than = b; return this } }
+            await h({ params, headers: {}, body, storePrisma: prisma, user: { userId: 'u1', role: 'admin', storeSchema: 'store_thu' } }, res)
+            return res
+        }
+        const noi = () => chay(transactionsRouter, '/:id/revise', { newTransactionId: 't-moi', newReceiptNumber: 'HD-0001.1' }, { id: 'g1' })
+        const lap = () => chay(shippingRouter, '/', { transactionId: 't-moi', customerName: 'Chị Lan', address: '45 Hai Bà Trưng', cod: 400000, status: 'preparing' })
+        const kq = lapThem ? (noiTruoc ? [await noi(), await lap()] : [await lap(), await noi()]) : [await noi()]
+        return { ma: kq.map((r) => r.ma), cua: Object.fromEntries(don.map((d) => [d.id, d.transactionId])) }
+    }
+    const gh1 = await giaoHang('preparing', true, true), gh2 = await giaoHang('preparing', true, false)
+    dung('cập nhật phiếu rồi lập đơn giao mới ⇒ đơn cũ quay về phiếu gốc, phiếu mới một đơn', JSON.stringify(gh1) === '{"ma":[200,201],"cua":{"s1":"g1","s2":"t-moi"}}', gh1)
+    dung('…đơn giao mới tới trước lệnh nối ⇒ cũng vậy', JSON.stringify(gh2) === '{"ma":[201,200],"cua":{"s1":"g1","s2":"t-moi"}}', gh2)
+    const gh3 = await giaoHang('preparing', false, true), gh4 = await giaoHang('delivered', true, true)
+    dung('không lập đơn mới ⇒ đơn cũ theo sang phiếu mới', gh3.cua.s1 === 't-moi', gh3)
+    dung('đơn cũ đã giao xong ⇒ ở lại phiếu mới, đơn mới là chuyến thứ hai', gh4.cua.s1 === 't-moi' && gh4.cua.s2 === 't-moi', gh4)
 
     // 5. đường cũ: /revise trên phiếu CHƯA huỷ (POST không đọc được phiếu gốc) ⇒ huỷ + hoàn kho + xoá nợ + đảo bút toán
     const q = await goi('post', '/:id/revise', { newTransactionId: 't-moi', newReceiptNumber: 'HD-0001.1' }, no, { khach: { id: 'c1', name: 'Chị Lan', debt: 400000 }, butToanGoc: BUT_TOAN_GOC })

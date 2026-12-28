@@ -21,6 +21,7 @@ import { postReturnJournal, postReturnCashOut } from '../lib/autoJournalPurchase
 import { emitStockChanged, webhooksActive, emitEntityEvent } from '../lib/webhookDispatch'
 import { moTaLoi } from '../lib/gomLoi'
 import { docNgayThuPhieuRiengKV } from '../lib/phieuThuKiotViet'
+import { traDonGiaoVePhieuGoc } from './shipping'
 
 const router = Router()
 
@@ -3120,6 +3121,7 @@ router.post('/:id/revise', authMiddleware, requirePermission('pos.create_order')
                 data: { transactionId: phieuMoi.id },
             })
             shippingOrderCount = result.count
+            if (shippingOrderCount) shippingOrderCount -= await traDonGiaoVePhieuGoc(prisma, phieuMoi.id)
         } catch (soErr) {
             console.warn('[Revision] Shipping order transfer failed (non-critical):', moTaLoi(soErr))
         }
