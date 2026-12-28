@@ -229,8 +229,9 @@ router.post('/ghi-bu', authMiddleware, requirePermission('packing.view', 'online
  *
  * Không kể hoa thường (28/12/2026): trạm bật Caps Lock quét ra chữ thường.
  *
- * CHỈ so đúng mã được hỏi, KHÔNG tra đơn: trạm chờ câu trả lời này rồi mới quay, thêm một câu tra là đơn nào cũng chậm. Nhật ký lưu mã vận đơn
- * (maDeLuu) nên trạm quét bằng mã đơn thì khi đơn về tới phải hỏi tiếp bằng các mã kia của đơn.
+ * Mã được hỏi chưa có lượt nào thì tra tiếp theo các mã kia của đơn: nhật ký lưu mã vận đơn (maDeLuu), còn app máy tính trước 0.9.0 chỉ hỏi bằng
+ * đúng mã vừa quét ⇒ người thứ hai quét lại mã đơn mà không tra ở đây thì không ai báo. Trạm chờ câu trả lời này rồi mới quay: câu tìm đơn đi
+ * theo chỉ mục createdAt nên đơn mới về ra ngay, 120.000 đơn vẫn khoảng 1 ms. Tra đơn hỏng ⇒ lỗi (trạm báo «chưa kiểm được»), không nói «chưa ai đóng».
  *
  * CHỈ ĐỌC.
  */
@@ -241,12 +242,17 @@ router.get('/kiem-trung', authMiddleware, requirePermission('packing.view', 'onl
             const orderCode = String(req.query?.orderCode || '').trim()
             if (!orderCode) { res.status(400).json({ success: false, error: 'Thiếu orderCode' }); return }
 
-            const ds = await prisma.packingLog.findMany({
-                where: { orderCode: khongKeHoaThuong(orderCode) },
+            const doc = (cung: string[]) => prisma.packingLog.findMany({
+                where: { OR: theoCacMa(cung) },
                 select: { userId: true, userName: true, createdAt: true, workDate: true },
                 orderBy: { createdAt: 'asc' },
                 take: 20,
             })
+            let ds = await doc([orderCode])
+            if (!ds.length) {
+                const { cung } = await maDeLuu(prisma, orderCode, true)
+                if (cung.length > 1) ds = await doc(cung)
+            }
             const ten = await tenNhanVien(prisma, ds.map((r: any) => r.userId))
             const nguoiDong = (r: any) => ten.get(r.userId) || r.userName
 
