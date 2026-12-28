@@ -126,7 +126,8 @@ function docGioDong(luc: unknown, bayGio: Date): Date | string {
  * POST / đóng dấu GIỜ NHẬN, nên lượt giữ qua đêm từng không ghi được nữa: người đóng thiếu đơn, quét lại không báo đã đóng, tin nhắc hạn giao
  * kể là chưa gói. Đường bù ghi vào đúng ngày + giờ của `luc`; danh tính vẫn CHỈ lấy từ token; gửi lại bao nhiêu lần cũng một lượt.
  * `soDonHomNay` luôn là số đơn của HÔM NAY, kể cả khi ghi bù cho hôm trước (trạm hiện «hôm nay N đơn»).
- * `lanKhac` { nguoiDong, luc } CHỈ có khi vừa ghi được (daGhi) mà đơn đã có lượt đóng khác ⇒ trạm báo giữ kiện lại. Không có thì không có khoá này.
+ * `lanKhac` { nguoiDong, luc } CHỈ có khi đơn đã có lượt đóng khác ⇒ trạm báo giữ kiện lại. Có cả khi lượt này đã ghi từ lần gửi trước (trungLap):
+ * câu trả lời lần đó có khi mất dọc đường, trạm chưa kịp biết. Đơn chưa ai khác đóng thì không có khoá này.
  */
 const ghiLuotDong = (bu: boolean) =>
     async (req: AuthRequest, res: Response) => {
@@ -198,7 +199,7 @@ const ghiLuotDong = (bu: boolean) =>
             const soDonHomNay = await prisma.packingLog.count({
                 where: { userId, workDate: ngayLamViec(bayGio) },
             }).catch(() => null)
-            const lanKhac = daGhi ? await lanDongKhac(prisma, ma.cung, userId, workDate) : null
+            const lanKhac = await lanDongKhac(prisma, ma.cung, userId, workDate)
 
             res.json({
                 success: true,

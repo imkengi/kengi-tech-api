@@ -10,8 +10,8 @@
  *    điều khiển đơn online + bot kiểm mã vận đơn trên nhật ký vừa ghi).
  *  - MỘT ĐƠN MỘT MÃ: tem in cả mã vận đơn lẫn mã đơn; quét mã nào cũng lưu mã vận đơn của đơn (đơn chưa có thì lưu mã vừa quét), cùng người cùng
  *    ngày quét hai mã của một đơn vẫn là một lượt, dòng cũ lưu mã khác vẫn nhận ra. /kiem-trung giữ nguyên dạng và KHÔNG tra đơn.
- *  - LƯỢT KHÁC: ghi được mà đơn đã có người khác đóng (hoặc chính người đó, ngày khác) ⇒ trả thêm lanKhac { nguoiDong, luc } của lượt gần nhất;
- *    không có / đọc hỏng / trungLap ⇒ KHÔNG có khoá này, việc ghi vẫn xong.
+ *  - LƯỢT KHÁC: đơn đã có người khác đóng (hoặc chính người đó, ngày khác) ⇒ trả thêm lanKhac { nguoiDong, luc } của lượt gần nhất, cả khi lượt
+ *    này đã ghi từ lần gửi trước (trạm gửi lại vì mất câu trả lời); không có / đọc hỏng ⇒ KHÔNG có khoá này, việc ghi vẫn xong.
  *  - TRA TRƯỚC KHI GHI BỊ HỎNG (tìm đơn, tìm lượt cũ): POST / vẫn ghi, vì trạm web và app trước 0.8.0 không gửi lại; /ghi-bu trả lỗi cho trạm gửi
  *    lại, trừ khi cửa hàng thiếu cột / thiếu bảng. Ô mã vận đơn ghi chữ dùng chung («Tự giao») không được làm mã của đơn.
  *
@@ -296,7 +296,7 @@ async function main() {
     const demDoc = async (f: (x: Kho) => Promise<any>, o: any = {}) => { const x = taoKho({ don: [don({})], ...o }); await f(x); return x.daDoc.join(' ') }
     const soLan = [await demDoc((x) => kiemTrung(x, 'TESTVN061')), await demDoc((x) => kiemTrung(x, 'TESTVN061'), { dong: [DONG({})] }), await demDoc((x) => dong(x, 'TESTVN061')), await demDoc((x) => dong(x, 'TESTVN061'), { dong: [DONG({})] })]
     dung('/kiem-trung: quyền + một câu nhật ký (đã đóng rồi thì thêm tên người đóng); POST /: không thêm câu nào ngoài bảy câu này', bang(soLan, [
-        'user packingLog', 'user packingLog user', 'user user onlineOrder packingLog attendance packingLog packingLog', 'user user onlineOrder packingLog attendance packingLog']), soLan)
+        'user packingLog', 'user packingLog user', 'user user onlineOrder packingLog attendance packingLog packingLog', 'user user onlineOrder packingLog attendance packingLog packingLog']), soLan)
 
     // ── lượt đóng khác của cùng đơn ───────────────────────────────────────────────────────────────────
     const hai = taoKho({ don: [don({})] })
@@ -306,7 +306,9 @@ async function main() {
     dung('hai người đóng chồng giờ: người ghi trước không thấy gì', an.d.daGhi && bang(Object.keys(an.d).sort(), khuon), an)
     dung('… người ghi sau có lanKhac đúng tên + giờ người kia, luc ra ISO', hoa.d.daGhi && !hoa.d.trungLap && hai.dong.length === 2
         && JSON.stringify(hoa.d.lanKhac) === `{"nguoiDong":"Thợ Đóng","luc":"${iso(vn('28 08:02'))}"}`, hoa)
-    dung('… người đó gửi lại ⇒ chỉ trungLap, không có lanKhac', bang(Object.keys((await dong(hai, 'TESTVN061', {}, 'u2')).d).sort(), khuon))
+    const guiLai = await dong(hai, 'TESTVN061', {}, 'u2')
+    dung('… người đó gửi lại vì câu trả lời lần trước mất dọc đường ⇒ trungLap, VẪN kèm lanKhac của người kia', guiLai.d.trungLap && !guiLai.d.daGhi
+        && hai.dong.length === 2 && bang(guiLai.d.lanKhac, { nguoiDong: 'Thợ Đóng', luc: iso(vn('28 08:02')) }), guiLai)
     const muon = await bu(hai, 'test01', vn('27 21:10'))
     dung('… ghi bù lượt hôm qua của người thứ nhất, bằng mã đơn ⇒ lanKhac là lượt GẦN NHẤT', muon.d.daGhi && bang(muon.d.lanKhac, { nguoiDong: 'Chị Hoa', luc: iso(vn('28 08:02') + 40_000) }), muon)
     bayGio = vn('28 08:02')
