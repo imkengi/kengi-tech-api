@@ -248,22 +248,22 @@ router.get('/kiem-trung', authMiddleware, requirePermission('packing.view', 'onl
                 orderBy: { createdAt: 'asc' },
                 take: 20,
             })
-            let ds = await doc([orderCode])
-            if (!ds.length) {
+            let luot = await doc([orderCode])
+            if (!luot.length) {
                 const { cung } = await maDeLuu(prisma, orderCode, true)
-                if (cung.length > 1) ds = await doc(cung)
+                if (cung.length > 1) luot = await doc(cung)
             }
-            const ten = await tenNhanVien(prisma, ds.map((r: any) => r.userId))
+            const ten = await tenNhanVien(prisma, luot.map((r: any) => r.userId))
             const nguoiDong = (r: any) => ten.get(r.userId) || r.userName
 
             res.json({
                 success: true,
                 data: {
                     orderCode,
-                    trung: ds.length > 0,
-                    soLan: ds.length,
-                    lanDau: ds[0] ? { nguoiDong: nguoiDong(ds[0]), luc: ds[0].createdAt } : null,
-                    lanCuoi: ds.length ? { nguoiDong: nguoiDong(ds[ds.length - 1]), luc: ds[ds.length - 1].createdAt } : null,
+                    trung: luot.length > 0,
+                    soLan: luot.length,
+                    lanDau: luot[0] ? { nguoiDong: nguoiDong(luot[0]), luc: luot[0].createdAt } : null,
+                    lanCuoi: luot.length ? { nguoiDong: nguoiDong(luot[luot.length - 1]), luc: luot[luot.length - 1].createdAt } : null,
                 },
             })
         } catch (err: any) {
