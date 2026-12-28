@@ -178,8 +178,13 @@ async function main() {
         const t = (s: string) => new Date(`2026-11-20T${s}:00.000Z`)
         const g1 = gopChamCong({ checkIn: t('01:00'), checkOut: t('05:00'), note: 'đóng gói', role: 'staff' },
             { checkIn: t('00:30'), checkOut: t('10:00'), note: 'Ca POS', role: 'cashier' })
-        dung('gộp: vào SỚM hơn + ra MUỘN hơn ⇒ lấy cả hai; ghi chú / vai trò có sẵn thì giữ',
-            iso(g1.checkIn as Date) === iso(t('00:30')) && iso(g1.checkOut as Date) === iso(t('10:00')) && !('note' in g1) && !('role' in g1), g1)
+        dung('gộp: vào SỚM hơn + ra MUỘN hơn ⇒ lấy cả hai; vai trò có sẵn thì giữ, ghi chú mới nối dưới ghi chú có sẵn',
+            iso(g1.checkIn as Date) === iso(t('00:30')) && iso(g1.checkOut as Date) === iso(t('10:00')) && g1.note === 'đóng gói\nCa POS' && !('role' in g1), g1)
+        const g1b = gopChamCong({ checkIn: t('00:30'), checkOut: t('10:00'), note: 'đóng gói\nCa POS', role: 'staff' },
+            { checkIn: t('05:00'), checkOut: t('10:00'), note: 'Ca POS', role: 'cashier' })
+        dung('gộp: gửi lại ca thứ hai trong ngày ⇒ {} (ghi chú không lặp)', Object.keys(g1b).length === 0, g1b)
+        const g1c = gopChamCong({ checkIn: t('00:30'), checkOut: t('10:00'), note: 'x'.repeat(1990), role: 'staff' }, { checkIn: t('05:00'), checkOut: t('10:00'), note: 'Ca POS thiếu 5.000' })
+        dung('gộp: ghi chú đã quá dài ⇒ giữ nguyên cái cũ', !('note' in g1c), g1c)
         const g2 = gopChamCong({ checkIn: t('01:00'), checkOut: null, note: null, role: null },
             { checkIn: t('02:00'), checkOut: null, note: 'x', role: 'staff' })
         dung('gộp: vào muộn hơn ⇒ giữ giờ vào cũ; ghi chú / vai trò trống ⇒ điền', !('checkIn' in g2) && !('checkOut' in g2) && g2.note === 'x' && g2.role === 'staff', g2)
@@ -241,7 +246,8 @@ async function main() {
         dung('POST cùng ngày VN với công đóng gói ⇒ 200 gop:true, VẪN MỘT dòng, vào 07:30 / ra 17:00 VN',
             g1.ma === 200 && g1.than?.gop === true && ban.length === 1
             && iso(ban[0].checkIn) === '2026-11-20T00:30:00.000Z' && iso(ban[0].checkOut) === '2026-11-20T10:00:00.000Z', { g1, ban })
-        dung('gộp: ghi chú đóng gói GIỮ nguyên; tên trả về = tên Nhân viên', ban[0].note === 'Tự chấm công từ việc đóng gói' && g1.than?.data?.userName === 'Bán Hàng', g1.than)
+        dung('gộp: ghi chú đóng gói GIỮ nguyên, ghi chú chốt ca xuống dòng dưới; tên trả về = tên Nhân viên',
+            ban[0].note === 'Tự chấm công từ việc đóng gói\nCa POS' && g1.than?.data?.userName === 'Bán Hàng', g1.than)
 
         const capNhat = dem(goi, 'update')
         const g2 = await goiRoute('post', '/', prisma, { body: { userId: 'u2', checkIn: '2026-11-20T00:30:00Z', checkOut: '2026-11-20T10:00:00Z' } })

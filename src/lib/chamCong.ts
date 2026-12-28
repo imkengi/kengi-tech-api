@@ -60,11 +60,22 @@ export { laLoi as laLoiGio }
 /** Trạng thái hợp lệ — cùng bộ với trang Chấm công web (STATUS_CFG) và Android (AttendanceScreen). */
 export const TRANG_THAI_CHAM_CONG = ['present', 'late', 'absent', 'leave'] as const
 
+const GHI_CHU_TOI_DA = 2000
+/** Ghi chú mới của dòng gộp; null = giữ nguyên ghi chú đang có. */
+function themGhiChu(cu: string | null, moi: string | null | undefined): string | null {
+    if (!moi) return null
+    if (!cu) return moi
+    const gop = `${cu}\n${moi}`
+    return cu.includes(moi) || gop.length > GHI_CHU_TOI_DA ? null : gop
+}
+
 /**
  * MỘT NGƯỜI MỘT NGÀY MỘT DÒNG (01/12/2026). Đóng gói tự chấm công (routes/packingLogs.ts) đã theo luật này từ
  * 03/09: đơn đầu mở công, đơn sau đẩy giờ ra. Còn POST /api/attendance (nút Check-in web, Chốt ca POS) cứ tạo
  * dòng mới ⇒ cùng ngày có hai dòng — bảng công đếm hai công. Nay POST gặp dòng sẵn có của người đó cùng ngày VN
- * thì GỘP: giờ vào sớm nhất, giờ ra muộn nhất; ghi chú / vai trò chỉ điền chỗ trống. Trả {} = không đổi gì.
+ * thì GỘP: giờ vào sớm nhất, giờ ra muộn nhất; vai trò chỉ điền chỗ trống. Trả {} = không đổi gì.
+ * Ghi chú có sẵn giữ nguyên, ghi chú mới xuống dòng dưới (28/12/2026): "Chốt ca" POS ghi số phiếu, tiền đếm, thiếu / thừa vào
+ * đây. Chỉ điền chỗ trống thì người chốt hai ca một ngày, hay vừa đóng gói vừa chốt ca, mất ghi chú của lần sau.
  */
 export function gopChamCong(
     cu: { checkIn: Date | null; checkOut: Date | null; note: string | null; role: string | null },
@@ -73,7 +84,8 @@ export function gopChamCong(
     const data: Record<string, Date | string> = {}
     if (!cu.checkIn || moi.checkIn.getTime() < cu.checkIn.getTime()) data.checkIn = moi.checkIn
     if (moi.checkOut && (!cu.checkOut || moi.checkOut.getTime() > cu.checkOut.getTime())) data.checkOut = moi.checkOut
-    if (!cu.note && moi.note) data.note = moi.note
+    const note = themGhiChu(cu.note, moi.note)
+    if (note) data.note = note
     if (!cu.role && moi.role) data.role = moi.role
     return data
 }
