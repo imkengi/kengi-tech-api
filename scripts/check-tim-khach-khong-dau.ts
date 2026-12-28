@@ -23,7 +23,7 @@ const KHACH = [
     { id: 'k4', name: 'Anh Tuan 50%', invoiceCompanyName: null },
 ]
 
-/** Diễn lại `translate(lower(cột), $1, $2) LIKE $3` của Postgres (dấu \ thoát ký tự đại diện). */
+/** Diễn lại LIKE của Postgres (dấu \ thoát ký tự đại diện): cột đã bỏ dấu so với $3, cột còn dấu so với mẫu lọc thô $4. */
 const sangRegex = (mau: string) => {
     let r = ''
     for (let i = 0; i < mau.length; i++) {
@@ -43,8 +43,9 @@ function taoPrisma(o: { sqlHong?: boolean } = {}) {
         $queryRawUnsafe: async (sql: string, ...tham: any[]) => {
             goi.sql.push(sql); goi.tham.push(tham)
             if (o.sqlHong) throw new Error('CSDL chập chờn')
-            const re = sangRegex(tham[2])
-            return KHACH.filter(k => re.test(bo(k.name)) || re.test(bo(k.invoiceCompanyName || ''))).map(k => ({ id: k.id }))
+            const [re, tho] = [sangRegex(tham[2]), sangRegex(tham[3])]
+            const khop = (s: string | null) => s !== null && tho.test(s.toLowerCase()) && re.test(bo(s))
+            return KHACH.filter(k => khop(k.name) || khop(k.invoiceCompanyName)).map(k => ({ id: k.id }))
         },
         customer: {
             findMany: async (a: any) => { goi.where.push(a?.where); return [] },
