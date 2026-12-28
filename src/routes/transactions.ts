@@ -1397,6 +1397,7 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
                      * create được hoàn kho; /:id/revise gọi sau thấy 'voided' là
                      * dừng (400 sẵn có) nên FE bundle cũ 2 bước không hoàn kho đúp.
                      */
+                    let gocXoaNo: any = null
                     if (revisionSource) {
                         const gianhQuyenHuy = await tx.transaction.updateMany({
                             where: {
@@ -1422,10 +1423,10 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
                             throw new XungDotSuaPhieu(`Phiếu ${revisionSource.receiptNumber} vừa bị huỷ hoặc được cập nhật ở thao tác khác — tải lại danh sách phiếu.`)
                         }
                         if (gianhQuyenHuy.count === 1) {
-                            // Nợ còn treo của phiếu gốc: xoá như nút Huỷ (phiếu mới ghi nợ lại phần của nó ở dưới). Số đã thu
+                            // Nợ còn treo của phiếu gốc: xoá như nút Huỷ, SAU khi phiếu mới đã ghi nợ phần của nó (dưới kia). Số đã thu
                             // đọc LẠI sau khi giành — một lần thu nợ xen vào sau lúc đọc revisionSource thì nợ treo đã nhỏ hơn.
                             const gocSauGianh = await tx.transaction.findUnique({ where: { id: revisionSource.id }, select: { amountReceived: true } })
-                            await xoaNoPhieuHuyDoSua(tx, { ...revisionSource, amountReceived: gocSauGianh?.amountReceived ?? revisionSource.amountReceived })
+                            gocXoaNo = { ...revisionSource, amountReceived: gocSauGianh?.amountReceived ?? revisionSource.amountReceived }
                             const khoGoc = await getOrCreateDefaultWarehouse(tx as any, revisionSource.branchId || null)
                             const dongLenXeGoc: DongLenXe[] = []
                             for (const dong of (revisionSource.items || []) as any[]) {
@@ -1701,6 +1702,10 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
                             })
                         }
                     }
+
+                    /* Xoá nợ phiếu gốc SAU khi ghi nợ phiếu mới (28/12/2026): mỗi lần xoá chỉ trừ tới 0. Khách đã trả bằng «Thu nợ» theo khách
+                     * thì nợ khách nhỏ hơn nợ còn treo của phiếu gốc ⇒ xoá trước là mất phần đã trả, phiếu mới ghi nợ lại đủ, khách nợ lần hai. */
+                    if (gocXoaNo) await xoaNoPhieuHuyDoSua(tx, gocXoaNo)
 
                     // Bút toán tự động (doanh thu/VAT/giá vốn) — cùng transaction khi bật.
                     // Helper tự bỏ qua ref đã tồn tại (idempotent theo SALE-/VAT-/COGS-...).

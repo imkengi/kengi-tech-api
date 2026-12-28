@@ -71,8 +71,11 @@ function taoPrismaGia(goc: any, o: { huyDuoc?: boolean; traTruoc?: any; khach?: 
         inventoryTransaction: { create: () => ({}) },
         returnOrder: { findFirst: () => o.traTruoc || null, findMany: () => [], updateMany: () => ({ count: 0 }) },
         customer: {
-            findUnique: () => o.khach || null,
-            update: (a: any) => ({ ...(o.khach || {}), ...a.data, debt: o.khach?.debt ?? 0 }),
+            findUnique: () => (o.khach ? { ...o.khach } : null),
+            update: (a: any) => {
+                if (o.khach && a.data?.debt) o.khach.debt += (a.data.debt.increment || 0) - (a.data.debt.decrement || 0)
+                return { ...(o.khach || {}), ...a.data, debt: o.khach?.debt ?? 0 }
+            },
             updateMany: () => ({ count: 1 }),
         },
         debtEntry: { create: () => ({}) },
@@ -156,10 +159,19 @@ async function main() {
     dung('cập nhật phiếu ghi nợ ⇒ 201', b.ma === 201, { ma: b.ma, than: b.than })
     dung('xoá nợ treo phiếu gốc: customer.update debt −150.000', b.co('customer.update', (x) => x?.data?.debt?.decrement === 150000), b.ghi.filter((g) => g.ten === 'customer.update').map((g) => g.a?.data))
     dung('ghi sổ nợ "Hủy đơn HD-0001 - xóa nợ" 150.000, số dư 250.000', b.co('debtEntry.create', (x) => x?.data?.description === 'Hủy đơn HD-0001 - xóa nợ' && x?.data?.amount === 150000 && x?.data?.type === 'return' && x?.data?.balance === 250000), b.ghi.filter((g) => g.ten === 'debtEntry.create').map((g) => g.a?.data))
-    const nk = b.ten.indexOf('debtEntry.create'), tk = b.ten.lastIndexOf('product.update')
-    dung('xoá nợ nằm TRONG giao dịch, trước khi trừ kho phiếu mới', b.ten.indexOf('$transaction') < nk && nk < tk, b.ten)
+    const nk = b.ten.indexOf('debtEntry.create')
+    dung('xoá nợ nằm TRONG giao dịch (trước lúc ghi bút toán phiếu mới)', b.ten.indexOf('$transaction') < nk && nk < b.ten.indexOf('journalEntry.findMany'), b.ten)
     const c = await goi('post', '/', banSua(), phieuGoc({ status: 'partial', customerId: 'c1', amountReceived: 50000 }), { khach: { id: 'c1', name: 'Chị Lan', debt: 60000 } })
     dung('nợ khách (60.000) < nợ phiếu ⇒ chỉ xoá 60.000, không âm', c.co('customer.update', (x) => x?.data?.debt?.decrement === 60000), c.ghi.filter((g) => g.ten === 'customer.update').map((g) => g.a?.data))
+    /* Khách trả nợ bằng «Thu nợ» theo khách: nợ khách đã giảm mà phiếu gốc vẫn 'partial', còn treo 150.000. Xoá nợ phiếu gốc TRƯỚC khi ghi nợ
+     * phiếu mới thì chỉ trừ được tới 0 ⇒ phần khách đã trả quay lại thành nợ (28/12/2026). */
+    const banNo = (sl: number) => banSua({ customerId: 'c1', customerName: 'Chị Lan', status: 'partial', subtotal: sl * 100000, total: sl * 100000, amountReceived: 50000, payments: [{ type: 'cash', amount: 50000 }], items: [{ ...banSua().items[0], quantity: sl, lineTotal: sl * 100000 }] })
+    for (const [ten, noKhach, sl, dung0] of [['khách đã trả hết, sửa ghi chú', 0, 2, 0], ['khách đã trả hết, thêm một món 100.000', 0, 3, 100000], ['khách đã trả 90.000, bớt một món', 60000, 1, 0], ['khách chưa trả gì, còn nợ phiếu khác 250.000', 400000, 3, 500000]] as const) {
+        const khach = { id: 'c1', name: 'Chị Lan', phone: '090', debt: noKhach }
+        const k = await goi('post', '/', banNo(sl), phieuGoc({ status: 'partial', customerId: 'c1', customerName: 'Chị Lan', amountReceived: 50000 }), { khach })
+        const so = k.ghi.filter((g) => g.ten === 'debtEntry.create').reduce((s, g) => s + (g.a.data.type === 'debt' ? g.a.data.amount : -g.a.data.amount), noKhach)
+        dung(`${ten} ⇒ khách nợ ${dung0}, sổ nợ khớp`, k.ma === 201 && khach.debt === dung0 && so === dung0, [k.ma, khach.debt, so])
+    }
     const d = await goi('post', '/', banSua(), phieuGoc({ customerId: 'c1' }), { khach: { id: 'c1', name: 'Chị Lan', debt: 400000 } })
     dung('phiếu gốc đã trả đủ (completed) ⇒ KHÔNG đụng nợ', d.ma === 201 && !d.co('debtEntry.create') && !d.co('customer.update', (x) => x?.data?.debt), d.ten)
 
