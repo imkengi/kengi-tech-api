@@ -115,7 +115,8 @@ function cuaHang(o: Tuy = {}) {
             if (model === '$executeRawUnsafe') return async () => 0
             if (model === '$queryRawUnsafe' || model === '$queryRaw') return async () => []
             // giao dịch hỏng ⇒ trả tồn về như trước (đủ cho phép «hết hàng thì không ghi gì»)
-            if (model === '$transaction') return async (fn: any) => {
+            if (model === '$transaction') return async (fn: any, tuy: any) => {
+                ghi.push({ ten: 'giaoDich', a: tuy })
                 const [tonCu, phieuCu] = [ton, new Map(phieu)]
                 try {
                     const khoa = async (_cau: string, ...tham: any[]) => { ghi.push({ ten: 'khoa', a: tham }); o.luotKia?.({ phieu, nhatKy }); return [] }
@@ -287,6 +288,9 @@ async function main() {
     dung('đang báo bỏ thì phiếu vừa vào sổ ⇒ 409 DA_GHI, không thêm dòng nhật ký', b6.ma === 409 && b6.than?.code === 'DA_GHI' && guiTruoc.nhatKy.length === 0, b6)
     const khoaSo = (ch: ReturnType<typeof cuaHang>) => ch.ghi.filter((g) => g.ten === 'khoa').map((g) => g.a[0])
     dung('hai việc giành CÙNG một khoá theo số phiếu', khoaSo(boTruoc)[0] === khoaSo(guiTruoc)[0] && String(khoaSo(boTruoc)[0]).includes(SO), [khoaSo(boTruoc), khoaSo(guiTruoc)])
+    // một kết nối CSDL cho mọi phiếu đang tới: đợi mặc định 2 giây là trả 500, đợi quá giây 15 thì web đã bỏ cuộc mà phiếu vẫn vào sổ
+    const choKetNoi = [boTruoc, guiTruoc].flatMap((ch) => ch.ghi.filter((g) => g.ten === 'giaoDich').map((g) => g.a?.maxWait))
+    dung('giao dịch bán và báo bỏ đợi kết nối 5 tới 10 giây', choKetNoi.length === 2 && choKetNoi.every((ms) => ms >= 5000 && ms <= 10000), choKetNoi)
     const chiGuiThay = cuaHang()
     chiGuiThay.nhatKy.push({ id: 'n1', createdAt: new Date(), entity: 'Transaction', action: 'gui_thay_phieu', entityId: SO })
     dung('dòng nhật ký khác của cùng số ⇒ không coi là đã bỏ', (await gui(chiGuiThay, p)).ma === 201)

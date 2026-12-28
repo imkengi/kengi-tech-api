@@ -25,6 +25,11 @@ import { traDonGiaoVePhieuGoc } from './shipping'
 
 const router = Router()
 
+/** Mỗi bản máy chủ chỉ có một kết nối CSDL nên giao dịch sau phải đợi giao dịch trước, mà Prisma mặc định đợi 2 giây là trả lỗi (28/12/2026):
+ *  năm phiếu tới cùng lúc thì rớt một, hay gặp khi mấy máy bán hàng có mạng lại cùng gửi phiếu chờ. Không đợi quá 8 giây: web và Android bỏ cuộc ở
+ *  giây 15, ghi xong sau lúc đó thì người bán tưởng hỏng mà lập thêm phiếu nữa. */
+const GIAO_DICH = { maxWait: 8_000, timeout: 30_000 }
+
 // Payload gọn cho webhook hóa đơn (Transaction = hóa đơn bán)
 const invoicePayload = (t: any) => ({
     id: t?.id,
@@ -1026,7 +1031,7 @@ router.post('/ngoai-tuyen/bo', authMiddleware, requirePermission('pos.create_ord
                 },
             })
             return 'moi'
-        }, { timeout: 30000 })
+        }, GIAO_DICH)
         if (kq === 'da_ghi') {
             res.status(409).json({ success: false, code: 'DA_GHI', error: `Phiếu ${so} đã nằm trong sổ máy chủ.` })
             return
@@ -1735,7 +1740,7 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
                     }
 
                     return created
-                }, { timeout: 30000 })
+                }, GIAO_DICH)
                 break
             } catch (txErr: any) {
                 // Trùng số phiếu (unique receiptNumber) → sinh lại rồi thử lại (tối đa 5 lần).
@@ -2081,7 +2086,7 @@ router.put('/:id/void', authMiddleware, requirePermission('pos.create_order'), a
                 }
             }
             return t
-        }, { timeout: 30000 })
+        }, GIAO_DICH)
 
         // ĐẢO BÚT TOÁN doanh thu 511/VAT 3331/giảm giá 521/giá vốn 632/thu nợ đã post
         // lúc bán (#4, #7) — post-commit, best-effort (GL tách khỏi tồn/công nợ).
@@ -2270,7 +2275,7 @@ router.put('/:id/pay-debt', authMiddleware, requirePermission('pos.create_order'
                     payments: true
                 },
             })
-        })
+        }, GIAO_DICH)
 
         // Audit log
         try {
@@ -2709,7 +2714,7 @@ router.put('/:id/return', authMiddleware, requirePermission('pos.create_order'),
                 include: { items: { include: { product: { select: { costPrice: true } } } }, payments: true },
             })
             return { ro, t }
-        }, { timeout: 30000 })
+        }, GIAO_DICH)
 
         /* BÚT TOÁN (sau khi lưu, như huỷ phiếu): 5212/3331 đối ứng 111|112 (chi hết bằng tiền) hoặc 131 (có trừ nợ),
          * 156/632 giá vốn hàng về kho, RETCHI- Nợ 131 / Có 111|112 cho phần chi tiền khi vừa trừ nợ vừa chi. */
@@ -3087,7 +3092,7 @@ router.post('/:id/revise', authMiddleware, requirePermission('pos.create_order')
                     })
                     await xoaNoPhieuHuyDoSua(tx, { ...existing, amountReceived: sauGianh?.amountReceived ?? existing.amountReceived })
                 }
-            }, { timeout: 30000 })
+            }, GIAO_DICH)
             // (đảo bút toán phiếu gốc: ở cuối hàm, chạy cho cả hai đường — JournalEntry.reference @unique nên đường
             // POST đã đảo rồi thì lần này chỉ đụng khoá trùng, không đảo hai lần)
         }
