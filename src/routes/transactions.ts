@@ -1324,6 +1324,9 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
             // gặp phiếu gốc đã 'voided' (POST này huỷ trước) và trả 400 sớm ⇒ phiếu mới mồ côi. Chỉ gửi cột khi CÓ
             // sửa phiếu: đơn bán thường không đụng tới cột này (cột do index.ts thêm lúc khởi động cho mọi cửa hàng).
             ...(revisionSource ? { revisionOfId: revisionSource.id } : {}),
+            /* Dấu «Lấy HĐ» theo sang phiếu cập nhật khi vẫn là khách đó (28/12/2026): mất dấu thì người xuất hoá đơn không thấy phiếu, khách không
+             * có hoá đơn. Máy gửi `phieuGocThay` tự đặt lại dấu sau khi bán, theo ý người bán (có khi vừa bỏ dấu) ⇒ không đặt hộ. */
+            ...(revisionSource?.layHoaDon && !gocThay && revisionSource.customerId === (txData.customerId || null) ? { layHoaDon: true } : {}),
             items: {
                 create: itemsWithConversion.map((item: any) => ({
                     productId: item.productId,

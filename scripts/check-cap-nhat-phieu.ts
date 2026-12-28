@@ -335,6 +335,16 @@ async function main() {
         dung(`không gửi phieuGocThay (${boQua}) ⇒ không so: phiếu gốc vừa đổi tiền vẫn cập nhật được, điều kiện giành như cũ`, x.ma === 201
             && x.co('transaction.updateMany', (g2) => JSON.stringify(g2?.where) === JSON.stringify({ id: 'g1', status: { notIn: ['voided', 'returned'] }, returnedAt: null })), { ma: x.ma, than: x.than })
     }
+    // dấu «Lấy HĐ» của phiếu gốc
+    const dau = async (them: any, goc: any = {}) => {
+        const x = await goi('post', '/', banSua({ customerId: 'c1', customerName: 'Chị Lan', ...them }), { ...no, customerId: 'c1', layHoaDon: true, ...goc }, { khach: { id: 'c1', name: 'Chị Lan', phone: '090', debt: 400000 } })
+        const moi = x.ghi.find((g2) => g2.ten === 'transaction.create')?.a?.data
+        return moi ? moi.layHoaDon === true : { ma: x.ma, than: x.than }
+    }
+    dung('phiếu gốc có dấu «Lấy HĐ», web / app cũ cập nhật ⇒ phiếu mới còn dấu', await dau({}) === true)
+    dung('… phiếu gốc không có dấu ⇒ phiếu mới không có', await dau({}, { layHoaDon: false }) === false)
+    dung('… đổi sang khách khác ⇒ không mang dấu theo', await dau({}, { customerId: 'c2' }) === false)
+    dung('… máy gửi phieuGocThay tự đặt dấu (có khi vừa bỏ) ⇒ máy chủ không đặt hộ', await dau({ phieuGocThay: thay }) === false)
     const z1 = await goi('post', '/', { ...banSua(), revisionOfId: undefined, phieuGocThay: thay }, phieuGoc())
     dung('đơn bán thường mà lỡ kèm phieuGocThay ⇒ bán như thường', z1.ma === 201 && !z1.co('transaction.updateMany'), { ma: z1.ma, than: z1.than })
 
