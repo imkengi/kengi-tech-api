@@ -258,13 +258,13 @@ async function main() {
     dung('GET /kiem-trung: nguyên dạng cũ, chỉ so mã được hỏi, KHÔNG tra bảng đơn', hoiKq.every((r) => r.ma === 200 && bang(Object.keys(r.d), ['orderCode', 'trung', 'soLan', 'lanDau', 'lanCuoi']))
         && hoiKq[0].d.trung && !hoiKq[1].d.trung && !hoi.daDoc.includes('onlineOrder'), { hoiKq, daDoc: hoi.daDoc })
 
-    for (const chu of ['Tự giao', 'TU GIAO', 'chưa có', 'N/A', '-']) {
+    for (const chu of ['Tự giao', 'TU GIAO', 'TUGIAO', 'chua-co-ma', 'chưa có', 'N/A', '-']) {
         const x = taoKho({ don: [don({ trackingNumber: chu }), don({ id: 'd2', orderNumber: 'TIK-TEST03', externalOrderId: 'TEST03', trackingNumber: chu })] })
         const r = [await dong(x, 'TEST01'), await dong(x, 'TEST03'), await dong(x, 'spe-test01'), await dong(x, 'TEST03', {}, 'u2')]
         dung(`hai đơn cùng ghi «${chu}» ở ô mã vận đơn ⇒ hai lượt, đơn này không bị coi là đơn kia đã đóng`, bang(x.dong.map((y) => y.orderCode), ['TEST01', 'TEST03', 'TEST03'])
             && r[1].d.daGhi && !('lanKhac' in r[1].d) && r[2].d.trungLap && r[3].d.lanKhac?.nguoiDong === 'Thợ Đóng', [r, x.dong])
     }
-    for (const ma of ['TESTGHNX', 'TEST1234.MN1.A1.123456', '861234567890']) dung(`mã vận đơn dạng ${ma} ⇒ vẫn là mã thật`, await luu({ trackingNumber: ma }, 'TEST01') === ma)
+    for (const ma of ['GTESTGHN', 'TEST1234.MN1.A1.123456', '861234567890', 'TESTVN081, GTESTGHN']) dung(`mã vận đơn dạng ${ma} ⇒ vẫn là mã thật`, await luu({ trackingNumber: ma }, 'TEST01') === ma)
 
     // ── câu tra trước khi ghi bị hỏng ─────────────────────────────────────────────────────────────────
     for (const [ten, ma] of [['mất kết nối', 'P1001'], ['chờ kết nối quá lâu', 'P2024'], ['lỗi không có mã', undefined], ['cửa hàng thiếu cột', 'P2022'], ['cửa hàng chưa có bảng đơn sàn', 'P2021']] as const) {

@@ -56,9 +56,11 @@ function ngayLamViec(d: Date): Date {
  *  nhầm sang mã khác, báo «đã đóng rồi» cho một đơn chưa đóng. */
 const khongKeHoaThuong = (ma: string) => ({ equals: ma.replace(/[\\%_]/g, '\\$&'), mode: 'insensitive' })
 
-/** Ô mã vận đơn của đơn có mã THẬT (nhiều kiện thì cách nhau dấu phẩy; GHN có mã toàn chữ cái). Ghi chữ như «Tự giao», «chưa có», «N/A» thì nhiều đơn
- *  dùng chung: lấy làm mã trong nhật ký là đơn thứ hai trong ngày thành đóng trùng, không được ghi. */
-const MA_VAN_DON = /^[A-Z0-9][A-Z0-9._-]{5,}(, *[A-Z0-9][A-Z0-9._-]{5,})*$/i
+/** Ô mã vận đơn của đơn có mã THẬT: mã nào cũng có chữ số, trừ mã GHN toàn chữ cái (G + 7 chữ); nhiều kiện thì cách nhau dấu phẩy. Ghi chữ như
+ *  «Tự giao», «TUGIAO», «chưa có», «N/A» thì nhiều đơn dùng chung: lấy làm mã trong nhật ký là đơn thứ hai trong ngày thành đóng trùng, không
+ *  được ghi. */
+const MOT_VAN_DON = /^(?:(?=.*\d)[A-Z0-9][A-Z0-9._-]{5,}|G[A-Z]{7})$/i
+const laMaVanDon = (o: string) => o.split(/, */).every((x) => MOT_VAN_DON.test(x))
 
 /** Câu tra TRƯỚC khi ghi bị hỏng. POST /: vẫn ghi, như chưa tra ra gì; trạm web và app trước 0.8.0 không gửi lại nên trả lỗi là mất hẳn lượt đóng.
  *  /ghi-bu: trạm còn giữ lượt và tự gửi lại ⇒ để lỗi, kẻo một lượt thành hai dòng mang hai mã. Thiếu cột / thiếu bảng (P2022 / P2021) thì gửi lại
@@ -83,7 +85,7 @@ async function maDeLuu(prisma: any, ma: string, bu: boolean): Promise<{ luu: str
         orderBy: { createdAt: 'desc' },
     }).catch(traHong(bu))
     const oVanDon = String(don?.trackingNumber || '').trim()
-    const vanDon = MA_VAN_DON.test(oVanDon) ? oVanDon : ''
+    const vanDon = laMaVanDon(oVanDon) ? oVanDon : ''
     const cuaDon = [vanDon, don?.orderNumber, don?.externalOrderId].filter(Boolean) as string[]
     return {
         luu: vanDon || cuaDon.find((x) => x.toUpperCase() === ma.toUpperCase()) || ma.toUpperCase(),
