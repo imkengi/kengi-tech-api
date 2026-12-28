@@ -28,6 +28,7 @@ import { postReturnJournal, postReturnCashOut } from '../lib/autoJournalPurchase
 import { emitStockChanged, webhooksActive, emitEntityEvent, invoicePayload } from '../lib/webhookDispatch'
 import { moTaLoi } from '../lib/gomLoi'
 import { docNgayThuPhieuRiengKV } from '../lib/phieuThuKiotViet'
+import { noTheoKiotViet } from '../lib/noKhachKiotViet'
 import { traDonGiaoVePhieuGoc } from './shipping'
 import { xemGiaVon, boGiaVonPhieuBan } from '../lib/anTruongTheoQuyen'
 
@@ -68,20 +69,38 @@ const phieuGocKhac = (nay: { amountReceived: number | null; status: string }, th
     Math.abs((Number(nay.amountReceived) || 0) - thay.daThu) >= 1 || nay.status !== thay.trangThai
 
 /**
- * Xoá phần NỢ còn treo của một phiếu bị huỷ vì "Cập nhật phiếu" — GIỐNG HỆT nút Huỷ (PUT /:id/void): nợ = total − đã
- * thu khi 'partial', trừ tối đa số nợ khách đang có, ghi DebtEntry 'return' cùng mô tả "Hủy đơn <số> - xóa nợ" (sổ chi
- * tiết công nợ nhận diện mô tả này là phát sinh gắn hoá đơn). Trước 10/11/2026 sửa phiếu ghi nợ thì nợ phiếu gốc ở lại
- * nguyên, phiếu mới ghi nợ thêm lần nữa ⇒ khách nợ HAI LẦN. Trả về số đã xoá.
+ * Xoá phần NỢ còn treo của một phiếu bị huỷ vì "Cập nhật phiếu": nợ = total − đã thu khi 'partial', ghi DebtEntry 'return' cùng mô tả với nút
+ * Huỷ "Hủy đơn <số> - xóa nợ" (sổ chi tiết công nợ nhận diện mô tả này là phát sinh gắn hoá đơn). Trước 10/11/2026 sửa phiếu ghi nợ thì nợ
+ * phiếu gốc ở lại nguyên, phiếu mới ghi nợ thêm lần nữa ⇒ khách nợ HAI LẦN. Trả về số đã xoá.
+ *
+ * Nợ khách nhỏ hơn nợ treo của phiếu (28/12/2026) là khách đã trả bằng «Thu nợ» theo khách, hoặc đang trả trước. Trừ tới 0 rồi thôi thì khoản
+ * đó biến mất khi phiếu mới không ghi nợ lại đủ cho CHÍNH khách ấy (đổi sang khách khác, bớt hàng): tổng nợ khách cao hơn TK 131 đúng bằng nó,
+ * huỷ phiếu thu sau đó là khách nợ oan. Nên gỡ đúng số phiếu này đã cộng vào nợ khách theo sổ nợ; số dư âm = khách trả trước. Tiền ai trả
+ * ở lại người đó, không tự chuyển sang khách mới của phiếu.
+ * Vẫn chỉ trừ tới 0 khi số dư không chứa nợ của phiếu: phiếu không có dòng sổ nợ, hoặc nợ khách do KiotViet giữ (`noTheoKV`, đồng bộ ghi đè).
  */
 async function xoaNoPhieuHuyDoSua(
     tx: any,
     goc: { receiptNumber: string; status: string; total: number; amountReceived?: number | null; customerId?: string | null; customerName?: string | null },
+    noTheoKV: boolean,
 ): Promise<number> {
     if (!goc.customerId || goc.status !== 'partial') return 0
     const conNo = Math.max(0, (goc.total || 0) - (goc.amountReceived ?? 0))
     if (!(conNo > 0)) return 0
     const kh = await tx.customer.findUnique({ where: { id: goc.customerId }, select: { debt: true, name: true, phone: true } })
-    const giam = Math.min(conNo, Math.max(0, kh?.debt ?? 0))
+    const no = kh?.debt ?? 0
+    let giam = Math.min(conNo, Math.max(0, no))
+    if (giam < conNo && !noTheoKV) {
+        // «Hủy phiếu thu nợ HĐ …» không tính: dòng đó chỉ trả lại phần «Thanh toán nợ HĐ» đã trừ, nợ treo không vượt hai loại dưới đây
+        const daCong = await tx.debtEntry.aggregate({
+            _sum: { amount: true },
+            where: {
+                customerId: goc.customerId, type: 'debt',
+                OR: [{ description: `Nợ từ HĐ ${goc.receiptNumber}` }, { description: `Hủy phiếu thu HĐ ${goc.receiptNumber} - ghi nợ lại` }],
+            },
+        })
+        giam = Math.max(giam, Math.min(conNo, Number(daCong?._sum?.amount) || 0))
+    }
     if (!(giam > 0)) return 0
     await tx.customer.update({ where: { id: goc.customerId }, data: { debt: { decrement: giam } } })
     await tx.debtEntry.create({
@@ -89,11 +108,15 @@ async function xoaNoPhieuHuyDoSua(
             customerId: goc.customerId, customerName: kh?.name || goc.customerName || 'Khách hàng',
             phone: kh?.phone || null, type: 'return', amount: giam,
             description: `Hủy đơn ${goc.receiptNumber} - xóa nợ`,
-            balance: Math.max(0, (kh?.debt ?? 0) - giam),
+            balance: no - giam,
         },
     })
     return giam
 }
+
+/** Nợ của khách trên phiếu gốc có do KiotViet giữ không. Hỏi NGOÀI giao dịch: cửa hàng thiếu bảng cấu hình KiotViet thì câu đọc hỏng làm hỏng cả giao dịch. */
+const noPhieuGocTheoKV = async (prisma: any, goc: { status: string; customerId?: string | null } | null) =>
+    !!goc?.customerId && goc.status === 'partial' && await noTheoKiotViet(prisma, goc.customerId)
 
 // Resolve how many base units 1 `selectedUnit` represents for a given product.
 // Returns 1 when selectedUnit equals the product's baseUnit or no matching conversion.
@@ -1208,6 +1231,8 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
             }
         }
 
+        const gocNoTheoKV = await noPhieuGocTheoKV(prisma, revisionSource)
+
         // Công nợ SUY RA từ dữ liệu đơn (không tin debtAmount client gửi để tránh lệch
         // với stats total-amountReceived): đơn 'partial' nợ = total - đã thu, else 0 (#15).
         const _status = txData.status || 'completed'
@@ -1732,9 +1757,9 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
                         }
                     }
 
-                    /* Xoá nợ phiếu gốc SAU khi ghi nợ phiếu mới (28/12/2026): mỗi lần xoá chỉ trừ tới 0. Khách đã trả bằng «Thu nợ» theo khách
+                    /* Xoá nợ phiếu gốc SAU khi ghi nợ phiếu mới (28/12/2026): có lúc xoá chỉ trừ tới 0. Khách đã trả bằng «Thu nợ» theo khách
                      * thì nợ khách nhỏ hơn nợ còn treo của phiếu gốc ⇒ xoá trước là mất phần đã trả, phiếu mới ghi nợ lại đủ, khách nợ lần hai. */
-                    if (gocXoaNo) await xoaNoPhieuHuyDoSua(tx, gocXoaNo)
+                    if (gocXoaNo) await xoaNoPhieuHuyDoSua(tx, gocXoaNo, gocNoTheoKV)
 
                     // Bút toán tự động (doanh thu/VAT/giá vốn) — cùng transaction khi bật.
                     // Helper tự bỏ qua ref đã tồn tại (idempotent theo SALE-/VAT-/COGS-...).
@@ -3124,6 +3149,7 @@ router.post('/:id/revise', authMiddleware, requirePermission('pos.create_order')
             // Cập nhật NGAY TRÊN XE (đúng chuyến POS đang bán, chuyến còn mở) ⇒ hàng hoá phiếu gốc lên lại xe như nút Huỷ
             const chuyenXe = await chuyenDangMoCuaDon(prisma, existing as any, maChuyenTuHeader(req.headers))
             const maDichVu = chuyenXe ? await maDichVuTrongDon(prisma, existing.items.map(i => i.productId)) : new Set<string>()
+            const gocNoTheoKV = await noPhieuGocTheoKV(prisma, existing)
 
             await prisma.$transaction(async (tx: any) => {
                 // 2. GIÀNH quyền huỷ phiếu gốc — chỉ MỘT lượt đổi được (bấm hai lần / gửi lại / trả hàng chen giữa ⇒ 409)
@@ -3194,7 +3220,7 @@ router.post('/:id/revise', authMiddleware, requirePermission('pos.create_order')
                         where: { id: existing.customerId },
                         data: { totalPurchases: { decrement: existing.total }, totalOrders: { decrement: 1 } },
                     })
-                    await xoaNoPhieuHuyDoSua(tx, { ...existing, amountReceived: sauGianh?.amountReceived ?? existing.amountReceived })
+                    await xoaNoPhieuHuyDoSua(tx, { ...existing, amountReceived: sauGianh?.amountReceived ?? existing.amountReceived }, gocNoTheoKV)
                 }
             }, GIAO_DICH)
             // (đảo bút toán phiếu gốc: ở cuối hàm, chạy cho cả hai đường — JournalEntry.reference @unique nên đường
