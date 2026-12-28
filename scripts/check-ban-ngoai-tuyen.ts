@@ -38,6 +38,8 @@ const NGUOI: Record<string, any> = {
 type Tuy = {
     banAm?: boolean; ton?: number; khoaDen?: string; hangMat?: boolean; khachMat?: boolean; docKhachHong?: boolean; kmMat?: boolean
     gop?: Record<string, string>; chenTruocKhiGhi?: (kho: Map<string, any>) => void
+    /** chạy lúc vừa giành được khoá của số phiếu = việc của lượt kia vừa xong */
+    luotKia?: (ch: { phieu: Map<string, any>; nhatKy: any[] }) => void
 }
 /** Như Prisma thật: chỉ trả các cột được chọn. */
 const chon = (x: any, select?: any) => (x && select ? Object.fromEntries(Object.keys(select).filter((k) => select[k]).map((k) => [k, x[k]])) : x)
@@ -55,8 +57,13 @@ function cuaHang(o: Tuy = {}) {
     const ham: Record<string, Record<string, (a?: any) => any>> = {
         user: { findUnique: (a: any) => NGUOI[a?.where?.id] || null, findFirst: () => null },
         auditLog: {
-            findFirst: (a: any) => chon(nhatKy.find((n) => n.entity === a.where.entity && n.action === a.where.action && n.entityId === a.where.entityId) || null, a.select),
-            create: (a: any) => { const d = { id: `n${nhatKy.length + 1}`, createdAt: new Date(), ...a.data }; nhatKy.push(d); return d },
+            findUnique: (a: any) => chon(nhatKy.find((n) => n.id === a.where.id) || null, a.select),
+            create: (a: any) => {
+                const d = { id: `n${nhatKy.length + 1}`, createdAt: new Date(), ...a.data }
+                if (nhatKy.some((n) => n.id === d.id)) throw Object.assign(new Error('Unique constraint failed'), { code: 'P2002', meta: { target: ['id'] } })
+                nhatKy.push(d)
+                return d
+            },
         },
         transaction: {
             findUnique: (a: any) => phieu.get(a?.where?.receiptNumber) || null,
@@ -113,10 +120,12 @@ function cuaHang(o: Tuy = {}) {
             if (model === '$executeRawUnsafe') return async () => 0
             if (model === '$queryRawUnsafe' || model === '$queryRaw') return async () => []
             // giao dịch hỏng ⇒ trả tồn về như trước (đủ cho phép «hết hàng thì không ghi gì»)
-            if (model === '$transaction') return async (fn: any) => {
+            if (model === '$transaction') return async (fn: any, tuy: any) => {
+                ghi.push({ ten: 'giaoDich', a: tuy })
                 const [tonCu, phieuCu] = [ton, new Map(phieu)]
                 try {
-                    return await fn(new Proxy({}, { get: (_t, m: string) => (m === 'then' ? undefined : moHinh(m)) }))
+                    const khoa = async (_cau: string, ...tham: any[]) => { ghi.push({ ten: 'khoa', a: tham }); o.luotKia?.({ phieu, nhatKy }); return [] }
+                    return await fn(new Proxy({}, { get: (_t, m: string) => (m === 'then' ? undefined : m === '$queryRawUnsafe' ? khoa : moHinh(m)) }))
                 } catch (e: any) {
                     if (e?.code !== 'P2002') { ton = tonCu; phieu.clear(); phieuCu.forEach((v, k) => phieu.set(k, v)) }
                     throw e
@@ -272,8 +281,22 @@ async function main() {
     dung('số đã vào sổ ⇒ hỏi ra id', !!(await hoiSo(vaoSo, SO)).than?.data?.phieu?.id)
     const b3 = await guiBo(vaoSo, thanBo)
     dung('bỏ một phiếu đã vào sổ ⇒ 409 DA_GHI, không thêm dòng nhật ký', b3.ma === 409 && b3.than?.code === 'DA_GHI' && vaoSo.nhatKy.length === 0, b3)
-    vaoSo.nhatKy.push({ id: 'n1', createdAt: new Date(), entity: 'Transaction', action: 'bo_phieu_may', entityId: SO })
+    const nhatKyBo = { ...bo.nhatKy[0] }
+    dung('mã dòng nhật ký đặt theo số phiếu, tìm bằng khoá chính', String(nhatKyBo.id).includes(SO) && !bo.ghi.some((g) => g.ten === 'auditLog.findFirst'), nhatKyBo.id)
+    vaoSo.nhatKy.push(nhatKyBo)
     dung('đã vào sổ rồi thì gửi lại vẫn là daCo, kể cả khi có dòng báo bỏ (hai việc chạy sát nhau)', (await gui(vaoSo, p)).than?.data?.daCo === true)
+    // gửi và bỏ cùng một số đúng lúc nhau (lượt gửi bị máy bỏ cuộc vẫn đang chạy trên máy chủ): lượt sau phải thấy việc của lượt trước
+    const boTruoc = cuaHang({ luotKia: (ch) => { if (!ch.nhatKy.length) ch.nhatKy.push(nhatKyBo) } })
+    const b5 = await gui(boTruoc, p)
+    dung('đang gửi thì số vừa được báo bỏ ⇒ 409 DA_BO, không ghi phiếu, không trừ kho', b5.ma === 409 && b5.than?.code === 'DA_BO' && boTruoc.phieu.size === 0 && boTruoc.ton() === 10, b5)
+    const guiTruoc = cuaHang({ luotKia: (ch) => { ch.phieu.set(SO, { id: 't1', receiptNumber: SO }) } })
+    const b6 = await guiBo(guiTruoc, thanBo)
+    dung('đang báo bỏ thì phiếu vừa vào sổ ⇒ 409 DA_GHI, không thêm dòng nhật ký', b6.ma === 409 && b6.than?.code === 'DA_GHI' && guiTruoc.nhatKy.length === 0, b6)
+    const khoaSo = (ch: ReturnType<typeof cuaHang>) => ch.ghi.filter((g) => g.ten === 'khoa').map((g) => g.a[0])
+    dung('hai việc giành CÙNG một khoá theo số phiếu', khoaSo(boTruoc)[0] === khoaSo(guiTruoc)[0] && String(khoaSo(boTruoc)[0]).includes(SO), [khoaSo(boTruoc), khoaSo(guiTruoc)])
+    // một kết nối CSDL cho mọi phiếu đang tới: đợi mặc định 2 giây là trả 500, đợi quá giây 15 thì web đã bỏ cuộc mà phiếu vẫn vào sổ
+    const choKetNoi = [boTruoc, guiTruoc].flatMap((ch) => ch.ghi.filter((g) => g.ten === 'giaoDich').map((g) => g.a?.maxWait))
+    dung('giao dịch bán và báo bỏ đợi kết nối 5 tới 10 giây', choKetNoi.length === 2 && choKetNoi.every((ms) => ms >= 5000 && ms <= 10000), choKetNoi)
     const chiGuiThay = cuaHang()
     chiGuiThay.nhatKy.push({ id: 'n1', createdAt: new Date(), entity: 'Transaction', action: 'gui_thay_phieu', entityId: SO })
     dung('dòng nhật ký khác của cùng số ⇒ không coi là đã bỏ', (await gui(chiGuiThay, p)).ma === 201)

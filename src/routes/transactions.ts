@@ -21,8 +21,14 @@ import { postReturnJournal, postReturnCashOut } from '../lib/autoJournalPurchase
 import { emitStockChanged, webhooksActive, emitEntityEvent } from '../lib/webhookDispatch'
 import { moTaLoi } from '../lib/gomLoi'
 import { docNgayThuPhieuRiengKV } from '../lib/phieuThuKiotViet'
+import { traDonGiaoVePhieuGoc } from './shipping'
 
 const router = Router()
+
+/** Mỗi bản máy chủ chỉ có một kết nối CSDL nên giao dịch sau phải đợi giao dịch trước, mà Prisma mặc định đợi 2 giây là trả lỗi (28/12/2026):
+ *  năm phiếu tới cùng lúc thì rớt một, hay gặp khi mấy máy bán hàng có mạng lại cùng gửi phiếu chờ. Không đợi quá 8 giây: web và Android bỏ cuộc ở
+ *  giây 15, ghi xong sau lúc đó thì người bán tưởng hỏng mà lập thêm phiếu nữa. */
+const GIAO_DICH = { maxWait: 8_000, timeout: 30_000 }
 
 // Payload gọn cho webhook hóa đơn (Transaction = hóa đơn bán)
 const invoicePayload = (t: any) => ({
@@ -71,6 +77,12 @@ class PhieuGocDaDoi extends XungDotSuaPhieu {
             ? `Phiếu ${soPhieu} đã bị huỷ, đã trả hàng hoặc đã được cập nhật ở thao tác khác — tải lại danh sách phiếu.`
             : `Phiếu ${soPhieu} vừa thu thêm tiền / đổi trạng thái — xem lại số tiền rồi lưu lại.`)
         this.data = { daThu: Number(nay.amountReceived) || 0, trangThai: nay.status }
+    }
+}
+/** Số phiếu máy bán đã báo BỎ (POST /ngoai-tuyen/bo) — 409 kèm mã DA_BO. */
+class PhieuMayDaBo extends StockConflictError {
+    constructor(so: string, luc: Date) {
+        super(`Phiếu ${so} đã được bỏ trên máy bán hàng (máy báo về lúc ${gioVN(luc)}), có thể đã bán lại bằng phiếu khác, nên không ghi vào sổ. Tìm trong màn Hoá đơn trước khi lập phiếu mới.`)
     }
 }
 const phieuGocKhac = (nay: { amountReceived: number | null; status: string }, thay: { daThu: number; trangThai: string }) =>
@@ -888,11 +900,13 @@ const timPhieuMay = (prisma: any, receiptNumber: string) => prisma.transaction.f
     include: { items: true, payments: true },
 })
 
-/** Dòng nhật ký «bỏ phiếu» của một số do máy đặt (POST /ngoai-tuyen/bo). */
-const timPhieuMayDaBo = (prisma: any, so: string) => prisma.auditLog.findFirst({
-    where: { entity: 'Transaction', action: 'bo_phieu_may', entityId: so },
-    select: { id: true, createdAt: true },
-})
+/** Dòng nhật ký «bỏ phiếu» của một số do máy đặt (POST /ngoai-tuyen/bo). Mã dòng đặt theo số phiếu để tìm bằng khoá chính: phiếu nào của máy bán
+ *  hàng cũng phải hỏi hai lần, mà nhật ký không có chỉ mục theo mã phiếu nên tìm kiểu khác là quét mọi dòng nhật ký về phiếu bán. */
+const idBoPhieuMay = (so: string) => `bo-phieu-may-${so}`
+const timPhieuMayDaBo = (prisma: any, so: string) => prisma.auditLog.findUnique({ where: { id: idBoPhieuMay(so) }, select: { id: true, createdAt: true } })
+
+/** Gửi và báo bỏ CÙNG một số phải nối đuôi nhau: chạy cùng lúc thì bên nào cũng thấy số còn trống ⇒ phiếu vào sổ mà máy đã bỏ (28/12/2026). */
+const khoaSoPhieuMay = (tx: any, so: string) => tx.$queryRawUnsafe(`SELECT 1 AS ok FROM pg_advisory_xact_lock(hashtext($1))`, `phieu-may:${so}`)
 
 /** Trả lời một phiếu ĐÃ GHI ở lượt gửi trước: đúng phiếu đó thì coi như xong, khác nội dung thì nói rõ, không bao giờ ghi thêm.
  *  `chiNhanh` = chi nhánh máy ghi trên phiếu: trùng chi nhánh của phiếu đã ghi thì người gửi đang đứng ở chi nhánh khác vẫn được trả lời.
@@ -936,10 +950,7 @@ router.post('/ngoai-tuyen', authMiddleware, requirePermission('pos.create_order'
          * khi máy chạy từ một bản chép cũ của thư mục dữ liệu ⇒ ghi là trừ kho và tính nợ khách lần hai (28/12/2026). */
         const daBo = await timPhieuMayDaBo(prisma, req.body.receiptNumber)
         if (daBo) {
-            res.status(409).json({
-                success: false, code: 'DA_BO',
-                error: `Phiếu ${req.body.receiptNumber} đã được bỏ trên máy bán hàng (máy báo về lúc ${gioVN(daBo.createdAt)}), có thể đã bán lại bằng phiếu khác, nên không ghi vào sổ. Tìm trong màn Hoá đơn trước khi lập phiếu mới.`,
-            })
+            res.status(409).json({ success: false, code: 'DA_BO', error: new PhieuMayDaBo(req.body.receiptNumber, daBo.createdAt).message })
             return
         }
         // Đổi chi nhánh đúng lúc máy đang gửi: phiếu phải trừ kho và lên doanh số ở chi nhánh đã bán
@@ -1007,21 +1018,24 @@ router.post('/ngoai-tuyen/bo', authMiddleware, requirePermission('pos.create_ord
     try {
         const prisma = req.storePrisma!
         const so = req.body.receiptNumber
-        if (await prisma.transaction.findUnique({ where: { receiptNumber: so }, select: { id: true } })) {
-            res.status(409).json({ success: false, code: 'DA_GHI', error: `Phiếu ${so} đã nằm trong sổ máy chủ.` })
-            return
-        }
-        const daBao = await timPhieuMayDaBo(prisma, so)
-        if (!daBao) {
-            const nguoiGui = await prisma.user.findUnique({ where: { id: req.user!.userId }, select: { name: true } })
-            await prisma.auditLog.create({
+        const nguoiGui = await prisma.user.findUnique({ where: { id: req.user!.userId }, select: { name: true } })
+        const kq = await prisma.$transaction(async (tx) => {
+            await khoaSoPhieuMay(tx, so)
+            if (await tx.transaction.findUnique({ where: { receiptNumber: so }, select: { id: true } })) return 'da_ghi'
+            if (await timPhieuMayDaBo(tx, so)) return 'da_bao'
+            await tx.auditLog.create({
                 data: {
-                    userId: req.user!.userId, userName: nguoiGui?.name || req.body.nguoiBo, action: 'bo_phieu_may', entity: 'Transaction', entityId: so,
+                    id: idBoPhieuMay(so), userId: req.user!.userId, userName: nguoiGui?.name || req.body.nguoiBo, action: 'bo_phieu_may', entity: 'Transaction', entityId: so,
                     details: chuBoPhieu(req.body),
                 },
             })
+            return 'moi'
+        }, GIAO_DICH)
+        if (kq === 'da_ghi') {
+            res.status(409).json({ success: false, code: 'DA_GHI', error: `Phiếu ${so} đã nằm trong sổ máy chủ.` })
+            return
         }
-        res.json({ success: true, data: { daCo: !!daBao } })
+        res.json({ success: true, data: { daCo: kq === 'da_bao' } })
     } catch (err) {
         console.error('Offline discard log error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })
@@ -1314,6 +1328,9 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
             // gặp phiếu gốc đã 'voided' (POST này huỷ trước) và trả 400 sớm ⇒ phiếu mới mồ côi. Chỉ gửi cột khi CÓ
             // sửa phiếu: đơn bán thường không đụng tới cột này (cột do index.ts thêm lúc khởi động cho mọi cửa hàng).
             ...(revisionSource ? { revisionOfId: revisionSource.id } : {}),
+            /* Dấu «Lấy HĐ» theo sang phiếu cập nhật khi vẫn là khách đó (28/12/2026): mất dấu thì người xuất hoá đơn không thấy phiếu, khách không
+             * có hoá đơn. Máy gửi `phieuGocThay` tự đặt lại dấu sau khi bán, theo ý người bán (có khi vừa bỏ dấu) ⇒ không đặt hộ. */
+            ...(revisionSource?.layHoaDon && !gocThay && revisionSource.customerId === (txData.customerId || null) ? { layHoaDon: true } : {}),
             items: {
                 create: itemsWithConversion.map((item: any) => ({
                     productId: item.productId,
@@ -1368,6 +1385,11 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
             createData.receiptNumber = receiptNumber
             try {
                 transaction = await prisma.$transaction(async (tx) => {
+                    if (txData.receiptNumber) {
+                        await khoaSoPhieuMay(tx, txData.receiptNumber)
+                        const daBo = await timPhieuMayDaBo(tx, txData.receiptNumber)
+                        if (daBo) throw new PhieuMayDaBo(txData.receiptNumber, daBo.createdAt)
+                    }
                     const created = await tx.transaction.create({
                         data: createData,
                         include: {
@@ -1396,6 +1418,7 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
                      * create được hoàn kho; /:id/revise gọi sau thấy 'voided' là
                      * dừng (400 sẵn có) nên FE bundle cũ 2 bước không hoàn kho đúp.
                      */
+                    let gocXoaNo: any = null
                     if (revisionSource) {
                         const gianhQuyenHuy = await tx.transaction.updateMany({
                             where: {
@@ -1421,10 +1444,10 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
                             throw new XungDotSuaPhieu(`Phiếu ${revisionSource.receiptNumber} vừa bị huỷ hoặc được cập nhật ở thao tác khác — tải lại danh sách phiếu.`)
                         }
                         if (gianhQuyenHuy.count === 1) {
-                            // Nợ còn treo của phiếu gốc: xoá như nút Huỷ (phiếu mới ghi nợ lại phần của nó ở dưới). Số đã thu
+                            // Nợ còn treo của phiếu gốc: xoá như nút Huỷ, SAU khi phiếu mới đã ghi nợ phần của nó (dưới kia). Số đã thu
                             // đọc LẠI sau khi giành — một lần thu nợ xen vào sau lúc đọc revisionSource thì nợ treo đã nhỏ hơn.
                             const gocSauGianh = await tx.transaction.findUnique({ where: { id: revisionSource.id }, select: { amountReceived: true } })
-                            await xoaNoPhieuHuyDoSua(tx, { ...revisionSource, amountReceived: gocSauGianh?.amountReceived ?? revisionSource.amountReceived })
+                            gocXoaNo = { ...revisionSource, amountReceived: gocSauGianh?.amountReceived ?? revisionSource.amountReceived }
                             const khoGoc = await getOrCreateDefaultWarehouse(tx as any, revisionSource.branchId || null)
                             const dongLenXeGoc: DongLenXe[] = []
                             for (const dong of (revisionSource.items || []) as any[]) {
@@ -1701,6 +1724,10 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
                         }
                     }
 
+                    /* Xoá nợ phiếu gốc SAU khi ghi nợ phiếu mới (28/12/2026): mỗi lần xoá chỉ trừ tới 0. Khách đã trả bằng «Thu nợ» theo khách
+                     * thì nợ khách nhỏ hơn nợ còn treo của phiếu gốc ⇒ xoá trước là mất phần đã trả, phiếu mới ghi nợ lại đủ, khách nợ lần hai. */
+                    if (gocXoaNo) await xoaNoPhieuHuyDoSua(tx, gocXoaNo)
+
                     // Bút toán tự động (doanh thu/VAT/giá vốn) — cùng transaction khi bật.
                     // Helper tự bỏ qua ref đã tồn tại (idempotent theo SALE-/VAT-/COGS-...).
                     if (settings?.autoCreateJournalEntries !== false) {
@@ -1712,7 +1739,7 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
                     }
 
                     return created
-                }, { timeout: 30000 })
+                }, GIAO_DICH)
                 break
             } catch (txErr: any) {
                 // Trùng số phiếu (unique receiptNumber) → sinh lại rồi thử lại (tối đa 5 lần).
@@ -1868,7 +1895,10 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
     } catch (err) {
         // Hết hàng khi trừ kho trong transaction → đã rollback toàn bộ, trả 409
         if (err instanceof StockConflictError) {
-            res.status(409).json({ success: false, error: err.message, ...(err instanceof PhieuGocDaDoi ? { code: 'PHIEU_GOC_DA_DOI', data: err.data } : {}) })
+            res.status(409).json({
+                success: false, error: err.message, ...(err instanceof PhieuMayDaBo ? { code: 'DA_BO' } : {}),
+                ...(err instanceof PhieuGocDaDoi ? { code: 'PHIEU_GOC_DA_DOI', data: err.data } : {}),
+            })
             return
         }
         console.error('Create transaction error:', err)
@@ -2055,7 +2085,7 @@ router.put('/:id/void', authMiddleware, requirePermission('pos.create_order'), a
                 }
             }
             return t
-        }, { timeout: 30000 })
+        }, GIAO_DICH)
 
         // ĐẢO BÚT TOÁN doanh thu 511/VAT 3331/giảm giá 521/giá vốn 632/thu nợ đã post
         // lúc bán (#4, #7) — post-commit, best-effort (GL tách khỏi tồn/công nợ).
@@ -2244,7 +2274,7 @@ router.put('/:id/pay-debt', authMiddleware, requirePermission('pos.create_order'
                     payments: true
                 },
             })
-        })
+        }, GIAO_DICH)
 
         // Audit log
         try {
@@ -2683,7 +2713,7 @@ router.put('/:id/return', authMiddleware, requirePermission('pos.create_order'),
                 include: { items: { include: { product: { select: { costPrice: true } } } }, payments: true },
             })
             return { ro, t }
-        }, { timeout: 30000 })
+        }, GIAO_DICH)
 
         /* BÚT TOÁN (sau khi lưu, như huỷ phiếu): 5212/3331 đối ứng 111|112 (chi hết bằng tiền) hoặc 131 (có trừ nợ),
          * 156/632 giá vốn hàng về kho, RETCHI- Nợ 131 / Có 111|112 cho phần chi tiền khi vừa trừ nợ vừa chi. */
@@ -3061,7 +3091,7 @@ router.post('/:id/revise', authMiddleware, requirePermission('pos.create_order')
                     })
                     await xoaNoPhieuHuyDoSua(tx, { ...existing, amountReceived: sauGianh?.amountReceived ?? existing.amountReceived })
                 }
-            }, { timeout: 30000 })
+            }, GIAO_DICH)
             // (đảo bút toán phiếu gốc: ở cuối hàm, chạy cho cả hai đường — JournalEntry.reference @unique nên đường
             // POST đã đảo rồi thì lần này chỉ đụng khoá trùng, không đảo hai lần)
         }
@@ -3120,6 +3150,7 @@ router.post('/:id/revise', authMiddleware, requirePermission('pos.create_order')
                 data: { transactionId: phieuMoi.id },
             })
             shippingOrderCount = result.count
+            if (shippingOrderCount) shippingOrderCount -= await traDonGiaoVePhieuGoc(prisma, phieuMoi.id)
         } catch (soErr) {
             console.warn('[Revision] Shipping order transfer failed (non-critical):', moTaLoi(soErr))
         }

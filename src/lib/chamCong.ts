@@ -13,6 +13,8 @@
  *    KHÔNG lặng lẽ thay bằng "bây giờ" — đó chính là cách bản ghi sai giờ lọt vào sổ.
  *  - `date` (ngày công) mặc định theo GIỜ VÀO: ca bắt đầu 22:00 hôm trước thì tính cho hôm trước.
  */
+import { ngayVN } from './lichCa'
+
 export const LECH_DONG_HO_MS = 5 * 60_000
 
 export type GioCa = { checkIn: Date; checkOut: Date | null; date: Date }
@@ -88,4 +90,18 @@ export function gopChamCong(
     if (note) data.note = note
     if (!cu.role && moi.role) data.role = moi.role
     return data
+}
+
+/**
+ * Lập dòng công của một người trong một ngày; null = lượt khác vừa lập xong dòng của ngày đó, đọc lại rồi gộp (28/12/2026).
+ * Hai lượt tới cùng lúc (trạm gửi bù đúng lúc vừa đóng xong một đơn, một người mở hai trạm) đều chưa thấy dòng nào nên mỗi lượt từng lập một
+ * dòng, các lần sau chỉ gộp vào dòng đầu. Mã dòng đặt theo người + ngày: dòng thứ hai vấp khoá chính.
+ */
+export async function lapDongCong(prisma: any, data: { userId: string; date: Date } & Record<string, unknown>): Promise<any> {
+    try {
+        return await prisma.attendance.create({ data: { id: `cong-${ngayVN(data.date)}-${data.userId}`, ...data } })
+    } catch (e: any) {
+        if (e?.code === 'P2002') return null
+        throw e
+    }
 }

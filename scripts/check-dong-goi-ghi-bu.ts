@@ -9,7 +9,8 @@
  *  - HOA THƯỜNG: trạm bật Caps Lock quét ra «spxvn…» ⇒ vẫn nhận ra đơn đã đóng, vẫn một lượt, và mã LƯU nối được với đơn sàn (chạy thật bảng
  *    điều khiển đơn online + bot kiểm mã vận đơn trên nhật ký vừa ghi).
  *  - MỘT ĐƠN MỘT MÃ: tem in cả mã vận đơn lẫn mã đơn; quét mã nào cũng lưu mã vận đơn của đơn (đơn chưa có thì lưu mã vừa quét), cùng người cùng
- *    ngày quét hai mã của một đơn vẫn là một lượt, dòng cũ lưu mã khác vẫn nhận ra. /kiem-trung giữ nguyên dạng và KHÔNG tra đơn.
+ *    ngày quét hai mã của một đơn vẫn là một lượt, dòng cũ lưu mã khác vẫn nhận ra. /kiem-trung giữ nguyên dạng; mã được hỏi
+ *    chưa có lượt nào thì tra tiếp theo các mã kia của đơn (app máy tính trước 0.9.0 chỉ hỏi bằng đúng mã vừa quét).
  *  - LƯỢT KHÁC: đơn đã có người khác đóng (hoặc chính người đó, ngày khác) ⇒ trả thêm lanKhac { nguoiDong, luc } của lượt gần nhất, cả khi lượt
  *    này đã ghi từ lần gửi trước (trạm gửi lại vì mất câu trả lời); không có / đọc hỏng ⇒ KHÔNG có khoá này, việc ghi vẫn xong.
  *  - TRA TRƯỚC KHI GHI BỊ HỎNG (tìm đơn, tìm lượt cũ): POST / vẫn ghi, vì trạm web và app trước 0.8.0 không gửi lại; /ghi-bu trả lỗi cho trạm gửi
@@ -89,6 +90,7 @@ function taoKho(o: { don?: Hang[]; dong?: Hang[]; cong?: Hang[]; hong?: (ten: st
                 if (ten === 'packingLog' && bang.packingLog.some((r) => r.userId === a.data.userId && r.orderCode === a.data.orderCode && so(r.workDate) === so(a.data.workDate))) {
                     throw Object.assign(new Error('Unique constraint failed'), { code: 'P2002' })
                 }
+                if (a.data.id && bang[ten].some((r) => r.id === a.data.id)) throw Object.assign(new Error('Unique constraint failed'), { code: 'P2002' })
                 const r = { id: `${ten}${++stt}`, createdAt: new Date(), ...a.data }
                 bang[ten].push(r)
                 return r
@@ -178,6 +180,10 @@ async function main() {
     dung('ngày chưa có dòng công: các lượt tới lộn thứ tự ⇒ MỘT dòng, vào = lượt sớm nhất, ra = lượt muộn nhất, không dính giờ gửi', c.cong.length === 1
         && bang(cong(c.cong[0]), [HOM_QUA, iso(vn('27 20:45')), iso(vn('27 21:30')), 'present']), c.cong)
     dung('… ghi chú nói rõ dòng này do trạm gửi bù, lúc nào', c.cong[0].note === 'Tự chấm công từ việc đóng gói (trạm gửi bù lúc 08:02 28/12/2026)', c.cong[0].note)
+    const cl2 = taoKho()
+    const kqCl = await Promise.all([bu(cl2, 'TESTVN110', vn('28 07:10')), dong(cl2, 'TESTVN111')])
+    dung('gửi bù đúng lúc vừa đóng xong một đơn, chưa có dòng công ⇒ MỘT dòng, vào 07:10, ra = lúc nhận', cl2.cong.length === 1 && cl2.dong.length === 2
+        && bang(cong(cl2.cong[0]), [HOM_NAY, iso(vn('28 07:10')), iso(bayGio), 'present']) && kqCl.every((r) => r.ma === 200 && r.d.daGhi && r.d.chamCong !== 'boQua'), { kqCl, cong: cl2.cong })
     const dongCong = (them: Hang) => ({ id: 'c1', userId: 'u1', date: new Date(HOM_QUA), checkIn: new Date(vn('27 08:00')), checkOut: new Date(vn('27 20:40')), status: 'present', note: null, role: 'staff', createdAt: new Date(vn('27 08:00')), ...them })
     const thu = async (them: Hang, luc: string) => { const x = taoKho({ cong: [dongCong(them)] }); const r = await bu(x, 'TESTVN006', vn(luc)); return { r, x, c: cong(x.cong[0]) } }
     const t1 = await thu({}, '27 21:10')
@@ -255,8 +261,19 @@ async function main() {
     dung('… quét mã đơn ⇒ lưu nguyên ô mã vận đơn của đơn (nơi đọc so cả ô)', kien.dong[2]?.orderCode === 'TESTVN071, TESTVN072', kien.dong)
     const hoi = taoKho({ don: [don({})], dong: [DONG({})] })
     const hoiKq = [await kiemTrung(hoi, 'testvn061'), await kiemTrung(hoi, 'TEST01')]
-    dung('GET /kiem-trung: nguyên dạng cũ, chỉ so mã được hỏi, KHÔNG tra bảng đơn', hoiKq.every((r) => r.ma === 200 && bang(Object.keys(r.d), ['orderCode', 'trung', 'soLan', 'lanDau', 'lanCuoi']))
-        && hoiKq[0].d.trung && !hoiKq[1].d.trung && !hoi.daDoc.includes('onlineOrder'), { hoiKq, daDoc: hoi.daDoc })
+    dung('GET /kiem-trung: nguyên dạng cũ; hỏi bằng mã đơn vẫn ra lượt đã lưu mã vận đơn', hoiKq.every((r) => r.ma === 200 && bang(Object.keys(r.d), ['orderCode', 'trung', 'soLan', 'lanDau', 'lanCuoi'])
+        && r.d.trung && r.d.soLan === 1 && r.d.lanCuoi.nguoiDong === 'Thợ Đóng') && hoiKq[1].d.orderCode === 'TEST01', hoiKq)
+    for (const quet of ['TEST01', 'test01', 'SPE-TEST01', 'TESTVN061']) {
+        const x = taoKho({ don: [don({})] })
+        await dong(x, quet)
+        dung(`app cũ: quét «${quet}» đóng xong, người khác quét lại đúng mã đó ⇒ báo đã đóng`, (await kiemTrung(x, quet)).d.trung, x.dong)
+    }
+    dung('GET /kiem-trung: đơn khác đã đóng, đơn này chưa ⇒ không báo nhầm', !(await kiemTrung(taoKho({ don: [don({}), don({ id: 'd2', orderNumber: 'TIK-TEST03', externalOrderId: 'TEST03', trackingNumber: 'TESTVN063' })], dong: [DONG({})] }), 'TEST03')).d.trung)
+    for (const [ma, traDuoc] of [['P1001', false], ['P2022', true], ['P2021', true]] as const) {
+        const x = taoKho({ don: [don({})], hong: (ten) => ten === 'onlineOrder' && loiCsdl(ma) })
+        const r = await kiemTrung(x, 'TEST01')
+        dung(`GET /kiem-trung: tra đơn hỏng (${ma}) ⇒ ${traDuoc ? 'trả lời theo mã được hỏi' : 'báo lỗi, không nói «chưa ai đóng»'}`, traDuoc ? r.ma === 200 && r.d.trung === false : r.ma === 500 && !r.d, r)
+    }
 
     for (const chu of ['Tự giao', 'TU GIAO', 'TUGIAO', 'chua-co-ma', 'chưa có', 'N/A', '-']) {
         const x = taoKho({ don: [don({ trackingNumber: chu }), don({ id: 'd2', orderNumber: 'TIK-TEST03', externalOrderId: 'TEST03', trackingNumber: chu })] })
@@ -295,8 +312,8 @@ async function main() {
     // ── số lần hỏi CSDL: pool chỉ có 1 kết nối, trạm chờ /kiem-trung xong mới quay ────────────────────
     const demDoc = async (f: (x: Kho) => Promise<any>, o: any = {}) => { const x = taoKho({ don: [don({})], ...o }); await f(x); return x.daDoc.join(' ') }
     const soLan = [await demDoc((x) => kiemTrung(x, 'TESTVN061')), await demDoc((x) => kiemTrung(x, 'TESTVN061'), { dong: [DONG({})] }), await demDoc((x) => dong(x, 'TESTVN061')), await demDoc((x) => dong(x, 'TESTVN061'), { dong: [DONG({})] })]
-    dung('/kiem-trung: quyền + một câu nhật ký (đã đóng rồi thì thêm tên người đóng); POST /: không thêm câu nào ngoài bảy câu này', bang(soLan, [
-        'user packingLog', 'user packingLog user', 'user user onlineOrder packingLog attendance packingLog packingLog', 'user user onlineOrder packingLog attendance packingLog packingLog']), soLan)
+    dung('/kiem-trung: chưa ai đóng thì thêm câu tìm đơn + câu nhật ký theo các mã kia, đã đóng rồi thì chỉ thêm tên người đóng; POST /: không thêm câu nào ngoài bảy câu này', bang(soLan, [
+        'user packingLog onlineOrder packingLog', 'user packingLog user', 'user user onlineOrder packingLog attendance packingLog packingLog', 'user user onlineOrder packingLog attendance packingLog packingLog']), soLan)
 
     // ── lượt đóng khác của cùng đơn ───────────────────────────────────────────────────────────────────
     const hai = taoKho({ don: [don({})] })

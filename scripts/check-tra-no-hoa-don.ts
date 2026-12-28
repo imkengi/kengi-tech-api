@@ -307,7 +307,10 @@ async function main() {
             pt('v5', 'c5', 'debt', 70, 0, '2026-10-08T05:00:00Z'),
             pt('v6', 'c1', 'debt', 999, 0, '2026-10-05T03:00:00Z', { status: 'cancelled' }),
         ]
-        const db = khoGia({ khach: [{ ...KH, debt: 166 }], phieu, tien, tra })
+        // sổ nợ do chính lần trả ghi: đúng số nợ khách đã giảm
+        const no = (id: string, amount: number, hd: string, ma: string, ngay: string) => ({ id, customerId: 'k1', type: 'return', amount, description: `Trả hàng theo HĐ ${hd} (${ma})`, createdAt: t(ngay) })
+        const dongNo = [no('n1', 24, 'HD501', 'RT-v1', '2026-10-05T02:00:00Z'), no('n3', 50, 'HD503', 'RT-v3', '2026-10-07T02:00:00Z')]
+        const db = khoGia({ khach: [{ ...KH, debt: 166 }], phieu, tien, tra, dongNo })
         const { history: lsF } = await buildDebtHistory(db, 'k1')
         const f = (id: string) => lsF.find((h: any) => h.id === id)
         const noCu = (id: string) => f(id)?.balance - f(id)?.amount   // đúng phép tính «Nợ cũ» của bản in: số dư sau dòng bán trừ tiền dòng bán
@@ -324,6 +327,22 @@ async function main() {
             JSON.stringify(['c1', 'c2', 'c3', 'c4', 'c6'].map(noCu)) === '[50,150,150,200,126]', ['c1', 'c2', 'c3', 'c4', 'c6'].map(noCu))
         ok('30. dư đầu kỳ = đúng khoản khách nợ sẵn 50; dòng mới nhất = nợ hiện tại 166',
             f('opening-balance')?.amount === 50 && Math.round(lsF[0].balance) === 166, [f('opening-balance'), lsF[0]])
+        /* Khách trả nợ bằng «Thu nợ» theo khách rồi mới trả hàng: phiếu bán vẫn 'partial' nên phiếu trả ghi trừ nợ 30, mà nợ khách chỉ còn 10 (HD601)
+         * hoặc đã hết (HD602) ⇒ sổ nợ chỉ có dòng 10, HD602 không có dòng nào. */
+        const phieuG = [
+            { id: 'g1', receiptNumber: 'HD601', customerId: 'k1', status: 'partial', total: 100, returnedAt: t('2026-10-03T02:00:00Z'), createdAt: t('2026-10-01T02:00:00Z') },
+            { id: 'g2', receiptNumber: 'HD602', customerId: 'k1', status: 'partial', total: 60, returnedAt: t('2026-10-06T02:00:00Z'), createdAt: t('2026-10-04T02:00:00Z') },
+        ]
+        const thu = (id: string, amount: number, ngay: string) => ({ id, customerId: 'k1', type: 'payment', amount, description: `Thu nợ - phiếu thu ${id}`, createdAt: t(ngay) })
+        const dbG = khoGia({
+            khach: [{ ...KH, debt: 0 }], phieu: phieuG, tien: [], tra: [pt('w1', 'g1', 'debt', 30, 0, '2026-10-03T02:00:00Z'), pt('w2', 'g2', 'debt', 30, 0, '2026-10-06T02:00:00Z')],
+            dongNo: [thu('cr1', 90, '2026-10-02T02:00:00Z'), no('m1', 10, 'HD601', 'RT-w1', '2026-10-03T02:00:00Z'), thu('cr2', 60, '2026-10-05T02:00:00Z')],
+        })
+        const { history: lsG } = await buildDebtHistory(dbG, 'k1')
+        const g = (id: string) => lsG.find((h: any) => h.id === id)
+        ok('32. trả hàng khi khách đã hết nợ ⇒ phần không trừ được là một dòng riêng, không dồn vào dư đầu kỳ',
+            g('tra-w1')?.amount === -30 && g('tra-w1-het')?.amount === 20 && g('tra-w2')?.amount === -30 && g('tra-w2-het')?.amount === 30 && !g('opening-balance'), lsG.map((h: any) => [h.id, h.amount]))
+        ok('33. …và «Nợ cũ» của hai hoá đơn vẫn là 0', ['g1', 'g2'].every((id) => g(id)?.balance - g(id)?.amount === 0), ['g1', 'g2'].map((id) => g(id)?.balance - g(id)?.amount))
         const khongTra = khoGia({ khach: [KH], phieu: PHIEU, tien: TIEN, dongNo: DONG_NO, but: BUT })
         await buildDebtHistory(khongTra, 'k1')
         ok('31. khách chưa trả hàng lần nào ⇒ không thêm câu hỏi nào vào cơ sở dữ liệu (chỉ còn câu đọc phiếu trả KiotViet)', khongTra._s.lanDocTra === 1, khongTra._s.lanDocTra)

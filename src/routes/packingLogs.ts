@@ -26,7 +26,7 @@ import { requirePermission } from '../middleware/permissionMiddleware'
 import { guiLoi } from '../lib/errorResponse'
 import { kiemTin } from '../lib/donGoiChoDvvc'
 import { docDonSapTre } from '../lib/nhacDonSapTre'
-import { gopChamCong, LECH_DONG_HO_MS } from '../lib/chamCong'
+import { gopChamCong, lapDongCong, LECH_DONG_HO_MS } from '../lib/chamCong'
 import { khoangNgayVN, ngayVN } from '../lib/lichCa'
 import { gioVN } from '../lib/nguonPhieu'
 
@@ -172,21 +172,22 @@ const ghiLuotDong = (bu: boolean) =>
              * mạng, tới lộn thứ tự hay tới hai lần cũng thế; giờ ghi vào luôn là giờ ĐÓNG, không bao giờ là giờ gửi. */
             let chamCong: 'moi' | 'capNhat' | 'boQua' = 'boQua'
             try {
-                const daCo = await prisma.attendance.findFirst({
+                const timDong = () => prisma.attendance.findFirst({
                     where: { userId, date: khoangNgayVN(ngayVN(luc)) }, orderBy: { createdAt: 'asc' },
                 })
+                let daCo = await timDong()
                 if (!daCo) {
-                    await prisma.attendance.create({
-                        data: {
-                            userId, userName, branchId,
-                            role: String(req.user?.role || '') || null,
-                            date: workDate, checkIn: luc, checkOut: luc,
-                            status: 'present',
-                            note: `Tự chấm công từ việc đóng gói${bu ? ` (trạm gửi bù lúc ${gioVN(bayGio)})` : ''}`,
-                        },
+                    const lap = await lapDongCong(prisma, {
+                        userId, userName, branchId,
+                        role: String(req.user?.role || '') || null,
+                        date: workDate, checkIn: luc, checkOut: luc,
+                        status: 'present',
+                        note: `Tự chấm công từ việc đóng gói${bu ? ` (trạm gửi bù lúc ${gioVN(bayGio)})` : ''}`,
                     })
-                    chamCong = 'moi'
-                } else if (!bu || !['absent', 'leave'].includes(daCo.status)) {
+                    if (lap) chamCong = 'moi'
+                    else daCo = await timDong()
+                }
+                if (daCo && (!bu || !['absent', 'leave'].includes(daCo.status))) {
                     // ghi bù không đè lên ngày quản lý đã chốt là vắng / nghỉ phép
                     const doi = gopChamCong(daCo, { checkIn: luc, checkOut: luc })
                     if (Object.keys(doi).length) await prisma.attendance.update({ where: { id: daCo.id }, data: doi })
@@ -229,8 +230,9 @@ router.post('/ghi-bu', authMiddleware, requirePermission('packing.view', 'online
  *
  * Không kể hoa thường (28/12/2026): trạm bật Caps Lock quét ra chữ thường.
  *
- * CHỈ so đúng mã được hỏi, KHÔNG tra đơn: trạm chờ câu trả lời này rồi mới quay, thêm một câu tra là đơn nào cũng chậm. Nhật ký lưu mã vận đơn
- * (maDeLuu) nên trạm quét bằng mã đơn thì khi đơn về tới phải hỏi tiếp bằng các mã kia của đơn.
+ * Mã được hỏi chưa có lượt nào thì tra tiếp theo các mã kia của đơn: nhật ký lưu mã vận đơn (maDeLuu), còn app máy tính trước 0.9.0 chỉ hỏi bằng
+ * đúng mã vừa quét ⇒ người thứ hai quét lại mã đơn mà không tra ở đây thì không ai báo. Trạm chờ câu trả lời này rồi mới quay: câu tìm đơn đi
+ * theo chỉ mục createdAt nên đơn mới về ra ngay, 120.000 đơn vẫn khoảng 1 ms. Tra đơn hỏng ⇒ lỗi (trạm báo «chưa kiểm được»), không nói «chưa ai đóng».
  *
  * CHỈ ĐỌC.
  */
@@ -241,23 +243,28 @@ router.get('/kiem-trung', authMiddleware, requirePermission('packing.view', 'onl
             const orderCode = String(req.query?.orderCode || '').trim()
             if (!orderCode) { res.status(400).json({ success: false, error: 'Thiếu orderCode' }); return }
 
-            const ds = await prisma.packingLog.findMany({
-                where: { orderCode: khongKeHoaThuong(orderCode) },
+            const doc = (cung: string[]) => prisma.packingLog.findMany({
+                where: { OR: theoCacMa(cung) },
                 select: { userId: true, userName: true, createdAt: true, workDate: true },
                 orderBy: { createdAt: 'asc' },
                 take: 20,
             })
-            const ten = await tenNhanVien(prisma, ds.map((r: any) => r.userId))
+            let luot = await doc([orderCode])
+            if (!luot.length) {
+                const { cung } = await maDeLuu(prisma, orderCode, true)
+                if (cung.length > 1) luot = await doc(cung)
+            }
+            const ten = await tenNhanVien(prisma, luot.map((r: any) => r.userId))
             const nguoiDong = (r: any) => ten.get(r.userId) || r.userName
 
             res.json({
                 success: true,
                 data: {
                     orderCode,
-                    trung: ds.length > 0,
-                    soLan: ds.length,
-                    lanDau: ds[0] ? { nguoiDong: nguoiDong(ds[0]), luc: ds[0].createdAt } : null,
-                    lanCuoi: ds.length ? { nguoiDong: nguoiDong(ds[ds.length - 1]), luc: ds[ds.length - 1].createdAt } : null,
+                    trung: luot.length > 0,
+                    soLan: luot.length,
+                    lanDau: luot[0] ? { nguoiDong: nguoiDong(luot[0]), luc: luot[0].createdAt } : null,
+                    lanCuoi: luot.length ? { nguoiDong: nguoiDong(luot[luot.length - 1]), luc: luot[luot.length - 1].createdAt } : null,
                 },
             })
         } catch (err: any) {

@@ -16,6 +16,7 @@
  * Không DB: chạy requirePermission + validate + handler THẬT với storePrisma giả (bỏ authMiddleware, gắn sẵn req.user).
  */
 import transactionsRouter from '../src/routes/transactions'
+import shippingRouter from '../src/routes/shipping'
 
 let loi = 0, tong = 0
 const dung = (ten: string, ok: boolean, chiTiet?: unknown) => {
@@ -70,8 +71,11 @@ function taoPrismaGia(goc: any, o: { huyDuoc?: boolean; traTruoc?: any; khach?: 
         inventoryTransaction: { create: () => ({}) },
         returnOrder: { findFirst: () => o.traTruoc || null, findMany: () => [], updateMany: () => ({ count: 0 }) },
         customer: {
-            findUnique: () => o.khach || null,
-            update: (a: any) => ({ ...(o.khach || {}), ...a.data, debt: o.khach?.debt ?? 0 }),
+            findUnique: () => (o.khach ? { ...o.khach } : null),
+            update: (a: any) => {
+                if (o.khach && a.data?.debt) o.khach.debt += (a.data.debt.increment || 0) - (a.data.debt.decrement || 0)
+                return { ...(o.khach || {}), ...a.data, debt: o.khach?.debt ?? 0 }
+            },
             updateMany: () => ({ count: 1 }),
         },
         debtEntry: { create: () => ({}) },
@@ -155,10 +159,19 @@ async function main() {
     dung('cập nhật phiếu ghi nợ ⇒ 201', b.ma === 201, { ma: b.ma, than: b.than })
     dung('xoá nợ treo phiếu gốc: customer.update debt −150.000', b.co('customer.update', (x) => x?.data?.debt?.decrement === 150000), b.ghi.filter((g) => g.ten === 'customer.update').map((g) => g.a?.data))
     dung('ghi sổ nợ "Hủy đơn HD-0001 - xóa nợ" 150.000, số dư 250.000', b.co('debtEntry.create', (x) => x?.data?.description === 'Hủy đơn HD-0001 - xóa nợ' && x?.data?.amount === 150000 && x?.data?.type === 'return' && x?.data?.balance === 250000), b.ghi.filter((g) => g.ten === 'debtEntry.create').map((g) => g.a?.data))
-    const nk = b.ten.indexOf('debtEntry.create'), tk = b.ten.lastIndexOf('product.update')
-    dung('xoá nợ nằm TRONG giao dịch, trước khi trừ kho phiếu mới', b.ten.indexOf('$transaction') < nk && nk < tk, b.ten)
+    const nk = b.ten.indexOf('debtEntry.create')
+    dung('xoá nợ nằm TRONG giao dịch (trước lúc ghi bút toán phiếu mới)', b.ten.indexOf('$transaction') < nk && nk < b.ten.indexOf('journalEntry.findMany'), b.ten)
     const c = await goi('post', '/', banSua(), phieuGoc({ status: 'partial', customerId: 'c1', amountReceived: 50000 }), { khach: { id: 'c1', name: 'Chị Lan', debt: 60000 } })
     dung('nợ khách (60.000) < nợ phiếu ⇒ chỉ xoá 60.000, không âm', c.co('customer.update', (x) => x?.data?.debt?.decrement === 60000), c.ghi.filter((g) => g.ten === 'customer.update').map((g) => g.a?.data))
+    /* Khách trả nợ bằng «Thu nợ» theo khách: nợ khách đã giảm mà phiếu gốc vẫn 'partial', còn treo 150.000. Xoá nợ phiếu gốc TRƯỚC khi ghi nợ
+     * phiếu mới thì chỉ trừ được tới 0 ⇒ phần khách đã trả quay lại thành nợ (28/12/2026). */
+    const banNo = (sl: number) => banSua({ customerId: 'c1', customerName: 'Chị Lan', status: 'partial', subtotal: sl * 100000, total: sl * 100000, amountReceived: 50000, payments: [{ type: 'cash', amount: 50000 }], items: [{ ...banSua().items[0], quantity: sl, lineTotal: sl * 100000 }] })
+    for (const [ten, noKhach, sl, dung0] of [['khách đã trả hết, sửa ghi chú', 0, 2, 0], ['khách đã trả hết, thêm một món 100.000', 0, 3, 100000], ['khách đã trả 90.000, bớt một món', 60000, 1, 0], ['khách chưa trả gì, còn nợ phiếu khác 250.000', 400000, 3, 500000]] as const) {
+        const khach = { id: 'c1', name: 'Chị Lan', phone: '090', debt: noKhach }
+        const k = await goi('post', '/', banNo(sl), phieuGoc({ status: 'partial', customerId: 'c1', customerName: 'Chị Lan', amountReceived: 50000 }), { khach })
+        const so = k.ghi.filter((g) => g.ten === 'debtEntry.create').reduce((s, g) => s + (g.a.data.type === 'debt' ? g.a.data.amount : -g.a.data.amount), noKhach)
+        dung(`${ten} ⇒ khách nợ ${dung0}, sổ nợ khớp`, k.ma === 201 && khach.debt === dung0 && so === dung0, [k.ma, khach.debt, so])
+    }
     const d = await goi('post', '/', banSua(), phieuGoc({ customerId: 'c1' }), { khach: { id: 'c1', name: 'Chị Lan', debt: 400000 } })
     dung('phiếu gốc đã trả đủ (completed) ⇒ KHÔNG đụng nợ', d.ma === 201 && !d.co('debtEntry.create') && !d.co('customer.update', (x) => x?.data?.debt), d.ten)
 
@@ -187,6 +200,42 @@ async function main() {
     dung('/revise trên phiếu bị HUỶ TAY (không có dấu cập nhật) ⇒ vẫn 400', n.ma === 400, { ma: n.ma, than: n.than })
     const p = await goi('post', '/:id/revise', { newTransactionId: 't-moi', newReceiptNumber: 'HD-0001.2' }, phieuGoc({ status: 'voided', notes: '[Cập nhật] → HD-0001.1' }))
     dung('/revise ghi số mới KHÁC số trong dấu cập nhật ⇒ 400 (không nối nhầm)', p.ma === 400, { ma: p.ma, than: p.than })
+
+    /* 4b. Đơn giao theo phiếu gốc sang phiếu mới, mà POS web (và app máy tính cũ) bật «Giao hàng» lúc cập nhật thì lập thêm một đơn ⇒ hai đơn
+     * cùng mở, tiền thu hộ cộng hai lần (28/12/2026). Đơn lập cho chính phiếu mới thắng, hai lệnh tới trước sau thế nào cũng vậy. */
+    const LUC = (phut: number) => new Date(Date.UTC(2026, 11, 28, 3, phut))
+    const giaoHang = async (donCu: string, lapThem: boolean, noiTruoc: boolean) => {
+        const hd = [{ id: 'g1', receiptNumber: 'HD-0001', status: 'voided', branchId: null, notes: '[Cập nhật] → HD-0001.1', revisionOfId: null, items: [], createdAt: LUC(0) }, { ...phieuMoiGia({ revisionOfId: 'g1' }), createdAt: LUC(10) }]
+        const don: any[] = [{ id: 's1', code: 'SH-0001', transactionId: 'g1', status: donCu, createdAt: LUC(1) }]
+        const khop = (d: any, w: any) => Object.entries(w || {}).every(([k, v]: [string, any]) => (v && typeof v === 'object' ? v.in.includes(d[k]) : d[k] === v))
+        const that: any = {
+            transaction: { findUnique: async (a: any) => hd.find((t) => t.id === a.where.id) ?? null, update: async () => ({}) },
+            shippingOrder: {
+                create: async (a: any) => { const d = { id: 's2', createdAt: LUC(11), ...a.data }; don.push(d); return d },
+                findMany: async (a: any) => don.filter((d) => khop(d, a.where)),
+                updateMany: async (a: any) => { const x = don.filter((d) => khop(d, a.where)); x.forEach((d) => Object.assign(d, a.data)); return { count: x.length } },
+            },
+            $queryRawUnsafe: async () => [{ n: 2, nextval: 2 }], $executeRawUnsafe: async () => 0,
+        }
+        const rong: any = new Proxy({}, { get: (_t, f) => async () => (f === 'updateMany' ? { count: 0 } : /Many$/.test(String(f)) ? [] : null) })
+        const prisma: any = new Proxy({}, { get: (_t, m: string) => (m === 'then' ? undefined : that[m] ?? rong) })
+        const chay = async (router: any, duong: string, body: any, params: any = {}) => {
+            const h = cacBuoc(router, 'post', duong).pop() as Function
+            const res: any = { ma: 200, status(c: number) { this.ma = c; return this }, json(b: any) { this.than = b; return this } }
+            await h({ params, headers: {}, body, storePrisma: prisma, user: { userId: 'u1', role: 'admin', storeSchema: 'store_thu' } }, res)
+            return res
+        }
+        const noi = () => chay(transactionsRouter, '/:id/revise', { newTransactionId: 't-moi', newReceiptNumber: 'HD-0001.1' }, { id: 'g1' })
+        const lap = () => chay(shippingRouter, '/', { transactionId: 't-moi', customerName: 'Chị Lan', address: '45 Hai Bà Trưng', cod: 400000, status: 'preparing' })
+        const kq = lapThem ? (noiTruoc ? [await noi(), await lap()] : [await lap(), await noi()]) : [await noi()]
+        return { ma: kq.map((r) => r.ma), cua: Object.fromEntries(don.map((d) => [d.id, d.transactionId])) }
+    }
+    const gh1 = await giaoHang('preparing', true, true), gh2 = await giaoHang('preparing', true, false)
+    dung('cập nhật phiếu rồi lập đơn giao mới ⇒ đơn cũ quay về phiếu gốc, phiếu mới một đơn', JSON.stringify(gh1) === '{"ma":[200,201],"cua":{"s1":"g1","s2":"t-moi"}}', gh1)
+    dung('…đơn giao mới tới trước lệnh nối ⇒ cũng vậy', JSON.stringify(gh2) === '{"ma":[201,200],"cua":{"s1":"g1","s2":"t-moi"}}', gh2)
+    const gh3 = await giaoHang('preparing', false, true), gh4 = await giaoHang('delivered', true, true)
+    dung('không lập đơn mới ⇒ đơn cũ theo sang phiếu mới', gh3.cua.s1 === 't-moi', gh3)
+    dung('đơn cũ đã giao xong ⇒ ở lại phiếu mới, đơn mới là chuyến thứ hai', gh4.cua.s1 === 't-moi' && gh4.cua.s2 === 't-moi', gh4)
 
     // 5. đường cũ: /revise trên phiếu CHƯA huỷ (POST không đọc được phiếu gốc) ⇒ huỷ + hoàn kho + xoá nợ + đảo bút toán
     const q = await goi('post', '/:id/revise', { newTransactionId: 't-moi', newReceiptNumber: 'HD-0001.1' }, no, { khach: { id: 'c1', name: 'Chị Lan', debt: 400000 }, butToanGoc: BUT_TOAN_GOC })
@@ -286,6 +335,16 @@ async function main() {
         dung(`không gửi phieuGocThay (${boQua}) ⇒ không so: phiếu gốc vừa đổi tiền vẫn cập nhật được, điều kiện giành như cũ`, x.ma === 201
             && x.co('transaction.updateMany', (g2) => JSON.stringify(g2?.where) === JSON.stringify({ id: 'g1', status: { notIn: ['voided', 'returned'] }, returnedAt: null })), { ma: x.ma, than: x.than })
     }
+    // dấu «Lấy HĐ» của phiếu gốc
+    const dau = async (them: any, goc: any = {}) => {
+        const x = await goi('post', '/', banSua({ customerId: 'c1', customerName: 'Chị Lan', ...them }), { ...no, customerId: 'c1', layHoaDon: true, ...goc }, { khach: { id: 'c1', name: 'Chị Lan', phone: '090', debt: 400000 } })
+        const moi = x.ghi.find((g2) => g2.ten === 'transaction.create')?.a?.data
+        return moi ? moi.layHoaDon === true : { ma: x.ma, than: x.than }
+    }
+    dung('phiếu gốc có dấu «Lấy HĐ», web / app cũ cập nhật ⇒ phiếu mới còn dấu', await dau({}) === true)
+    dung('… phiếu gốc không có dấu ⇒ phiếu mới không có', await dau({}, { layHoaDon: false }) === false)
+    dung('… đổi sang khách khác ⇒ không mang dấu theo', await dau({}, { customerId: 'c2' }) === false)
+    dung('… máy gửi phieuGocThay tự đặt dấu (có khi vừa bỏ) ⇒ máy chủ không đặt hộ', await dau({ phieuGocThay: thay }) === false)
     const z1 = await goi('post', '/', { ...banSua(), revisionOfId: undefined, phieuGocThay: thay }, phieuGoc())
     dung('đơn bán thường mà lỡ kèm phieuGocThay ⇒ bán như thường', z1.ma === 201 && !z1.co('transaction.updateMany'), { ma: z1.ma, than: z1.than })
 
