@@ -26,7 +26,7 @@ import { requirePermission } from '../middleware/permissionMiddleware'
 import { guiLoi } from '../lib/errorResponse'
 import { kiemTin } from '../lib/donGoiChoDvvc'
 import { docDonSapTre } from '../lib/nhacDonSapTre'
-import { gopChamCong, LECH_DONG_HO_MS } from '../lib/chamCong'
+import { gopChamCong, lapDongCong, LECH_DONG_HO_MS } from '../lib/chamCong'
 import { khoangNgayVN, ngayVN } from '../lib/lichCa'
 import { gioVN } from '../lib/nguonPhieu'
 
@@ -172,21 +172,22 @@ const ghiLuotDong = (bu: boolean) =>
              * mạng, tới lộn thứ tự hay tới hai lần cũng thế; giờ ghi vào luôn là giờ ĐÓNG, không bao giờ là giờ gửi. */
             let chamCong: 'moi' | 'capNhat' | 'boQua' = 'boQua'
             try {
-                const daCo = await prisma.attendance.findFirst({
+                const timDong = () => prisma.attendance.findFirst({
                     where: { userId, date: khoangNgayVN(ngayVN(luc)) }, orderBy: { createdAt: 'asc' },
                 })
+                let daCo = await timDong()
                 if (!daCo) {
-                    await prisma.attendance.create({
-                        data: {
-                            userId, userName, branchId,
-                            role: String(req.user?.role || '') || null,
-                            date: workDate, checkIn: luc, checkOut: luc,
-                            status: 'present',
-                            note: `Tự chấm công từ việc đóng gói${bu ? ` (trạm gửi bù lúc ${gioVN(bayGio)})` : ''}`,
-                        },
+                    const lap = await lapDongCong(prisma, {
+                        userId, userName, branchId,
+                        role: String(req.user?.role || '') || null,
+                        date: workDate, checkIn: luc, checkOut: luc,
+                        status: 'present',
+                        note: `Tự chấm công từ việc đóng gói${bu ? ` (trạm gửi bù lúc ${gioVN(bayGio)})` : ''}`,
                     })
-                    chamCong = 'moi'
-                } else if (!bu || !['absent', 'leave'].includes(daCo.status)) {
+                    if (lap) chamCong = 'moi'
+                    else daCo = await timDong()
+                }
+                if (daCo && (!bu || !['absent', 'leave'].includes(daCo.status))) {
                     // ghi bù không đè lên ngày quản lý đã chốt là vắng / nghỉ phép
                     const doi = gopChamCong(daCo, { checkIn: luc, checkOut: luc })
                     if (Object.keys(doi).length) await prisma.attendance.update({ where: { id: daCo.id }, data: doi })

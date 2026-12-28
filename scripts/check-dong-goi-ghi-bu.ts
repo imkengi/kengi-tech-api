@@ -90,6 +90,7 @@ function taoKho(o: { don?: Hang[]; dong?: Hang[]; cong?: Hang[]; hong?: (ten: st
                 if (ten === 'packingLog' && bang.packingLog.some((r) => r.userId === a.data.userId && r.orderCode === a.data.orderCode && so(r.workDate) === so(a.data.workDate))) {
                     throw Object.assign(new Error('Unique constraint failed'), { code: 'P2002' })
                 }
+                if (a.data.id && bang[ten].some((r) => r.id === a.data.id)) throw Object.assign(new Error('Unique constraint failed'), { code: 'P2002' })
                 const r = { id: `${ten}${++stt}`, createdAt: new Date(), ...a.data }
                 bang[ten].push(r)
                 return r
@@ -179,6 +180,10 @@ async function main() {
     dung('ngày chưa có dòng công: các lượt tới lộn thứ tự ⇒ MỘT dòng, vào = lượt sớm nhất, ra = lượt muộn nhất, không dính giờ gửi', c.cong.length === 1
         && bang(cong(c.cong[0]), [HOM_QUA, iso(vn('27 20:45')), iso(vn('27 21:30')), 'present']), c.cong)
     dung('… ghi chú nói rõ dòng này do trạm gửi bù, lúc nào', c.cong[0].note === 'Tự chấm công từ việc đóng gói (trạm gửi bù lúc 08:02 28/12/2026)', c.cong[0].note)
+    const cl2 = taoKho()
+    const kqCl = await Promise.all([bu(cl2, 'TESTVN110', vn('28 07:10')), dong(cl2, 'TESTVN111')])
+    dung('gửi bù đúng lúc vừa đóng xong một đơn, chưa có dòng công ⇒ MỘT dòng, vào 07:10, ra = lúc nhận', cl2.cong.length === 1 && cl2.dong.length === 2
+        && bang(cong(cl2.cong[0]), [HOM_NAY, iso(vn('28 07:10')), iso(bayGio), 'present']) && kqCl.every((r) => r.ma === 200 && r.d.daGhi && r.d.chamCong !== 'boQua'), { kqCl, cong: cl2.cong })
     const dongCong = (them: Hang) => ({ id: 'c1', userId: 'u1', date: new Date(HOM_QUA), checkIn: new Date(vn('27 08:00')), checkOut: new Date(vn('27 20:40')), status: 'present', note: null, role: 'staff', createdAt: new Date(vn('27 08:00')), ...them })
     const thu = async (them: Hang, luc: string) => { const x = taoKho({ cong: [dongCong(them)] }); const r = await bu(x, 'TESTVN006', vn(luc)); return { r, x, c: cong(x.cong[0]) } }
     const t1 = await thu({}, '27 21:10')

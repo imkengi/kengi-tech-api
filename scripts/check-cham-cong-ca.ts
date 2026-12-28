@@ -64,6 +64,7 @@ function taoPrismaGia(ban: BanGhi[], nguoi: NguoiDung[] = NGUOI) {
         attendance: {
             create: async (a: any) => {
                 goi.push('create')
+                if (ban.some((x) => x.id === a.data.id)) throw Object.assign(new Error('Unique constraint failed'), { code: 'P2002' })
                 const r = { id: `a${ban.length + 1}-${++seq}`, createdAt: new Date(Date.now() + seq), ...a.data }
                 ban.push(r)
                 return { ...r }
@@ -261,6 +262,13 @@ async function main() {
 
         const g4 = await goiRoute('post', '/', prisma, { body: { userId: 'u1', checkIn: '2026-11-20T02:00:00Z', checkOut: '2026-11-20T03:00:00Z' } })
         dung('người KHÁC cùng ngày ⇒ dòng riêng (201)', g4.ma === 201 && ban.length === 3, g4)
+
+        const ban2: BanGhi[] = []
+        const hai = await Promise.all(['Ca 1', 'Ca 2'].map((note, i) => goiRoute('post', '/', taoPrismaGia(ban2).prisma, {
+            body: { userId: 'u2', checkIn: `2026-11-20T0${1 + i * 4}:00:00Z`, checkOut: `2026-11-20T0${4 + i * 4}:00:00Z`, note } })))
+        dung('hai lượt chấm công tới CÙNG LÚC, chưa có dòng nào ⇒ MỘT dòng, giờ vào sớm nhất, ra muộn nhất, đủ hai ghi chú',
+            ban2.length === 1 && hai.map((r) => r.ma).sort().join() === '200,201' && ban2[0].note === 'Ca 1\nCa 2'
+            && iso(ban2[0].checkIn) === '2026-11-20T01:00:00.000Z' && iso(ban2[0].checkOut) === '2026-11-20T08:00:00.000Z', { hai, ban2 })
     }
 
     // ── GET: lọc theo ngày VN, tên hiện ─────────────────────────────────────────────────────────────────

@@ -1,7 +1,7 @@
 import { Router, Response } from 'express'
 import { authMiddleware, getBranchId, AuthRequest } from '../middleware/auth'
 import { requirePermission, coQuyen } from '../middleware/permissionMiddleware'
-import { docGioCa, docGioRa, laLoiGio, gopChamCong, TRANG_THAI_CHAM_CONG } from '../lib/chamCong'
+import { docGioCa, docGioRa, laLoiGio, gopChamCong, lapDongCong, TRANG_THAI_CHAM_CONG } from '../lib/chamCong'
 import { docNgayLich, khoangNgayVN, khoangNhieuNgayVN, ngayVN } from '../lib/lichCa'
 
 const router = Router()
@@ -118,21 +118,21 @@ router.post('/', authMiddleware, async (req: AuthRequest, res: Response) => {
         const note = docGhiChu(b.note) ?? null
         const role = (typeof b.role === 'string' && b.role.trim()) || nv.role || null
 
-        const daCo = await prisma.attendance.findFirst({
+        const timDong = () => prisma.attendance.findFirst({
             where: { userId, date: khoangNgayVN(ngayVN(gio.date)) }, orderBy: { createdAt: 'asc' },
         })
-        if (daCo) {
-            const doi = gopChamCong(daCo, { checkIn: gio.checkIn, checkOut: gio.checkOut, note, role })
-            const data = Object.keys(doi).length ? await prisma.attendance.update({ where: { id: daCo.id }, data: doi }) : daCo
-            return res.json({ success: true, data: { ...data, userName: ten }, gop: true })
-        }
-        const data = await prisma.attendance.create({
-            data: {
+        let daCo = await timDong()
+        if (!daCo) {
+            const data = await lapDongCong(prisma, {
                 branchId: getBranchId(req) || null, userId, userName: ten, role,
                 date: gio.date, checkIn: gio.checkIn, checkOut: gio.checkOut, status: trangThai, note,
-            },
-        })
-        res.status(201).json({ success: true, data })
+            })
+            if (data) return res.status(201).json({ success: true, data })
+            daCo = (await timDong())!
+        }
+        const doi = gopChamCong(daCo, { checkIn: gio.checkIn, checkOut: gio.checkOut, note, role })
+        const data = Object.keys(doi).length ? await prisma.attendance.update({ where: { id: daCo.id }, data: doi }) : daCo
+        res.json({ success: true, data: { ...data, userName: ten }, gop: true })
     } catch (err) {
         console.error('Create attendance error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })
