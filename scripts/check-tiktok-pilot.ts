@@ -27,6 +27,7 @@
  *     M3 nháp máy lập quá 3 ngày ⇒ tự huỷ + lập lại.   M4 NGƯỜI huỷ ⇒ 14 ngày không đề xuất lại.   M5 nháp NGƯỜI lập: máy không huỷ.
  *     M6 lịch: bản khác giành ⇒ 'bi-gianh'; chu kỳ gãy ⇒ 'loi' + vẫn hẹn lượt kế; tắt lịch ⇒ 'khong-dung'.
  *     L7 làm mới token hỏng / mã 105005·106011·106001 ⇒ MỘT dòng 'token', không ghi gì lượt đó.
+ *  T. Trợ lý AI (29/12/2026, MCP bán hàng): đổi giá qua cửa doiGiaTikTokQuaPilot + đăng hàng mới dạng BẢN NHÁP.
  *  A. (10/11/2026, TT-02) hoa hồng affiliate TikTok đọc từ statement từng đơn: "0" thật ≠ không có trường (null); hoa hồng gộp
  *     trước thuế TNCN không cộng đôi; điều chỉnh bù trừ có dấu; mô hình phí tách affiliate, giá sàn theo hoa hồng cao nhất đo.
  */
@@ -35,7 +36,7 @@ import * as path from 'path'
 import {
     khoBoNhoTikTok, chuanHoaChinhSachTikTok, xayTrangThaiTikTok, taoKeHoachGiaTikTok, thucThiTikTok, chayChuKyTikTok,
     luuCauHinhTikTok, huyKeHoachTikTok, chayTheoLichTikTok, kiemKetNoiTikTok, moDichVuTikTok, LoiNhieuSku, type NgCanhTikTok, type DichVuTikTok,
-    giaSkuTikTok, laLoiKhoaGiaKhuyenMai, laLoiTokenTikTok, boSungNganhTikTok,
+    giaSkuTikTok, laLoiKhoaGiaKhuyenMai, laLoiTokenTikTok, boSungNganhTikTok, doiGiaTikTokQuaPilot, LoiKhongRoTikTok,
 } from '../src/lib/tiktokPilot'
 import { TikTokService, hoaHongAffiliateTikTok } from '../src/services/platforms/tiktok'
 import { docMauPhi, xoaDemPhiTheoNganh, tomTatMauPhi } from '../src/lib/shopeeTuQuan'
@@ -48,6 +49,7 @@ import { lyDoChanPilot, datDemTienIch, giuTienIchQuanTri, TIEN_ICH_TIKTOK_PILOT 
 import { buHoaHongAffiliate } from '../src/cron/autoSync'
 import { mapWithConcurrency } from '../src/lib/prisma'
 import { laLoiTikTokGioiHan } from '../src/lib/congTaiChinhTikTok'
+import { taoNhapDangTikTok } from '../src/lib/dangNhapTikTok'
 
 let loi = 0, dat = 0
 const dung = (ten: string, ok: boolean, chiTiet = '') => { ok ? dat++ : loi++; console.log(`${ok ? '✓' : '✗'} ${ten}${chiTiet && !ok ? ' — ' + chiTiet : ''}`) }
@@ -1608,6 +1610,103 @@ async function main() {
         dung('M6f. lịch TẮT nhưng còn sót giờ hẹn đã qua ⇒ vẫn "khong-dung", không gọi TikTok',
             (await chayTheoLichTikTok(prisma, kho6, ngoai)) === 'khong-dung' && goi.length === soGoi)
         bayGio = NOW
+    }
+
+    // ─── T. Trợ lý AI: đổi giá + đăng bản nháp (29/12/2026, MCP bán hàng) ──────────────────────────────
+    {
+        const AI = (c: any) => ({ ...c, nguoi: 'ai:MCP (bộ soát)' })
+        const loiCua = async (f: () => Promise<any>) => { const e = await nem(f); return e ? `${e instanceof ToolError ? '' : 'KHÔNG PHẢI ToolError: '}${e.message}` : '' }
+        const sach = (soDon = 40) => { datLai(soDon); datTikTok(); giaSongTheoGhi = true; goi.length = 0; bayGio = NOW; return ngCanh() }
+        const doiGia = (c: any, gia_moi: number, them: any = { item_id: '111' }) => doiGiaTikTokQuaPilot(AI(c), { gia_moi, ...them })
+        const nhapCua = (c: any) => c.kho._keHoach.filter((k: any) => k.kind === 'price')
+
+        let c: any = sach()
+        let r = await doiGia(c, 128000)
+        dung('T1. Xem trước: AI đổi giá ⇒ chỉ lập nháp, KHÔNG gọi TikTok, nói thật là duyệt trong Xem trước cũng chưa ghi', r.nhap === true && !r.daDoi && ghiTT().length === 0 && /Tự động/.test(r.thongBao) && /^ai:price:/.test(nhapCua(c)[0]?.idempotencyKey), JSON.stringify(r))
+        dung('T2. gọi lại cùng việc ⇒ cùng nháp; theo SKU cũng ra mã đó', (await doiGia(c, 128000, { sku: 'oc4' })).planId === r.planId && nhapCua(c).length === 1)
+        dung('T3. mã đang có nháp chờ ⇒ giá khác thì từ chối, không chồng nháp', /đang có nháp chờ duyệt/.test(await loiCua(() => doiGia(c, 130000))) && nhapCua(c).length === 1)
+        await luuCauHinhTikTok(c, { executionMode: 'auto' })
+        r = await doiGia(c, 128000)
+        dung('T4. chủ shop bật Tự động ⇒ ghi đúng MỘT lần, đúng giá, đúng SKU', r.daDoi === true && ghiTT().length === 1 && ghiTT()[0][2] === 128000 && ghiTT()[0][3] === 'sku111', JSON.stringify([r, ghiTT()]))
+        dung('T5. gọi lại giá vừa đổi ⇒ báo đã xong, không ghi nữa', (await doiGia(c, 128000)).daDoi === true && ghiTT().length === 1)
+        dung('T6. đổi tiếp trong 24 giờ ⇒ từ chối', /24 giờ/.test(await loiCua(() => doiGia(c, 134000))) && ghiTT().length === 1)
+
+        c = sach(); await luuCauHinhTikTok(c, { executionMode: 'auto' })
+        const san = (await doiGia(sach(), 156000, { item_id: '222' })).giaSan
+        dung('T7. dưới giá sàn / vượt biên độ một lần đổi ⇒ từ chối, không để lại kế hoạch', san > 0 && !!await loiCua(() => doiGia(c, san - 1000, { item_id: '222' })) && /biên độ/.test(await loiCua(() => doiGia(c, 200000, { item_id: '222' }))) && ghiTT().length === 0 && nhapCua(c).length === 0, JSON.stringify({ san, n: nhapCua(c).length }))
+        dung('T8. hàng nhiều phân loại, mã chưa nối kho, mã không có trên gian ⇒ từ chối', !!await loiCua(() => doiGia(c, 95000, { item_id: '333' })) && !!await loiCua(() => doiGia(c, 52000, { item_id: '444' })) && !!await loiCua(() => doiGia(c, 52000, { sku: 'KHONG-CO' })) && ghiTT().length === 0)
+
+        // phí mới đo 10 đơn: đủ để biết, chưa đủ để MÁY tự hạ giá
+        c = sach(10); await luuCauHinhTikTok(c, { executionMode: 'auto' })
+        r = await doiGia(c, 150000, { item_id: '222' })
+        dung('T9. phí đo chưa đủ đơn ⇒ hạ giá thành nháp chờ người', r.nhap === true && ghiTT().length === 0 && !!r.canhBaoPhi, JSON.stringify(r))
+        r = await doiGia(c, 128000); dung('T10. … nâng giá thì vẫn tự ghi', r.daDoi === true && ghiTT().length === 1, JSON.stringify(r))
+        c = sach(0); await luuCauHinhTikTok(c, { executionMode: 'auto' })
+        dung('T11. CHƯA BIẾT PHÍ ⇒ không lập, không ghi', /CHƯA BIẾT PHÍ/i.test(await loiCua(() => doiGia(c, 128000))) && ghiTT().length === 0 && nhapCua(c).length === 0)
+
+        const doi = khoDoiBoNho(); c = { ...sach(), doi }; await luuCauHinhTikTok(c, { executionMode: 'auto' })
+        await datKhanCap(doi, { bat: true, lyDo: 'Thử dừng', nguoi: 'chu@shop' })
+        r = await doiGia(c, 128000); dung('T12. dừng khẩn cấp ⇒ AI chỉ lập nháp, nói rõ đang dừng', r.nhap === true && ghiTT().length === 0 && /DỪNG KHẨN CẤP/.test(r.thongBao), JSON.stringify(r))
+        c = sach(); await luuCauHinhTikTok(c, { executionMode: 'auto' })
+        const docCu = c.kho.docCauHinh; c.kho.docCauHinh = async () => { throw new Error('mất kết nối') }
+        dung('T13. đọc chính sách hỏng ⇒ từ chối, không rơi về mặc định', /Không đọc được chính sách/.test(await loiCua(() => doiGia(c, 128000))) && ghiTT().length === 0); c.kho.docCauHinh = docCu
+        loiGiaMa['111'] = new Error('fetch failed')
+        const eMang = await nem(() => doiGia(c, 128000)); loiGiaMa = {}
+        const n0 = ghiTT().length
+        dung('T14. đứt mạng giữa lúc ghi ⇒ báo KHÔNG RÕ, gọi lại không ghi lần nữa', eMang instanceof LoiKhongRoTikTok && !!await loiCua(() => doiGia(c, 128000)) && ghiTT().length === n0, String(eMang?.message))
+
+        // người huỷ nháp của AI: AI thôi, nhưng chu kỳ Pilot vẫn được làm việc với mã đó
+        c = sach(); r = await doiGia(c, 128000); await huyKeHoachTikTok(c, r.planId)
+        dung('T15. chủ shop huỷ nháp của AI ⇒ AI không đề xuất lại mã đó', !!await loiCua(() => doiGia(c, 128000)) && /đã huỷ/.test(await loiCua(() => doiGia(c, 129000))))
+        await luuCauHinhTikTok(c, { executionMode: 'auto', policy: { automation: { reprice: true } } }); await chayChuKyTikTok(c)
+        dung('T16. … chu kỳ Pilot không bị khoá theo', ghiTT().some(g => g[1] === '111'), JSON.stringify(ghiTT()))
+        c = sach(); r = await doiGia(c, 128000); bayGio = NOW + 3 * 86400_000 + 60_000; await chayChuKyTikTok(c)
+        const cu = c.kho._keHoach.find((k: any) => k.id === r.planId)
+        dung('T17. nháp AI để quên quá 3 ngày ⇒ tự huỷ, không tính là chủ shop chê', cu?.status === 'cancelled' && cu?.result?.tuHuy === true, JSON.stringify(cu?.result)); bayGio = NOW
+
+        // ── Đăng hàng mới: chỉ BẢN NHÁP ──
+        const taoSp: any[] = [], anhLen: string[] = []; let coTrenTikTok: any[] = [], loiTao: any = null
+        const ANH = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 16, 74, 70, 73, 70, 0, 1])
+        const TT = [{ id: '1', name: 'Chất liệu', is_requried: true, values: [{ id: '11', name: 'Vải' }] }]
+        const hangMoi = () => ({ ...hang.find(h => h.sku === 'TUI'), name: 'Túi tote canvas vải dày đi chợ', bundleId: null, images: [{ id: 'a1', url: 'https://anh.test/1.jpg', isPrimary: true }, { id: 'a2', url: 'https://anh.test/2.jpg', isPrimary: false }] })
+        let gianKhac: any[] = [], treo: any[] = []
+        const dang = async (c: any, them: any = {}, lamThat = true, sua: (h: any) => void = () => undefined) => {
+            const h = hangMoi(); sua(h)
+            const tam: any = { ...prisma, product: { ...prisma.product, findFirst: async () => h, findUnique: async () => h }, branch: { findMany: async () => [], count: async () => 1, findFirst: async () => null },
+                onlineOrder: { ...prisma.onlineOrder, findMany: async (q: any) => q?.where?.stockDeducted === false ? treo : prisma.onlineOrder.findMany(q) },
+                onlineProduct: { ...prisma.onlineProduct, findMany: async (q: any) => q?.where?.channelId?.not ? gianKhac : prisma.onlineProduct.findMany(q), findFirst: async ({ where }: any) => listing.find(l => l.channelId === where.channelId && (where.OR || []).some((o: any) => o.localProductId ? l.localProductId === o.localProductId : String(l.sku).toLowerCase() === String(o.sku?.equals).toLowerCase())) || null } }
+            const tk = { ...await ttGia(), thuocTinhNganhTho: async () => TT, luatNganhTho: async () => ({}), dsKhoGui: async () => [{ id: 'kho1', ten: 'Kho', dungDuoc: true, macDinh: true }], goiYNganh: async () => null, timSanPhamTho: async () => coTrenTikTok,
+                taiAnhSanPham: async (_b: Buffer, ten: string) => { anhLen.push(ten); return { uri: `u-${ten}` } }, taoBanNhap: async (t: any) => { if (loiTao) throw loiTao; taoSp.push(JSON.parse(JSON.stringify(t))); return { productId: '999', skus: [], canhBao: [] } } }
+            return taoNhapDangTikTok({ ...AI(c), prisma: tam, taoTikTok: async () => tk, _dichVu: undefined } as any,
+                { sku: 'TUI', category_id: '601', can_nang_gram: 300, thuoc_tinh: [{ ten: 'Chất liệu', gia_tri: ['Vải'] }], ...them }, { lamThat, anhBia: null as any, taiAnh: async () => ANH })
+        }
+        c = sach()
+        r = await dang(c, {}, false).catch(e => ({ loi: e.message })); dung('T20. đăng hàng mới: xem trước không tải ảnh, không tạo gì', /XEM TRƯỚC/.test(r.cheDo) && !taoSp.length && !anhLen.length, JSON.stringify(r))
+        dung('T20b. chưa gian nào khác bán, chưa ai đặt ⇒ không cảnh báo giá, đăng đủ tồn', !('canhBaoGia' in r) && !('giaGianKhac' in r) && !('khachDatChuaTruKho' in r) && r.soLuong > 2, JSON.stringify(r))
+        const dayDu = r.soLuong, giaMay = r.gia, xemTruoc = async (them: any = {}): Promise<any> => dang(sach(), them, false).catch(e => ({ loi: e.message }))
+        gianKhac = [{ price: giaMay * 2, channel: { name: 'Gian S', platform: 'shopee' } }]; r = await xemTruoc()
+        dung('T20c. rẻ hẳn hơn gian đang bán rẻ nhất ⇒ nói ra kèm giá gian đó, không tự đổi giá', /thấp hơn hẳn/.test(r.canhBaoGia || '') && r.giaGianKhac?.[0]?.gian === 'Gian S (Shopee)' && r.gia === giaMay, JSON.stringify(r))
+        gianKhac = [{ price: Math.round(giaMay * 1.05), channel: { name: 'Gian S', platform: 'shopee' } }]; r = await xemTruoc()
+        dung('T20d. ngang gian khác ⇒ chỉ nêu giá, không cảnh báo', !('canhBaoGia' in r) && r.giaGianKhac?.length === 1, JSON.stringify(r)); gianKhac = []
+        const idTui = hangMoi().id, datTruoc = (n: number) => [{ items: [{ sku: null, quantity: n, productId: idTui, product: { id: idTui, mergedIntoId: null, mergedRate: 1, bundleId: null } }] }]
+        treo = datTruoc(2); r = await xemTruoc()
+        dung('T20e. khách ở gian khác đã đặt 2 mà kho chưa trừ ⇒ đăng thiếu đúng 2', r.soLuong === dayDu - 2 && r.khachDatChuaTruKho === 2, JSON.stringify(r))
+        treo = datTruoc(100000); r = await xemTruoc(); dung('T20f. khách đã đặt hết ⇒ không đăng', /hết hàng .*khách đặt/.test(r.loi || ''), JSON.stringify(r)); treo = []
+        r = await dang(c).catch(e => ({ loi: e.message }))
+        dung('T21. làm thật: đúng một bản nháp, đủ ảnh, giá không dưới sàn, nói rõ khách chưa thấy', r.daTaoBanNhap === true && taoSp.length === 1 && taoSp[0].main_images.length === 2 && Number(taoSp[0].skus[0].price.amount) >= r.giaSan && /khách CHƯA thấy/.test(r.thongBao), JSON.stringify(r).slice(0, 600))
+        const nk = c.kho._nhatKy.filter((n: any) => n.action === 'listing'); dung('T22. ghi vào sổ Pilot, mang tên AI', nk.length === 1 && nk[0].status === 'succeeded' && /^ai:/.test(nk[0].payload.nguoi), JSON.stringify(nk))
+        dung('T23. Kengi ghi nhận là bản nháp (không tính là đang bán)', listing.some(l => l.platformProductId === '999' && l.status === 'DRAFT')); listing = listing.filter(l => l.platformProductId !== '999')
+        taoSp.length = 0
+        const chan = async (ten: string, mau: RegExp, them: any = {}, sua?: (h: any) => void, ctx: any = sach()) => { const l = await loiCua(() => dang(ctx, them, true, sua)); dung(ten, mau.test(l) && !taoSp.length, l || JSON.stringify(taoSp)) }
+        await chan('T24. giá dưới giá sàn ⇒ từ chối', /giá sàn/i, { gia: 50000 })
+        await chan('T25. thiếu giá vốn / hết hàng / chưa có ảnh ⇒ từ chối', /thiếu giá vốn/, {}, h => { h.costPrice = 0 })
+        await chan('T25b. hết hàng', /hết hàng/, {}, h => { h.stock = 0 }); await chan('T25c. chưa có ảnh', /chưa có ảnh/, {}, h => { h.images = [] })
+        await chan('T26. CHƯA BIẾT PHÍ của gian ⇒ từ chối', /CHƯA BIẾT PHÍ/i, {}, undefined, sach(0))
+        await chan('T27. thiếu thuộc tính bắt buộc ⇒ từ chối', /bắt buộc: Chất liệu/, { thuoc_tinh: [] }); await chan('T27b. giá trị thuộc tính bịa ⇒ từ chối', /Thuộc tính sai/, { thuoc_tinh: [{ ten: 'Chất liệu', gia_tri: ['Vàng 24K'] }] })
+        coTrenTikTok = [{ id: '777', status: 'DRAFT', skus: [{ seller_sku: 'tui' }] }]; await chan('T28. TikTok đã có mã này (kể cả nháp) ⇒ không tạo lần hai', /đã có trên TikTok/); coTrenTikTok = []
+        const doi2 = khoDoiBoNho(); await datKhanCap(doi2, { bat: true, nguoi: 'chu@shop' }); await chan('T29. dừng khẩn cấp ⇒ không đăng', /DỪNG KHẨN CẤP/, {}, undefined, { ...sach(), doi: doi2 })
+        c = sach(); loiTao = new Error('fetch failed'); const eTao = await nem(() => dang(c)); loiTao = null
+        dung('T30. đứt mạng lúc tạo ⇒ KHÔNG RÕ, dặn đừng tạo lại, sổ ghi uncertain', eTao instanceof LoiKhongRoTikTok && /ĐỪNG tạo lại/.test(eTao.message) && c.kho._nhatKy.some((n: any) => n.action === 'listing' && n.status === 'uncertain'), String(eTao?.message))
     }
 
     // ─── 9. Nối dây (soát mã nguồn) ─────────────────────────────────────────────

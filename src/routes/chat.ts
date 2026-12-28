@@ -796,7 +796,7 @@ router.post('/shopee/read', chatAuth, async (req: AuthRequest, res: Response) =>
 import { TikTokService } from '../services/platforms'
 
 // Helper: load channel credentials and create TikTokService
-async function getTikTokServiceForChannel(prisma: any, channelId: string): Promise<{ tiktok: TikTokService; channel: any }> {
+export async function getTikTokServiceForChannel(prisma: any, channelId: string): Promise<{ tiktok: TikTokService; channel: any }> {
     const channels = await prisma.$queryRawUnsafe(
         `SELECT * FROM "OnlineChannel" WHERE "id" = $1 AND "platform" = 'tiktok' LIMIT 1`, channelId
     ) as any[]

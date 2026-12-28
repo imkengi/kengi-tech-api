@@ -831,8 +831,23 @@ export class TikTokService extends PlatformService {
         }
     }
 
+    /** CHỈ ĐỌC (28/12/2026): đơn này cho ĐVVC tới lấy / tự mang ra bưu cục hay không, theo kiện đầu tiên.
+     *  GET /fulfillment/202309/packages/{id}/handover_time_slots — tài liệu chính thức: can_pickup, can_drop_off, pickup_slots. */
+    async layCachGiao(orderId: string): Promise<{ toiLay: boolean | null; guiBuuCuc: boolean | null; khungGio: { id: string; chu: string }[] }> {
+        const don = await this.goiTho('GET', '/order/202309/orders', { ids: orderId })
+        if (don?.code !== 0) throw new Error(`TikTok getOrder: [${don?.code}] ${don?.message || 'Unknown error'}`)
+        const o = don.data?.orders?.[0]
+        if (!o) throw new Error(`Đơn TikTok ${orderId} không tồn tại`)
+        const kien = (o.packages || o.package_list || []).map((p: any) => p.id || p.package_id).filter(Boolean)[0]
+        if (!kien) throw new Error('Đơn chưa có kiện hàng (package) — TikTok chưa sẵn sàng giao vận chuyển')
+        const r = await this.goiTho('GET', `/fulfillment/202309/packages/${encodeURIComponent(String(kien))}/handover_time_slots`)
+        if (r?.code !== 0) throw new Error(`TikTok handover_time_slots: [${r?.code}] ${r?.message || 'Unknown error'}`)
+        const co = (x: unknown) => (typeof x === 'boolean' ? x : null)
+        return { toiLay: co(r.data?.can_pickup), guiBuuCuc: co(r.data?.can_drop_off), khungGio: [] }
+    }
+
     /** Resolve ALL of the order's packages and arrange their shipment (RTS). */
-    async shipOrder(orderId: string): Promise<void> {
+    async shipOrder(orderId: string, handoverMethod: 'PICKUP' | 'DROP_OFF' = 'PICKUP'): Promise<void> {
         const { url, headers } = this.buildUrl('/order/202309/orders', { ids: orderId })
         const data = await this.httpGet(url, headers)
         if (data.code !== 0) throw new Error(`TikTok getOrder: [${data.code}] ${data.message || 'Unknown error'}`)
@@ -847,7 +862,7 @@ export class TikTokService extends PlatformService {
         const errors: string[] = []
         for (const pkgId of packageIds) {
             try {
-                await this.shipPackage(String(pkgId))
+                await this.shipPackage(String(pkgId), handoverMethod)
             } catch (e: any) {
                 errors.push(`Kiện ${pkgId}: ${e.message}`)
             }
@@ -953,10 +968,19 @@ export class TikTokService extends PlatformService {
      * MAIN/ATTRIBUTE bị TikTok tự cắt về 1:1 khi ngoài 3:4–4:3 — ảnh chụp màn là ảnh ngang.
      */
     async taiAnhBangChung(anh: Uint8Array, tenFile: string, kieu: string): Promise<{ uri: string; url: string; width: number; height: number }> {
+        return this.taiAnhLenKho(anh, tenFile, kieu, 'DESCRIPTION_IMAGE')
+    }
+
+    /** Ảnh chính của sản phẩm (use_case MAIN_IMAGE: TikTok tự cắt về 1:1 khi ngoài khung 3:4–4:3) — cho đăng bản nháp */
+    async taiAnhSanPham(anh: Uint8Array, tenFile: string, kieu: string): Promise<{ uri: string; url: string; width: number; height: number }> {
+        return this.taiAnhLenKho(anh, tenFile, kieu, 'MAIN_IMAGE')
+    }
+
+    private async taiAnhLenKho(anh: Uint8Array, tenFile: string, kieu: string, dungLam: 'DESCRIPTION_IMAGE' | 'MAIN_IMAGE'): Promise<{ uri: string; url: string; width: number; height: number }> {
         const { url, headers } = this.buildUrl('/product/202309/images/upload', {}, undefined, { noShopCipher: true })
         const form = new FormData()
         form.set('data', new Blob([anh], { type: kieu }), tenFile)
-        form.set('use_case', 'DESCRIPTION_IMAGE')
+        form.set('use_case', dungLam)
         const r = await fetch(url, { method: 'POST', headers, body: form })
         const text = await r.text()
         let d: any
@@ -965,6 +989,66 @@ export class TikTokService extends PlatformService {
         const x = d.data || {}
         if (!x.uri) throw new Error(`TikTok images/upload không trả uri: ${JSON.stringify(x).slice(0, 160)}`)
         return { uri: String(x.uri), url: String(x.url || '').trim(), width: Number(x.width) || 0, height: Number(x.height) || 0 }
+    }
+
+    // ─── Đăng sản phẩm dạng BẢN NHÁP (29/12/2026 — lib/dangNhapTikTok) ─────────────────────────────
+    // Theo tài liệu Partner Center bản 202309 đọc 28/12/2026. VN bắt buộc cây ngành v2.
+
+    /** Ngành TikTok gợi ý theo tên (+ mô tả, ảnh đã tải) — POST categories/recommend. Chỉ trả ngành LÁ dùng được. */
+    async goiYNganh(p: { ten: string; moTa?: string; anh?: string[] }): Promise<{ id: string; duong: string; la: boolean; duocPhep: boolean }[]> {
+        const d = await this.goiTho('POST', '/product/202309/categories/recommend', {}, {
+            category_version: 'v2', locale: 'vi-VN', product_title: p.ten,
+            ...(p.moTa ? { description: p.moTa } : {}), ...(p.anh?.length ? { images: p.anh.map(uri => ({ uri })) } : {}),
+        })
+        if (d.code !== 0) throw new Error(`TikTok gợi ý ngành: ${loiTikTokVi(d)}`)
+        // `categories` là MỘT đường từ gốc tới lá (level tăng dần); leaf_category_id là ngành để đăng
+        const cay: any[] = [...(d.data?.categories || [])].sort((a, b) => (Number(a.level) || 0) - (Number(b.level) || 0))
+        const la = String(d.data?.leaf_category_id || cay.find(c => c.is_leaf)?.id || '')
+        if (!la) return []
+        const cuoi = cay.find(c => String(c.id) === la)
+        const quyen: any[] = Array.isArray(cuoi?.permission_statuses) ? cuoi.permission_statuses : []
+        return [{ id: la, duong: cay.map(c => String(c.name || '')).filter(Boolean).join(' > ') || la, la: true, duocPhep: !quyen.length || quyen.some(q => String(q) === 'AVAILABLE') }]
+    }
+
+    /** Thuộc tính của một ngành — GET categories/{id}/attributes. NGUYÊN danh sách TikTok trả (is_requried là chính tả của TikTok). */
+    async thuocTinhNganhTho(categoryId: string): Promise<any[]> {
+        const d = await this.goiTho('GET', `/product/202309/categories/${encodeURIComponent(String(categoryId))}/attributes`, { category_version: 'v2', locale: 'vi-VN' })
+        if (d.code !== 0) throw new Error(`TikTok thuộc tính ngành: ${loiTikTokVi(d)}`)
+        return d.data?.attributes || []
+    }
+
+    /** Luật của ngành (giấy chứng nhận, COD, kích thước gói, bảng cỡ) — GET categories/{id}/rules */
+    async luatNganhTho(categoryId: string): Promise<any> {
+        const d = await this.goiTho('GET', `/product/202309/categories/${encodeURIComponent(String(categoryId))}/rules`, { category_version: 'v2', locale: 'vi-VN' })
+        if (d.code !== 0) throw new Error(`TikTok luật ngành: ${loiTikTokVi(d)}`)
+        return d.data || {}
+    }
+
+    /** Kho gửi hàng của gian — GET logistics/202309/warehouses */
+    async dsKhoGui(): Promise<{ id: string; ten: string; macDinh: boolean; dungDuoc: boolean }[]> {
+        const d = await this.goiTho('GET', '/logistics/202309/warehouses')
+        if (d.code !== 0) throw new Error(`TikTok danh sách kho: ${loiTikTokVi(d)}`)
+        return (d.data?.warehouses || []).map((k: any) => ({
+            id: String(k.id), ten: String(k.name || ''), macDinh: k.is_default === true,
+            dungDuoc: String(k.effect_status || 'ENABLED') === 'ENABLED' && String(k.type || 'SALES_WAREHOUSE') === 'SALES_WAREHOUSE',
+        }))
+    }
+
+    /**
+     * Tạo sản phẩm dạng BẢN NHÁP — POST /product/202309/products với save_mode AS_DRAFT.
+     * ⛔ Bỏ trống save_mode là TikTok hiểu LISTING (lên bán + gửi duyệt ngay) ⇒ hàm này LUÔN tự ghi AS_DRAFT, thân gửi vào có chế độ
+     * khác thì từ chối. Người bấm đăng bản nháp trên TikTok Seller Center.
+     */
+    async taoBanNhap(than: Record<string, any>): Promise<{ productId: string; skus: { id: string; sellerSku: string }[]; canhBao: string[] }> {
+        if (than?.save_mode !== undefined && than.save_mode !== 'AS_DRAFT') throw new Error('Kengi chỉ tạo bản nháp trên TikTok — không tự đăng bán (save_mode phải là AS_DRAFT)')
+        const d = await this.goiTho('POST', '/product/202309/products', {}, { ...than, save_mode: 'AS_DRAFT' })
+        if (d.code !== 0) throw new Error(`TikTok tạo bản nháp: ${loiTikTokVi(d)}`)
+        const id = String(d.data?.product_id || '')
+        if (!id) throw new Error(`TikTok tạo bản nháp không trả mã sản phẩm: ${JSON.stringify(d.data || {}).slice(0, 160)}`)
+        return {
+            productId: id, skus: (d.data?.skus || []).map((s: any) => ({ id: String(s.id || ''), sellerSku: String(s.seller_sku || '') })),
+            canhBao: (d.data?.warnings || []).map((w: any) => String(w?.message || '')).filter(Boolean),
+        }
     }
 
     /** TỪ CHỐI vụ trả kèm ảnh — POST /return_refund/202309/returns/{id}/reject. */

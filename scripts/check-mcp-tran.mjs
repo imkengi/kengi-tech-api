@@ -40,10 +40,14 @@ const MIEN = {
     expense_report: 'take:10 = 10 khoản chi lớn nhất; tổng lấy từ groupBy nên đúng',
     top_customers: 'top-N khách theo chi tiêu — trần là ý đồ, luôn trả đủ N',
     marketing_content_material: 'lấy vài mặt hàng mỗi nhóm làm nguyên liệu viết bài, không ai cộng tổng trên nó',
+
+    // ─── Cửa bán hàng (29/12/2026): chi tiết của MỘT đơn / MỘT vụ trả, không phải danh sách để cộng
+    get_order: 'chi tiết một đơn: tối đa 10 vụ trả, 5 lần quét đóng gói của chính đơn đó',
+    find_packing_videos: 'take dùng để tra mã vận đơn của một đơn / một vụ trả rồi đi tìm video',
 }
 
-/** Dấu hiệu tool CÓ báo cắt: gọi helper chung, hoặc tự so sánh rồi trả cờ ra. */
-const CO_BAO = /canhBaoCat\s*[:(]|canhBaoMau\s*\(|\bbiCat\w*|\bchamTran\w*|\bconNua\w*|truncated|capped/
+/** Dấu hiệu tool CÓ báo cắt: gọi helper chung, hoặc tự so sánh rồi trả cờ ra. catBot (lib/banHangAi) = biết TỔNG thật, nói rõ "hiện N trong M". */
+const CO_BAO = /canhBaoCat\s*[:(]|catBot\s*\(|canhBaoMau\s*\(|\bbiCat\w*|\bchamTran\w*|\bconNua\w*|truncated|capped/
 
 /** `take:` có khả năng cắt danh sách. Bỏ qua `take: 1` (lấy một bản ghi). */
 const CO_CAT = /\btake:\s*(?!1\b)(\d+|[A-Za-z_$][\w$.]*\s*\(|[A-Z_][A-Z_0-9]*|\w+)/

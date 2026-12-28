@@ -21,6 +21,13 @@ export type ToolCtx = {
     khoPilot?: any
     /** Lazada Pilot giả cho tool lazada_* — CHỈ bộ kiểm truyền ({ kho, taoLazada, doi, bayGio } của NgCanhLazada); bỏ trống ⇒ thật. */
     lazadaGia?: any
+    /** TikTok Pilot giả cho tool tiktok_* — CHỈ bộ kiểm truyền ({ kho, taoTikTok, doi, bayGio, anhBia, taiAnh }); bỏ trống ⇒ thật. */
+    tiktokGia?: any
+    /** Danh tính của request MCP để tool gọi lại đúng đường web đang chạy (lib/goiNoiBo) — CHỈ cửa /api/mcp/ban-hang đặt. Thiếu ⇒
+     *  tool bán hàng tự từ chối, nên trợ lý chat / tác vụ AI theo lịch không chạy được chúng dù có lỡ nạp vào. */
+    phien?: { user: any; storePrisma: any; ip?: string | null }
+    /** Gốc địa chỉ công khai của API (https://…) để dựng link tải tệp cho người bấm */
+    gocApi?: string
 }
 
 export type Tool = {
@@ -31,7 +38,14 @@ export type Tool = {
     /** Tool thuộc tiện ích quản trị bật theo cửa hàng (vd 'shopee_pilot', lib/tienIchCuaHang) — run tự chặn
      *  khi chưa bật; tools/list ẩn đi. */
     tienIch?: string
+    /** Đổi thứ khách / sàn thấy ngay và khó quay lại (huỷ đơn, xác nhận giao…) — cửa MCP báo cho ứng dụng AI qua annotations */
+    nguyHiem?: boolean
     run: (args: any, ctx: ToolCtx) => Promise<unknown>
+}
+
+/** Kết quả có ẢNH (khung hình video, ảnh khách gửi): cửa MCP dựng thành khối `image` cho AI nhìn. `duLieu` là phần chữ. */
+export class NoiDungCoAnh {
+    constructor(public duLieu: unknown, public anh: { nhan: string; mime: string; b64: string }[]) { }
 }
 
 /** Lỗi nghiệp vụ: tools/call trả trong result `{content, isError:true}` chứ KHÔNG

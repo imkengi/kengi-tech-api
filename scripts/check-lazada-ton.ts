@@ -227,6 +227,60 @@ async function main() {
     }
 
     {
+        // 29/12/2026: "về 0" vì sổ kho đang ÂM khác với hết hàng thật; mã chưa nối kho thì không đẩy — lượt chạy thử phải nói ra cả hai
+        const g = taoCuaHang(), san = sanGia({ them: [ma(301, 'Sổ âm', [sku(5301, 'AM', 5)]), ma(302, 'Chưa nối', [sku(5302, 'LA', 4)]), ma(303, 'Phân loại âm', [sku(5303, 'PA', 5, { saleProp: { color_family: 'Đỏ' } }), sku(5304, 'PAM', 6, { saleProp: { color_family: 'Xanh' } })])] })
+        g.listing.push({ id: 'am', channelId: 'chL', platformProductId: '301', sku: 'AM', name: 'Sổ âm', stock: 5, localProduct: { id: 'pam', sku: 'AM', stock: -42 } },
+            { id: 'la', channelId: 'chL', platformProductId: '302', sku: 'LA', name: 'Chưa nối', stock: 4, localProduct: null },
+            { id: 'pl', channelId: 'chL', platformProductId: '303', sku: 'PA', name: 'Phân loại âm', stock: 11, localProduct: null })
+        const tim = g.pz.product.findFirst
+        g.pz.product.findFirst = async (q: any) => q.where?.sku === 'PAM' ? { id: 'ppam', sku: 'PAM', stock: -7 } : tim(q)
+        const d = (await dayTonLenSan(g.pz, 'chL', { dryRun: true, giaLap: { dichVu: san.dichVu } })).data || {}
+        const dong = (x: string) => (d.bang || []).find((y: any) => y.sku === x)
+        ca('D14 sổ kho âm: vẫn đẩy 0 nhưng bảng nói rõ tồn âm bao nhiêu, cả ở mã có phân loại; mã tồn dương không gắn', dong('AM')?.seDay === 0 && dong('AM')?.tonAm === -42 && dong('PAM')?.tonAm === -7 && !('tonAm' in (dong('MOT') || { tonAm: 1 })), JSON.stringify(d.bang))
+        ca('D15 mã chưa nối hàng trong kho: đếm riêng kèm tên mã; mã đúng tồn rồi cũng đếm riêng', d.chuaNoiKho?.so === 1 && d.chuaNoiKho?.viDu?.join() === 'LA' && !dong('LA') && d.dungTonRoi === (d.bang || []).filter((x: any) => x.boQua).length && d.dungTonRoi > 0, JSON.stringify({ c: d.chuaNoiKho, r: d.dungTonRoi }))
+        const sach = (await dayTonLenSan(taoCuaHang().pz, 'chL', { dryRun: true, giaLap: { dichVu: sanGia().dichVu } })).data || {}
+        ca('D16 cửa hàng nối đủ kho ⇒ không có mục «chưa nối kho»', !('chuaNoiKho' in sach) && !(sach.bang || []).some((x: any) => 'tonAm' in x), JSON.stringify(sach.chuaNoiKho))
+    }
+
+    {
+        // 29/12/2026: khách đã đặt mà kho chưa trừ (chờ xác nhận / vừa xác nhận) ⇒ cửa AI đẩy tồn sổ − phần đó; nút web + Pilot như cũ
+        const g = taoCuaHang(), san = sanGia({ them: [ma(311, 'Vỉ', [sku(5311, 'VI10', 9)]), ma(312, 'Âm sẵn', [sku(5312, 'AS', 4)])] }), hoi: any[] = []
+        g.listing.push({ id: 'vi', channelId: 'chL', platformProductId: '311', sku: 'VI10', name: 'Vỉ', stock: 9, localProduct: { id: 'pvi', sku: 'VI10', stock: 57 } },
+            { id: 'as', channelId: 'chL', platformProductId: '312', sku: 'AS', name: 'Âm sẵn', stock: 4, localProduct: { id: 'pas', sku: 'AS', stock: -2 } })
+        const dongDon = (productId: string, quantity: number, them: any = {}) => ({ sku: null, quantity, productId, product: { id: productId, mergedIntoId: null, mergedRate: 1, bundleId: null }, ...them })
+        g.pz.onlineOrder = { findMany: async (q: any) => { hoi.push(q); return [
+            { items: [dongDon('p1', 1), dongDon('p2', 2)] }, { items: [dongDon('p1', 1)] },
+            { items: [dongDon('pvi', 2, { sku: ' vi10 ' })] },                                   // ánh xạ SKU 1 vỉ = 10 cái ⇒ 20 cái
+            { items: [dongDon('cu', 1, { product: { id: 'cu', mergedIntoId: 'p2', mergedRate: 2, bundleId: null } })] },   // mã đã gộp vào PA, 1 = 2
+            { items: [dongDon('cb', 1, { product: { id: 'cb', mergedIntoId: null, mergedRate: 1, bundleId: 'b1' } }), dongDon('pas', 1)] },   // combo: 1 MOT… + 3 AS
+            { items: [dongDon('p1', 0)] },
+        ] } }
+        g.pz.skuMapping.findMany = async () => [{ platformSku: 'VI10', productId: 'pvi', conversionRate: 10 }]
+        g.pz.bundle = { findMany: async () => [{ id: 'b1', items: JSON.stringify([{ productId: 'pas', quantity: 3 }]) }] }
+        const bang = async (them: any = {}) => { const d = (await dayTonLenSan(g.pz, 'chL', { dryRun: true, giaLap: { dichVu: san.dichVu }, ...them })).data || {}; return (x: string) => (d.bang || []).find((y: any) => y.sku === x) }
+        const cu = await bang()
+        ca('D17 không xin trừ ⇒ số như cũ, không đi đọc đơn (nút web, Pilot)', cu('MOT')?.seDay === 3 && cu('VI10')?.seDay === 57 && !('donTreo' in cu('MOT')) && hoi.length === 0, JSON.stringify(cu('MOT')))
+        const moi = await bang({ truDonChuaTruKho: true })
+        ca('D18 xin trừ ⇒ tồn sổ − hàng khách đã đặt, gộp nhiều đơn, bảng nói rõ cả hai số; mã không ai đặt giữ nguyên',
+            moi('MOT')?.seDay === 1 && moi('MOT')?.tonSo === 3 && moi('MOT')?.donTreo === 2 && !('donTreo' in moi('PB')), JSON.stringify(moi('MOT')))
+        ca('D19 quy đổi như lúc lập phiếu: vỉ 10 cái trừ 20, mã đã gộp trừ vào mã đích, combo trừ vào thành phần',
+            moi('VI10')?.seDay === 37 && moi('PA')?.seDay === 1 && moi('AS')?.donTreo === 4, JSON.stringify({ vi: moi('VI10'), pa: moi('PA'), as: moi('AS') }))
+        ca('D20 «tồn âm» nói về SỔ kho (−2), không phải số sau khi trừ đơn', moi('AS')?.tonAm === -2 && moi('AS')?.seDay === 0 && !('tonAm' in moi('PA')), JSON.stringify(moi('AS')))
+        const w = hoi[0]?.where, tt: string[] = w?.status?.in || []
+        ca('D21 chỉ tính đơn chưa trừ kho, chưa rời kho, trong 7 ngày; đơn đã giao / đã huỷ không giữ hàng', w?.stockDeducted === false && ['READY_TO_SHIP', 'AWAITING_SHIPMENT', 'PROCESSED', 'AWAITING_COLLECTION'].every(x => tt.includes(x))
+            && !tt.some(x => /CANCEL|COMPLETED|DELIVERED|UNPAID|SHIPPED|TRANSIT/i.test(x)) && Math.abs(Date.now() - 7 * 86400_000 - w.createdAt.gte.getTime()) < 60_000, JSON.stringify(w))
+        g.ghi.length = 0
+        const that = await dayTonLenSan(g.pz, 'chL', { truDonChuaTruKho: true, giaLap: { dichVu: san.dichVu } })
+        ca('D22 chạy thật đẩy đúng số đã xem trước, trả về từng mã từ mấy sang mấy', san.goi.includes('ton:101:1:5101:MOT') && san.goi.includes('ton:311:37:5311:VI10') && that.data?.daDay?.length === that.data?.pushed
+            && that.data.daDay.some((x: any) => x.sku === 'MOT' && x.tu === 10 && x.thanh === 1), JSON.stringify({ goi: san.goi, d: that.data?.daDay }))
+        g.pz.onlineOrder.findMany = async () => { throw new Error('đứt kết nối') }; san.goi.length = 0
+        const hongDon = await dayTonLenSan(g.pz, 'chL', { truDonChuaTruKho: true, giaLap: { dichVu: san.dichVu } })
+        ca('D23 không đọc được đơn ⇒ KHÔNG đẩy (số sẽ dư), nói lý do', !hongDon.ok && san.goi.length === 0 && /đứt kết nối/.test(hongDon.loi || ''), JSON.stringify(hongDon))
+        g.pz.onlineOrder.findMany = async () => [{ items: [dongDon('p1', 9)] }]
+        ca('D24 khách đặt nhiều hơn tồn sổ ⇒ đẩy 0, không đẩy số âm', (await bang({ truDonChuaTruKho: true }))('MOT')?.seDay === 0)
+    }
+
+    {
         // 6 mã một SKU đang có hàng trên sàn mà kho = 0 ⇒ cầu dao (≥ max(5, 15%)) chặn chạy thật
         const g = taoCuaHang()
         for (let i = 0; i < 6; i++) g.listing.push({ id: `z${i}`, channelId: 'chL', platformProductId: String(200 + i), sku: `Z${i}`, name: `Hết ${i}`, stock: 3, localProduct: { id: `pz${i}`, sku: `Z${i}`, stock: 0 } })

@@ -279,6 +279,26 @@ async function timVideoTheoMa(folderId: string, ma: string): Promise<DriveVideoF
     return files
 }
 
+/** MỘT video trong thư mục Drive CỦA CỬA HÀNG NÀY (28/12/2026, tool video_frames của AI). Tài khoản dịch vụ đọc được thư mục của nhiều
+ *  cửa hàng ⇒ phải soát tệp nằm trong thư mục (hoặc thư mục con) của đúng cửa hàng đang hỏi; ngoài ra ⇒ null như không có. */
+export async function videoCuaCuaHang(prisma: NonNullable<AuthRequest['storePrisma']>, videoId: string): Promise<{ drive: drive_v3.Drive; id: string; ten: string; bytes: number; laVideoHoan: boolean; luc: string | null } | null> {
+    if (!/^[A-Za-z0-9_-]{10,120}$/.test(videoId)) return null
+    const goc = await getStoreFolderId(prisma)
+    if (!goc) return null
+    const drive = getDrive()
+    let f: drive_v3.Schema$File
+    try {
+        f = (await drive.files.get({ fileId: videoId, fields: 'id, name, mimeType, parents, size, trashed, createdTime', supportsAllDrives: true })).data
+    } catch (e: any) {
+        if (Number(e?.code ?? e?.response?.status) === 404) return null
+        throw e
+    }
+    if (f.trashed || !String(f.mimeType || '').includes('video')) return null
+    const trong = new Set([goc, ...await getSubfolderIds(drive, goc)])
+    if (!(f.parents || []).some(p => trong.has(p))) return null
+    return { drive, id: String(f.id), ten: String(f.name || ''), bytes: Number(f.size || 0), laVideoHoan: isReturnVideo(String(f.name || '')), luc: f.createdTime || null }
+}
+
 // ─── Phân loại video: đóng hàng vs mở hàng hoàn ─────────────────────────────────
 
 // "HOAN_<mã>_<giờ>.webm" là tên máy quay đặt cho video mở hàng hoàn (đo 03/10/2026)

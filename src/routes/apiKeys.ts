@@ -3,6 +3,7 @@ import crypto from 'crypto'
 import bcrypt from 'bcryptjs'
 import { authMiddleware, AuthRequest, getBranchId } from '../middleware/auth'
 import { cacheDel } from '../lib/cache'
+import { gopMaKetNoi, laKhoaBanHang } from '../lib/phamViKhoaApi'
 
 const router = Router()
 
@@ -120,7 +121,8 @@ router.post('/regenerate', authMiddleware, async (req: AuthRequest, res: Respons
 
 const QUAN_LY = ['admin', 'manager', 'owner', 'superadmin']
 // 'chatbot' (20/10/2026): khoá cho AI Agent n8n trả lời khách — middleware/auth.ts chỉ cho gọi /api/chatbot/*
-const SCOPE_HOP_LE = ['read', 'read,write', 'admin', 'chatbot']
+// 'ban-hang' (28/12/2026): khoá cho AI ngoài bán hàng trên sàn — chỉ gọi được /api/mcp/ban-hang (lib/phamViKhoaApi.ts)
+const SCOPE_HOP_LE = ['read', 'read,write', 'admin', 'chatbot', 'ban-hang']
 
 // GET /api/api-keys/list — mọi key đang có (không lộ secret)
 router.get('/list', authMiddleware, async (req: AuthRequest, res: Response) => {
@@ -163,7 +165,9 @@ router.post('/', authMiddleware, async (req: AuthRequest, res: Response) => {
             select: { id: true, name: true, keyId: true, lastFour: true, scopes: true, isActive: true, createdAt: true },
         })
         await cacheDel(`${req.user?.storeSchema || 'default'}:apiKeys:*`).catch(() => { })
-        res.json({ success: true, data: { ...rec, secret } })
+        // Khoá «AI bán hàng»: kèm mã kết nối một dòng để dán thẳng vào Claude / Codex (đã gồm mã cửa hàng)
+        const maCuaHang = req.user!.storeCode
+        res.json({ success: true, data: { ...rec, secret, ...(laKhoaBanHang(scopes) && maCuaHang ? { maKetNoi: gopMaKetNoi(maCuaHang, secret) } : {}) } })
     } catch (err) {
         console.error('Create API key error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })

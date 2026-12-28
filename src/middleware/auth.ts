@@ -3,8 +3,9 @@ import jwt from 'jsonwebtoken'
 import bcrypt from 'bcryptjs'
 import { getStorePrisma, registryPrisma } from '../lib/prisma'
 import { getStoreStatus } from '../lib/storeStatusCache'
-import { lyDoChanKhoa, lyDoChanGhi, lyDoChanJwtKhoa } from '../lib/phamViKhoaApi'
+import { lyDoChanChuKhoa, lyDoChanKhoa, lyDoChanGhi, lyDoChanJwtKhoa } from '../lib/phamViKhoaApi'
 import { lyDoChanTinhNang } from '../lib/tinhNangCuaHang'
+import { TIEU_DE_VE, nhanVe, danhDauDaNhanVe, daNhanVe } from '../lib/goiNoiBo'
 import { PrismaClient as StorePrisma } from '../generated/store-client'
 
 const JWT_SECRET = process.env.JWT_SECRET || ''
@@ -96,7 +97,7 @@ async function tryApiKeyAuth(req: AuthRequest): Promise<boolean> {
                  * trả lời KHÁCH; lộ ra cũng không đọc được khách hàng / doanh thu / giá vốn (key 'read' thường đọc
                  * được hết). Chặn NGAY TẠI ĐÂY nên mọi đường dùng API key (authMiddleware, optionalAuth, apiKeyAuth…)
                  * đều chịu; authMiddleware đọc cờ này để trả 403 kèm lý do. */
-                const lyDoChan = lyDoChanKhoa(key.scopes, req.originalUrl)
+                const lyDoChan = lyDoChanChuKhoa(key.user) ?? lyDoChanKhoa(key.scopes, req.originalUrl)
                 if (lyDoChan) {
                     ;(req as any).apiKeyBiChan = lyDoChan
                     return false
@@ -129,6 +130,7 @@ async function tryApiKeyAuth(req: AuthRequest): Promise<boolean> {
                 req.storePrisma = storePrisma
                 ;(req as any).viaApiKey = true
                 ;(req as any).apiKeyScopes = key.scopes || 'read'
+                ;(req as any).apiKeyTen = key.name || null   // để nhật ký nói được AI / máy nào làm
                 storePrisma.apiKey.update({
                     where: { id: key.id },
                     data: { lastUsedAt: new Date() },
@@ -162,6 +164,29 @@ async function docTrangThaiCuaHang(storeId: string, res: Response): Promise<stri
 
 // ─── Main Auth Middleware (JWT first, then X-API-Key fallback) ───────────────
 export const authMiddleware = async (req: AuthRequest, res: Response, next: NextFunction): Promise<void> => {
+    /* VÉ NỘI BỘ (28/12/2026, lib/goiNoiBo): tool của cửa MCP bán hàng gọi lại đường web của chính máy chủ này. Có mang vé mà vé
+     * không hợp lệ thì dừng luôn ở 401 — không rơi xuống các cách đăng nhập khác. */
+    if (daNhanVe(req)) { next(); return }
+    if (req.headers[TIEU_DE_VE] !== undefined) {
+        const p = nhanVe(req.headers[TIEU_DE_VE], req.method, req.originalUrl, req.socket?.remoteAddress)
+        if (!p) {
+            res.status(401).json({ success: false, error: 'Vé nội bộ không hợp lệ' })
+            return
+        }
+        req.user = { ...p.user }
+        req.storePrisma = p.storePrisma
+        ;(req as any).viaApiKey = true   // vẫn là máy, không phải người đăng nhập: các tuyến chặn khoá API chặn luôn
+        ;(req as any).apiKeyScopes = 'read,write'
+        danhDauDaNhanVe(req)
+        const chanVe = await lyDoChanTinhNang(req.user.storeId, req.user.role, req.originalUrl)
+        if (chanVe) {
+            res.status(403).json({ success: false, error: chanVe.loi, code: 'TINH_NANG_TAT', tinhNang: chanVe.khoa })
+            return
+        }
+        next()
+        return
+    }
+
     const authHeader = req.headers.authorization
 
     if (authHeader && authHeader.startsWith('Bearer ')) {

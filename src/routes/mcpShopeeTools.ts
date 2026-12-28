@@ -41,6 +41,7 @@ import {
 import { docChinhSachPilot, nenGia, khoSql, doiGiaQuaPilot, anHienQuaPilot, dangQuaPilot, TRAN_AN_AI_MOI_NGAY, type NgCanh } from '../lib/shopeePilot'
 import { polCua, khoaListing, khoaHangKho, moTaLaiRieng, docDsLaiRieng } from '../lib/laiRiengPilot'
 import { tomTatAnh } from '../lib/goiYAnhSanPham'
+import { gioChu, matKetNoi } from '../lib/banHangAi'
 
 const NGAY = 86400_000
 
@@ -105,7 +106,10 @@ const CAC_TOOL: Tool[] = [
                 where: { platform: 'shopee' }, orderBy: { createdAt: 'asc' },
                 select: { id: true, name: true, shopId: true, status: true, tokenExpiresAt: true, accessToken: true },
             })
-            const cacGian = ds.map(c => ({ id: c.id, ten: c.name, shopId: c.shopId, trangThai: c.status, daUyQuyen: !!c.accessToken }))
+            const cacGian = ds.map(c => ({
+                id: c.id, ten: c.name, shopId: c.shopId, trangThai: c.status, daUyQuyen: !!c.accessToken,
+                ...(c.accessToken && matKetNoi({ platform: 'shopee', coToken: true, tokenHetHan: c.tokenExpiresAt }) ? { canhBao: `mất kết nối từ ${gioChu(c.tokenExpiresAt)} — chủ shop kết nối lại ở Đơn Hàng Online → Kênh bán hàng` } : {}),
+            }))
             if (!a?.kenh && ds.length > 1) {
                 return { cacGian, ghiChu: `Store có ${ds.length} gian Shopee — gọi lại kèm kenh để xem chi tiết một gian.` }
             }

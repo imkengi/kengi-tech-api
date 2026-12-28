@@ -1,13 +1,41 @@
+import { lyDoChanDangNhapTrangThai } from './matKhauDangNhap'
+
 // Phạm vi của API key theo scope — hàm THUẦN cho middleware/auth.ts, routes/auth.ts, livestream.ts (soát ở scripts/check-chatbot-san-pham.ts + check-pham-vi-khoa.ts + check-doi-email.ts).
 // 20/10/2026: scope 'chatbot' = khoá nằm trong n8n của chatbot trả lời KHÁCH ⇒ CHỈ được gọi webhook trả lời + tra sản
 // phẩm / kênh. KHÔNG gồm /api/chatbot/shops (kho kiến thức — thứ chatbot nói với khách): lộ khoá cũng không sửa được.
 const DUONG_KHOA_CHATBOT = /^\/api\/chatbot\/(webhook|san-pham|kenh)\/?$/
+/** 28/12/2026: scope 'ban-hang' = khoá cho AI NGOÀI (Claude, Codex…) bán hàng trên sàn ⇒ CHỈ gọi được cửa MCP bán hàng. Danh sách
+ *  công cụ ở đó cố định (routes/mcpBanHang.ts): không sổ sách, lương, thuế, tài khoản, khoá API. Khoá write/admin thì gọi được mọi
+ *  đường và còn đúc được khoá khác ⇒ không đưa cho AI ngoài. */
+const DUONG_KHOA_BAN_HANG = /^\/api\/mcp\/ban-hang\/?$/
+export const laKhoaBanHang = (scopes: unknown) => String(scopes ?? '').trim().toLowerCase() === 'ban-hang'
+
+/** MÃ KẾT NỐI một dòng «<mã cửa hàng>~<khoá>» (29/12/2026): Claude trên web / điện thoại chỉ gửi sẵn được tiêu đề chuẩn (authorization,
+ *  x-api-key), x-store-code phải xin duyệt ⇒ gộp mã cửa hàng vào trước khoá. Chỉ cửa MCP bán hàng nhận dạng này (routes/mcpBanHang),
+ *  tách xong vẫn đi đúng đường kiểm khoá cũ — không phải một cách đăng nhập mới. */
+export const gopMaKetNoi = (maCuaHang: string, khoa: string) => `${encodeURIComponent(maCuaHang).replace(/~/g, '%7E')}~${khoa}`
+export function tachMaKetNoi(xApiKey: unknown, authorization: unknown): { maCuaHang: string; khoa: string } | null {
+    for (const tho of [xApiKey, authorization]) {
+        const m = /^(?:Bearer\s+)?([A-Za-z0-9_.!*'()%-]{1,200})~(ak_[A-Za-z0-9]+\.[A-Za-z0-9]+)$/i.exec(String(tho ?? '').trim())
+        if (!m) continue
+        try { return { maCuaHang: decodeURIComponent(m[1]!), khoa: m[2]! } } catch { return null }
+    }
+    return null
+}
+
+/** 29/12/2026: khoá sống theo NGƯỜI TẠO — tài khoản bị khoá / đã «Nghỉ việc» thì khoá của họ hết dùng, đúng luật đăng nhập. Trước đây
+ *  chỉ POST /auth/token soát isLocked; gọi thẳng bằng x-api-key thì khoá của người đã nghỉ vẫn vào được. null = cho qua. */
+export function lyDoChanChuKhoa(chu: { isLocked?: boolean | null; employeeStatus?: string | null } | null | undefined): string | null {
+    if (chu && !lyDoChanDangNhapTrangThai(chu)) return null
+    return 'Khoá API này do một tài khoản đã bị khoá hoặc đã nghỉ việc tạo nên không dùng được nữa. Nhờ chủ cửa hàng tạo khoá mới ở Hệ Thống → Cài Đặt → API & Webhook.'
+}
 
 /** Lý do chặn (chuỗi) khi khoá KHÔNG được gọi đường này; null = cho qua (scope khác tự kiểm ghi/đọc ở authMiddleware). */
 export function lyDoChanKhoa(scopes: unknown, url: unknown): string | null {
     const scope = String(scopes ?? '').trim().toLowerCase()
     const duong = String(url ?? '').split('?')[0]
     if (scope === 'chatbot' && !DUONG_KHOA_CHATBOT.test(duong)) return 'Khoá API chatbot chỉ dùng được cho /api/chatbot/webhook, /san-pham, /kenh'
+    if (laKhoaBanHang(scope) && !DUONG_KHOA_BAN_HANG.test(duong)) return 'Khoá API «AI bán hàng» chỉ dùng được cho /api/mcp/ban-hang'
     return null
 }
 
@@ -25,13 +53,14 @@ export function lyDoChanKhoa(scopes: unknown, url: unknown): string | null {
  * Shopee MII bằng tồn kho. KHÔNG ghi gì vào CSDL Kengi (check-ton-kho-mii soát: prisma giả, ghi là nổ); việc duy nhất là chép
  * số tồn (thứ khoá đọc vốn đọc được) sang tệp của Shopee bằng quyền Drive của cửa hàng. Khoá ghi/admin còn ĐÚC được khoá
  * khác ⇒ không đưa vào n8n. Mọi tuyến /api/shopee-mii khác vẫn chặn khoá chỉ-đọc như cũ.
+ * Trừ /api/mcp/ban-hang (28/12/2026): cùng lý do với /api/mcp — JSON-RPC luôn POST, quyền ghi do cửa đó kiểm theo tool.write.
  * Trả lý do chặn hoặc null = cho qua.
  */
 export function lyDoChanGhi(scopes: unknown, method: unknown, url: unknown): string | null {
     if (/admin|write|\*/i.test(String(scopes || 'read'))) return null
     if (['GET', 'HEAD', 'OPTIONS'].includes(String(method ?? ''))) return null
     const duong = String(url ?? '').split('?')[0]
-    if (/^\/api\/mcp\/?$/.test(duong)) return null
+    if (/^\/api\/mcp(\/ban-hang)?\/?$/.test(duong)) return null
     if (method === 'POST' && /^\/api\/packing-logs\/kiem-goi\/?$/.test(duong)) return null
     if (method === 'POST' && /^\/api\/shopee-mii\/dien-ton-kho\/?$/.test(duong)) return null
     if (String(scopes ?? '').trim().toLowerCase() === 'chatbot' && method === 'POST' && /^\/api\/chatbot\/webhook\/?$/.test(duong)) return null
@@ -111,8 +140,9 @@ export function truongCoMat(than: unknown, truong: readonly string[]): string[] 
 /**
  * Khoá này có được đổi lấy JWT ở POST /api/auth/token không? Nay JWT ở đó mang scope (apiKeyScopes) nhưng không phải
  * mọi chỗ nhận JWT đều chạy qua authMiddleware (websocket, livestream…) ⇒ khoá chatbot vẫn KHÔNG cho đổi: nó không có
- * lý do gì cần token. Chỉ chặn 'chatbot' — các scope khác đổi được, quyền ghi bị giới hạn theo lyDoChanJwtKhoa.
+ * lý do gì cần token. 'ban-hang' cũng vậy (28/12/2026): AI ngoài chỉ cần gửi khoá ở tiêu đề. Các scope khác đổi được, quyền ghi
+ * bị giới hạn theo lyDoChanJwtKhoa.
  */
 export function khoaDoiDuocToken(scopes: unknown): boolean {
-    return String(scopes ?? '').trim().toLowerCase() !== 'chatbot'
+    return String(scopes ?? '').trim().toLowerCase() !== 'chatbot' && !laKhoaBanHang(scopes)
 }

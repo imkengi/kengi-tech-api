@@ -2,7 +2,7 @@
 
 Cho AI agent (Claude, Cursor, agent tự viết…) **vận hành cửa hàng và fanpage** bằng công cụ thay vì bấm tay.
 
-- **Endpoint:** `POST https://api.kengi.vn/api/mcp`
+- **Endpoint:** `POST https://api.kengi.vn/api/mcp` · cửa bán hàng trên sàn cho AI ngoài: `POST https://api.kengi.vn/api/mcp/ban-hang` (mục riêng bên dưới)
 - **Giao thức:** JSON-RPC 2.0 — Streamable HTTP **stateless**, trả `application/json` (không SSE).
   Hỗ trợ `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`.
   `GET` / `DELETE` → 405 (không có session để giữ).
@@ -27,7 +27,65 @@ Tool có cột `ghi` đòi scope chứa `write`; key chỉ `read` gọi vào s�
 claude mcp add --transport http kengi-retail https://api.kengi.vn/api/mcp --header "X-API-Key: <secret>" --header "x-store-code: KENGISTORE"
 ```
 
-## Danh sách công cụ (80 — 40 bán lẻ/tài chính + 29 fanpage + 11 marketing)
+## MCP bán hàng trên sàn — `POST /api/mcp/ban-hang` (thêm 2026-12-29)
+
+Cửa riêng cho AI ngoài (Claude, Codex, Cursor…) làm **trọn việc bán hàng trên Shopee / TikTok Shop / Lazada**: soạn nội dung → đăng → giá → tồn → khuyến mãi → xác nhận đơn → phiếu giao → chat → trả hàng, khiếu nại → lãi từng đơn. Mã: `src/routes/mcpBanHang.ts` (cửa, lời dặn, câu mẫu) + `mcpBanHangDon / Tra / Chat / Hang / Km.ts`.
+
+Tách khỏi `/api/mcp` vì khoá ghi của cửa chung còn đọc được sổ sách, lương, thuế và đúc được khoá khác. Công cụ ở đây **không** nằm trong `TOOLS` chung ⇒ trợ lý dashboard, tác vụ AI theo lịch và 7 nhân viên AI không tự nhiên có quyền xác nhận / huỷ đơn.
+
+### Khoá và mã kết nối
+
+- `POST /api/api-keys` `{ "name": "Claude bán hàng", "scopes": "ban-hang" }` (đăng nhập chủ / quản lý) → trả một lần `secret` và `maKetNoi`. Khoá này **chỉ** gọi được đúng một đường `/api/mcp/ban-hang`, không đổi được JWT; thu hồi là chết ngay. Mọi khoá API đều chết theo người tạo: tài khoản đó bị khoá hoặc chuyển «Nghỉ việc» thì khoá bị từ chối.
+- **Mã kết nối** = `<MÃ CỬA HÀNG>~<khoá>` trong một dòng. Gửi ở `Authorization: Bearer <mã kết nối>` (hoặc `X-API-Key: <mã kết nối>`). Kiểu hai tiêu đề `X-API-Key` + `x-store-code` vẫn dùng được.
+- Khoá scope `read` vào được cửa nhưng chỉ chạy công cụ đọc. Đăng nhập thường: chỉ chủ / quản lý, chỉ đọc.
+
+| Ứng dụng | Cách nối |
+|---|---|
+| Claude (web, máy tính) | claude.ai/customize/connectors → Add → **Add custom connector** → địa chỉ `https://api.kengi.vn/api/mcp/ban-hang` → Sign-in method **API key**, Send as **Authorization: Bearer** → dán mã kết nối |
+| Claude Code | `claude mcp add --transport http kengi-ban-hang https://api.kengi.vn/api/mcp/ban-hang --header "Authorization: Bearer <mã kết nối>"` |
+| Codex (`~/.codex/config.toml`) | `[mcp_servers.kengi-ban-hang]` · `url = "https://api.kengi.vn/api/mcp/ban-hang"` · `http_headers = { "Authorization" = "Bearer <mã kết nối>" }` |
+| Cursor và ứng dụng đọc `mcp.json` | `{ "mcpServers": { "kengi-ban-hang": { "url": "https://api.kengi.vn/api/mcp/ban-hang", "headers": { "Authorization": "Bearer <mã kết nối>" } } } }` |
+
+ChatGPT chưa nối được: bên đó chỉ nhận OAuth hoặc không đăng nhập. Không đưa khoá vào địa chỉ (URL nằm trong log).
+
+### Quy trình và công cụ
+
+72 công cụ khi bật đủ ba Pilot, 44 khi chưa bật Pilot nào. `tools/list` là bản đúng; dưới đây là bản đồ theo việc. `*` = mặc định **chỉ xem trước**, gọi lại với `lam_that: true` mới làm.
+
+| Việc | Công cụ | Phần của người |
+|---|---|---|
+| Bắt đầu buổi | `selling_overview`, `list_channels` | Kết nối lại gian mất token |
+| Nội dung hàng | `list_product_content` → `get_product_content` (xem ảnh) → `update_product_description`, `extract_product_features`, `set_cover_photo` | Chụp ảnh thật |
+| Đăng hàng | `listing_candidates` → `get_package_size` (cân nặng, kích thước gói đã khai ở gian khác) → `shopee_create_listing` · `lazada_create_listing` (nháp) · `tiktok_create_draft_listing`* (bản nháp trên Seller Center) | Duyệt nháp Lazada; hoàn tất + bấm Đăng trên TikTok |
+| Giá | `*_suggest_price` → `*_update_price` | Đặt Pilot ở Tự động thì giá mới ghi thật |
+| Tồn | `push_channel_stock`* (bản xem trước nói rõ mã nào về 0 vì sổ kho âm, mã nào chưa nối hàng trong kho) | Kiểm lại mã tồn âm, nối mã chưa nối |
+| Khuyến mãi | `channel_promotions` → `shopee_flash_sale_create`* · `shopee_create_discount`, `shopee_create_combo`, `lazada_create_promo`, `lazada_create_combo` (nháp) | Duyệt nháp ở trang Pilot → Nhật ký → Chờ duyệt |
+| Đơn | `sync_channel_orders` → `list_orders_to_ship` → `confirm_orders`* → `get_shipping_labels` (link PDF 30 phút), `packing_list`; `cancel_order`*, `answer_buyer_cancel`* | In phiếu, đóng gói, quay video |
+| Chat | `list_chats` → `read_chat` → `draft_chat_reply` | Bấm Gửi (AI không bao giờ gửi) |
+| Trả hàng | `list_returns` → `get_return` → `find_packing_videos` → `video_frames` → `dispute_return`*, `add_return_evidence`* | Mở hàng hoàn ở trạm, chấp nhận trả |
+| Tiền | `sync_channel_fees`, `order_profit`, `online_orders_by_day` | — |
+
+Có 7 câu mẫu (MCP prompts): `buoi_sang`, `xu_ly_tra_hang`, `dang_hang`, `bo_sung_noi_dung`, `tra_loi_khach`, `soat_gia_ton`, `cuoi_ngay`.
+
+### Rào của máy chủ (không phụ thuộc AI tự giác)
+
+- **Giá:** dưới giá sàn, thiếu giá vốn, chưa biết phí sàn ⇒ từ chối. Phí chưa đo chắc (dưới 30 đơn) ⇒ máy không tự hạ giá. Mỗi mã đổi tối đa 1 lần / 24 giờ, trong biên độ của chính sách; riêng mã đang bán dưới giá sàn được nâng thẳng lên giá sàn.
+- **Pilot Xem trước:** AI chỉ lập nháp, và người bấm duyệt cũng **chưa ghi lên sàn** — phải đổi Pilot sang Tự động. Dừng khẩn cấp ⇒ AI chỉ lập nháp.
+- **Đơn:** lần đầu xác nhận trên một sàn chỉ làm MỘT đơn; mỗi lần gọi tối đa 20 đơn; sàn cho cả hai cách giao thì bắt AI hỏi `cach_giao`. Trạng thái trả về đọc lại từ sàn sau khi làm.
+- **Giờ:** mọi giờ trong kết quả là giờ Việt Nam, dạng `HH:MM DD/MM/YYYY`.
+- **Số cũ:** gian mất kết nối hoặc quá 3 giờ chưa đồng bộ ⇒ kết quả mở đầu bằng `canhBaoSoLieu`, để AI không hiểu «0 đơn» là hết việc.
+- **Link phiếu giao:** không cần đăng nhập, sống 30 phút, ký bằng khoá máy chủ, mỗi link một dòng nhật ký; người tạo bị khoá thì link chết theo.
+- **TikTok:** đăng hàng luôn là `AS_DRAFT`, ép ngay trong `TikTokService.taoBanNhap`.
+- **Đẩy tồn:** số đẩy = tồn sổ − hàng khách đã đặt mà kho chưa trừ (đơn chờ xác nhận / vừa xác nhận, 7 ngày, mọi gian — `hangChuaTruKho`), nên xác nhận đơn xong đẩy ngay cũng không bán dư. Đọc các đơn đó hỏng ⇒ không đẩy. Nút «Đẩy tồn» trên web và Pilot **chưa** trừ phần này (`truDonChuaTruKho` là lời xin riêng của cửa AI). Quá nhiều mã cùng về 0 ⇒ cầu dao chặn, AI không có cách vượt.
+- **Trả hàng:** không có công cụ chấp nhận trả / nhập lại kho.
+- **Lộ thông tin:** không trả số điện thoại, địa chỉ khách; lỗi nội bộ chỉ nằm trong log.
+- Công cụ gọi lại **đúng đường web đang chạy** (`src/lib/goiNoiBo.ts`): vé dùng một lần, 30 giây, chỉ nhận từ loopback, chỉ cho danh sách đường `DUOC_GOI`. Thêm công cụ gọi đường mới thì phải khai vào đó. Nhật ký hoạt động ghi «AI bán hàng — MCP (<tên khoá>)».
+
+Kiểm: `npm run check:mcp-ban-hang`, `check:pham-vi-khoa`, `check:tiktok-pilot` (mục T).
+
+## Danh sách công cụ của `/api/mcp` (142 — 102 bán lẻ/tài chính + 29 fanpage + 11 marketing)
+
+Bảng dưới không kể hết; `tools/list` là bản đúng.
 
 Tham số **in đậm** là bắt buộc.
 
@@ -48,7 +106,7 @@ Tham số **in đậm** là bắt buộc.
 | `create_sale` | ghi | **Lên đơn bán hàng** — tạo phiếu, trừ kho, ghi công nợ + bút toán. | **items**, customer_query, amount_received, payment_type, discount, note |
 | `create_customer` | ghi | Tạo khách hàng mới. | **name**, **phone**, address, email |
 | `record_debt_payment` | ghi | **Thu nợ khách** — giảm dư nợ, ghi sổ công nợ + bút toán. | **customer_query**, amount, payment_type, note |
-| `update_online_order_status` | ghi | Đổi trạng thái đơn online. | **order_number**, **status** |
+| `update_online_order_status` | ghi | Đổi trạng thái đơn online **nhập tay**. Đơn của Shopee / TikTok / Lazada bị từ chối: sửa ở đây sàn không biết — dùng cửa bán hàng. | **order_number**, **status** |
 | `top_customers` | đọc | Khách mua nhiều nhất, kèm công nợ. | limit |
 | `inventory_value` | đọc | Giá trị tồn kho theo giá vốn và giá bán. | — |
 | `list_categories` | đọc | Nhóm hàng + số mặt hàng mỗi nhóm. | — |
@@ -268,4 +326,4 @@ Cùng bộ 40 tool, nhưng **không cần người hỏi**: chủ shop đặt t�
 curl -s https://api.kengi.vn/api/mcp -H "x-admin-key: <admin key>" -H "x-store-code: KENGISTORE" -H "Content-Type: application/json" -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```
 
-Không gửi header → phải trả **401**. Gửi đúng → `tools/list` trả đủ 40 tool.
+Không gửi header → phải trả **401**. Gửi đúng → `tools/list` trả danh sách công cụ.

@@ -30,7 +30,8 @@
  *  Lô 17 (10/11/2026, TT-04): ĐỌC chương trình khuyến mãi của gian (promotion 202309, chỉ đọc) — mã trong chương trình ĐANG / SẮP
  *    chạy ⇒ máy để yên giá cả hai chiều; chưa rõ (đọc hỏng / ứng dụng thiếu gói quyền 105005 / chương trình toàn gian) ⇒ máy không
  *    tự HẠ giá (nháp chờ duyệt). Chiến dịch của SÀN và mã giảm giá không thấy qua API này — lớp phản ứng "TikTok khoá giá" vẫn giữ.
- *  CHƯA làm: đăng sản phẩm mới lên TikTok, TẠO khuyến mãi — cần thử trên gian thật trước (ngành / thuộc tính / kho TikTok).
+ *  Trợ lý AI (29/12/2026): đổi giá qua cửa doiGiaTikTokQuaPilot; đăng sản phẩm = BẢN NHÁP trên Seller Center, người bấm Đăng
+ *    (lib/dangNhapTikTok). CHƯA làm: TẠO khuyến mãi trên TikTok.
  * ═══════════════════════════════════════════════════════════════════════════════ */
 
 import crypto from 'crypto'
@@ -38,7 +39,7 @@ import { ToolError } from './mcpTypes'
 import { tinhGiaDeXuat, danhGiaGia, chanGiaDuoiSan, lyDoPhiChuaDuTin, lyDoChuaBietPhi, dongChuKyChuaBietPhi, SO_DON_TU_GHI, type ThamSoGia, type KetQuaGia, type MauPhi } from './giaShopee'
 import { docMauPhiSanPham, docMauPhiTheoNganh, tomTatMauPhi, luuDanhMucSan } from './shopeeTuQuan'
 import { num, giaVonHangLoat, soBan14Ngay, daBanCuaListing, timUngVien, THIEU_MO_TA, soatSkuTrung } from './shopeeThaoTac'
-import { chuanHoaChinhSach, quyetDinhGia, vuotBienDong, dauNgayVN, dayTonChuKy, cauConDuoiSan, NGHI_DOI_GIA_MS } from './shopeePilot'
+import { chuanHoaChinhSach, quyetDinhGia, vuotBienDong, cauNangLenSan, dauNgayVN, dayTonChuKy, cauConDuoiSan, NGHI_DOI_GIA_MS, CAU_XEM_TRUOC } from './shopeePilot'
 import { baoChuShop, ketQuaDeBao } from './pilotBaoChuShop'
 import { ghiDoiCauHinh, NHAN_TIKTOK } from './pilotDoiCauHinh'
 import { docTrangThaiMay, khoDoiCua, type KhoDoi } from './pilotDoi'
@@ -105,7 +106,7 @@ export async function docChinhSachTikTok(prisma: any): Promise<ChinhSachTikTok> 
     return chuanHoaChinhSachTikTok(docJson(r?.policy, {}))
 }
 
-function thamSoTinh(p: ChinhSachTikTok, giaVon: number, phi: MauPhi): ThamSoGia {
+export function thamSoTinh(p: ChinhSachTikTok, giaVon: number, phi: MauPhi): ThamSoGia {
     return {
         giaVon, phi,
         bienLoiNhuanPct: p.targetMarginRate * 100,
@@ -677,6 +678,10 @@ function skuDuyTu(s: GiaSongTikTok): { skuId: string; sellerSku: string | null; 
 /** SKU DUY NHẤT của sản phẩm + giá đang bán, đọc THẲNG từ TikTok (giá trong hệ thống có thể cũ). Nhiều SKU ⇒ LoiNhieuSku;
  *  đọc hỏng / giá 0 ⇒ ToolError "không đọc được giá đang bán — không đổi giá" (09/11/2026: trước giá 0 vẫn đi tiếp). */
 export async function docSkuDuy(fb: DichVuTikTok, productId: string): Promise<{ skuId: string; sellerSku: string | null; gia: number }> {
+    return skuDuyTu(await docGiaSong(fb, productId))
+}
+
+async function docGiaSong(fb: DichVuTikTok, productId: string): Promise<GiaSongTikTok> {
     let d: any
     try {
         d = await fb.getProductDetail(productId)
@@ -686,7 +691,7 @@ export async function docSkuDuy(fb: DichVuTikTok, productId: string): Promise<{ 
         if (laLoiTokenTikTok(e)) throw new LoiTokenTikTok(e instanceof LoiTokenTikTok ? e.lyDo : loi)
         throw new ToolError(`Không đọc được giá đang bán trên TikTok — không đổi giá. (${loi})`)
     }
-    return skuDuyTu(giaSongTuSanPham(d))
+    return giaSongTuSanPham(d)
 }
 
 /** Giá sống theo LÔ cho chu kỳ (09/11/2026, TT-09 — như lib/shopeePilot.giaSongShopee): quyết giá theo giá đang bán THẬT, không
@@ -961,7 +966,7 @@ function keHoachMoi(data: any, khoa: string | null | undefined, nguoi: string | 
  *  ⇒ từ chối. `giaSong`: chu kỳ đã đọc lô giá sống ngay trước đó — khỏi đọc lại từng mã; chu kỳ cũng đã soát khuyến mãi cả lô và
  *  truyền `promoWarning` (hạ giá khi chưa rõ khuyến mãi). Người / AI lập lẻ thì soát khuyến mãi ở đây (lô 17): chương trình ĐANG
  *  chạy ⇒ từ chối; sắp chạy / chưa đọc được ⇒ ghi chú vào kế hoạch. */
-export async function taoKeHoachGiaTikTok(ctx: NgCanhTikTok, b: { itemId?: string; sku?: string; price: number; idempotencyKey?: string; giaSong?: GiaSongTikTok; promoWarning?: string | null }): Promise<KeHoachTikTok> {
+export async function taoKeHoachGiaTikTok(ctx: NgCanhTikTok, b: { itemId?: string; sku?: string; price: number; idempotencyKey?: string; giaSong?: GiaSongTikTok; promoWarning?: string | null; lyDo?: string | null }): Promise<KeHoachTikTok> {
     const now = luc(ctx)
     const { cfg, ch } = await canGian(ctx)
     const gia = Math.round(num(b.price, 0))
@@ -1002,6 +1007,7 @@ export async function taoKeHoachGiaTikTok(ctx: NgCanhTikTok, b: { itemId?: strin
         ...(phiChuaTin ? { feeWarning: phiChuaTin } : {}),
         // khuyến mãi chưa rõ / sắp chạy (lô 17) — nháp máy mang trường này thì chờ người duyệt (donKeHoachMoTikTok không tự huỷ)
         ...(canhBaoKm ? { promoWarning: canhBaoKm } : {}),
+        ...(b.lyDo && String(b.lyDo).trim() ? { reason: String(b.lyDo).trim().slice(0, 300) } : {}),
     }, b.idempotencyKey, ctx.nguoi, now))
 }
 
@@ -1121,8 +1127,12 @@ async function donKeHoachMoTikTok(ctx: NgCanhTikTok, tuDong: boolean, results: a
     const choDuyet = new Set<string>()
     let soHuy = 0
     for (const k of await ctx.kho.dsKeHoachTu(now - 30 * 86400_000)) {
-        // người huỷ (14 ngày) ⇒ né; máy tự huỷ (quá hạn / Xem trước) thì lượt sau được lập lại
-        if (k.status === 'cancelled') { if (!k.result?.tuHuy && now - k.updatedAt < 14 * 86400_000 && k.data?.itemId) choDuyet.add(String(k.data.itemId)); continue }
+        // người huỷ (14 ngày) ⇒ né; máy tự huỷ (quá hạn / Xem trước) thì lượt sau được lập lại. Người huỷ nháp của trợ lý AI là chê giá
+        // AI đưa, không phải cấm chu kỳ đụng mã đó (như Shopee Pilot) — phía AI tự nhớ 14 ngày ở doiGiaTikTokQuaPilot
+        if (k.status === 'cancelled') {
+            if (!k.result?.tuHuy && !String(k.idempotencyKey || '').startsWith('ai:') && now - k.updatedAt < 14 * 86400_000 && k.data?.itemId) choDuyet.add(String(k.data.itemId))
+            continue
+        }
         if (k.status === 'running') {
             if (now - k.updatedAt > KET_THUC_THI_MS) {
                 const message = 'Lượt thực thi dừng giữa chừng (máy chủ khởi động lại?) — không rõ TikTok đã nhận giá mới chưa. Kiểm trên Seller Center rồi lập lại nếu cần.'
@@ -1132,6 +1142,15 @@ async function donKeHoachMoTikTok(ctx: NgCanhTikTok, tuDong: boolean, results: a
             continue
         }
         if (k.status !== 'draft') continue
+        // nháp trợ lý AI ('ai:', 29/12/2026) cũng hết hạn sau 3 ngày như Shopee Pilot — để quên thì chu kỳ né mã đó mãi. KHÔNG huỷ khi
+        // sang Tự động: chu kỳ không lập lại đề xuất của AI, chủ shop vẫn cần thấy
+        if (String(k.idempotencyKey || '').startsWith('ai:') && now - k.createdAt > HAN_NHAP_MS) {
+            if (await ctx.kho.huyKeHoach(k.id)) {
+                await ctx.kho.capNhatKeHoach(k.id, 'cancelled', { tuHuy: true, message: 'Nháp trợ lý AI lập quá 3 ngày chưa duyệt — tự huỷ; AI lập lại theo giá hiện tại nếu vẫn cần.' })
+                soHuy++
+            }
+            continue
+        }
         if (String(k.idempotencyKey || '').startsWith('cycle:')) {
             const quaHan = now - k.createdAt > HAN_NHAP_MS
             // nháp HẠ giá chờ người: phí chưa đủ tin, hoặc chưa rõ khuyến mãi (lô 17) — máy không tự huỷ, người duyệt / huỷ / hết 3 ngày
@@ -1619,6 +1638,359 @@ export async function luuCauHinhTikTok(ctx: NgCanhTikTok, b: any): Promise<CauHi
     return moi
 }
 
+// ─── Trợ lý AI: cửa của tool tiktok_* (29/12/2026) ──────────────────────────────
+/*
+ * Chủ shop 28/12/2026: cần MCP để AI bán hàng trên TMĐT đủ quy trình — Shopee Pilot và Lazada Pilot có tool AI từ trước, TikTok Pilot
+ * chưa. Cùng luật cửa lib/lazadaPilot.doiGiaLazadaQuaPilot; trợ lý AI là MỘT người lập kế hoạch như chủ shop / chu kỳ: người
+ * 'ai:<nguồn>', khoá idempotency tiền tố 'ai:' (KHÔNG 'cycle:' — chu kỳ tự huỷ nháp tiền tố đó khi sang Tự động):
+ *   - Xem trước, hoặc Trung tâm Pilot đang dừng máy ⇒ chỉ lập NHÁP cho chủ shop duyệt;
+ *   - Tự động ⇒ trần ghi / ngày CHUNG rồi thucThiTikTok({ tuDong }) (đọc sống, giá sàn đọc lại, biên độ, khuyến mãi, sổ ghi);
+ *   - như chu kỳ: mã đang có nháp chờ duyệt / người vừa huỷ (14 ngày) / giá chủ shop vừa sửa tay (7 ngày) / đang khuyến mãi / vừa đổi
+ *     trong 24 giờ (trừ đang dưới giá sàn được nâng lên) ⇒ TỪ CHỐI kèm lý do; hạ giá khi phí chưa đủ tin, hoặc khuyến mãi sắp chạy /
+ *     chưa rõ ⇒ để nháp chờ người;
+ *   - rào đoán trước được thì từ chối TRƯỚC khi lập kế hoạch ⇒ AI thử đi thử lại không làm rác sổ, không ăn trần ghi ngày.
+ */
+
+/** Cùng một việc (cùng mã + giá) AI được thử lại tối đa chừng này lần một ngày khi lần trước hỏng / máy tự huỷ. */
+const LAN_THU_AI_MOI_NGAY = 5
+const DUONG_DUYET_TIKTOK = 'chủ shop duyệt ở TikTok Pilot (kengi.vn/pilot-tiktok → Nhật ký → Chờ duyệt)'
+/** Người huỷ kế hoạch một mã ⇒ máy (chu kỳ, trợ lý AI) không đề xuất lại mã đó chừng này — cùng luật donKeHoachMoTikTok. */
+const NE_NGUOI_HUY_MS = 14 * 86400_000
+/** Bảng soát của AI đọc tối đa chừng này sản phẩm của gian (trang /state chỉ 150). */
+const TRAN_SOAT_AI = 1000
+const pctAi = (r: any) => Math.round((Number(r) || 0) * 10000) / 100
+
+/** KHÔNG RÕ TikTok đã nhận chưa (mất mạng giữa lúc ghi) — tool báo AI đừng làm lại, kiểm trên Seller Center. */
+export class LoiKhongRoTikTok extends ToolError { }
+
+/** canGian cho tool AI: đọc cấu hình HỎNG ⇒ từ chối bằng câu rõ ràng — không rơi về mặc định (có thể lỏng hơn mức chủ shop đặt). */
+export async function canGianTikTokAi(ctx: NgCanhTikTok) {
+    try {
+        return await canGian(ctx)
+    } catch (e: any) {
+        if (e instanceof ToolError) throw e
+        console.error('[TikTokPilot] tool AI không đọc được cấu hình:', e?.message || e)
+        throw new ToolError('Không đọc được chính sách / chế độ TikTok Pilot của cửa hàng — trợ lý AI không ghi gì lên TikTok khi chưa biết giá sàn và chế độ chủ shop đặt. Thử lại sau.')
+    }
+}
+
+/** Dịch vụ TikTok của gian cho tool AI — token hỏng thì nói ngay đường uỷ quyền lại. */
+export async function moGianTikTokAi(ctx: NgCanhTikTok, ch: any): Promise<DichVuTikTok> {
+    const fb = await dichVu(ctx, ch)
+    if (fb.loiLamMoiToken) throw new LoiTokenTikTok(fb.loiLamMoiToken, ch.name)
+    return fb
+}
+
+/** Trần ghi / ngày theo chính sách — cho việc ghi TikTok ngoài đổi giá (đăng bản nháp): cùng một sổ, cùng một trần. */
+export const conLuotGhiTikTok = (ctx: NgCanhTikTok, pol: ChinhSachTikTok) => conLuotGhi(ctx, pol)
+
+/** Trung tâm Pilot có đang dừng máy không (dừng khẩn cấp / gian tạm dừng; đọc hỏng cũng tính là dừng) — null = không. */
+export const lyDoDungMayTikTok = async (ctx: NgCanhTikTok, ch: any): Promise<string | null> =>
+    (await docTrangThaiMay(khoDoiCua(ctx), 'tiktok', ch.id, ch.name)).chanMay || null
+
+/** Khoá idempotency cho việc của AI: gọi lại cùng việc trong ngày ⇒ cùng kế hoạch. Lần trước HỎNG hoặc máy tự huỷ ⇒ lượt thử mới
+ *  (đuôi :2…); người huỷ / đã xong / không rõ / đang chạy / bỏ qua ⇒ trả kế hoạch đó. Khoá mang ngày nên chỉ đọc kế hoạch 2 ngày. */
+async function khoaViecAi(ctx: NgCanhTikTok, goc: string, now: number): Promise<{ khoa: string; cu: KeHoachTikTok | null }> {
+    const theoKhoa = new Map((await ctx.kho.dsKeHoachTu(now - 2 * 86400_000)).filter(k => k.idempotencyKey).map(k => [String(k.idempotencyKey), k]))
+    for (let i = 1; i <= LAN_THU_AI_MOI_NGAY; i++) {
+        const khoa = i === 1 ? goc : `${goc}:${i}`
+        const cu = theoKhoa.get(khoa)
+        if (!cu) return { khoa, cu: null }
+        if (cu.status === 'failed' || (cu.status === 'cancelled' && cu.result?.tuHuy)) continue
+        return { khoa, cu }
+    }
+    throw new ToolError(`Việc này đã thử ${LAN_THU_AI_MOI_NGAY} lần hôm nay đều không thành — dừng, báo chủ shop xem Nhật ký trên TikTok Pilot.`)
+}
+
+/** Kế hoạch cùng việc đã có mà không còn nháp, chưa xong ⇒ báo AI vì sao không làm lại. */
+function baoKeHoachCu(k: KeHoachTikTok, viec: string): never {
+    if (k.status === 'uncertain') throw new LoiKhongRoTikTok(`${viec}: lần trước KHÔNG RÕ đã lên TikTok chưa (kế hoạch ${k.id}) — kiểm trên TikTok Seller Center, đừng làm lại.`)
+    if (k.status === 'running') throw new ToolError(`${viec}: đang thực hiện (kế hoạch ${k.id}) — đợi xong, đừng gọi lại.`)
+    if (k.status === 'cancelled') throw new ToolError(`${viec}: chủ shop đã huỷ việc này hôm nay (kế hoạch ${k.id}) — không lập lại.`)
+    if (k.status === 'skipped') throw new ToolError(`${viec}: lần trước bị bỏ qua (kế hoạch ${k.id}) — ${k.result?.message || 'mã không đổi giá được'}. Không lập lại.`)
+    throw new ToolError(`${viec}: kế hoạch ${k.id} đang ở trạng thái ${k.status} — không lập lại.`)
+}
+
+/** Giá vốn + phí ĐÚNG ngành ⇒ giá sàn / đề xuất của MỘT sản phẩm — cùng phép tính lúc lập kế hoạch. */
+async function kinhTeTikTok(prisma: any, ch: any, l: any, pol: ChinhSachTikTok) {
+    const v = (await giaVonHangLoat(prisma, [l])).get(l.id)
+    const mauPhi = await docMauPhiSanPham(prisma, ch, l.categoryId)
+    const ts = thamSoTinh(pol, v && v.giaVon > 0 ? v.giaVon : 0, mauPhi)
+    return { v, mauPhi, ts, kq: tinhGiaDeXuat(ts) }
+}
+
+/** Kế hoạch giá đang mở / mới chạy của MỘT mã — các rào như chu kỳ. Chỉ đọc. */
+async function viecGanDayMa(ctx: NgCanhTikTok, itemId: string, now: number) {
+    const cua = (k: KeHoachTikTok) => String(k.data?.itemId || '') === itemId
+    const nhap = (await ctx.kho.dsKeHoachTheoTrangThai(['draft'], 0)).filter(cua)
+    const nguoiHuy = (await ctx.kho.dsKeHoachTheoTrangThai(['cancelled'], now - NE_NGUOI_HUY_MS)).find(k => !k.result?.tuHuy && cua(k)) || null
+    const daThucThi = await ctx.kho.dsKeHoachTheoTrangThai(['succeeded', 'uncertain'], now - CUA_SO_GIA_PILOT_MS)
+    const vuaDoi = daThucThi.find(k => now - k.updatedAt < NGHI_DOI_GIA_MS && cua(k)) || null
+    return { nhap, nguoiHuy, vuaDoi, giaPilot: giaPilotDaGhi(daThucThi).get(itemId) || null, deYen: await maDangDeYen(ctx, now) }
+}
+
+/** Lý do chu kỳ sẽ KHÔNG đụng mã này (cũng là lý do tool ghi từ chối) — null khi không có. `khoaViec`: nháp của chính việc này. */
+function lyDoRaoMa(r: Awaited<ReturnType<typeof viecGanDayMa>>, itemId: string, nhan: string, s: GiaSongTikTok, gia: number | null, giaSan: number, now: number, khoaViec?: string): string | null {
+    const mo = r.nhap.find(k => k.idempotencyKey !== khoaViec)
+    if (mo) return `${nhan} đang có nháp chờ duyệt (kế hoạch ${mo.id}: ${vnd(Number(mo.data?.snapshot?.price) || 0)} → ${vnd(Number(mo.data?.price) || 0)}) — ${DUONG_DUYET_TIKTOK} hoặc huỷ nháp đó trước; không lập chồng.`
+    if (r.nguoiHuy) return `Chủ shop đã huỷ kế hoạch đổi giá ${nhan} lúc ${gioNgayVN(r.nguoiHuy.updatedAt)} — 14 ngày máy (cả trợ lý AI) không đề xuất lại mã này. Báo chủ shop nếu thật cần đổi.`
+    const hold = lyDoDeYen(r.deYen, itemId, s.gia)
+    if (hold) return `${hold.message} Trợ lý AI cũng để yên — báo chủ shop nếu cần đổi.`
+    if (r.giaPilot && !s.cacGia.some(x => r.giaPilot!.gia.some(y => Math.abs(x - y) < 1))) {
+        return `Giá đang bán ${vnd(s.gia)} khác giá Pilot ghi lần cuối (${vnd(r.giaPilot.gia[0])}) — chủ shop vừa sửa tay trên TikTok, máy (cả trợ lý AI) để yên mã này 7 ngày. Báo chủ shop nếu cần đổi.`
+    }
+    if (r.vuaDoi) {
+        const nangLenSan = giaSan > 0 && s.gia < giaSan && (gia == null || gia > s.gia)
+        if (!nangLenSan) return `${nhan} vừa đổi giá lúc ${gioNgayVN(r.vuaDoi.updatedAt)} — mỗi mã máy đổi tối đa 1 lần / 24 giờ (chờ xem đơn), trừ mã đang dưới giá sàn. Thử lại sau ${gioNgayVN(r.vuaDoi.updatedAt + NGHI_DOI_GIA_MS)}.`
+    }
+    return null
+}
+
+/** thucThi cho tool AI: ném TRƯỚC khi giành kế hoạch (trần vừa chạm vì lượt khác…) ⇒ nháp vừa lập không dùng nữa — máy tự huỷ. */
+async function thucThiChoAi(ctx: NgCanhTikTok, plan: KeHoachTikTok): Promise<KeHoachTikTok> {
+    let kq: any
+    try {
+        kq = await thucThiTikTok(ctx, plan.id, { tuDong: true })
+    } catch (e: any) {
+        if (await ctx.kho.huyKeHoach(plan.id).catch(() => false)) {
+            await ctx.kho.capNhatKeHoach(plan.id, 'cancelled', { tuHuy: true, message: `Không thực thi được: ${String(e?.message || e).slice(0, 300)}` }).catch(() => { })
+        }
+        throw e
+    }
+    return kq?.plan ? kq.plan : kq
+}
+
+const nhapGiaAi = (p: KeHoachTikTok, viSao: string) => ({
+    daDoi: false, nhap: true, planId: p.id, itemId: p.data?.itemId, sku: p.data?.sku,
+    giaCu: p.data?.snapshot?.price, giaMoi: p.data?.price, giaSan: p.data?.economics?.floor,
+    thongBao: `${viSao} Đã lập nháp, ${DUONG_DUYET_TIKTOK}. CHƯA ghi lên TikTok: đừng báo là đã đổi giá.`,
+    ...(p.data?.feeWarning ? { canhBaoPhi: p.data.feeWarning } : {}), ...(p.data?.promoWarning ? { canhBaoKhuyenMai: p.data.promoWarning } : {}),
+})
+
+const ketQuaGiaAi = (p: KeHoachTikTok, ghiChu = '') => {
+    const e = p.data?.economics || {}
+    return {
+        daDoi: true, planId: p.id, itemId: p.data?.itemId, sku: p.data?.sku,
+        giaCu: p.result?.old_price ?? p.data?.snapshot?.price, giaMoi: p.result?.new_price ?? p.data?.price, giaSan: e.floor,
+        sau: { loiNhuan: e.profit, bienPct: pctAi(e.marginRate) },
+        ...(e.affiliateProfit !== undefined ? { sauQuaAffiliate: { loiNhuan: e.affiliateProfit, bienPct: pctAi(e.affiliateMarginRate) } } : {}),
+        ...(p.result?.warning ? { canhBao: p.result.warning } : {}),
+        ghiSo: 'Đã ghi vào Nhật ký TikTok Pilot — máy không đổi giá mã này lần nữa trong 24 giờ.', ...(ghiChu ? { ghiChu } : {}),
+    }
+}
+
+/** Tool tiktok_update_price ({ gia_moi, item_id | sku, ly_do }). Vượt biên độ ⇒ từ chối, nói khoảng được phép — KHÔNG kẹp âm thầm. */
+export async function doiGiaTikTokQuaPilot(ctx0: NgCanhTikTok, a: any): Promise<any> {
+    const ctx: NgCanhTikTok = { ...ctx0, _dichVu: ctx0._dichVu || new Map() }
+    const now = luc(ctx)
+    const { cfg, ch } = await canGianTikTokAi(ctx)
+    const gia = Math.round(num(a?.gia_moi, 0))
+    if (!(gia > 0)) throw new ToolError('gia_moi không hợp lệ')
+    const dungMay = await lyDoDungMayTikTok(ctx, ch)
+    const tuDong = cfg.executionMode === 'auto' && !dungMay
+    const l = await timListingTikTok(ctx.prisma, ch.id, { itemId: a?.item_id, sku: a?.sku })
+    const itemId = String(l.platformProductId), nhan = l.sku || itemId
+    const viec = `Đổi giá ${nhan} → ${vnd(gia)}`
+    const { khoa, cu } = await khoaViecAi(ctx, `ai:price:${ch.id}:${itemId}:${gia}:${ngayVN(now)}`, now)
+    if (cu?.status === 'succeeded') return ketQuaGiaAi(cu, 'Giá này đã đổi xong trước đó trong ngày.')
+    if (cu && cu.status !== 'draft') baoKeHoachCu(cu, viec)
+    if (!cu || tuDong) {
+        const song = await docGiaSong(await moGianTikTokAi(ctx, ch), itemId)
+        skuDuyTu(song)   // nhiều phân loại / giá 0 ⇒ ném ngay, khỏi soát tiếp
+        const r = await viecGanDayMa(ctx, itemId, now)
+        const giaSan = r.vuaDoi ? (await kinhTeTikTok(ctx.prisma, ch, l, cfg.policy)).kq.giaSan : 0
+        const lyDo = lyDoRaoMa(r, itemId, nhan, song, gia, giaSan, now, khoa)
+        if (lyDo) throw new ToolError(lyDo)
+    }
+    // Tự động: trần ghi ngày CHUNG với chu kỳ / người — hết lượt thì từ chối trước khi lập gì
+    if (tuDong) await conLuotGhi(ctx, cfg.policy)
+    let plan: KeHoachTikTok
+    try {
+        plan = cu || await taoKeHoachGiaTikTok(ctx, { itemId, price: gia, idempotencyKey: khoa, lyDo: a?.ly_do ? String(a.ly_do) : null })
+    } catch (e: any) {
+        if (e instanceof ToolError && /vượt biên độ/.test(e.message)) throw new ToolError(`${e.message} Muốn đổi xa hơn thì chia nhiều bước — mỗi mã máy đổi tối đa 1 lần / 24 giờ.`)
+        throw e
+    }
+    // hai lời gọi cùng lúc: kho trả kế hoạch của lượt kia (khoá trùng) — nó có thể đã chạy xong
+    if (plan.status === 'succeeded') return ketQuaGiaAi(plan, 'Giá này đã đổi xong trước đó trong ngày.')
+    if (plan.status !== 'draft') baoKeHoachCu(plan, viec)
+    if (!tuDong) {
+        return nhapGiaAi(plan, `${cfg.executionMode === 'auto' ? `${dungMay} — lượt này chỉ lập nháp.` : `TikTok Pilot đang ở chế độ Xem trước. ${CAU_XEM_TRUOC}`}${cu ? ' (Nháp này đã có từ trước.)' : ''}`)
+    }
+    // chỗ máy không được tự quyết: khuyến mãi sắp chạy / chưa rõ, hoặc HẠ giá khi phí chưa đủ tin ⇒ nháp chờ người (như chu kỳ)
+    const tang = gia > (Number(plan.data?.snapshot?.price) || 0)
+    const cho = plan.data?.promoWarning || (!tang && plan.data?.feeWarning) || null
+    if (cho) return nhapGiaAi(plan, `Máy không tự đổi giá ${nhan}: ${cho}`)
+    const p = await thucThiChoAi(ctx, plan)
+    if (p.status === 'succeeded') return ketQuaGiaAi(p)
+    if (p.status === 'draft') return nhapGiaAi(p, `TikTok Pilot vừa chuyển sang Xem trước. ${CAU_XEM_TRUOC}`)
+    if (p.status === 'uncertain') throw new LoiKhongRoTikTok(`${viec}: ${p.result?.message || 'KHÔNG RÕ TikTok đã nhận chưa'} — kiểm trên TikTok Seller Center, đừng làm lại.`)
+    if (p.result?.loiToken) throw new LoiTokenTikTok(String(p.result.lyDoToken || p.result.message || ''), ch.name)
+    throw new ToolError(`Không đổi giá ${nhan}: ${p.result?.message || p.status}`)
+}
+
+/** Tool tiktok_shop_info: gian, chế độ, chính sách, phí sàn, lịch, số nháp / lượt ghi — CHỈ ĐỌC. */
+export async function thongTinTikTokChoAi(ctx: NgCanhTikTok): Promise<any> {
+    const now = luc(ctx)
+    const { cfg, ch } = await canGianTikTokAi(ctx)
+    const pol = cfg.policy
+    const daGhi = await ctx.kho.demGhiTuLuc(dauNgayVN(now))
+    const soNhap = (await ctx.kho.dsKeHoachTheoTrangThai(['draft'], 0)).length
+    const bang = await docMauPhiTheoNganh(ctx.prisma, ch)
+    const m = bang.toanGian
+    const dungMay = await lyDoDungMayTikTok(ctx, ch)
+    const thue = await nhacThue(ctx.prisma, pol)
+    const [tong, dangBan] = [await ctx.prisma.onlineProduct.count({ where: { channelId: ch.id } }), await ctx.prisma.onlineProduct.count({ where: { channelId: ch.id, status: { in: DANG_BAN } } })]
+    return {
+        gian: { ten: ch.name, daUyQuyen: true, ...(ch.tokenExpiresAt ? { tokenHetHanLuc: gioNgayVN(new Date(ch.tokenExpiresAt).getTime()) } : {}) },
+        cheDo: cfg.executionMode === 'auto'
+            ? 'Tự động — tiktok_update_price ghi THẬT lên TikTok (trong rào của Pilot, tính vào trần ghi / ngày)'
+            : `Xem trước — tiktok_update_price chỉ lập NHÁP, KHÔNG ghi gì lên TikTok. ${CAU_XEM_TRUOC}`,
+        ...(dungMay ? { mayDangDung: dungMay } : {}),
+        chinhSach: {
+            laiMucTieuPct: pctAi(pol.targetMarginRate), bienToiThieuPct: pctAi(pol.minMarginRate), bienDoMoiLanDoiGiaPct: pctAi(pol.maxPriceChangeRate),
+            lamTronGia: pol.priceStep, phiDongGoiMoiDon: pol.packagingCost, quangCaoPct: pctAi(pol.adsRate), affiliatePct: pctAi(pol.affiliateRate),
+            thueGtgtPct: pctAi(pol.vatRate), thaoTacGhiMoiNgay: pol.maxWritesPerDay, daGhiHomNay: daGhi, conLuotGhiHomNay: Math.max(0, pol.maxWritesPerDay - daGhi),
+            chuKy: { tuDoiGia: pol.automation.reprice, toiDaSanPhamMoiLuot: pol.maxRepricePerCycle, dayTon: pol.automation.syncStock },
+        },
+        phiSan: {
+            tyLePct: m.chuaBiet ? null : pctAi(m.tyLe), coDinhMoiDon: m.coDinh, soDonDaDo: m.soDon, chiTiet: tomTatMauPhi(m, bang).detail,
+            soNganhDoRieng: bang.theoNganh.size, ...(m.chuaBiet ? { canhBao: lyDoChuaBietPhi(m.soDon, ch.name) } : {}),
+        },
+        lich: {
+            bat: cfg.schedule.enabled, moiPhut: cfg.schedule.intervalMinutes,
+            ...(cfg.nextRunAt ? { lanToi: gioNgayVN(cfg.nextRunAt) } : {}), ...(cfg.lastRunAt ? { lanTruoc: gioNgayVN(cfg.lastRunAt) } : {}),
+        },
+        soSanPham: tong, soSanPhamDangBan: dangBan, soNhapChoDuyet: soNhap,
+        ...(thue ? { thue } : {}),
+        buocTiep: 'tiktok_review_products để soát giá từng sản phẩm → tiktok_suggest_price (thử một giá) → tiktok_update_price (đổi qua TikTok Pilot).',
+    }
+}
+
+/** Tool tiktok_review_products: sản phẩm trên gian vs giá vốn → lãi / biên, cờ dưới giá sàn / dưới mục tiêu / bán chậm / thiếu vốn /
+ *  để yên. CHỈ ĐỌC, giá theo bản đồng bộ gần nhất. Số đếm tính trên mọi sản phẩm đã đọc, danh sách cắt `limit`. */
+export async function soatSanPhamTikTokChoAi(ctx: NgCanhTikTok, a: any): Promise<any> {
+    const now = luc(ctx)
+    const { cfg, ch } = await canGianTikTokAi(ctx)
+    const pol = cfg.policy
+    const lim = Math.floor(kep(a?.limit, 30, 1, 100))
+    const chiVanDe = a?.chi_van_de !== false
+    const tk = String(a?.tu_khoa ?? '').trim().toLowerCase()
+    const doc: any[] = await ctx.prisma.onlineProduct.findMany({ where: { channelId: ch.id }, orderBy: { updatedAt: 'desc' }, take: TRAN_SOAT_AI + 1 })
+    const listing = doc.slice(0, TRAN_SOAT_AI)
+    const von = await giaVonHangLoat(ctx.prisma, listing)
+    const daBan = await soBan14Ngay(ctx.prisma, ch.id).catch((e: any) => { console.error('[TikTokPilot] AI đọc số bán 14 ngày hỏng:', e?.message || e); return null })
+    const bang = await docMauPhiTheoNganh(ctx.prisma, ch)
+    const nhieuSku = await maNhieuSkuGanDay(ctx, now)
+    const deYen = await maDangDeYen(ctx, now)
+    const dem = { dangBan: 0, duoiGiaSan: 0, duoiMucTieu: 0, thieuGiaVon: 0, chuaNoiMaKho: 0, chuaBietPhi: 0, banCham: 0, hetHangMaVanHien: 0 }
+    const ra: any[] = []
+    let khop = 0
+    for (const l of listing) {
+        const id = String(l.platformProductId)
+        if (tk && !`${l.name} ${l.sku || ''} ${id}`.toLowerCase().includes(tk)) continue
+        const dangBan = DANG_BAN.includes(String(l.status || '').toUpperCase())
+        const v = von.get(l.id), giaVon = v && v.giaVon > 0 ? v.giaVon : 0
+        const mp = bang.chon(l.categoryId)
+        const ts = thamSoTinh(pol, giaVon, mp), kq = tinhGiaDeXuat(ts)
+        const gia = Number(l.price) || 0, ton = Number(l.stock) || 0
+        const nay = giaVon && gia > 0 && !mp.chuaBiet ? danhGiaGia(gia, ts) : null
+        const ban14 = daBan ? daBanCuaListing(daBan, l) : null
+        const hold = lyDoDeYen(deYen, id, gia), soSku = nhieuSku.get(id)
+        const vanDe: string[] = []
+        if (dangBan) {
+            dem.dangBan++
+            if (mp.chuaBiet) { vanDe.push('CHƯA BIẾT PHÍ SÀN — không tính được lãi / giá sàn'); dem.chuaBietPhi++ }
+            else if (!v) { vanDe.push('chưa nối mã kho — không có giá vốn'); dem.chuaNoiMaKho++ }
+            else if (!giaVon) { vanDe.push('thiếu giá vốn — không biết lãi / lỗ'); dem.thieuGiaVon++ }
+            if (kq.giaSan > 0 && gia > 0 && gia < kq.giaSan) { vanDe.push('DƯỚI GIÁ SÀN'); dem.duoiGiaSan++ }
+            else if (nay && nay.bienPct + 1e-9 < pol.targetMarginRate * 100) { vanDe.push('dưới biên mục tiêu'); dem.duoiMucTieu++ }
+            if (ban14 === 0 && ton > 0) { vanDe.push('14 ngày không bán được'); dem.banCham++ }
+            if (ton <= 0) { vanDe.push('hết hàng trên sàn'); dem.hetHangMaVanHien++ }
+            if (soSku) vanDe.push(`${soSku} phân loại — Pilot chưa đổi giá hàng nhiều phân loại`)
+            if (hold) vanDe.push(hold.message)
+        }
+        if (chiVanDe && (!dangBan || !vanDe.length)) continue
+        khop++
+        if (ra.length >= lim) continue
+        ra.push({
+            itemId: id, sku: l.sku || null, ten: l.name, trangThai: dangBan ? 'đang bán' : l.status, gia: gia || null, ton, daBan14: ban14, giaVon: giaVon ? Math.round(giaVon) : null,
+            ...(nay ? { laiMoiDon: nay.loiNhuan, bienPct: nay.bienPct } : {}),
+            giaSan: kq.giaSan || null, giaDeXuat: kq.hopLe ? kq.giaDeXuat : null, vanDe,
+        })
+    }
+    return {
+        ...(khop > ra.length ? { chuY: `Chỉ liệt kê ${ra.length} trong ${khop} sản phẩm khớp — các con số đếm tính trên cả ${listing.length} sản phẩm đã đọc; đừng tự cộng từ danh sách.` } : {}),
+        ...(doc.length > TRAN_SOAT_AI ? { chuaDocHet: `Gian có hơn ${TRAN_SOAT_AI} sản phẩm — mới soát ${TRAN_SOAT_AI} sản phẩm cập nhật gần nhất.` } : {}),
+        gian: ch.name, cheDo: cfg.executionMode === 'auto' ? 'Tự động' : 'Xem trước', soSanPhamDaDoc: listing.length, ...dem,
+        ...(bang.toanGian.chuaBiet ? { canhBaoPhi: lyDoChuaBietPhi(bang.toanGian.soDon, ch.name) } : {}),
+        ...(daBan ? {} : { ghiChuBan: 'Không đọc được số bán 14 ngày — cột daBan14 để trống, đừng kết luận hàng bán chậm.' }),
+        ghiChu: 'Giá theo lần đồng bộ sản phẩm gần nhất (sync_channel_orders làm mới). Lãi / biên tính ở giá này, sau phí TikTok đo từ đơn + đóng gói + quảng cáo + affiliate + thuế khai; '
+            + 'sản phẩm đang chạy khuyến mãi thì khách trả ít hơn — xem channel_promotions. Thử giá: tiktok_suggest_price.',
+        sanPham: ra,
+    }
+}
+
+/** Tool tiktok_suggest_price: giá sàn / đề xuất / hoà vốn của MỘT sản phẩm (đọc giá SỐNG); `gia_thu` ⇒ lãi ở giá đó và
+ *  tiktok_update_price có ghi được không, kèm lý do từng rào. CHỈ ĐỌC. */
+export async function tinhGiaTikTokChoAi(ctx0: NgCanhTikTok, a: any): Promise<any> {
+    const ctx: NgCanhTikTok = { ...ctx0, _dichVu: ctx0._dichVu || new Map() }
+    const now = luc(ctx)
+    const { cfg, ch } = await canGianTikTokAi(ctx)
+    const pol = cfg.policy
+    const l = await timListingTikTok(ctx.prisma, ch.id, { itemId: a?.item_id, sku: a?.sku })
+    const itemId = String(l.platformProductId), nhan = l.sku || itemId
+    const fb = await moGianTikTokAi(ctx, ch)
+    const s = await docGiaSong(fb, itemId)
+    const { v, mauPhi, ts, kq } = await kinhTeTikTok(ctx.prisma, ch, l, pol)
+    const km = await khuyenMaiGian(ctx, ch, fb)
+    const ct = km.ok ? km.theoSanPham.get(itemId) : undefined
+    const dau = {
+        itemId, sku: l.sku || null, ten: l.name, trangThai: s.trangThai || l.status, soPhanLoai: s.soSku, giaDangDat: s.gia || null, ton: Number(l.stock) || 0,
+        giaVon: v && v.giaVon > 0 ? Math.round(v.giaVon) : null, ...(v?.sku ? { maKho: v.sku } : {}), phiSan: tomTatMauPhi(mauPhi).detail,
+        khuyenMai: ct ? `${ct.moTa} — khách có thể đang trả thấp hơn giá này` : lyDoKhuyenMaiChuaRo(km) || 'không nằm trong chương trình nào của gian',
+    }
+    if (!kq.hopLe && !(kq.giaSan > 0)) return { ...dau, tinhDuoc: false, lyDo: mauPhi.chuaBiet ? lyDoChuaBietPhi(mauPhi.soDon, ch.name) : kq.lyDo || 'Không tính được giá' }
+    const nay = s.gia > 0 ? danhGiaGia(s.gia, ts) : null
+    const ra: any = {
+        ...dau, tinhDuoc: true, giaSan: kq.giaSan, giaHoaVon: kq.giaHoaVon || null, giaDeXuat: kq.hopLe ? kq.giaDeXuat : null,
+        laiMucTieuPct: pctAi(pol.targetMarginRate), bienToiThieuPct: pctAi(pol.minMarginRate),
+        ...(nay ? { oGiaDangDat: { loiNhuan: nay.loiNhuan, bienPct: nay.bienPct } } : {}),
+        bienDoMoiLan: s.gia > 0 ? { pct: pctAi(pol.maxPriceChangeRate), tu: Math.ceil(s.gia * (1 - pol.maxPriceChangeRate)), den: Math.floor(s.gia * (1 + pol.maxPriceChangeRate)) } : null,
+        ...(s.gia > 0 && s.gia < kq.giaSan ? { nangLenSan: cauNangLenSan(s.gia, kq.giaSan) } : {}),
+    }
+    const giaThu = Math.round(num(a?.gia_thu, 0))
+    if (giaThu > 0) {
+        const dk = danhGiaGia(giaThu, ts)
+        const rao: string[] = []
+        if (s.soSku > 1) rao.push(`sản phẩm có ${s.soSku} phân loại — Pilot chưa đổi giá hàng nhiều phân loại`)
+        if (!(s.gia > 0)) rao.push('không đọc được giá đang đặt trên TikTok')
+        if (!(v && v.giaVon > 0)) rao.push('thiếu giá vốn')
+        if (ct?.dangChay) rao.push(cauDangKhuyenMai(ct))
+        const san = chanGiaDuoiSan(giaThu, kq)
+        if (san) rao.push(san)
+        const bien = s.gia > 0 ? vuotBienDong(s.gia, giaThu, pol.maxPriceChangeRate, kq.giaSan) : null
+        if (bien) rao.push(bien)
+        const raoMa = lyDoRaoMa(await viecGanDayMa(ctx, itemId, now), itemId, nhan, s, giaThu, kq.giaSan, now)
+        if (raoMa) rao.push(raoMa)
+        const dungMay = await lyDoDungMayTikTok(ctx, ch)
+        const tuDong = cfg.executionMode === 'auto' && !dungMay
+        const phiChuaTin = lyDoPhiChuaDuTin(giaThu, mauPhi, pol.minMarginRate * 100)
+        const ha = !(giaThu > s.gia)
+        const cho = ct ? cauSapKhuyenMai(ct) : ha ? lyDoKhuyenMaiChuaRo(km) || phiChuaTin : null
+        ra.thuGia = {
+            gia: giaThu, loiNhuan: dk.loiNhuan, bienPct: dk.bienPct,
+            ...(kq.thamSo.phiAffiliatePct > 0 ? { quaAffiliate: (({ loiNhuan, bienPct }) => ({ loiNhuan, bienPct }))(danhGiaGia(giaThu, ts, true)) } : {}),
+            ghiDuoc: !rao.length, ...(rao.length ? { viSaoKhong: rao } : {}),
+            sauKhiGoiUpdate: rao.length ? 'tiktok_update_price sẽ TỪ CHỐI giá này.'
+                : !tuDong ? `Pilot ${cfg.executionMode === 'auto' ? `đang dừng máy (${dungMay})` : 'đang Xem trước'} — tiktok_update_price chỉ lập NHÁP cho chủ shop duyệt.`
+                    : cho ? `Máy không tự ghi (${cho}) — thành NHÁP chờ chủ shop duyệt.`
+                        : 'Pilot Tự động — tiktok_update_price sẽ ghi THẬT lên TikTok (tính 1 lượt ghi / ngày).',
+        }
+    }
+    return ra
+}
+
 // ─── Chạy theo lịch (gọi từ cron/aiAgentCron) ───────────────────────────────────
 
 /** Chạy MỘT chu kỳ nếu tới hẹn. Chưa từng dùng Pilot ⇒ bảng không có ⇒ 'khong-dung' (KHÔNG tạo bảng hộ). */
@@ -1718,6 +2090,11 @@ Pilot chạy trên máy chủ Kengi, dữ liệu lấy thẳng từ kho của c�
    - Chiến dịch do SÀN TikTok tổ chức và mã giảm giá (coupon) không đọc được qua API này: lần đổi giá bị TikTok từ chối được ghi
      "đang khuyến mãi — TikTok khoá giá" (không phải lỗi), máy nghỉ mã đó 24 giờ.
 
-7. Chưa làm
-   - Đăng sản phẩm mới lên TikTok và tạo khuyến mãi — cần thử trên gian thật trước (ngành hàng, thuộc tính, kho của TikTok).
+7. Trợ lý AI
+   - AI nối qua MCP đổi giá theo đúng các rào ở trên: Xem trước thì chỉ lập nháp (tự huỷ sau 3 ngày), Tự động thì ghi thật.
+   - AI đăng sản phẩm mới dưới dạng BẢN NHÁP trên TikTok Seller Center; khách chưa thấy cho tới khi người mở Seller Center soát và
+     bấm Đăng. Mỗi bản nháp tính một thao tác ghi trong ngày.
+
+8. Chưa làm
+   - Tạo khuyến mãi trên TikTok.
 `

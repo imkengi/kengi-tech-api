@@ -15,7 +15,7 @@
 import fs from 'fs'
 import path from 'path'
 import jwt from 'jsonwebtoken'
-import { lyDoChanKhoa, lyDoChanGhi, lyDoChanJwtKhoa, khoaDoiDuocToken, lyDoChanDucPhien } from '../src/lib/phamViKhoaApi'
+import { lyDoChanChuKhoa, lyDoChanKhoa, lyDoChanGhi, lyDoChanJwtKhoa, khoaDoiDuocToken, lyDoChanDucPhien, laKhoaBanHang, gopMaKetNoi, tachMaKetNoi } from '../src/lib/phamViKhoaApi'
 
 let loi = 0
 const dung = (ten: string, ok: boolean, chiTiet?: unknown) => {
@@ -67,6 +67,33 @@ dung('khoá chatbot qua cả hai lớp ở /webhook (phạm vi đường + luậ
     (lyDoChanKhoa('chatbot', '/api/chatbot/webhook') ?? lyDoChanGhi('chatbot', 'POST', '/api/chatbot/webhook')) === null
     && !!lyDoChanKhoa('chatbot', '/api/chatbot/shops') && !!(lyDoChanKhoa('chatbot', '/api/chatbot/shops/a') ?? lyDoChanGhi('chatbot', 'PUT', '/api/chatbot/shops/a')))
 
+// 28/12/2026: khoá 'ban-hang' giao cho AI NGOÀI (Claude, Codex…) ⇒ đúng một đường: cửa MCP bán hàng
+const quaBH = (m: string, u: string) => (lyDoChanKhoa('ban-hang', u) ?? lyDoChanGhi('ban-hang', m, u)) === null
+dung('khoá ban-hang gọi được cửa MCP bán hàng (kèm gạch chéo cuối, kèm tham số, viết hoa scope)',
+    ['/api/mcp/ban-hang', '/api/mcp/ban-hang/', '/api/mcp/ban-hang?x=1'].every(u => quaBH('POST', u))
+    && (lyDoChanKhoa(' Ban-Hang ', '/api/mcp/ban-hang') ?? lyDoChanGhi(' Ban-Hang ', 'POST', '/api/mcp/ban-hang')) === null)
+dung('khoá ban-hang KHÔNG gọi được đường nào khác, kể cả chỉ đọc: cửa MCP chung (có sổ sách, thuế), đơn, khách, khoá API, tài khoản, Pilot, đường na ná',
+    ['/api/mcp', '/api/mcp/', '/api/mcp-agent/chat', '/api/mcp/ban-hang/x', '/api/mcp/ban-hang-x', '/api/mcp/ban-hang/phieu-giao', '/api/mcp//ban-hang', '/api/x/api/mcp/ban-hang', '/api/online-orders', '/api/customers',
+        '/api/api-keys', '/api/api-keys/list', '/api/auth/token', '/api/auth/switch-branch', '/api/employees', '/api/shopee-pilot/config', '/api/tiktok-pilot/execute', '/api/pilot-doi/khan-cap', '/api/chatbot/webhook', '/api/packing-logs/kiem-goi', '/api/shopee-mii/dien-ton-kho', '']
+        .every(u => [...DOC, ...GHI].every(m => !quaBH(m, u))))
+dung('scope lạ na ná ban-hang không thành khoá bán hàng, cũng không ghi được gì',
+    ['ban-hang,read', 'ban-hang x', 'banhang', 'xban-hang'].every(s => !laKhoaBanHang(s) && !!lyDoChanGhi(s, 'POST', '/api/products')))
+dung('khoá read vào cửa bán hàng được (công cụ ghi do cửa đó tự chặn theo scope); đường na ná vẫn chặn ghi',
+    lyDoChanGhi('read', 'POST', '/api/mcp/ban-hang') === null && lyDoChanGhi('read', 'POST', '/api/mcp/ban-hang/') === null
+    && ['/api/mcp/ban-hang/x', '/api/mcp/ban-hangx', '/api/mcp/khac', '/api/x/api/mcp/ban-hang'].every(u => !!lyDoChanGhi('read', 'POST', u)))
+dung('khoá chatbot KHÔNG vào được cửa bán hàng', !!lyDoChanKhoa('chatbot', '/api/mcp/ban-hang'))
+dung('khoá ban-hang KHÔNG đổi được token (như khoá chatbot)', !khoaDoiDuocToken('ban-hang') && !khoaDoiDuocToken(' BAN-HANG '))
+// 29/12/2026: mã kết nối một dòng «<mã cửa hàng>~<khoá>» — Claude trên web / điện thoại không gửi được x-store-code
+const KHOA_THU = 'ak_0a1b2c3d4e5f.00ff11ee22dd'
+const tachRa = (x: unknown, a?: unknown) => { const k = tachMaKetNoi(x, a); return k ? `${k.maCuaHang}|${k.khoa}` : null }
+dung('mã kết nối: gộp rồi tách ra đúng cửa hàng + khoá, kể cả tên cửa hàng có dấu, dấu cách, dấu ngã',
+    ['THU', 'CUA-HANG_1', 'CỬA HÀNG ÁNH', 'A~B', "D'OR (1)"].every(ma => /^[\x21-\x7e]+$/.test(gopMaKetNoi(ma, KHOA_THU)) && tachRa(gopMaKetNoi(ma, KHOA_THU)) === `${ma}|${KHOA_THU}`))
+dung('mã kết nối nhận ở x-api-key, Authorization: Bearer, và Authorization không tiền tố',
+    tachRa(`THU~${KHOA_THU}`) === `THU|${KHOA_THU}` && tachRa(undefined, `Bearer THU~${KHOA_THU}`) === `THU|${KHOA_THU}` && tachRa(undefined, `bearer  THU~${KHOA_THU}`) === `THU|${KHOA_THU}` && tachRa('', `THU~${KHOA_THU}`) === `THU|${KHOA_THU}`)
+dung('không phải mã kết nối thì để nguyên cho đường kiểm cũ: JWT, khoá thường, thiếu nửa, rác',
+    [`Bearer ${jwt.sign({ userId: 'u' }, 'x')}`, `Bearer ${KHOA_THU}`, KHOA_THU, 'THU~', `~${KHOA_THU}`, 'THU~ak_abc', `THU~${KHOA_THU} x`, `THU ${KHOA_THU}`, `%E0%A4%A~${KHOA_THU}`, 'Bearer', '', null, undefined, 42, {}]
+        .every(v => tachRa(v) === null && tachRa(undefined, v) === null))
+
 // 2. JWT: có claim ⇒ y hệt nhánh X-API-Key; không claim ⇒ không đụng
 dung('JWT đăng nhập thường (không claim) không bị đụng',
     GHI.concat(DOC).every(m => lyDoChanJwtKhoa({ userId: 'u', role: 'admin', storeCode: 'HUTI' }, m, '/api/products') === null))
@@ -80,8 +107,8 @@ dung('JWT khoá read,write / admin ghi được', lyDoChanJwtKhoa({ apiKeyScopes
 dung('JWT khoá chatbot (lỡ có): như X-API-Key — GET /san-pham, POST /webhook; ngoài ra chặn',
     lyDoChanJwtKhoa({ apiKeyScopes: 'chatbot' }, 'GET', '/api/chatbot/san-pham?q=x') === null && lyDoChanJwtKhoa({ apiKeyScopes: 'chatbot' }, 'POST', '/api/chatbot/webhook') === null
     && !!lyDoChanJwtKhoa({ apiKeyScopes: 'chatbot' }, 'GET', '/api/customers') && !!lyDoChanJwtKhoa({ apiKeyScopes: 'chatbot' }, 'POST', '/api/chatbot/san-pham'))
-const luoiScope = ['read', 'read,write', 'admin', '*', 'chatbot', '', null, 'readonly']
-const luoiDuong = ['/api/products', '/api/mcp', '/api/chatbot/kenh', '/api/chatbot/webhook', '/api/chatbot/shops', '/api/livestream/state', '/api/auth/switch-branch']
+const luoiScope = ['read', 'read,write', 'admin', '*', 'chatbot', 'ban-hang', '', null, 'readonly']
+const luoiDuong = ['/api/products', '/api/mcp', '/api/mcp/ban-hang', '/api/chatbot/kenh', '/api/chatbot/webhook', '/api/chatbot/shops', '/api/livestream/state', '/api/auth/switch-branch']
 const lech: string[] = []
 for (const s of luoiScope) for (const m of [...DOC, ...GHI]) for (const u of luoiDuong) {
     const quaKhoa = lyDoChanKhoa(s, u) ?? lyDoChanGhi(s, m, u)   // nhánh X-API-Key: phạm vi đường (tryApiKeyAuth) rồi luật ghi
@@ -118,7 +145,18 @@ dung('/auth/token: tính scope SAU khi khớp secret + khoaDoiDuocToken, TRƯỚ
 dung("/auth/token: `scope` trả về = scope trong token (không còn mặc định 'admin')", /\n\s*scope,\r?\n/.test(token) && !token.includes("|| 'admin'"))
 dung("claim KHÔNG tên 'scope' — admin / kiotviet / misa / livestream dùng claim đó cho token riêng", !/\bscope\s*:/.test(payload))
 
+// 29/12/2026: khoá sống theo người tạo — nghỉ việc / bị khoá thì khoá API của họ cũng hết dùng, ở CẢ HAI cửa vào
+for (const [ten, chu, qua] of [
+    ['đang làm', { isLocked: false, employeeStatus: 'active' }, true], ['tài khoản cũ chưa có trạng thái', { isLocked: null, employeeStatus: null }, true],
+    ['bị khoá', { isLocked: true, employeeStatus: 'active' }, false], ['đã nghỉ việc', { isLocked: false, employeeStatus: 'inactive' }, false],
+    ['trạng thái lạ', { employeeStatus: 'nghi' }, false], ['không còn tài khoản', null, false],
+] as [string, any, boolean][]) dung(`khoá của người ${ten} ⇒ ${qua ? 'dùng được' : 'hết dùng'}`, (lyDoChanChuKhoa(chu) === null) === qua, lyDoChanChuKhoa(chu))
+dung('/auth/token: soát chủ khoá SAU khi khớp secret, TRƯỚC khi ký',
+    token.indexOf('bcrypt.compare(clientSecret') < token.indexOf('lyDoChanChuKhoa(apiKey.user') && token.indexOf('lyDoChanChuKhoa(apiKey.user') < token.indexOf('jwt.sign(payload'))
 const nguonMw = doc('src/middleware/auth.ts')
+const thuKhoa = doan(nguonMw, 'async function tryApiKeyAuth', 'LOI_CHUA_KIEM_DUOC_PHIEN')
+dung('nhánh X-API-Key: soát chủ khoá SAU khi khớp bí mật, TRƯỚC khi gắn req.user',
+    thuKhoa.indexOf('bcrypt.compare(apiKey') < thuKhoa.indexOf('lyDoChanChuKhoa(key.user)') && thuKhoa.indexOf('lyDoChanChuKhoa(key.user)') < thuKhoa.indexOf('userId: key.user.id'))
 const mw = doan(nguonMw, 'export const authMiddleware', 'export const optionalAuth')
 const nhanhJwt = doan(mw, 'jwt.verify(', 'tryApiKeyAuth(req)')
 dung('authMiddleware nhánh JWT: soát claim TRƯỚC next()',

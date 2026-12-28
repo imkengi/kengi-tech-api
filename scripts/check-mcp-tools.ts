@@ -13,6 +13,7 @@
  */
 
 import { TOOLS } from '../src/routes/mcp'
+import { TOOLS_BAN_HANG } from '../src/routes/mcpBanHang'
 import { toGeminiSchema } from '../src/lib/geminiSchema'
 
 const KIEU_HOP_LE = new Set(['STRING', 'NUMBER', 'INTEGER', 'BOOLEAN', 'ARRAY', 'OBJECT'])
@@ -50,18 +51,21 @@ function soiSchema(tool: string, duong: string, n: any): void {
 }
 
 // ─── 1. Bản thân định nghĩa tool ─────────────────────────────────────────────
+// Kèm công cụ của cửa bán hàng (/api/mcp/ban-hang, 29/12/2026): AI ngoài (Claude, Codex…) cũng kén schema như Gemini — mảng thiếu
+// items, required trỏ vào trường không có… là cả bộ công cụ không nạp được.
 const ten = TOOLS.map(t => t.name)
-for (const t of TOOLS) {
+const HET = [...TOOLS, ...TOOLS_BAN_HANG.filter(t => !ten.includes(t.name) || !TOOLS.some(c => c.name === t.name && c.inputSchema === t.inputSchema))]
+for (const t of HET) {
     if (!t.name || !/^[a-z][a-z0-9_]*$/.test(t.name)) loi.push({ tool: t.name || '(không tên)', duong: '-', vanDe: 'tên tool phải là snake_case' })
     if (!t.description || t.description.length < 10) loi.push({ tool: t.name, duong: '-', vanDe: 'thiếu description tử tế (agent chọn tool dựa vào đây)' })
     if (typeof t.run !== 'function') loi.push({ tool: t.name, duong: '-', vanDe: 'thiếu hàm run()' })
     if (!t.inputSchema) loi.push({ tool: t.name, duong: '-', vanDe: 'thiếu inputSchema' })
 }
-const trung = ten.filter((n, i) => ten.indexOf(n) !== i)
-for (const n of new Set(trung)) loi.push({ tool: n, duong: '-', vanDe: 'tên tool bị TRÙNG' })
+const tenBH = TOOLS_BAN_HANG.map(t => t.name)
+for (const ds of [ten, tenBH]) for (const n of new Set(ds.filter((x, i) => ds.indexOf(x) !== i))) loi.push({ tool: n, duong: '-', vanDe: 'tên tool bị TRÙNG' })
 
 // ─── 2. Chuyển sang schema Gemini ────────────────────────────────────────────
-for (const t of TOOLS) {
+for (const t of HET) {
     if (!t.inputSchema) continue
     try {
         soiSchema(t.name, '', toGeminiSchema(t.inputSchema))
@@ -74,9 +78,9 @@ for (const t of TOOLS) {
 const soFanpage = ten.filter(n => n.startsWith('fanpage_')).length
 const soMarketing = ten.filter(n => n.startsWith('marketing_')).length
 if (loi.length) {
-    console.error(`\n❌ ${loi.length} vấn đề trong ${TOOLS.length} tool MCP:\n`)
+    console.error(`\n❌ ${loi.length} vấn đề trong ${HET.length} tool MCP:\n`)
     for (const l of loi) console.error(`   • [${l.tool}] ${l.duong} — ${l.vanDe}`)
     console.error('\nSửa xong hãy deploy: một schema hỏng làm Gemini từ chối CẢ mảng → chết trợ lý AI dashboard.\n')
     process.exit(1)
 }
-console.log(`✅ ${TOOLS.length} tool MCP hợp lệ (${TOOLS.length - soFanpage - soMarketing} bán lẻ + ${soFanpage} fanpage + ${soMarketing} marketing), schema Gemini chuyển đổi sạch.`)
+console.log(`✅ ${TOOLS.length} tool MCP hợp lệ (${TOOLS.length - soFanpage - soMarketing} bán lẻ + ${soFanpage} fanpage + ${soMarketing} marketing) + ${TOOLS_BAN_HANG.length} công cụ của cửa bán hàng, schema Gemini chuyển đổi sạch.`)

@@ -930,14 +930,22 @@ export function keHoachMoi(kind: KeHoach['kind'], data: any, khoa: string | null
     return { id: crypto.randomUUID(), kind, status: 'draft', idempotencyKey: khoa ? String(khoa).slice(0, 200) : null, data, result: null, createdBy: nguoi ?? null, createdAt: t, updatedAt: t }
 }
 
+/** Đang bán DƯỚI giá sàn thì được nâng thẳng lên giá sàn trong một lần. Nói ra thành câu (29/12/2026): AI chạy thử chỉ thấy "mỗi lần 10%" cạnh
+ *  "giá sàn cao hơn 16%" nên bỏ cuộc với đúng món đang bán lỗ. null = giá không dưới sàn. */
+export const cauNangLenSan = (giaCu: number, giaSan: number): string | null => giaCu > 0 && giaCu < giaSan
+    ? `Giá đang bán ${vnd(giaCu)} THẤP HƠN giá sàn: được nâng thẳng lên đúng giá sàn ${vnd(giaSan)} trong một lần, dù vượt biên độ.` : null
+
 /** Đổi giá có vượt biên độ mỗi lần không. Ngoại lệ: đang DƯỚI giá sàn thì được nâng thẳng lên tới giá sàn. */
 export function vuotBienDong(giaCu: number, giaMoi: number, maxRate: number, giaSan: number): string | null {
     if (!(giaCu > 0)) return null
     const doi = Math.abs(giaMoi - giaCu) / giaCu
     if (doi <= maxRate + 1e-9) return null
     if (giaCu < giaSan && giaMoi > giaCu && giaMoi <= giaSan) return null
+    const den = Math.floor(giaCu * (1 + maxRate))
     return `Đổi ${pct(doi)} so với giá đang bán ${vnd(giaCu)} — vượt biên độ ${pct(maxRate)} mỗi lần theo chính sách. ` +
-        `Lần này chỉ được trong khoảng ${vnd(Math.ceil(giaCu * (1 - maxRate)))}–${vnd(Math.floor(giaCu * (1 + maxRate)))}.`
+        // Dưới sàn: phần thấp hơn giá sàn của khoảng biên độ cũng không ghi được, đưa ra là chỉ sai đường
+        (!(giaCu < giaSan) ? `Lần này chỉ được trong khoảng ${vnd(Math.ceil(giaCu * (1 - maxRate)))}–${vnd(den)}.`
+            : giaSan < den ? `Lần này chỉ được trong khoảng ${vnd(giaSan)} (giá sàn)–${vnd(den)}.` : cauNangLenSan(giaCu, giaSan))
 }
 
 /** ShopeeService của gian, mở MỘT lần mỗi lượt (chu kỳ / thực thi) — mỗi lần mở có thể làm mới token. */
@@ -1709,7 +1717,12 @@ async function thucThiKhuyenMai(ctx: NgCanh, plan: KeHoach, ch: any, pol: ChinhS
 export const TRAN_AN_AI_MOI_NGAY = 5
 /** Cùng một việc (cùng mã + giá / cùng thân đăng) AI được thử lại tối đa chừng này lần một ngày khi lần trước hỏng. */
 const LAN_THU_AI_MOI_NGAY = 5
-const DUONG_DUYET = 'chủ shop duyệt ở Shopee Pilot (kengi.vn/pilot-shopee → Kế hoạch)'
+const DUONG_DUYET = 'chủ shop duyệt ở Shopee Pilot (kengi.vn/pilot-shopee → Nhật ký → Chờ duyệt)'
+/** Xem trước thì nút Duyệt trên trang cũng KHÔNG ghi gì lên sàn (thucThi* trả executed: false, nút bị khoá). Phải nói ra (29/12/2026):
+ *  trước đó câu trả cho AI chỉ bảo "chờ chủ shop duyệt", nháp nằm chờ mà duyệt không được. */
+export const CAU_XEM_TRUOC = 'Đang Xem trước thì duyệt cũng chưa ghi lên sàn: muốn làm thật, chủ shop đổi Pilot sang Tự động (Tự động hóa → Sửa chính sách → Chế độ thực thi) rồi duyệt nháp.'
+/** Vì sao AI chỉ lập được nháp: gian đang Xem trước, hay Tự động mà Trung tâm Pilot đang dừng máy (`dungMay`; người vẫn duyệt được) */
+const viSaoChiNhap = (dungMay: string | null) => dungMay ? `${dungMay} Lượt này chỉ lập nháp.` : `Shopee Pilot đang ở chế độ Xem trước. ${CAU_XEM_TRUOC}`
 
 /** Khoá idempotency cho việc của AI: gọi lại cùng việc trong ngày ⇒ cùng kế hoạch (không nháp trùng). Lần trước HỎNG hoặc bị rào
  *  tự huỷ ⇒ lượt thử mới (khoá thêm đuôi :2…); người huỷ / đã xong / không rõ / đang chạy ⇒ trả kế hoạch đó, KHÔNG lập lại. */
@@ -1744,10 +1757,10 @@ async function thucThiChoAi(ctx: NgCanh, plan: KeHoach, tuyChon: { tuDong: true;
     return kq.plan ? { ...kq.plan, executed: false } : kq
 }
 
-const nhapGiaAi = (p: KeHoach, ghiChu = '') => ({
-    daDoi: false, nhap: true, cheDo: 'Xem trước', planId: p.id, itemId: p.data?.itemId, sku: p.data?.sku,
+const nhapGiaAi = (p: KeHoach, ghiChu = '', dungMay: string | null = null) => ({
+    daDoi: false, nhap: true, cheDo: dungMay ? 'Máy đang dừng' : 'Xem trước', planId: p.id, itemId: p.data?.itemId, sku: p.data?.sku,
     giaCu: p.data?.snapshot?.price, giaMoi: p.data?.price, giaSan: p.data?.economics?.floor,
-    thongBao: `Shopee Pilot đang ở chế độ Xem trước — đã lập nháp, ${DUONG_DUYET}. CHƯA ghi lên Shopee: đừng báo là đã đổi giá.${ghiChu ? ` ${ghiChu}` : ''}`,
+    thongBao: `Đã lập nháp, ${DUONG_DUYET}. CHƯA ghi lên Shopee: đừng báo là đã đổi giá. ${viSaoChiNhap(dungMay)}${ghiChu ? ` ${ghiChu}` : ''}`,
     ...(p.data?.warning ? { canhBao: p.data.warning } : {}),
 })
 
@@ -1789,7 +1802,7 @@ export async function doiGiaQuaPilot(ctx: NgCanh, a: any): Promise<any> {
         if (e instanceof ToolError && /vượt biên độ/.test(e.message)) throw new ToolError(`${e.message} Muốn đổi xa hơn thì chia nhiều bước — mỗi mã máy đổi tối đa 1 lần / 24 giờ.`)
         throw e
     }
-    if (!tuDong) return nhapGiaAi(plan, cu ? 'Nháp này đã có từ trước.' : '')
+    if (!tuDong) return nhapGiaAi(plan, cu ? 'Nháp này đã có từ trước.' : '', cheDo === 'auto' ? may.chanMay : null)
     // phí sàn chưa đủ tin mà không phải TĂNG giá ⇒ máy không tự làm: nháp chờ người duyệt (như chu kỳ, laNhapChoDuyet)
     if (laNhapChoDuyet(plan)) throw new ToolError(`Không tự đổi giá ${ten}: ${plan.data.feeWarning} — đã để nháp chờ ${DUONG_DUYET}.`)
     // nháp lập trước đó (vd lúc còn Xem trước) chưa qua rào máy ⇒ thucThi tự đọc lịch khuyến mãi
@@ -1899,16 +1912,16 @@ export async function dangQuaPilot(ctx: NgCanh, a: any): Promise<any> {
     // cùng thân yêu cầu trong ngày ⇒ cùng kế hoạch; AI sửa tên / thuộc tính / giá ⇒ kế hoạch mới
     const bam = crypto.createHash('sha1').update(JSON.stringify(args)).digest('hex').slice(0, 10)
     const { khoa, cu } = await khoaViecAi(ctx, `ai:publish:${ch.id}:${sku.toLowerCase()}:${ngayVN()}:${bam}`)
-    const nhap = (p: KeHoach, ghiChu = '') => ({
-        daDang: false, nhap: true, cheDo: 'Xem trước', planId: p.id, sku,
-        thongBao: `Shopee Pilot đang ở chế độ Xem trước — đã lập nháp đăng, ${DUONG_DUYET}. CHƯA đăng lên Shopee: đừng báo là đã đăng.${ghiChu ? ` ${ghiChu}` : ''}`,
+    const nhap = (p: KeHoach, ghiChu = '', dungMay: string | null = null) => ({
+        daDang: false, nhap: true, cheDo: dungMay ? 'Máy đang dừng' : 'Xem trước', planId: p.id, sku,
+        thongBao: `Đã lập nháp đăng, ${DUONG_DUYET}. CHƯA đăng lên Shopee: đừng báo là đã đăng. ${viSaoChiNhap(dungMay)}${ghiChu ? ` ${ghiChu}` : ''}`,
         banNhap: { thanYeuCau: thu.thanYeuCau, anhSeNap: thu.anhSeNap, tonKhai: thu.tonKhai, nguonTon: thu.nguonTon, vanChuyen: thu.vanChuyen },
         phanTichGia: thu.phanTichGia,
     })
     if (cu?.status === 'succeeded') return { daDang: true, planId: cu.id, itemId: cu.result?.item_id, link: cu.result?.link, sku, ghiChu: 'Đã đăng xong trước đó trong ngày.' }
     if (cu && cu.status !== 'draft') baoKeHoachCu(cu, `Đăng ${sku}`)
     const plan = cu || await ctx.kho.taoKeHoach(keHoachMoi('publish', duLieuKeHoachDang(sku, args, ch, thu, polH.laiRieng), khoa, ctx.nguoi))
-    if (!tuDong) return nhap(plan, cu ? 'Nháp này đã có từ trước.' : '')
+    if (!tuDong) return nhap(plan, cu ? 'Nháp này đã có từ trước.' : '', cheDo === 'auto' ? may.chanMay : null)
     if (plan.data?.feeWarning) throw new ToolError(`Không tự đăng ${sku}: ${plan.data.feeWarning} — đã để nháp chờ ${DUONG_DUYET}.`)
     const p = await thucThiChoAi(ctx, plan, { tuDong: true })
     if (p.status === 'succeeded') {

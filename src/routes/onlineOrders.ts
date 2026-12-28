@@ -1888,6 +1888,10 @@ router.put('/:id/status', authMiddleware, requirePermission('online_orders.updat
         const prisma = req.storePrisma!
         const { id } = req.params
         const { status, trackingNumber, shippingCarrier } = req.body
+        /* Cách giao người gọi ĐÃ CHỌN (28/12/2026, AI bán hàng): 'pickup' = ĐVVC tới lấy, 'dropoff' = mang ra bưu cục; khungGioLay =
+         * pickup_time_id của Shopee. Nút trên web không gửi ⇒ giữ mặc định cũ. */
+        const cachGiao = req.body?.cachGiao === 'pickup' || req.body?.cachGiao === 'dropoff' ? req.body.cachGiao as 'pickup' | 'dropoff' : undefined
+        const khungGioLay = req.body?.khungGioLay ? String(req.body.khungGioLay) : undefined
 
         // Shopee UPPERCASE + legacy lowercase
         const validStatuses = [
@@ -1956,7 +1960,7 @@ router.put('/:id/status', authMiddleware, requirePermission('online_orders.updat
             }
 
             try {
-                if (isShip) await tiktok.shipOrder(eid)
+                if (isShip) await tiktok.shipOrder(eid, cachGiao === 'dropoff' ? 'DROP_OFF' : 'PICKUP')
                 else await tiktok.cancelOrder(eid)
             } catch (platformErr: any) {
                 res.status(400).json({ success: false, error: `TikTok từ chối: ${platformErr.message}` })
@@ -2041,7 +2045,7 @@ router.put('/:id/status', authMiddleware, requirePermission('online_orders.updat
             }
 
             try {
-                if (speDoShip) await shopee.shipOrder(eid)
+                if (speDoShip) await shopee.shipOrder(eid, { cach: cachGiao, khungGio: khungGioLay })
                 else await shopee.cancelOrder(eid, req.body.cancelReason || 'OUT_OF_STOCK')
             } catch (platformErr: any) {
                 res.status(400).json({ success: false, error: `Shopee từ chối: ${platformErr.message}` })
@@ -2603,6 +2607,9 @@ router.get('/shipping-label/:id', authMiddleware, requirePermission('online_orde
     }
 })
 
+/** JSON toàn ký tự ASCII — đặt được vào tiêu đề HTTP */
+const jsonChoTieuDe = (x: unknown) => JSON.stringify(x).replace(/[^\x20-\x7e]/g, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`)
+
 // POST /api/online-orders/shipping-label-batch — Multiple orders → 1 merged PDF
 router.post('/shipping-label-batch', authMiddleware, requirePermission('online_orders.print_label', 'packing.view', 'online_orders.manage', 'orders.edit'), async (req: AuthRequest, res: Response) => {
     try {
@@ -2717,7 +2724,9 @@ router.post('/shipping-label-batch', authMiddleware, requirePermission('online_o
         res.setHeader('Content-Type', contentType)
         res.setHeader('Content-Disposition', `inline; filename="shipping-labels-batch.pdf"`)
         if (errors.length > 0) {
-            res.setHeader('X-Batch-Errors', JSON.stringify(errors))
+            /* Tiêu đề HTTP chỉ nhận ký tự latin1: câu lỗi tiếng Việt ("đơn chưa sẵn sàng") làm setHeader ném ERR_INVALID_CHAR ⇒ một
+             * đơn lỗi là hỏng cả lô phiếu đã tải xong (28/12/2026). Viết \uXXXX — vẫn là JSON, bên nhận JSON.parse như thường. */
+            res.setHeader('X-Batch-Errors', jsonChoTieuDe(errors.slice(0, 40).map(e => e.slice(0, 200))))
         }
         res.send(pdf)
     } catch (err: any) {
@@ -4084,6 +4093,7 @@ router.post('/channels/:id/sync', authMiddleware, requirePermission('online_orde
             data: {
                 imported, updated, statusRefreshed, productsSynced,
                 errors: errors.length, total: allOrders.length, converted, hoaDonKhach,
+                ...(errors.length ? { loi: errors.slice(0, 5).map(e => e.slice(0, 300)) } : {}),
                 // nguyên văn: tồn chưa đọc được / dừng giữa chừng khi kéo danh mục (mã đó giữ tồn cũ) — 14/11/2026
                 ...(canhBaoSanPham.length ? { canhBaoSanPham } : {}),
                 // Dừng giữa chừng (hết giờ, hoặc sàn chặn) → báo rõ LÝ DO để
@@ -6378,6 +6388,7 @@ router.post('/channels/:id/push-stock', authMiddleware, requirePermission('onlin
             chapNhanVeKhong: req.body?.chapNhanVeKhong === true,
             // số mã về 0 người bấm đã thấy ở chạy thử — đồng ý chỉ có hiệu lực khi con số hiện tại không lớn hơn
             veKhongDaXem: typeof req.body?.veKhongDaXem === 'number' ? req.body.veKhongDaXem : undefined,
+            truDonChuaTruKho: req.body?.truDonChuaTruKho === true,
         })
         // 409 cầu dao kèm `data` (veKhong, coHangTrenSan, viDuVeKhong) — giao diện hiện lại chi tiết, không chỉ một câu
         if (!kq.ok) { res.status(kq.http).json({ success: false, error: kq.loi, ...(kq.data ? { data: kq.data } : {}) }); return }

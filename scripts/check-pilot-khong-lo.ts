@@ -1145,7 +1145,7 @@ async function main() {
             const n2 = await chay('shopee_update_price', { item_id: '1701', gia_moi: 190000 })
             const kh1 = H.kho._keHoach.filter(k => k.data?.itemId === '1701')
             dung('E17. Xem trước: update_price chỉ lập nháp — người lập ai:…, khoá ai:… (không cycle:), gọi lại cùng việc ra đúng nháp đó; 0 lần gọi Shopee, 0 dòng sổ',
-                !n1.loi && n1.kq.nhap === true && n1.kq.daDoi === false && /đã lập nháp/.test(n1.kq.thongBao) && /đừng báo là đã đổi giá/.test(n1.kq.thongBao)
+                !n1.loi && n1.kq.nhap === true && n1.kq.daDoi === false && /đã lập nháp/i.test(n1.kq.thongBao) && /đừng báo là đã đổi giá/.test(n1.kq.thongBao) && /duyệt cũng chưa ghi lên sàn/.test(n1.kq.thongBao)
                 && n2.kq?.planId === n1.kq.planId && kh1.length === 1 && kh1[0].status === 'draft' && kh1[0].createdBy === AI
                 && /^ai:price:/.test(kh1[0].idempotencyKey || '') && kh1[0].data?.lyDo === 'Bán chậm' && ghiShopee().length === t0 && H.kho._nhatKy.filter(w => w.action !== 'config').length === 0,
                 n1.loi?.message || JSON.stringify({ kq: n1.kq, kh: kh1.map(k => [k.status, k.createdBy, k.idempotencyKey]) }))

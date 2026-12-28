@@ -51,6 +51,7 @@ import branchRoutes from './routes/branches'
 import priceListRoutes from './routes/priceLists'
 import adminRoutes from './routes/admin'
 import mcpRoutes from './routes/mcp'
+import mcpBanHangRoutes from './routes/mcpBanHang'
 import mcpAgentRoutes from './routes/mcpAgent'
 import shopeePilotRoutes from './routes/shopeePilot'
 import facebookPilotRoutes from './routes/facebookPilot'
@@ -363,6 +364,7 @@ app.use('/api/zalo', zaloRoutes)
 app.use('/api/import-data', importDataRoutes)
 app.use('/api/uploads', uploadRoutes)
 app.use('/api/livestream', livestreamRoutes) // Kengi Stream studio (kengi.vn/ai-livestream)
+app.use('/api/mcp/ban-hang', mcpBanHangRoutes) // MCP bán hàng trên sàn cho AI ngoài (khoá scope 'ban-hang') — TRƯỚC /api/mcp
 app.use('/api/mcp', mcpRoutes) // MCP server cho AI agent (Streamable HTTP, X-API-Key + x-store-code)
 app.use('/api/mcp-agent', mcpAgentRoutes) // Trợ lý AI dashboard (Gemini + MCP tools)
 app.use('/api/shopee-pilot', shopeePilotRoutes) // Shopee Pilot: bảng điều khiển bán hàng Shopee (giao diện ở /shopee-pilot/)

@@ -4,7 +4,8 @@ import { registryPrisma, getStorePrisma } from '../lib/prisma'
 import { decrementSellableStock, adjustSellableStock } from '../lib/warehouseHelper'
 import { createJournalEntriesForTransaction } from '../lib/autoJournal'
 import { thuNoKhach, loiThuNoChoHttp } from '../lib/thuNoKhach'
-import { Tool, ToolCtx, ToolError, canhBaoCat } from '../lib/mcpTypes'
+import { Tool, ToolCtx, ToolError, NoiDungCoAnh, canhBaoCat } from '../lib/mcpTypes'
+import { gonTongAnh } from '../lib/banHangAi'
 import { FANPAGE_TOOLS } from './mcpFanpageTools'
 import { MKT_TOOLS } from './mcpMktTools'
 import { FINANCE_TOOLS } from './mcpFinanceTools'
@@ -90,7 +91,7 @@ const INSTRUCTIONS =
 // ─── Auth ────────────────────────────────────────────────────────────────────
 // Lối 1: x-admin-key (+ x-store-code) — nội bộ. Lối 2: authMiddleware sẵn có
 // (X-API-Key + x-store-code, hoặc Bearer JWT đăng nhập).
-async function mcpAuth(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
+export async function mcpAuth(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
     const adminKey = req.headers['x-admin-key'] as string
     if (adminKey && process.env.ADMIN_KEY && adminKey === process.env.ADMIN_KEY) {
         const code = String(req.headers['x-store-code'] || '').trim()
@@ -131,6 +132,14 @@ function rpcError(id: any, code: number, message: string) {
     return { jsonrpc: '2.0', id, error: { code, message } }
 }
 function textContent(data: unknown) {
+    if (data instanceof NoiDungCoAnh) {
+        return {
+            content: [
+                { type: 'text', text: typeof data.duLieu === 'string' ? data.duLieu : JSON.stringify(data.duLieu, null, 1) },
+                ...data.anh.flatMap(a => [{ type: 'text', text: a.nhan }, { type: 'image', data: a.b64, mimeType: a.mime }]),
+            ],
+        }
+    }
     return { content: [{ type: 'text', text: typeof data === 'string' ? data : JSON.stringify(data, null, 1) }] }
 }
 function errContent(message: string) {
@@ -143,7 +152,7 @@ function errContent(message: string) {
 
 /** Lấy actor cho tool ghi: ưu tiên ctx.userId; thiếu thì chọn 1 user admin/owner
  * trong store (Transaction.createdBy là FK BẮT BUỘC tới User). */
-async function resolveActor(ctx: ToolCtx): Promise<{ id: string; name: string; branchId: string | null }> {
+export async function resolveActor(ctx: ToolCtx): Promise<{ id: string; name: string; branchId: string | null }> {
     if (ctx.userId) return { id: ctx.userId, name: ctx.userName || 'AI Agent', branchId: ctx.branchId ?? null }
     const u = await ctx.prisma.user.findFirst({
         where: { role: { in: ['admin', 'owner', 'superadmin'] } },
@@ -465,6 +474,10 @@ export const TOOLS: Tool[] = [
             required: ['from', 'to'],
         },
         run: async (a, { prisma }) => {
+            for (const k of ['from', 'to']) {
+                const d = new Date(`${a?.[k]}T00:00:00Z`)
+                if (isNaN(d.getTime()) || d.toISOString().slice(0, 10) !== a[k]) throw new ToolError(`${k} phải là ngày dạng YYYY-MM-DD, ví dụ 2026-12-01`)
+            }
             const rows = await prisma.$queryRawUnsafe(
                 `SELECT to_char((o."createdAt" + interval '7 hours')::date,'YYYY-MM-DD') AS ngay,
                         COUNT(*)::int AS "tongDon",
@@ -856,7 +869,7 @@ export const TOOLS: Tool[] = [
     },
     {
         name: 'update_online_order_status',
-        description: 'Cập nhật trạng thái một đơn online (theo mã đơn). Ví dụ: confirmed, processing, shipping, completed, cancelled.',
+        description: 'Cập nhật trạng thái một đơn online NHẬP TAY (website, Facebook, Zalo…) theo mã đơn. Ví dụ: confirmed, processing, shipping, completed, cancelled. Đơn Shopee / TikTok / Lazada không đổi được ở đây.',
         write: true,
         inputSchema: {
             type: 'object',
@@ -871,6 +884,12 @@ export const TOOLS: Tool[] = [
             if (!order) return errContentThrow(`Không tìm thấy đơn online "${a.order_number}"`)
             // Shopee MII: trạng thái đi theo tệp của S-Retail (services/miiShopee.ts) — đổi ở đây là lệch sổ với tệp
             if (String((order as any).platform || '') === 'mii') return errContentThrow('Đơn Shopee MII lấy trạng thái từ tệp của S-Retail — không đổi qua công cụ này')
+            /* Đơn kéo từ sàn (29/12/2026): công cụ này chỉ sửa sổ Kengi. "Huỷ" ở đây là đảo doanh thu + trả hàng về kho trong khi trên sàn đơn
+             * vẫn sống và vẫn phải giao; "xác nhận" thì sàn không hề biết, để quá hạn giao. Việc thật phải gọi sàn. */
+            if (['shopee', 'tiktok', 'lazada'].includes(String((order as any).platform || '').toLowerCase()) && (order as any).externalOrderId) {
+                return errContentThrow(`Đơn ${order.orderNumber} là đơn của sàn: trạng thái do sàn quyết, đổi ở đây sàn không biết. `
+                    + 'Xác nhận / huỷ trên kengi.vn (Đơn Hàng Online), hoặc dùng cửa MCP bán hàng /api/mcp/ban-hang (confirm_orders, cancel_order).')
+            }
             const updated = await prisma.onlineOrder.update({
                 where: { id: order.id }, data: { status: String(a.status) },
                 include: { items: true, channel: true },
@@ -1001,13 +1020,42 @@ router.delete('/', (_req, res) => {
     res.status(405).json(rpcError(null, -32000, 'Stateless server — không có session để xoá'))
 })
 
-router.post('/', mcpAuth, async (req: AuthRequest, res: Response) => {
+/** Câu mẫu có sẵn (MCP prompts): người dùng chọn một câu, AI làm theo cả quy trình */
+export interface LoiMauMcp {
+    name: string
+    title: string
+    description: string
+    arguments?: { name: string; description: string; required?: boolean }[]
+    noiDung: (a: Record<string, string>) => string
+}
+
+/** Một CỬA MCP: danh sách công cụ + lời dặn riêng, chung một bộ xử lý JSON-RPC (28/12/2026 — thêm cửa bán hàng ở routes/mcpBanHang.ts) */
+export interface CuaMcp {
+    serverInfo: { name: string; version: string }
+    instructions: string
+    tools: Tool[]
+    prompts?: LoiMauMcp[]
+    /** Scope hiệu lực TRONG cửa này; mặc định đúng scope của khoá */
+    doiScope?: (scopes: string) => string
+    /** Phần ngữ cảnh riêng của cửa (danh tính để gọi lại đường web…) */
+    ctxThem?: (req: AuthRequest) => Promise<Partial<ToolCtx>>
+    /** Trả annotations (readOnlyHint…) để ứng dụng AI biết công cụ nào chỉ đọc */
+    chuThich?: boolean
+    /** Sửa phần chữ của kết quả trước khi trả (cửa bán hàng: đổi mọi giờ sang giờ VN) */
+    doiKetQua?: (kq: unknown) => unknown
+    /** Câu báo cho AI khi công cụ hỏng ngoài dự kiến; mặc định kèm nguyên câu lỗi */
+    cauLoiHeThong?: (ten: string, e: any) => string
+}
+
+export const taoXuLyMcp = (cua: CuaMcp) => async (req: AuthRequest, res: Response): Promise<void> => {
+    const { tools: TOOLS } = cua
     const prisma = req.storePrisma
     if (!prisma) {
         res.status(401).json(rpcError(null, -32000, 'Chưa xác thực store (X-API-Key + x-store-code)'))
         return
     }
-    const scopes = String((req as any).apiKeyScopes || 'read')
+    const scopeKhoa = String((req as any).apiKeyScopes || 'read')
+    const scopes = cua.doiScope ? cua.doiScope(scopeKhoa) : scopeKhoa
     const biAn = await toolBiAnVoiPhien(req)
     const storeCode = String((req as any).mcpStoreCode || req.user?.storeCode || '')
     const ctx: ToolCtx = {
@@ -1016,6 +1064,7 @@ router.post('/', mcpAuth, async (req: AuthRequest, res: Response) => {
         userName: (req.user as any)?.name,
         branchId: req.user?.branchId ?? null,
         nguon: `MCP${(req.user as any)?.name ? ` (${String((req.user as any).name).slice(0, 60)})` : ''}`,
+        ...(cua.ctxThem ? await cua.ctxThem(req) : {}),
     }
 
     const isBatch = Array.isArray(req.body)
@@ -1038,9 +1087,9 @@ router.post('/', mcpAuth, async (req: AuthRequest, res: Response) => {
                     const pv = PROTOCOL_VERSIONS.includes(clientPv) ? clientPv : '2025-03-26'
                     responses.push(rpcResult(msg.id, {
                         protocolVersion: pv,
-                        capabilities: { tools: { listChanged: false } },
-                        serverInfo: SERVER_INFO,
-                        instructions: INSTRUCTIONS,
+                        capabilities: { tools: { listChanged: false }, ...(cua.prompts ? { prompts: { listChanged: false } } : {}) },
+                        serverInfo: cua.serverInfo,
+                        instructions: cua.instructions,
                     }))
                     break
                 }
@@ -1053,7 +1102,28 @@ router.post('/', mcpAuth, async (req: AuthRequest, res: Response) => {
                     const batTienIch = await tienIchCuaHang(storeCode).catch(() => [] as string[])
                     responses.push(rpcResult(msg.id, {
                         tools: TOOLS.filter(t => (!t.tienIch || batTienIch.includes(t.tienIch)) && !biAn.has(t.name))
-                            .map(t => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })),
+                            .map(t => ({
+                                name: t.name, description: t.description, inputSchema: t.inputSchema,
+                                ...(cua.chuThich ? { annotations: { readOnlyHint: !t.write, destructiveHint: t.nguyHiem === true } } : {}),
+                            })),
+                    }))
+                    break
+                }
+                case 'prompts/list': {
+                    if (!cua.prompts) { responses.push(rpcError(msg.id, -32601, `Method not found: ${msg.method}`)); break }
+                    responses.push(rpcResult(msg.id, {
+                        prompts: cua.prompts.map(({ noiDung: _bo, ...p }) => p),
+                    }))
+                    break
+                }
+                case 'prompts/get': {
+                    const p = cua.prompts?.find(x => x.name === msg.params?.name)
+                    if (!p) { responses.push(rpcError(msg.id, -32602, `Không có câu mẫu: ${msg.params?.name}`)); break }
+                    const ts = (msg.params?.arguments ?? {}) as Record<string, string>
+                    const thieu = (p.arguments || []).filter(a => a.required && !String(ts[a.name] ?? '').trim()).map(a => a.name)
+                    if (thieu.length) { responses.push(rpcError(msg.id, -32602, `Thiếu tham số: ${thieu.join(', ')}`)); break }
+                    responses.push(rpcResult(msg.id, {
+                        description: p.description, messages: [{ role: 'user', content: { type: 'text', text: p.noiDung(ts) } }],
                     }))
                     break
                 }
@@ -1075,14 +1145,17 @@ router.post('/', mcpAuth, async (req: AuthRequest, res: Response) => {
                         break
                     }
                     try {
-                        const out = await tool.run(msg.params?.arguments ?? {}, ctx)
+                        const doi = cua.doiKetQua ?? (x => x)
+                        let out = await tool.run(msg.params?.arguments ?? {}, ctx)
+                        if (out instanceof NoiDungCoAnh) out = new NoiDungCoAnh(doi(out.duLieu), await gonTongAnh(out.anh))
+                        else out = doi(out)
                         responses.push(rpcResult(msg.id, textContent(out)))
                     } catch (e: any) {
                         if (e instanceof ToolError) {
                             responses.push(rpcResult(msg.id, errContent(e.message)))
                         } else {
                             console.error(`[MCP] tool ${name} lỗi:`, e?.message || e)
-                            responses.push(rpcResult(msg.id, errContent(`Lỗi hệ thống khi chạy ${name}: ${e?.message || e}`)))
+                            responses.push(rpcResult(msg.id, errContent(cua.cauLoiHeThong ? cua.cauLoiHeThong(name, e) : `Lỗi hệ thống khi chạy ${name}: ${e?.message || e}`)))
                         }
                     }
                     break
@@ -1100,6 +1173,8 @@ router.post('/', mcpAuth, async (req: AuthRequest, res: Response) => {
         return
     }
     res.json(isBatch ? responses : responses[0])
-})
+}
+
+router.post('/', mcpAuth, taoXuLyMcp({ serverInfo: SERVER_INFO, instructions: INSTRUCTIONS, tools: TOOLS }))
 
 export default router

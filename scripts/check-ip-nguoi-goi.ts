@@ -36,6 +36,9 @@ const SRC = path.resolve(__dirname, '..', 'src')
 
 /** Header mang IP do người gọi (hoặc proxy trung gian) tự điền — Cloud Run KHÔNG xoá chúng trước khi vào container. */
 const HEADER_IP_TU_KHAI = /['"`](x-forwarded-for|x-real-ip|cf-connecting-ip|true-client-ip|x-client-ip|x-cluster-client-ip|fastly-client-ip|forwarded)['"`]/i
+/** Chỗ GHI header này vào lời gọi máy chủ tự gọi chính nó (29/12/2026, cửa MCP bán hàng): nhật ký của việc AI làm phải mang IP người
+ *  gọi thật. Không phải đọc header người ngoài — IP đưa vào đây phải lấy từ ipNguoiGoi (soát ngay dưới). */
+const GHI_KHI_TU_GOI: Record<string, RegExp> = { 'lib/goiNoiBo.ts': /^if \(phien\.ip\) headers\['x-forwarded-for'\] = phien\.ip$/ }
 const CHO_PHAI_GOI = ['middleware/auditLogger.ts', 'routes/auth.ts', 'routes/tarot.ts', 'routes/tax.ts', 'routes/taxAudit.ts']
 
 function tepTs(thuMuc: string): string[] {
@@ -64,12 +67,16 @@ function soatTinh() {
         soTep++
         const tuongDoi = path.relative(SRC, tep).replace(/\\/g, '/')
         fs.readFileSync(tep, 'utf8').split('\n').forEach((d, i) => {
-            if (HEADER_IP_TU_KHAI.test(d)) docHeader.push(`${tuongDoi}:${i + 1}: ${d.trim().slice(0, 120)}`)
+            if (HEADER_IP_TU_KHAI.test(d) && !GHI_KHI_TU_GOI[tuongDoi]?.test(d.trim())) docHeader.push(`${tuongDoi}:${i + 1}: ${d.trim().slice(0, 120)}`)
             if (/\bipNguoiGoi\(/.test(d) && tuongDoi !== 'lib/ipNguoiGoi.ts') goiHam.add(tuongDoi)
         })
     }
     dung(`quét được src (${soTep} tệp .ts)`, soTep > 100, soTep)
     dung('không tệp nào trong src đọc header IP người gọi tự khai (x-forwarded-for, x-real-ip…)', docHeader.length === 0, docHeader)
+    // IP của phiên đi kèm lời gọi nội bộ: mọi chỗ dựng phiên đều lấy qua ipNguoiGoi
+    const cuaBanHang = fs.readFileSync(path.join(SRC, 'routes/mcpBanHang.ts'), 'utf8')
+    const datIp = [...cuaBanHang.matchAll(/\bip(?::| =) ([^,}\n]+)/g)].map(m => m[1]!.trim())
+    dung('lời gọi nội bộ của cửa MCP bán hàng mang IP lấy từ ipNguoiGoi', datIp.length === 2 && datIp.every(x => x === 'ipNguoiGoi(req)'), datIp)
     const thieu = CHO_PHAI_GOI.filter(t => !goiHam.has(t))
     dung(`5 chỗ đã biết lấy IP qua ipNguoiGoi (${CHO_PHAI_GOI.join(', ')})`, thieu.length === 0, { thieu, dangGoi: [...goiHam] })
 }

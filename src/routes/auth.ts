@@ -14,7 +14,7 @@ import {
 } from '../lib/trustedDevice'
 import { ipNguoiGoi } from '../lib/ipNguoiGoi'
 import { sendEmail, buildOtpEmail } from '../services/emailService'
-import { khoaDoiDuocToken, lyDoChanDucPhien, lyDoChanDoiThongTinDangNhap, diBangKhoaApi, lyDoChanQuanLyTaiKhoan, truongCoMat } from '../lib/phamViKhoaApi'
+import { khoaDoiDuocToken, lyDoChanChuKhoa, lyDoChanDucPhien, lyDoChanDoiThongTinDangNhap, diBangKhoaApi, lyDoChanQuanLyTaiKhoan, truongCoMat } from '../lib/phamViKhoaApi'
 import {
     LOI_DANG_NHAP_CHUNG, LOI_MAT_KHAU_MAC_DINH, laMatKhauMacDinhCu, lyDoChanDangNhapTrangThai, lyDoMatKhauYeu,
 } from '../lib/matKhauDangNhap'
@@ -2088,8 +2088,8 @@ router.post('/token', async (req: Request, res: Response) => {
             return
         }
 
-        // User chủ key bị khóa → key cũng vô hiệu
-        if ((apiKey.user as any).isLocked) {
+        // Chủ key bị khoá / đã nghỉ việc → key cũng vô hiệu (cùng luật với nhánh X-API-Key ở middleware/auth.ts)
+        if (lyDoChanChuKhoa(apiKey.user as any)) {
             invalidCreds()
             return
         }

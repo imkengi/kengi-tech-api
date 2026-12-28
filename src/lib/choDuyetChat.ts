@@ -24,7 +24,7 @@ export type TrangThaiNhap = 'cho' | 'dang_gui' | 'da_gui' | 'bo' | 'thay'
 export const HAN_PHAN_HOI_PHUT = 12 * 60
 /** Gửi dở quá chừng này (máy chủ chết giữa chừng) thì coi như chưa ai bấm — bản nháp hiện lại để bấm lại */
 const GIU_CHO_GUI_PHUT = 3
-const DAI_TOI_DA = 1000
+export const DAI_TOI_DA = 1000
 
 export interface BanNhap {
     id: string
@@ -98,6 +98,14 @@ const docDong = (r: any): BanNhap => ({
     maTinGui: r.maTinGui ? String(r.maTinGui) : null,
     loi: r.loi ? String(r.loi) : null,
 })
+
+/** Thay câu trong bản nháp ĐANG CHỜ của đúng tin khách đó (AI ngoài soạn lại câu chatbot đã soạn, 29/12/2026). false = không còn chờ. */
+export async function suaNhapDangCho(db: any, id: string, n: { traLoi: string; canNhanVien: boolean; ghiChu: string | null }): Promise<boolean> {
+    const r = await db.$executeRawUnsafe(
+        `UPDATE "TuTraLoiChoDuyet" SET "traLoi" = $2, "canNhanVien" = $3, "ghiChu" = $4, "loi" = NULL WHERE "id" = $1 AND "trangThai" = 'cho'`,
+        id, n.traLoi.slice(0, DAI_TOI_DA), n.canNhanVien, n.ghiChu ? n.ghiChu.slice(0, 300) : null)
+    return Number(r) > 0
+}
 
 export function khoChoDuyetSql(db: any): KhoChoDuyet {
     return {

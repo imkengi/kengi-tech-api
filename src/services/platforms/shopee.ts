@@ -875,30 +875,49 @@ export class ShopeeService extends PlatformService {
         }
     }
 
+    /** Shopee cho giao MỘT đơn bằng những cách nào, cần khai gì — GET logistics/get_shipping_parameter (chỉ đọc). */
+    async layThamSoGiao(orderSn: string): Promise<{ info_needed?: any; pickup?: any; dropoff?: any }> {
+        const paramUrl = this.apiUrl('/api/v2/logistics/get_shipping_parameter') + `&order_sn=${orderSn}`
+        const paramData = await this.httpGet(paramUrl)
+        if (paramData.error) throw new Error(`Shopee get_shipping_parameter: ${paramData.error} - ${paramData.message}`)
+        return paramData.response || {}
+    }
+
     /**
      * Arrange shipment (RTS) for a READY_TO_SHIP order.
      * Flow: get_shipping_parameter → build pickup/dropoff body from what Shopee
      * says it needs → POST /api/v2/logistics/ship_order.
+     *
+     * `chon` (28/12/2026): cách giao người gọi đã chọn — 'pickup' = ĐVVC tới kho lấy (kèm khungGio = pickup_time_id nếu muốn đúng
+     * khung giờ), 'dropoff' = shop mang ra bưu cục. Shopee không cho cách đó thì NÉM LỖI, không tự đổi sang cách kia. Bỏ trống ⇒ y
+     * như trước: ưu tiên ĐVVC tới lấy, khung giờ đầu tiên.
      */
-    async shipOrder(orderSn: string): Promise<void> {
-        const paramUrl = this.apiUrl('/api/v2/logistics/get_shipping_parameter') + `&order_sn=${orderSn}`
-        const paramData = await this.httpGet(paramUrl)
-        if (paramData.error) throw new Error(`Shopee get_shipping_parameter: ${paramData.error} - ${paramData.message}`)
-
-        const resp = paramData.response || {}
+    async shipOrder(orderSn: string, chon: { cach?: 'pickup' | 'dropoff'; khungGio?: string } = {}): Promise<void> {
+        const resp = await this.layThamSoGiao(orderSn)
         const infoNeeded = resp.info_needed || {}
         const body: any = { order_sn: orderSn }
+        if (chon.cach && !Array.isArray(infoNeeded[chon.cach])) {
+            throw new Error(`Đơn ${orderSn}: Shopee không cho ${chon.cach === 'pickup' ? 'ĐVVC tới lấy hàng' : 'gửi tại bưu cục'} với đơn này`)
+        }
 
-        if (Array.isArray(infoNeeded.pickup)) {
+        if (Array.isArray(infoNeeded.pickup) && chon.cach !== 'dropoff') {
             // Seller pickup: Shopee returns the usable warehouse addresses + time slots
             const addresses = resp.pickup?.address_list || []
-            const addr = addresses.find((a: any) => (a.address_flag || []).includes('pickup_address')) || addresses[0]
+            const coKhung = (a: any) => (a.time_slot_list || []).some((k: any) => String(k.pickup_time_id) === chon.khungGio)
+            const addr = (chon.khungGio ? addresses.find(coKhung) : null)
+                || addresses.find((a: any) => (a.address_flag || []).includes('pickup_address')) || addresses[0]
             if (!addr) throw new Error(`Đơn ${orderSn}: Shopee không trả về địa chỉ lấy hàng — kiểm tra địa chỉ kho trên Seller Center`)
             const pickup: any = {}
             if (infoNeeded.pickup.includes('address_id')) pickup.address_id = addr.address_id
             if (infoNeeded.pickup.includes('pickup_time_id')) {
-                const slot = (addr.time_slot_list || [])[0]
-                if (!slot?.pickup_time_id) throw new Error(`Đơn ${orderSn}: không có khung giờ lấy hàng khả dụng — thử lại sau hoặc RTS trên Seller Center`)
+                const slot = chon.khungGio
+                    ? (addr.time_slot_list || []).find((k: any) => String(k.pickup_time_id) === chon.khungGio)
+                    : (addr.time_slot_list || [])[0]
+                if (!slot?.pickup_time_id) {
+                    throw new Error(chon.khungGio
+                        ? `Đơn ${orderSn}: khung giờ lấy hàng đã chọn không còn — xem lại các khung giờ rồi chọn khung khác`
+                        : `Đơn ${orderSn}: không có khung giờ lấy hàng khả dụng — thử lại sau hoặc RTS trên Seller Center`)
+                }
                 pickup.pickup_time_id = slot.pickup_time_id
             }
             body.pickup = pickup
