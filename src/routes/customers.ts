@@ -17,6 +17,7 @@ import { COT_HOA_DON_KHACH } from '../lib/hoaDonKhach'
 import { traMst, LoiTraMst, boSungTuMst } from '../lib/traMst'
 import { docNgayPhieuThu, MA_PHIEU_THU_KV, maTuDongTraNoKV } from '../lib/phieuThuKiotViet'
 import { docGioTraNoHoaDon, coChuThanhToanNo } from '../lib/traNoTheoHoaDon'
+import { CACH_HOAN_GHI_RO, phanTruNoCuaPhieuTra } from '../lib/traHangPhieu'
 import { idKhachKhongDau } from '../lib/timKhachKhongDau'
 
 const router = Router()
@@ -737,6 +738,18 @@ export async function buildDebtHistory(prisma: any, custId: string): Promise<{
         }
         const laTraNo = (p: any) => coChuThanhToanNo(p) || gioTraNo.has(p.id)
 
+        /* PHIẾU TRẢ LẬP Ở GIAO DỊCH / QUẦY (28/12/2026; PUT /transactions/:id/return, lib/traHangPhieu.ts). Trước đây trả cả phiếu là một dòng
+         * trừ TRỌN tổng phiếu, trả bớt thì không có dòng nào; phần lệch dồn vào dư nợ đầu kỳ ⇒ cột dư nợ, và «Nợ cũ» in trên hoá đơn, sai ở mọi
+         * dòng trước lần trả: thấp đi đúng số đã trừ nợ, hoặc cao lên đúng số tiền đã chi lại khách. Nay mỗi phiếu trả một dòng theo giá trị
+         * hàng, tiền chi lại khách một dòng ngược dấu ⇒ cộng lại đúng bằng phần đã trừ vào nợ.
+         * Phiếu trả không ghi rõ cách hoàn (lập trước 02/12/2026) thì không biết đã trừ nợ bao nhiêu ⇒ giữ dòng «trả cả phiếu» như cũ. */
+        const idDaTraHang = transactions.filter((t: any) => t.returnedAt && t.status !== 'voided').map((t: any) => t.id)
+        const traQuay: any[] = idDaTraHang.length === 0 ? [] : await prisma.returnOrder.findMany({
+            where: { transactionId: { in: idDaTraHang }, status: 'completed', refundMethod: { in: CACH_HOAN_GHI_RO } },
+            select: { id: true, code: true, totalRefund: true, refundAmount: true, refundMethod: true, createdAt: true, transactionId: true },
+        })
+        const coPhieuTra = new Set(traQuay.map((r: any) => String(r.transactionId)))
+
         // Helper: generate PT code from receipt number or sequential
         const makePTCode = (receiptNumber?: string) => {
             ptCounter++
@@ -755,9 +768,9 @@ export async function buildDebtHistory(prisma: any, custId: string): Promise<{
             // Đơn trả hàng: KHÔNG continue — vẫn ghi entry bán hàng + các phiếu thu
             // của chính đơn đó như đơn thường (continue làm mất chúng → running
             // balance âm giả), chỉ THÊM entry "Trả hàng"; sort theo thời gian ở
-            // cuối lo thứ tự. Schema chưa có trường refund/returnedAmount riêng
-            // nên số hoàn vẫn dùng total như cũ.
-            if (t.status === 'returned') {
+            // cuối lo thứ tự. Có phiếu trả ghi rõ cách hoàn thì dòng trả lấy theo
+            // từng phiếu trả (traQuay, dưới vòng lặp), không có mới dùng total.
+            if (t.status === 'returned' && !coPhieuTra.has(String(t.id))) {
                 const digits = t.receiptNumber?.replace(/\D/g, '') || ''
                 history.push({
                     id: `${t.id}-return`,
@@ -828,6 +841,14 @@ export async function buildDebtHistory(prisma: any, custId: string): Promise<{
                     hoaDonId: t.id,
                 })
             }
+        }
+
+        for (const r of traQuay) {
+            const giaTri = Math.round(Number(r.totalRefund) || 0)
+            const tienChi = giaTri - phanTruNoCuaPhieuTra(r)
+            const chung = { code: r.code, date: new Date(r.createdAt).toISOString(), type: 'return' as const, balance: 0, hoaDonId: String(r.transactionId) }
+            if (giaTri > 0) history.push({ id: `tra-${r.id}`, label: 'Trả hàng', amount: -giaTri, ...chung })
+            if (tienChi > 0) history.push({ id: `tra-${r.id}-chi`, label: 'Hoàn tiền trả hàng', amount: tienChi, ...chung })
         }
 
         // ❌ AuditLog source REMOVED — already covered by Payment records above

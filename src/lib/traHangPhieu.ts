@@ -22,6 +22,8 @@ import { maDonTuPhieuTra } from './donHoanTienSan'
 
 export const PHIEU_TRA_KHONG_TINH = ['rejected', 'cancelled']
 export const CACH_HOAN_TRU_NO = ['debt', 'mixed', 'mixed_bank']
+/** Mọi cách hoàn mà PUT /transactions/:id/return ghi (từ 02/12/2026) — phiếu trả có một trong các giá trị này thì biết chắc trừ nợ bao nhiêu, chi bao nhiêu. */
+export const CACH_HOAN_GHI_RO = [...CACH_HOAN_TRU_NO, 'cash', 'bank_transfer']
 
 /** Cách hoàn của phiếu trả theo phần trừ nợ / phần chi tiền (hoanBang = cách chi phần tiền). */
 export function cachHoanPhieuTra(truNo: number, tienChi: number, hoanBang: 'cash' | 'bank_transfer'): string {
