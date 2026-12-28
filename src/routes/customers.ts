@@ -843,12 +843,24 @@ export async function buildDebtHistory(prisma: any, custId: string): Promise<{
             }
         }
 
+        /* Nợ khách chỉ trừ tới 0: khách đã trả nợ bằng «Thu nợ» theo khách thì phiếu vẫn còn ghi nợ, phiếu trả vẫn ghi trừ nợ, mà nợ khách không
+         * giảm thêm đồng nào. Số trừ THẬT nằm ở dòng sổ nợ của phiếu trả (ghi cùng giao dịch); phần hụt một dòng riêng, kẻo nó dồn vào dư nợ
+         * đầu kỳ và «Nợ cũ» của mọi phiếu trước đó cao lên đúng số ấy. */
+        const daTruNo = new Map<string, number>()
+        for (const e of debtEntries) {
+            const ma = e.type === 'return' ? /^Trả hàng theo HĐ .+ \((\S+)\)$/.exec(String(e.description || ''))?.[1] : undefined
+            if (ma) daTruNo.set(ma, (daTruNo.get(ma) || 0) + (Number(e.amount) || 0))
+        }
+        const phieuCuaKhach = new Set(transactions.filter((t: any) => t.customerId === custId).map((t: any) => String(t.id)))
         for (const r of traQuay) {
             const giaTri = Math.round(Number(r.totalRefund) || 0)
-            const tienChi = giaTri - phanTruNoCuaPhieuTra(r)
+            const truNo = phanTruNoCuaPhieuTra(r)
+            const tienChi = giaTri - truNo
+            const khongTru = phieuCuaKhach.has(String(r.transactionId)) ? Math.round(truNo - (daTruNo.get(r.code) || 0)) : 0
             const chung = { code: r.code, date: new Date(r.createdAt).toISOString(), type: 'return' as const, balance: 0, hoaDonId: String(r.transactionId) }
             if (giaTri > 0) history.push({ id: `tra-${r.id}`, label: 'Trả hàng', amount: -giaTri, ...chung })
             if (tienChi > 0) history.push({ id: `tra-${r.id}-chi`, label: 'Hoàn tiền trả hàng', amount: tienChi, ...chung })
+            if (khongTru > 0) history.push({ id: `tra-${r.id}-het`, label: 'Khách hết nợ, không trừ', amount: khongTru, ...chung })
         }
 
         // ❌ AuditLog source REMOVED — already covered by Payment records above
