@@ -4,6 +4,8 @@ import { chayTheoDot } from '../lib/poolGuard'
 import { requirePermission } from '../middleware/permissionMiddleware'
 import { isBigQueryEnabled, queryBQ } from '../lib/bigquery'
 import { cacheGet, cacheSet } from '../lib/cache'
+import { hangTraTrongKy } from '../lib/hangTraTrongKy'
+import { ngayVN } from '../lib/vnTime'
 import { phamViBaoCao, khoaPhamVi, whereChiNhanh, sqlChiNhanh, sqlTonChiNhanh, CA_CUA_HANG, PhamViBaoCao } from '../lib/phamViBaoCao'
 
 const router = Router()
@@ -11,7 +13,8 @@ const router = Router()
 /* Số lượng theo ĐƠN VỊ GỐC của một dòng bán (1 Thùng 6 cái = 6) — cùng công thức với lib/queries.ts. Product.costPrice là giá vốn của MỘT đơn vị
  * gốc ⇒ giá vốn phải nhân số này. Trước 28/12/2026 trang này nhân ti.quantity (số theo đơn vị bán): bán 1 Thùng 6 cái chỉ tính vốn 1 cái, lãi
  * hiện cao hơn thật. Bản ghi cũ chưa có baseQuantity (= 0) thì dùng quantity.
- * (Nhánh BigQuery bên dưới chưa sửa được: bảng transaction_items ở đó không có cột này, và routes/sync.ts chưa đẩy dòng hàng nào lên.) */
+ * (Nhánh BigQuery bên dưới chưa sửa được: bảng transaction_items ở đó không có cột này, và routes/sync.ts chưa đẩy dòng hàng nào lên. Nhánh đó
+ * cũng chưa trừ hàng khách trả: phiếu trả chưa được đẩy lên.) */
 const SL_GOC = 'COALESCE(NULLIF(ti."baseQuantity", 0), ti.quantity)'
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -185,6 +188,12 @@ async function buildReportFromPrisma(prisma: any, startDate: Date, endDate: Date
     // report returns 12 rows instead of 365.
     const bucketUnit = duration > 90 * 24 * 60 * 60 * 1000 ? 'month' : 'day'
 
+    /* HÀNG KHÁCH TRẢ (29/12/2026, chủ shop chọn trừ vào NGÀY TRẢ — lib/hangTraTrongKy): trừ ở tổng, từng ngày / tháng, kỳ trước và danh sách mặt
+     * hàng. Số đơn, giảm giá, cách thanh toán giữ theo phiếu bán: đơn vẫn đã bán, khách vẫn đã trả tiền bằng cách đó. */
+    const tra = await hangTraTrongKy(prisma, prevStart, endDate, pv)
+    const phieuTra = tra.phieu.filter(x => x.luc >= startDate)
+    const monTra = tra.mon.filter(x => x.luc >= startDate)
+
     const [
         pnlRows,
         expenseRows,
@@ -330,35 +339,40 @@ async function buildReportFromPrisma(prisma: any, startDate: Date, endDate: Date
              GROUP BY pm.type`,
             startDate, endDate, cn,
         ),
-        // Top products — already aggregate-only, top 10
+        // Top products — already aggregate-only, top 10. Hàng trả trừ TRƯỚC khi xếp hạng; mặt hàng trả hết thì không lên danh sách
+        // (còn dưới 1.000đ là phần lẻ làm tròn lúc hoàn tiền)
         () => prisma.$queryRawUnsafe(
-            `SELECT
-                ti.\"productId\" AS product_id,
-                MAX(ti.\"productName\") AS name,
-                COALESCE(SUM(ti.\"lineTotal\"), 0) AS revenue,
-                COALESCE(SUM(${SL_GOC}), 0) AS quantity,
-                COALESCE(SUM(COALESCE(p.\"costPrice\", 0) * ${SL_GOC}), 0) AS cost
-             FROM \"TransactionItem\" ti
-             JOIN \"Transaction\" t ON t.id = ti.\"transactionId\"
-             LEFT JOIN \"Product\" p ON p.id = ti.\"productId\"
-             WHERE t.\"createdAt\" >= $1 AND t.\"createdAt\" <= $2 AND t.status <> 'voided'
-               AND ${sqlChiNhanh('t."branchId"', '$3')}
-             GROUP BY ti.\"productId\"
+            `SELECT x.ma AS product_id, MAX(x.ten) AS name, SUM(x.tien) AS revenue, SUM(x.sl) AS quantity, SUM(x.von) AS cost
+             FROM (
+                SELECT ti.\"productId\" AS ma, ti.\"productName\" AS ten, ti.\"lineTotal\" AS tien,
+                       ${SL_GOC} AS sl, COALESCE(p.\"costPrice\", 0) * ${SL_GOC} AS von
+                FROM \"TransactionItem\" ti
+                JOIN \"Transaction\" t ON t.id = ti.\"transactionId\"
+                LEFT JOIN \"Product\" p ON p.id = ti.\"productId\"
+                WHERE t.\"createdAt\" >= $1 AND t.\"createdAt\" <= $2 AND t.status <> 'voided'
+                  AND ${sqlChiNhanh('t."branchId"', '$3')}
+                UNION ALL
+                SELECT tra.ma, NULL, -tra.tien, -tra.sl, -tra.von
+                FROM unnest($4::text[], $5::float8[], $6::float8[], $7::float8[]) AS tra(ma, tien, sl, von)
+             ) x
+             GROUP BY x.ma
+             HAVING SUM(x.sl) > 0 OR SUM(x.tien) >= 1000
              ORDER BY revenue DESC
              LIMIT 10`,
-            startDate, endDate, cn,
+            startDate, endDate, cn, monTra.map(m => m.productId), monTra.map(m => m.tien), monTra.map(m => m.soLuong), monTra.map(m => m.giaVon),
         ),
     ])
 
     const num = (v: unknown): number => Number(v ?? 0)
+    const cong = (ds: number[]): number => ds.reduce((s, v) => s + v, 0)
 
     // ─── P&L ──────────────────────────────────────────────────────────────────
     const pnl = (pnlRows as any[])[0] || {}
-    const totalRevenue = num(pnl.total_revenue)
+    const totalRevenue = num(pnl.total_revenue) - cong(phieuTra.map(x => x.tien))
     const totalDiscount = num(pnl.total_discount)
-    const totalTax = num(pnl.total_tax)
+    const totalTax = num(pnl.total_tax) - cong(phieuTra.map(x => x.vat))
     const totalOrders = num(pnl.total_orders)
-    const totalCOGS = num(pnl.total_cogs)
+    const totalCOGS = num(pnl.total_cogs) - cong(monTra.map(x => x.giaVon))
     const grossProfit = totalRevenue - totalCOGS
     const grossMargin = totalRevenue > 0 ? (grossProfit / totalRevenue) * 100 : 0
 
@@ -385,12 +399,11 @@ async function buildReportFromPrisma(prisma: any, startDate: Date, endDate: Date
             expense: 0,
         }
     }
-    for (const row of dailyExpenseRows as any[]) {
-        if (!bucketMap[row.bucket]) {
-            bucketMap[row.bucket] = { date: row.bucket, revenue: 0, expense: 0, orders: 0, cogs: 0 }
-        }
-        bucketMap[row.bucket].expense = num(row.expense)
-    }
+    const oNgay = (date: string) => (bucketMap[date] ??= { date, revenue: 0, expense: 0, orders: 0, cogs: 0 })
+    for (const row of dailyExpenseRows as any[]) oNgay(row.bucket).expense = num(row.expense)
+    const ngayCua = (luc: Date) => bucketUnit === 'month' ? `${ngayVN(luc).slice(0, 7)}-01` : ngayVN(luc)
+    for (const x of phieuTra) oNgay(ngayCua(x.luc)).revenue -= x.tien
+    for (const x of monTra) if (x.giaVon) oNgay(ngayCua(x.luc)).cogs -= x.giaVon
     const dailyData = Object.values(bucketMap).sort((a, b) => a.date.localeCompare(b.date))
 
     const paymentBreakdown: Record<string, number> = {}
@@ -441,7 +454,7 @@ async function buildReportFromPrisma(prisma: any, startDate: Date, endDate: Date
     const contributedCapital = totalEquity - retainedEarnings
 
     // Growth vs previous period
-    const prevRevenue = num(((prevTxRows as any[])[0] || {}).revenue)
+    const prevRevenue = num(((prevTxRows as any[])[0] || {}).revenue) - cong(tra.phieu.filter(x => x.luc < startDate).map(x => x.tien))
     const revenueGrowth = prevRevenue > 0 ? ((totalRevenue - prevRevenue) / prevRevenue) * 100 : (totalRevenue > 0 ? 100 : 0)
 
     return {

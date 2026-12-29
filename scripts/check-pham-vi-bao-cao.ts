@@ -9,6 +9,8 @@
  *  E. Nối dây ở các route báo cáo (đọc mã nguồn): mỗi route lấy phạm vi từ lib/phamViBaoCao, khoá đệm mang phạm vi.
  *  F. Trợ lý AI: nhân viên chi nhánh phụ bị ẩn công cụ đọc số cả cửa hàng (lib/quyenToolAi.TOOL_SO_CA_CUA_HANG) — cửa hậu
  *     của luật ở phần A; chủ / quản lý / người chi nhánh chính như cũ.
+ *  G. Báo Cáo Tài Chính trừ hàng khách trả vào NGÀY TRẢ (29/12/2026, chủ shop chọn; lib/hangTraTrongKy): chạy hàm và cả route trên
+ *     CSDL giả. Câu xếp hạng mặt hàng có phần hàng trả đã đo cùng ngày bằng Postgres nhúng (31/31 số tính tay, bản cũ sai 27).
  *
  * Phần ngữ nghĩa SQL (chạy thật trên Postgres) đã đo 06/12/2026 bằng Postgres nhúng với bảng sinh từ schema-store: 20/20
  * (doanh thu / biểu đồ / hàng bán chạy / Xuất–Nhập–Tồn / Tài chính cho cả cửa hàng, chi nhánh chính, hai chi nhánh phụ) — bộ
@@ -21,6 +23,8 @@ import {
 } from '../src/lib/phamViBaoCao'
 import { sqlChiNhanh, sqlTonChiNhanh, SQL_ID_CHI_NHANH_CHINH } from '../src/lib/sqlChiNhanh'
 import { coHoiTangTruong } from '../src/lib/growthOpportunity'
+import { hangTraTrongKy } from '../src/lib/hangTraTrongKy'
+import { ngayVN } from '../src/lib/vnTime'
 
 let dat = 0, hong = 0
 function ca(ten: string, dung: boolean, them: any = '') {
@@ -243,6 +247,135 @@ async function main() {
     const mcpSrc = doc('src/routes/mcp.ts')
     ca('F13 /api/mcp tools/list cũng ẩn công cụ bị chặn với phiên đăng nhập', /const biAn = await toolBiAnVoiPhien\(req\)/.test(mcpSrc)
         && /batTienIch\.includes\(t\.tienIch\)\) && !biAn\.has\(t\.name\)/.test(mcpSrc))
+
+    console.log('\nG. Báo Cáo Tài Chính trừ hàng khách trả vào NGÀY TRẢ (số liệu bịa)')
+    // CSDL giả lọc thật theo `where` (đủ các phép hangTraTrongKy dùng; gặp phép lạ thì ném để biết mà thêm)
+    const hop = (d: any, dk: any): boolean => Object.entries(dk || {}).every(([k, v]: [string, any]) => {
+        if (k === 'AND') return v.every((x: any) => hop(d, x))
+        if (k === 'OR') return v.some((x: any) => hop(d, x))
+        const o = d[k] ?? null
+        if (v === null || typeof v !== 'object') return o === v
+        return Object.entries(v).every(([phep, m]: [string, any]) => {
+            if (phep === 'in') return m.includes(o)
+            if (phep === 'notIn') return !m.includes(o)
+            if (phep === 'not') return o !== m
+            if (phep === 'gte') return o !== null && o >= m
+            if (phep === 'lte') return o !== null && o <= m
+            if (phep === 'startsWith') return String(o ?? '').startsWith(m)
+            throw new Error(`CSDL giả chưa biết phép ${phep}`)
+        })
+    })
+    type Bo = { ban?: any[]; tra?: any[]; the?: any[]; noi?: any[] }
+    const csdlTra = (b: Bo): any => {
+        const bang = (ds: any[] = []) => ({ findMany: async ({ where }: any) => ds.filter((d) => hop(d, where)) })
+        return {
+            transaction: bang(b.ban), returnOrder: bang(b.tra), inventoryTransaction: bang(b.the), kiotVietMap: bang(b.noi),
+            product: bang([{ id: 'CHAI', costPrice: 7000 }, { id: 'AO', costPrice: 30000 }, { id: 'BUT', costPrice: 4000 }]),
+        }
+    }
+    const ngay = (thangNgay: string) => new Date(`2026-${thangNgay}T10:00:00+07:00`)
+    // dòng phiếu bán: [mã hàng, số lượng, đơn giá, số lượng theo đơn vị gốc]
+    const phieuBan = (so: string, dong: Array<[string, number, number, number?]>, them: any = {}) => {
+        const subtotal = dong.reduce((t, [, sl, gia]) => t + sl * gia, 0)
+        return {
+            id: `id-${so}`, receiptNumber: so, status: 'completed', branchId: null, createdAt: ngay('11-20'), returnedAt: null, notes: null, subtotal, discount: 0, discountType: 'fixed', tax: 0, total: subtotal,
+            items: dong.map(([productId, quantity, gia, goc]) => ({ productId, sku: `SKU-${productId}`, quantity, baseQuantity: goc ?? quantity, lineTotal: quantity * gia })), ...them,
+        }
+    }
+    const phieuTra = (code: string, so: string, luc: string, tien: number, mon: any[], them: any = {}) => ({
+        id: `tra-${code}`, code, originalInvoice: so, transactionId: null, status: 'refunded', reason: 'other', channelId: null, refundMethod: 'cash', branchId: null, totalRefund: tien, refundAmount: tien,
+        createdAt: ngay(luc), items: mon.map((m) => ({ productId: 'AO', sku: null, quantity: 1, unitPrice: tien, restocked: false, ...m })), ...them,
+    })
+    const theKho = (code: string, productId: string, quantity: number, luc: string, type = 'return', referenceType = 'return') => ({ type, referenceType, referenceId: code, productId, quantity, createdAt: ngay(luc) })
+    const quay = { status: 'completed' }, san = { channelId: 'K', refundMethod: 'platform_refund' }
+    // Kết quả gọn: tiền trừ doanh thu | trong đó VAT | giá vốn | số lượng theo đơn vị gốc | tiền theo mặt hàng
+    const tru = async (b: Bo, tu = '12-01', den = '12-31', pv = CA_CUA_HANG) => {
+        const k = await hangTraTrongKy(csdlTra(b), ngay(tu), ngay(den), pv)
+        const t = (ds: any[], cot: string) => ds.reduce((x, d) => x + d[cot], 0)
+        return [t(k.phieu, 'tien'), t(k.phieu, 'vat'), t(k.mon, 'giaVon'), t(k.mon, 'soLuong'), t(k.mon, 'tien')].join('|')
+    }
+    const caTru = async (ten: string, b: Bo, mong: string, ...ky: any[]) => { const ra = await tru(b, ...ky); ca(ten, ra === mong, { mong, ra }) }
+
+    const thung: Bo = {
+        ban: [phieuBan('HD1', [['CHAI', 1, 54000, 6], ['CHAI', 2, 10000]])],
+        tra: [phieuTra('TH1', 'HD1', '12-05', 54000, [{ productId: 'CHAI', unitPrice: 54000, restocked: true }], quay)], the: [theKho('TH1', 'CHAI', 6, '12-05')],
+    }
+    await caTru('G1 quầy: bán 1 Thùng 6 chai + 2 chai, trả cả Thùng ⇒ giá vốn + số lượng tính 6 chai, không phải 1', thung, '54000|0|42000|6|54000')
+    await caTru('G2 bán tháng 11, trả tháng 12 ⇒ tháng 11 giữ nguyên', thung, '0|0|0|0|0', '11-01', '11-30')
+    const veKhoSau: Bo = {
+        ban: [phieuBan('HD2', [['AO', 2, 50000]])], tra: [phieuTra('RT2', 'HD2', '11-28', 50000, [{ restocked: true }])], the: [theKho('RT2', 'AO', 1, '12-03', 'return', 'sale_return')],
+    }
+    await caTru('G3 trả tháng 11, tháng 12 hàng mới nhập lại kho ⇒ tháng 11 trừ tiền', veKhoSau, '50000|0|0|1|50000', '11-01', '11-30')
+    await caTru('G4 … và tháng 12 trừ giá vốn', veKhoSau, '0|0|30000|0|0')
+    const traSan = (so: string, them: any = {}) => phieuTra(`RTN-SH-${so}`, so, '12-06', 50000, [them], san)
+    await caTru('G5 đơn sàn: phiếu bán đã huỷ, hoặc không có trong máy ⇒ không trừ lần nữa', { ban: [phieuBan('ONLINE-SPE-A', [['AO', 1, 50000]], { status: 'voided' })], tra: [traSan('A'), traSan('KHONG-CO')] }, '0|0|0|0|0')
+    await caTru('G6 đơn sàn đã trả cả phiếu mà sàn cũng báo ⇒ trừ đúng MỘT lần', { ban: [phieuBan('ONLINE-SPE-B', [['AO', 1, 50000]], { status: 'returned', returnedAt: ngay('12-07') })], tra: [traSan('B')] }, '50000|0|30000|1|50000')
+    const sanMotPhan = (restocked: boolean): Bo => ({ ban: [phieuBan('ONLINE-SPE-C', [['AO', 2, 50000]])], tra: [traSan('C', { restocked })], the: [theKho('RTN-SH-C', 'AO', 1, '12-20', 'adjustment')] })
+    await caTru('G7 đơn sàn hoàn một phần, hàng bán tiếp ⇒ tháng 12 trừ cả vốn', sanMotPhan(true), '50000|0|30000|1|50000')
+    await caTru('G8 … giá vốn theo ngày duyệt nhập kho (20/12), tiền theo ngày trả (06/12)', sanMotPhan(true), '50000|0|0|1|50000', '12-01', '12-15')
+    await caTru('G9 … hàng hư ⇒ vốn đã mất, không trừ giá vốn', sanMotPhan(false), '50000|0|0|1|50000')
+    const web = await hangTraTrongKy(csdlTra({
+        ban: [phieuBan('ONLINE-W1', [['AO', 1, 50000], ['BUT', 2, 9000]])], tra: [phieuTra('RTN-ON-00001', 'W1', '12-08', 9000, [{ productId: null, sku: 'SKU-BUT' }], { refundMethod: 'bank_transfer' })],
+    }), ngay('12-01'), ngay('12-31'))
+    ca('G10 đơn web: phiếu trả chỉ có SKU ⇒ vẫn trừ đúng mặt hàng', web.phieu[0]?.tien === 9000 && web.mon.length > 0 && web.mon.every((m) => m.productId === 'BUT'), web)
+    await caTru('G11 giảm 10% cả phiếu + VAT 8%, trả hết ⇒ trừ đúng số đã hoàn, tách VAT, mặt hàng về đúng 0', {
+        ban: [phieuBan('HD3', [['AO', 1, 100000]], { discount: 10, discountType: 'percent', tax: 7200, total: 97200 })],
+        tra: [phieuTra('TH3', 'HD3', '12-09', 97200, [{ unitPrice: 90000, restocked: true }], quay)], the: [theKho('TH3', 'AO', 1, '12-09')],
+    }, '97200|7200|30000|1|100000')
+    await caTru('G12 nút «Hoàn tiền» đời cũ đã lập phiếu bán ÂM mã RF- ⇒ không trừ tiền lần nữa, vẫn trừ hàng', {
+        ban: [phieuBan('HD4', [['AO', 2, 50000]]), phieuBan('RF-0001', [], { total: -50000, createdAt: ngay('12-11'), notes: 'Hoàn tiền phiếu RT4' })],
+        tra: [phieuTra('RT4', 'HD4', '12-10', 50000, [{ restocked: true }])], the: [theKho('RT4', 'AO', 1, '12-10', 'return', 'sale_return')],
+    }, '0|0|30000|1|50000')
+    await caTru('G13 phiếu nhập tay hoàn ít hơn giá trị hàng ⇒ trừ số đã hoàn', { tra: [phieuTra('RT5', 'PHIEU-GIAY', '12-12', 50000, [{}], { refundAmount: 40000 })] }, '40000|0|0|1|40000')
+    await caTru('G14 phiếu trả KiotViet (nhận ra bằng bảng nối) ⇒ trừ cả vốn dù không đánh dấu nhập kho', { tra: [phieuTra('TH000009', 'HD000009', '12-13', 50000, [{}])], noi: [{ entity: 'return', localId: 'tra-TH000009' }] }, '50000|0|30000|1|50000')
+    const traHet = phieuBan('HD6', [['CHAI', 1, 54000, 6]], { status: 'returned', returnedAt: ngay('12-14') })
+    await caTru('G15 phiếu bán đời cũ «đã trả» mà không có phiếu trả ⇒ trừ cả phiếu vào ngày trả', { ban: [traHet] }, '54000|0|42000|6|54000')
+    await caTru('G16 … có phiếu trả ⇒ chỉ trừ theo phiếu trả', { ban: [traHet], tra: [phieuTra('TH6', 'HD6', '12-14', 54000, [{ productId: 'CHAI', restocked: true }], quay)], the: [theKho('TH6', 'CHAI', 6, '12-14')] }, '54000|0|42000|6|54000')
+    await caTru('G17 phiếu trả chưa hoàn tiền, bị từ chối ⇒ không trừ', { tra: ['pending', 'approved', 'rejected'].map((status) => phieuTra(`RT-${status}`, 'HD9', '12-15', 50000, [{}], { status })) }, '0|0|0|0|0')
+    const haiCn: Bo = {
+        ban: [phieuBan('HD7', [['AO', 1, 20000]], { branchId: 'B' }), phieuBan('ONLINE-SPE-D', [['AO', 2, 50000]])],
+        tra: [phieuTra('TH7', 'HD7', '12-16', 20000, [{}], quay), { ...traSan('D'), branchId: 'B' }, phieuTra('RT8', 'PHIEU-GIAY', '12-16', 3000, [{}], { branchId: 'B' }), phieuTra('RT9', 'PHIEU-GIAY', '12-16', 400, [{}])],
+    }
+    const theoCn: string[] = []
+    for (const pv of [{ id: 'B', laChinh: false, ten: null }, { id: 'M', laChinh: true, ten: null }, CA_CUA_HANG]) theoCn.push((await tru(haiCn, '12-01', '12-31', pv)).split('|')[0])
+    ca('G18 trừ ở chi nhánh đã BÁN (nhân viên B nhập tay vụ trả đơn sàn ⇒ vẫn chi nhánh chính); không có phiếu bán thì theo phiếu trả', theoCn.join() === '23000,50400,73400', theoCn)
+    const nuot: string[] = []
+    for (const bang of ['returnOrder', 'inventoryTransaction', 'transaction', 'product']) {
+        const hu = csdlTra(thung)
+        hu[bang].findMany = async () => { throw new Error('mất kết nối') }
+        await hangTraTrongKy(hu, ngay('12-01'), ngay('12-31')).then(() => nuot.push(bang), () => {})
+    }
+    ca('G19 đọc hỏng bảng nào cũng NÉM LỖI, không lặng lẽ hiện số chưa trừ', nuot.length === 0, nuot)
+
+    // Cả đường GET /reports/financial: phần bán là số bịa trả thẳng từ câu SQL, phần hàng trả chạy thật
+    const { default: rTaiChinh } = await import('../src/routes/financialReports')
+    const xuLyTc = (rTaiChinh as any).stack.find((l: any) => l.route?.path === '/' && l.route?.methods?.get).route.stack.at(-1).handle
+    const truoc = (soNgay: number) => new Date(Date.now() - soNgay * 86400000)
+    const lucTra = (code: string, soNgay: number, tien: number) => ({ ...phieuTra(code, 'HD', '12-01', tien, [{ restocked: true }], quay), createdAt: truoc(soNgay) })
+    let monGui: any[] = []
+    const goiTc = async (period: string) => {
+        const gia = {
+            ...csdlTra({ tra: [lucTra('T1', 1, 100000), lucTra('T2', 2, 50000), lucTra('T3', 10, 80000)] }), importReceipt: { findMany: async () => [] },
+            $queryRawUnsafe: async (sql: string, ...thamSo: any[]) => {
+                if (/total_revenue/.test(sql)) return [{ total_revenue: 1000000, total_discount: 0, total_tax: 0, total_orders: 10, total_cogs: 600000 }]
+                if (/d\.bucket/.test(sql)) return [{ bucket: ngayVN(truoc(1)), revenue: 1000000, orders: 10, cogs: 600000 }]
+                if (/unnest/.test(sql)) monGui = thamSo.slice(3)
+                return /AS revenue\s+FROM "Transaction"\s/.test(sql) ? [{ revenue: 480000 }] : []
+            },
+        }
+        const res: any = { status(c: number) { this.ma = c; return this }, json(b: any) { this.than = b; return this } }
+        await xuLyTc({ user: { userId: 'u', ...chu, storeSchema: 'thu_tra_hang' }, query: { period }, storePrisma: gia }, res)
+        return res.than?.data
+    }
+    const tuan = await goiTc('week')
+    ca('G20 route: doanh thu, giá vốn, lãi gộp trừ hàng trả; số đơn giữ nguyên', tuan?.pnl.revenue === 850000 && tuan.pnl.cogs === 540000 && tuan.pnl.grossProfit === 310000 && tuan.kpis.totalOrders === 10, tuan?.pnl)
+    ca('G21 route: từng ngày trừ đúng ngày trả, ngày chỉ có hàng trả ra số âm',
+        JSON.stringify(tuan?.dailyData.map((d: any) => [d.date, d.revenue, d.cogs, d.orders])) === JSON.stringify([[ngayVN(truoc(2)), -50000, -30000, 0], [ngayVN(truoc(1)), 900000, 570000, 10]]), tuan?.dailyData)
+    ca('G22 route: kỳ trước để so sánh cũng trừ hàng trả (480 − 80 = 400 nghìn ⇒ tăng 112,5%)', tuan?.kpis.revenueGrowth === 112.5, tuan?.kpis)
+    ca('G23 route: danh sách mặt hàng nhận hàng trả CỦA KỲ NÀY và trừ trước khi xếp hạng', monGui[0]?.every((m: string) => m === 'AO') && monGui.slice(1).map((a) => a.reduce((x: number, y: number) => x + y, 0)).join() === '150000,2,60000'
+        && /UNION ALL[^`]*-tra\.tien, -tra\.sl, -tra\.von[^`]*HAVING[^`]*ORDER BY revenue DESC\s+LIMIT 10/.test(tc), monGui)
+    const nam = await goiTc('year')
+    ca('G24 route: kỳ dài gom theo tháng ⇒ hàng trả cũng vào ô tháng của ngày trả', nam?.dailyData.filter((d: any) => d.revenue < 0).every((d: any) => /-01$/.test(d.date)) && nam.pnl.revenue === 770000, nam?.dailyData)
 
     console.log(`\n${hong ? '✗' : '✓'} ${dat} đạt, ${hong} hỏng`)
     process.exit(hong ? 1 : 0)
