@@ -15,6 +15,7 @@ const ENTITY_MAP: Record<string, string> = {
     '/api/customers': 'customers',
     '/api/transactions': 'orders',
     '/api/inventory': 'inventory',
+    '/api/kiem-kho': 'inventory',
     '/api/suppliers': 'suppliers',
     '/api/promotions': 'promotions',
     '/api/warranties': 'warranty',

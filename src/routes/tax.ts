@@ -39,6 +39,7 @@ import { tienThueDaNop, dieuKienButToanNopThue, ghiChuNguonDaNop } from '../lib/
 import { PIT_FORM_TYPE, pitSummary, parsePitNotes, docQuyetToanTncn, tinhQuyetToanTuBangLuong, type PitEmployeeBreakdown } from '../lib/quyetToanTncn'
 import { giamTruThang, mucGiamTruGiaCanh } from '../lib/giamTruGiaCanh'
 import { docChenhMii } from '../lib/chenhHoaDonMii'
+import { chiNhanhKiem, chotPhieu, docDongDem, ghiSoDem, LoiKiemKho, GIAO_DICH_KIEM_KHO } from '../lib/kiemKho'
 import { docLichNghiaVu, soDuThuePhaiNop } from '../lib/lichNghiaVuThue'
 
 const router = Router()
@@ -4819,6 +4820,16 @@ router.put('/inventory-count/:id/items', authMiddleware, SUA_THUE, async (req: A
         const existing = await prisma.inventoryCountItem.findMany({ where: { countId: id } })
         const itemMap = new Map(existing.map((it: any) => [it.id, it]))
 
+        // Hàng hoá ở kho bán được: chung lõi với màn Kiểm kho (mốc tồn chụp lúc nhập số đếm — lib/kiemKho.ts)
+        if (session.type === 'goods' && !session.warehouseId) {
+            const dong = docDongDem(items.filter((i: any) => itemMap.has(i.itemId)).map((i: any) => ({
+                productId: (itemMap.get(i.itemId) as any).refId, soDem: i.countedQty ?? null, ghiChu: i.notes,
+            })))
+            const cn = await chiNhanhKiem(prisma, session.branchId)
+            const ds = await prisma.$transaction((tx: any) => ghiSoDem(tx, { phieuId: id, cn, dong }), GIAO_DICH_KIEM_KHO)
+            return res.json({ success: true, data: { updatedCount: ds.length, items: ds } })
+        }
+
         const updated: any[] = []
         for (const incoming of items) {
             const it: any = itemMap.get(incoming.itemId)
@@ -4843,6 +4854,7 @@ router.put('/inventory-count/:id/items', authMiddleware, SUA_THUE, async (req: A
 
         res.json({ success: true, data: { updatedCount: updated.length, items: updated } })
     } catch (err: any) {
+        if (err instanceof LoiKiemKho) return res.status(err.http).json({ success: false, error: err.message })
         console.error('PUT /inventory-count/:id/items error:', err)
         res.status(500).json({ success: false, error: errMsg(err) })
     }
@@ -4865,6 +4877,25 @@ router.post('/inventory-count/:id/finalize', authMiddleware, SUA_THUE, async (re
         const branchId = getBranchId(req) || null
         const userId = req.user?.userId || null
         const journalDate = session.countDate
+
+        /* Hàng hoá ở kho bán được (27/12/2026): chốt bằng lõi màn Kiểm kho. Bản cũ ghi ĐÈ Product.stock bằng số đếm (mất hàng bán
+         * trong lúc đếm), không đổi kho chính, không có dòng Thẻ kho, bấm hai lần ghi hai lần. */
+        if (session.type === 'goods' && !session.warehouseId) {
+            const u = userId ? await prisma.user.findUnique({ where: { id: userId }, select: { id: true, name: true } }) : null
+            const kq = await chotPhieu(prisma, {
+                phieuId: id, cn: await chiNhanhKiem(prisma, session.branchId), nguoi: { id: u?.id || null, ten: u?.name || req.user?.email || 'Nhân viên' },
+            })
+            return res.json({
+                success: true,
+                data: {
+                    session: await prisma.inventoryCount.findUnique({ where: { id }, include: { items: true } }), journalEntries: [],
+                    summary: {
+                        surplusCount: kq.thua, shortageCount: kq.thieu, surplusValue: kq.giaTriThua, shortageValue: kq.giaTriThieu,
+                        netVariance: kq.giaTriThua - kq.giaTriThieu, entryCount: kq.thua + kq.thieu - kq.chuaVaoSo,
+                    },
+                },
+            })
+        }
 
         const entries: any[] = []
         let surplusCount = 0, shortageCount = 0
@@ -5008,6 +5039,7 @@ router.post('/inventory-count/:id/finalize', authMiddleware, SUA_THUE, async (re
             },
         })
     } catch (err: any) {
+        if (err instanceof LoiKiemKho) return res.status(err.http).json({ success: false, error: err.message })
         console.error('POST /inventory-count/:id/finalize error:', err)
         res.status(500).json({ success: false, error: errMsg(err) })
     }
