@@ -34,6 +34,23 @@ const cungTen = (d: any, g: any): boolean => [d.product?.name, d.productName].so
 const cungLoai = (a: any, b: any): boolean => tenSoSanh(a.itemName) === tenSoSanh(b.itemName) && tenSoSanh(a.unitName) === tenSoSanh(b.unitName)
     && so(a.vatRate) === so(b.vatRate) && Math.abs(so(a.unitPrice) - so(b.unitPrice)) <= 1
 
+/**
+ * Các tờ điều chỉnh lập TRƯỚC đã giảm bao nhiêu ở từng dòng hoá đơn gốc (`daLap` = mọi dòng của các tờ đó). Khách trả lần hai thì chỉ còn giảm được phần chưa giảm.
+ * Dòng điều chỉnh không lưu nó thuộc dòng gốc nào ⇒ nhận theo cungLoai. Dòng không khớp (người lập đã sửa tay) thì bỏ qua ở đây, nơi phát hành còn chặn theo tổng tiền.
+ */
+export function daGiamTruoc(hoaDon: any[], daLap: any[]): Map<any, { sl: number; tien: number; thue: number }> {
+    const cho = daLap.map(x => ({ x, sl: slHd(x), tien: tienHd(x), thue: Math.abs(so(x.vatAmount)) }))
+    return new Map(hoaDon.map(g => {
+        const giam = { sl: 0, tien: 0, thue: 0 }
+        for (const c of cho) {
+            if (!(c.sl > 0) || !cungLoai(c.x, g)) continue
+            const phan = Math.min(1, Math.max(0, slHd(g) - giam.sl) / c.sl)
+            for (const k of ['sl', 'tien', 'thue'] as const) { giam[k] += c[k] * phan; c[k] -= c[k] * phan }
+        }
+        return [g, giam]
+    }))
+}
+
 /** Hoá đơn gốc có dòng mang đúng tên của dòng bán này không. */
 export const coTenTrenHoaDon = (d: any, hoaDon: any[]): boolean => hoaDon.some(g => cungTen(d, g))
 
@@ -133,16 +150,18 @@ export interface DongDieuChinh {
 
 /**
  * Dòng điều chỉnh giảm của một phiếu trả. `dongPhieu` = dòng nguyên của phiếu bán; `ban` = cũng những dòng đó, combo đã bung đúng như hoá đơn ghi (các thành phần mang
- * chung `id` của dòng combo); `hoaDon` = dòng của hoá đơn gốc; `thueSuat` dùng khi không biết là dòng nào.
+ * chung `id` của dòng combo); `hoaDon` = dòng của hoá đơn gốc; `daLap` = dòng của các tờ điều chỉnh đã lập trước cho hoá đơn đó; `thueSuat` dùng khi không biết là dòng nào.
  */
-export function dongDieuChinh(o: { phieu: PhieuTinhTra; dongPhieu: any[]; ban: any[]; hoaDon: any[]; mon: MonTra[]; thueSuat: number }): DongDieuChinh[] {
-    const { phieu, dongPhieu, ban, hoaDon, mon, thueSuat } = o
+export function dongDieuChinh(o: { phieu: PhieuTinhTra; dongPhieu: any[]; ban: any[]; hoaDon: any[]; daLap?: any[]; mon: MonTra[]; thueSuat: number }): DongDieuChinh[] {
+    const { phieu, dongPhieu, ban, hoaDon, daLap = [], mon, thueSuat } = o
     const ghep = khopDongHoaDon(ban, hoaDon)
     const cacGhep = (d: any) => ban.map((b, i) => ({ b, g: ghep[i]! })).filter(x => x.b.id === d.id)
     const cungHang = (m: MonTra) => dongPhieu.filter(d => !!m.productId && d.productId === m.productId)
     const { phanCuaMon } = chiaSoDaTra(dongPhieu, mon, phieu)
-    const daGiam = new Map<any, number>()
+    const daGiam = new Map<any, number>([...daGiamTruoc(hoaDon, daLap)].map(([g, x]) => [g, x.sl]))
     const conLai = (g: any) => slHd(g) - (daGiam.get(g) || 0)
+    /** Mấy dòng hoá đơn giống hệt nhau thì giảm ở dòng nào cũng vậy ⇒ còn bao nhiêu phải tính chung. */
+    const conCaLoai = (g: any) => cong(hoaDon.filter(x => cungLoai(x, g)), conLai)
 
     /** Trả `sl` đơn vị của dòng bán `d` ⇒ giảm mấy đơn vị ở dòng nào của hoá đơn (combo: nhiều dòng); null = chưa ghép chắc. */
     const giam = (d: any, sl: number): Array<{ hd: any; sl: number }> | null => {
@@ -224,8 +243,12 @@ export function dongDieuChinh(o: { phieu: PhieuTinhTra; dongPhieu: any[]; ban: a
     return mon.flatMap((m, k) => {
         const kq = xet(m, k)
         if (typeof kq === 'string') return [chuaChac(m, kq)]
-        const vuot = kq.find(x => x.sl > conLai(x.hd) && !gan(x.sl, conLai(x.hd)))
-        if (vuot) return [chuaChac(m, `Hoá đơn gốc chỉ ghi ${ghiDong(vuot.hd)}`)]
+        const vuot = kq.find(x => {
+            const can = cong(kq.filter(y => cungLoai(y.hd, x.hd)), y => y.sl), con = conCaLoai(x.hd)
+            return can > con && !gan(can, con)
+        })
+        if (vuot) return [chuaChac(m, daLap.length ? `Hoá đơn gốc ghi ${ghiDong(vuot.hd)}, sau các lần điều chỉnh trước chỉ còn ${viet(Math.max(0, conCaLoai(vuot.hd)))}`
+            : `Hoá đơn gốc chỉ ghi ${ghiDong(vuot.hd)}`)]
         for (const x of kq) daGiam.set(x.hd, (daGiam.get(x.hd) || 0) + x.sl)
         return kq.map(x => dong(x.hd, x.sl, m.sku))
     })

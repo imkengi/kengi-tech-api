@@ -13,6 +13,9 @@
  *   · 29/12/2026, dựng dòng từ PHIẾU TRẢ (dungDongDieuChinh + lib/dongDieuChinh): phiếu 1 Thùng + 2 Cái cùng mã, hoá đơn ghi theo đơn vị khác
  *     đơn vị bán, đơn sàn khác tên / đã gộp mã / combo ⇒ đúng dòng, đúng đơn giá, lệch 0; không chắc dòng nào ⇒ nêu lý do, không phát hành thẳng
  *     Câu SQL cộng lại tồn kho thuế: kho mã không có Postgres để chạy thử nên chỉ canh nội dung câu (nhóm I).
+ *   · 29/12/2026, khách trả LẦN HAI (nhóm J, nhà cung cấp giả): mỗi phiếu trả một tờ, một khoá riêng, không giảm quá hoá đơn. Bản cũ gửi mọi lần cùng một
+ *     khoá nên lần hai không ra tờ nào mà sổ vẫn ghi thêm một bản ghi mang số của tờ đầu; danh sách thì không nhắc lần hai.
+ *   · 29/12/2026, phiếu bán ĐÃ HUỶ vẫn giữ vế «đã bán» của tồn kho thuế tới khi điều chỉnh (I4–I7). Bản cũ bỏ ngay lúc huỷ rồi lại cộng tờ điều chỉnh ⇒ dư.
  */
 import einvoiceRouter, { hoaDonCanDieuChinh, dungDongDieuChinh, dungDongDieuChinhToanBo, issueInvoiceForTransaction } from '../src/routes/einvoice'
 import { giaTriTraCuaDong } from '../src/lib/traHangPhieu'
@@ -74,23 +77,34 @@ async function khoTra(ban: Ban[], o: TuyChon) {
             id: `d${i}`, productId: product.id, productName: product.name, sku: product.sku, quantity, baseQuantity, unitPrice: lineTotal / quantity, lineTotal, product,
         })),
     }
-    const mon = o.mon || (o.quay || []).map(([i, sl]) => {
-        const d = phieu.items[i]!
-        return { productId: d.productId, productName: d.productName, sku: d.sku, quantity: sl, unitPrice: Math.round(giaTriTraCuaDong(d, sl, { subtotal: tienHang, giamGiaPhieu: giam }) / sl) }
-    })
-    const tienTra = mon.reduce((s, m) => s + m.quantity * m.unitPrice, 0)
-    const phieuTra = { code: 'RT-1', totalRefund: o.hoan ?? tienTra + Math.round(thue * tienTra / (tienHang - giam)), items: mon }
-    const kho = [...ban.map(b => b[0]), ...(o.hang || [])], sqls: string[] = [], ghi: string[] = []
+    const phieuTra: any[] = []
+    const lapTra = (code: string, o: TuyChon) => {
+        const mon = o.mon || (o.quay || []).map(([i, sl]) => {
+            const d = phieu.items[i]!
+            return { productId: d.productId, productName: d.productName, sku: d.sku, quantity: sl, unitPrice: Math.round(giaTriTraCuaDong(d, sl, { subtotal: tienHang, giamGiaPhieu: giam }) / sl) }
+        })
+        const tienTra = mon.reduce((s, m) => s + m.quantity * m.unitPrice, 0)
+        phieuTra.push({ code, totalRefund: o.hoan ?? tienTra + Math.round(thue * tienTra / (tienHang - giam)), items: mon })
+    }
+    lapTra('RT-1', o)
+    const kho = [...ban.map(b => b[0]), ...(o.hang || [])], sqls: string[] = [], ghi: string[] = [], to: any[] = []
     const goc: any = { id: 'hd1', transactionId: 't1', status: 'SENT', items: [] }
     const db: any = {
-        goc, sqls, ghi,
+        goc, sqls, ghi, to, lapTra,
         $executeRawUnsafe: async () => 0,
         $queryRawUnsafe: async (sql: string) => { sqls.push(sql); return [] },
-        eInvoiceConfig: { findFirst: async () => ({ provider: 'vnpt', companyName: 'Cửa hàng thử' }) },
-        eInvoice: { findFirst: async () => null, findUnique: async () => goc, create: async () => { ghi.push('tạo hoá đơn'); return {} }, update: async () => { ghi.push('sửa hoá đơn'); return {} } },
-        eInvoiceItem: { findMany: async () => goc.items },
+        eInvoiceConfig: { findFirst: async () => ({ provider: 'vnpt', companyName: 'Cửa hàng thử', apiUrl: 'https://gia.example.test', apiKey: 'gia', apiSecret: 'gia', templateId: '2', serialNo: 'C26MGI' }) },
+        eInvoice: {
+            findFirst: async () => null, findMany: async (a: any) => to.filter(t => !a.where.status || a.where.status.in.includes(t.status)), findUnique: async (a: any) => [goc, ...to].find(h => h.id === a.where.id) || null,
+            create: async ({ data: { items, ...h } }: any) => {
+                if (h.id && to.some(t => t.id === h.id)) throw Object.assign(new Error('trùng id'), { code: 'P2002' })
+                ghi.push('tạo hoá đơn'); to.push({ ...h, items: items.create }); return to.at(-1)
+            },
+            update: async (a: any) => { ghi.push('sửa hoá đơn'); return Object.assign([goc, ...to].find(h => h.id === a.where.id), a.data) },
+        },
+        eInvoiceItem: { findMany: async (a: any) => (to.find(h => h.id === a.where.eInvoiceId) || goc).items },
         transaction: { findUnique: async () => { if (o.hongDoc && goc.items.length) throw new Error('mất kết nối'); return phieu } },
-        returnOrder: { findFirst: async (a: any) => (a.where.code === phieuTra.code ? phieuTra : null) },
+        returnOrder: { findFirst: async (a: any) => phieuTra.find(p => p.code === a.where.code) || null, findMany: async (a: any) => phieuTra.filter(p => a.where.OR ? a.where.OR.some((x: any) => x.transactionId === 't1') : a.where.code.in.includes(p.code)) },
         product: { findUnique: async (a: any) => kho.find(h => h.id === a.where.id) || null },
         bundle: { findUnique: async (a: any) => o.combo?.find(c => c.id === a.where.id) || null },
         skuMapping: { findMany: async () => o.anhXa || [] },
@@ -111,6 +125,39 @@ async function dieuChinh(ban: Ban[], o: TuyChon) {
     const gon = (n: number) => String(Number(n.toFixed(6)))
     return { ...kq, dong: kq.items.map((i: any) => `${i._lyDo ? '⚠ ' : ''}${gon(i.quantity)} ${i.unitName} × ${gon(i.unitPrice)}`).join(' + ') }
 }
+/** Gọi thẳng hàm xử lý của một đường (bỏ lớp đăng nhập, phân quyền). */
+async function goiDuong(db: any, method: 'get' | 'post', duong: string, req: any): Promise<{ ma: number; than: any }> {
+    const res: any = { ma: 200, status(m: number) { this.ma = m; return this }, json(b: any) { this.than = b; return this }, send(b: any) { this.than = b; return this }, set() { return this } }
+    await einvoiceRouter.stack.find((l: any) => l.route?.path === duong && l.route.methods[method])!.route!.stack.at(-1)!
+        .handle({ params: {}, query: {}, body: {}, user: { role: 'admin' }, storePrisma: db, ...req } as any, res, () => { })
+    return res
+}
+/** VNPT giả trong bộ nhớ, mã VnptProvider thật vẫn chạy: Fkey nào đã có tờ thì từ chối; tra và tải theo Fkey. */
+function vnptGia() {
+    const to = new Map<string, { so: string; goc: string }>(), gui: string[] = [], dut = { gui: false, tra: false }
+    const dap = (than: any) => new Response(JSON.stringify(than), { headers: { 'Content-Type': 'application/json' } })
+    ;(globalThis as any).fetch = async (url: any, init: any = {}) => {
+        const u = String(url), b = init.body ? JSON.parse(init.body) : {}
+        if (u.includes('/saas/auth')) return dap({ err_code: '0', data: { access_token: 'gia', clientId: 'gia' } })
+        if (u.includes('/ca-config/findAll')) return dap({ data: { datas: [{ actived: 1, flag_valid: 1, serial: 'GIA', type: 'HSM' }] } })
+        if (u.includes('/invoice-adjustment/save-and-publish')) {
+            const fkey = String(b.HDon.Fkey)
+            gui.push(fkey)
+            if (to.has(fkey)) return dap({ err_code: '1', message: `Fkey ${fkey} đã được sử dụng` })
+            to.set(fkey, { so: String(1001 + to.size), goc: String(b.Fkey) })
+            if (dut.gui) throw new Error('đứt mạng (giả)')
+            return dap({ err_code: '0', data: [{ SHDon: to.get(fkey)!.so, MCCQT: 'M' }] })
+        }
+        const t = to.get(String(b.fkey ?? b.lstFkey?.[0]))
+        if (u.includes('/portal/get-pos-by-fkey')) {
+            if (dut.tra) throw new Error('đứt mạng (giả)')
+            return dap({ data: t ? { id: t.so, sHDon: t.so, mCCQT: 'M', statusSend: 1 } : null })
+        }
+        if (u.includes('/portal/download-by-fkeys')) return dap({ data: t ? [`PD94${Buffer.from(`<so>${t.so}</so>`.padEnd(200)).toString('base64')}`] : [] })
+        throw new Error(`nhà cung cấp giả chưa biết ${u}`)
+    }
+    return { to, gui, dut }
+}
 
 async function main() {
     console.log('— Cần điều chỉnh: câu SQL —')
@@ -126,10 +173,14 @@ async function main() {
         ok('A6. nối phiếu trả nhập tay theo số phiếu', sql.includes(`ro."originalInvoice" = t."receiptNumber"`))
         ok('A7. nhánh phiếu bán đã huỷ', /t\.status = 'voided'/.test(sql))
         ok(`A8. trả ở quầy ('completed') được tính, 'pending' thì chưa`, /'completed'/.test(sql) && !/'pending'/.test(sql))
-        ok('A9. mọi nhánh lọc HĐ còn hiệu lực (chưa thay thế, chưa điều chỉnh)',
-            (sql.match(/e\."replacedByInvoiceId" IS NULL/g) || []).length === 5 && (sql.match(/e\."adjustedByInvoiceId" IS NULL/g) || []).length === 5)
+        const dem = (doan: string) => sql.split(doan).length - 1
+        ok('A9. mọi nhánh lọc HĐ bán còn hiệu lực: chưa bị thay thế, không phải tờ điều chỉnh, chưa giảm hết',
+            [`e."replacedByInvoiceId" IS NULL`, `e."invoiceType" <> 'ADJUSTMENT'`, `(da.tien = 0 OR COALESCE(NULLIF(e."totalAmount", 0), t.total) - da.tien > 1000)`].every(d => dem(d) === 5))
         ok('A10. giá trị hàng trả lấy totalRefund trước (quầy: refundAmount = tiền THỰC chi, trừ nợ thì 0đ)',
             sql.includes(`COALESCE(NULLIF(ro."totalRefund", 0), ro."refundAmount")`))
+        ok('A11. xét từng PHIẾU TRẢ đã có tờ điều chỉnh chưa (4 nhánh phiếu trả), không bỏ cả hoá đơn vì đã điều chỉnh một lần',
+            dem(`dc."adjustReturnCode" = ro.code`) === 4 && dem(`"adjustedByInvoiceId" IS NULL`) === 0, [dem(`dc."adjustReturnCode" = ro.code`), dem(`"adjustedByInvoiceId" IS NULL`)])
+        ok('A12. bản ghi lặp cùng số không tính là một tờ', dem(`cu."invoiceNumber" = dc."invoiceNumber"`) === 9, dem(`cu."invoiceNumber" = dc."invoiceNumber"`))
     }
 
     console.log('— Cần điều chỉnh: gộp trùng + nguồn trả —')
@@ -163,6 +214,9 @@ async function main() {
         ok('B7. tổng: 4 dòng, giá trị trả 190.000đ, 1 trả toàn bộ, 0 phiếu huỷ',
             kq.total === 4 && kq.totalRefund === 190_000 && kq.fullReturns === 1 && kq.voidedReceipts === 0 && kq.voidedAmount === 0,
             { total: kq.total, totalRefund: kq.totalRefund, fullReturns: kq.fullReturns, voidedReceipts: kq.voidedReceipts })
+        const lanHai: any = (await hoaDonCanDieuChinh(giaDb([tra(hd('e5', '0000105', { daDieuChinh: 40_000 }), { returnId: 'r5', returnCode: 'RT-5', refundAmount: 30_000 })]))).items[0]
+        ok('B9. trả lần hai ⇒ vẫn hiện, nhãn nói hoá đơn đã giảm bao nhiêu cho lần trước', lanHai?.refundAmount === 30_000 && lanHai?.daDieuChinh === 40_000
+            && /Trả một phần \(30\.000đ\/100\.000đ\).*đã điều chỉnh giảm 40\.000đ cho lần trước/.test(lanHai?.suggestionLabel || ''), lanHai)
         const thua = ['nguonDong', 'txNotes', 'returnChannelId', 'returnRefundMethod', 'returnReason']
         ok('B8. bỏ cột nội bộ khỏi kết quả (ghi chú phiếu, kênh, cách hoàn, lý do)', kq.items.every((r: any) => thua.every(k => !(k in r))),
             Object.keys(kq.items[0] || {}))
@@ -209,6 +263,9 @@ async function main() {
             { total: kq.total, voidedReceipts: kq.voidedReceipts, voidedAmount: kq.voidedAmount, totalRefund: kq.totalRefund })
         const thuTu = kq.items.map((r: any) => r.id).join(',')
         ok('C8. mới nhất lên đầu; không có ngày huỷ thì xếp theo ngày phát hành HĐ', thuTu === 'h1,h2,h3,h4,h5,h6', thuTu)
+        const doDang: any = await hoaDonCanDieuChinh(giaDb([huy(hd('h7', '0000207', { totalAmount: 250_000, txTotal: 250_000, daDieuChinh: 100_000 }), null)]))
+        ok('C9. trả một phần (đã điều chỉnh) rồi huỷ phiếu ⇒ còn phải giảm phần còn lại 150.000đ', doDang.voidedAmount === 150_000 && doDang.items[0]?.refundAmount === 150_000
+            && doDang.items[0]?.totalAmount === 250_000 && /GIẢM nốt 150\.000đ \(trước đó đã giảm 100\.000đ\)/.test(doDang.items[0]?.suggestionLabel || ''), doDang)
     }
 
     console.log('— Cần điều chỉnh: trần + đọc hỏng —')
@@ -240,6 +297,14 @@ async function main() {
             { tongCong: kq.tongCong, lech: kq.lech })
         const rong: any = dungDongDieuChinhToanBo({ totalAmount: 0, items: [] })
         ok('E4. HĐ gốc không có dòng ⇒ báo lỗi, không dựng dòng rỗng', typeof rong.loi === 'string' && !rong.items, rong)
+        const to = (quantity: number, amount: number, vatAmount: number, d: any) => ({ invoiceNumber: '1001', totalAmount: -(amount + vatAmount), items: [{ ...d, quantity, amount, vatAmount }] })
+        const [banh, nuoc] = goc.items, not: any = dungDongDieuChinhToanBo(goc, [to(4, 80_000, 8_000, nuoc), to(2, 100_000, 10_000, banh)])
+        ok('E5. đã điều chỉnh 4 Chai + hết Bánh quy ⇒ chỉ giảm nốt 6 Chai, 132.000đ', not.items?.length === 1 && not.items[0].itemName === 'Nước suối' && not.items[0].quantity === 6
+            && not.items[0].amount === 120_000 && not.items[0].vatAmount === 12_000 && not.tienHoanThucTe === 132_000 && not.lech === 0, not)
+        const het: any = dungDongDieuChinhToanBo(goc, [to(10, 200_000, 20_000, nuoc), to(2, 100_000, 10_000, banh)])
+        ok('E6. đã giảm hết từng dòng ⇒ báo lỗi kèm số tờ', /đã điều chỉnh giảm hết \(số 1001, 1001\)/.test(het.loi || '') && !het.items, het)
+        const doi: any = dungDongDieuChinhToanBo({ totalAmount: 400_000, items: [dongHd(2, 100_000), dongHd(2, 100_000)] }, [to(3, 300_000, 0, dongHd(3, 100_000))])
+        ok('E7. hai dòng giống hệt nhau, tờ trước giảm 3 trong 4 cái ⇒ còn đúng 1 Cái, không ra số âm', doi.items?.map((i: any) => `${i.quantity}:${i.amount}`).join() === '1:100000' && doi.lech === 0, doi.items)
     }
 
     console.log('— Điều chỉnh theo PHIẾU TRẢ: đúng dòng, đúng đơn vị, đúng giá của HĐ gốc —')
@@ -367,9 +432,7 @@ async function main() {
         ok('H22. đọc phiếu bán hỏng ⇒ NÉM lỗi, không báo «không khớp»', le instanceof Error && /mất kết nối/.test(le.message), String(le))
 
         // Gửi mỗi mã phiếu trả (chưa ai xem từng dòng): còn món chưa rõ thì dừng TRƯỚC nhà cung cấp
-        const db = await khoTra(HAI, { mon: mon(1, 1_000_000) }), res: any = { ma: 200, status(m: number) { this.ma = m; return this }, json(b: any) { this.than = b; return this } }
-        await einvoiceRouter.stack.find((l: any) => l.route?.path === '/:id/adjust' && l.route.methods.post)!.route!.stack.at(-1)!
-            .handle({ params: { id: 'hd1' }, body: { returnCode: 'RT-1' }, user: { role: 'admin' }, storePrisma: db } as any, res, () => { })
+        const db = await khoTra(HAI, { mon: mon(1, 1_000_000) }), res = await goiDuong(db, 'post', '/:id/adjust', { params: { id: 'hd1' }, body: { returnCode: 'RT-1' } })
         ok('H23. POST /:id/adjust chỉ gửi mã phiếu trả ⇒ 400 kèm lý do, không gọi mạng, không ghi gì',
             res.ma === 400 && /chưa rõ thuộc dòng nào.*Quạt điện: Hoá đơn gốc có 2 dòng/.test(res.than?.error || '') && !goiMang.length && !db.ghi.length, [res.ma, res.than, goiMang, db.ghi])
     }
@@ -383,6 +446,123 @@ async function main() {
         ok('I2. nhiều dòng cùng tên ⇒ lấy dòng có đơn giá đúng bằng dòng điều chỉnh, vẫn hoà thì hệ số nhỏ',
             /ORDER BY \(ABS\(x\.gia - ABS\(ai\."unitPrice"\)\) > 1\), x\.thu_tu, .*, x\.he_so\s+LIMIT 1/.test(sql))
         ok('I3. chỉ cộng HĐ điều chỉnh đã phát hành', sql.includes(`adj.status IN ('issued','SENT')`))
+
+        // Bốn nơi tính tồn kho thuế: chốt chặn lúc xuất, trang mổ xẻ, bảng tồn, bảng cần nhập thêm
+        const noi: Record<string, string> = { 'chốt chặn': db.sqls.join('\n') }
+        for (const [duong, query] of [['/tax-stock-debug', { sku: 'quat' }], ['/tax-stock', {}], ['/tax-stock-gap', {}]] as const) {
+            const cau: string[] = [], rong = new Proxy({}, { get: () => async () => [] })
+            await goiDuong(new Proxy({}, { get: (_, k) => k === '$queryRawUnsafe' ? async (s: string) => { cau.push(s); return [] } : k === '$executeRawUnsafe' ? async () => 0 : rong }), 'get', duong, { query })
+            noi[duong] = cau.join('\n')
+        }
+        const gon = (s: string) => s.replace(/\s+/g, ' '), khac = (dk: (s: string) => boolean) => Object.entries(noi).filter(([, s]) => !dk(gon(s))).map(([ten]) => ten)
+        const BAN = `FROM "TransactionItem" ti WHERE EXISTS ( SELECT 1 FROM "EInvoice" e WHERE e."transactionId" = ti."transactionId" AND e.status IN ('issued','SENT') AND e."invoiceType" <> 'ADJUSTMENT')`
+        const LOC_PHIEU = `t.status IN ('completed','partial','returned') AND EXISTS`
+        ok('I4. «đã bán» theo hoá đơn còn hiệu lực, KHÔNG theo trạng thái phiếu bán (phiếu huỷ mà hoá đơn chưa điều chỉnh vẫn là đã bán), cả 4 nơi',
+            khac(s => s.includes(BAN) && !s.includes(LOC_PHIEU)).length === 0, khac(s => s.includes(BAN) && !s.includes(LOC_PHIEU)))
+        ok('I5. cộng lại không quá số đã bán của chính phiếu đó, cả 4 nơi', khac(s => s.includes('SUM(LEAST(r.tra, r.ban))')).length === 0, khac(s => s.includes('SUM(LEAST(r.tra, r.ban))')))
+        const LAP = `cu."invoiceNumber" = adj."invoiceNumber" AND cu."invoiceType" = 'ADJUSTMENT' AND cu.status IN ('issued','SENT') AND (cu."createdAt", cu.id) < (adj."createdAt", adj.id)`
+        ok('I6. hai bản ghi điều chỉnh cùng số chỉ cộng một lần, cả 4 nơi', khac(s => s.includes(LAP)).length === 0, khac(s => s.includes(LAP)))
+        ok('I7. hoá đơn gốc đã bị thay thế ⇒ không cộng tờ điều chỉnh cũ, cả 4 nơi', khac(s => s.includes(`goc.status IN ('issued','SENT')`)).length === 0, khac(s => s.includes(`goc.status IN ('issued','SENT')`)))
+    }
+
+    console.log('— Khách trả LẦN HAI: mỗi phiếu trả một tờ điều chỉnh —')
+    {
+        const quat = hang('quat', 'Quạt điện'), BAN: Ban[] = [[quat, 5, 5, 500_000]]
+        const lap = (db: any, body: any, id = 'hd1') => goiDuong(db, 'post', '/:id/adjust', { params: { id }, body })
+        /** Màn «Cần điều chỉnh» gửi các dòng đã xem, mã phiếu trả chỉ nằm trong lý do */
+        const nhuWeb = (code: string, sl: number) => ({ reason: `Khách trả hàng — phiếu trả ${code}`, items: [{ itemName: 'Quạt điện', unitName: 'Cái', quantity: sl, unitPrice: 100_000, vatRate: 0 }] })
+        const may = vnptGia(), db = await khoTra(BAN, { quay: [[0, 1]] })
+        const lan1 = await lap(db, nhuWeb('RT-1', 1))
+        db.lapTra('RT-10', { quay: [[0, 2]] })
+        const lan2 = await lap(db, nhuWeb('RT-10', 2)), that = [...may.to.values()]
+        ok('J1. hai phiếu trả ⇒ nhà cung cấp phát hành HAI tờ, đều giảm hoá đơn bán gốc', lan1.ma === 201 && lan2.ma === 201 && that.map(t => `${t.so}:${t.goc}`).join() === '1001:t1,1002:t1', [lan1.than?.error, lan2.than?.error, that])
+        ok('J2. sổ ghi đúng số của từng tờ, tờ nào mang mã phiếu trả nấy', db.to.map((t: any) => `${t.invoiceNumber}:${t.adjustReturnCode}`).join() === '1001:RT-1,1002:RT-10', db.to)
+        ok('J3. id của bản ghi chính là khoá đã gửi, tính từ mã phiếu trả (đổi cách tính ⇒ bấm lại sau khi đứt mạng sẽ ra tờ thứ hai)',
+            db.to.map((t: any) => t.id).join() === 'hd1A2d630ad4,hd1A9c707c17' && may.gui.join() === 'hd1A2d630ad4,hd1A9c707c17', [db.to.map((t: any) => t.id), may.gui])
+        const mo = await Promise.all(db.to.map((t: any) => goiDuong(db, 'get', '/:id/vnpt-file', { params: { id: t.id } }))), soTo = (m: any) => /<so>(\d+)</.exec(String(m.than))?.[1]
+        const keo = await Promise.all(db.to.map((t: any) => goiDuong(db, 'post', '/:id/sync-vnpt', { params: { id: t.id } })))
+        ok('J4. mở tệp, kéo số của tờ điều chỉnh nào ra đúng tờ đó, không ra hoá đơn gốc', mo.map(soTo).join() === '1001,1002' && keo.map((k: any) => k.than?.data?.vnpt?.soHoaDon).join() === '1001,1002',
+            [mo.map(soTo), keo.map((k: any) => k.than)])
+
+        const dung = async (ten: string, viec: Promise<{ ma: number; than: any }>, ma: number, loi: RegExp) => {
+            const truoc = may.gui.length, kq = await viec
+            ok(ten, kq.ma === ma && loi.test(kq.than?.error || '') && may.gui.length === truoc && db.to.length === 2, [kq.ma, kq.than?.error, may.gui.length - truoc])
+        }
+        await dung('J5. phiếu trả đã có tờ ⇒ 409 kèm số tờ, không gửi gì', lap(db, nhuWeb('RT-1', 1)), 409, /RT-1 đã có hoá đơn điều chỉnh số 1001/)
+        await dung('J6. … xem trước cũng báo', goiDuong(db, 'get', '/:id/adjust-preview', { params: { id: 'hd1' }, query: { returnCode: 'RT-10' } }), 409, /số 1002/)
+        await dung('J7. bấm trên tờ điều chỉnh ⇒ 400, chỉ về hoá đơn gốc', lap(db, nhuWeb('RT-3', 1), db.to[0]?.id), 400, /lập điều chỉnh trên hoá đơn bán gốc/)
+        await dung('J8. giảm quá phần còn lại (đã giảm 300.000đ trên 500.000đ) ⇒ 400 nêu số tiền', lap(db, nhuWeb('RT-3', 3)), 400, /đã điều chỉnh giảm 300\.000đ \(số 1001, 1002\), chỉ còn 200\.000đ/)
+        db.lapTra('RT-3', { quay: [[0, 3]] })
+        await dung('J9. … gửi mỗi mã phiếu trả ⇒ 400, nói dòng đó còn mấy', lap(db, { returnCode: 'RT-3' }), 400, /ghi 5 Cái × 100\.000đ, sau các lần điều chỉnh trước chỉ còn 2/)
+        await dung('J10. mã phiếu trả không có thật ⇒ 404', lap(db, { ...nhuWeb('RT-9', 1), returnCode: 'RT-9' }), 404, /Không tìm thấy phiếu trả RT-9/)
+        const not = await lap(db, { toanBo: true, reason: 'Phiếu bán đã huỷ — phiếu HD1' })
+        ok('J11. huỷ nốt phiếu ⇒ tờ thứ ba giảm đúng 2 Cái còn lại, không gán vào phiếu trả nào', not.ma === 201 && db.to[2]?.invoiceNumber === '1003' && db.to[2].items[0].quantity === 2 && db.to[2].totalAmount === -200_000 && db.to[2].adjustReturnCode === null, [not.than?.error, db.to[2]])
+        const nua = await lap(db, { toanBo: true })
+        ok('J12. … bấm nữa ⇒ 400 đã giảm hết', nua.ma === 400 && /đã điều chỉnh giảm hết/.test(nua.than?.error || '') && may.to.size === 3, [nua.ma, nua.than?.error])
+    }
+    {
+        const quat = hang('quat', 'Quạt điện'), lap = (db: any) => goiDuong(db, 'post', '/:id/adjust', { params: { id: 'hd1' }, body: { returnCode: 'RT-1' } })
+        const may = vnptGia(), db = await khoTra([[quat, 5, 5, 500_000]], { quay: [[0, 1]] })
+        may.dut.tra = true
+        const khongHoi = await lap(db)
+        ok('J13. chưa hỏi được nhà cung cấp xem đã có tờ nào chưa ⇒ 502, không phát hành', khongHoi.ma === 502 && /Chưa hỏi được VNPT/.test(khongHoi.than?.error || '') && !may.gui.length && !db.to.length, [khongHoi.ma, khongHoi.than?.error, may.gui])
+        may.dut.tra = false
+        const gui = (db: any, body: any) => goiDuong(db, 'post', '/:id/adjust', { params: { id: 'hd1' }, body })
+        /** VNPT phát hành xong thì đứt mạng, tra lại cũng hỏng: tờ có thật mà sổ không ghi được gì. */
+        const matSo = async (may: ReturnType<typeof vnptGia>, db: any, body: any) => {
+            const goc = globalThis.fetch, da = may.to.size
+            may.dut.gui = true
+            globalThis.fetch = (async (u: any, i: any) => { if (may.to.size > da) may.dut.tra = true; return goc(u, i) }) as any
+            const kq = await gui(db, body)
+            globalThis.fetch = goc; may.dut.tra = false; may.dut.gui = false
+            return kq
+        }
+        const dut = await matSo(may, db, { returnCode: 'RT-1' })
+        const lai = await lap(db)
+        ok('J14. phát hành xong thì đứt mạng, tra lại cũng hỏng ⇒ 502; bấm lại ⇒ ghi đúng tờ đã có, không ra tờ thứ hai',
+            dut.ma === 502 && lai.ma === 201 && may.to.size === 1 && db.to.map((t: any) => t.invoiceNumber).join() === '1001', [dut.than?.error, lai.than?.error, may.to.size, db.to])
+        const cu = vnptGia(), dbCu = await khoTra([[quat, 5, 5, 500_000]], { quay: [[0, 1]] })
+        cu.to.set('hd1A', { so: '77', goc: 't1' })
+        const buLai = await lap(dbCu)
+        ok('J15. tờ bản cũ đã phát hành (khoá <id>A) mà sổ chưa ghi ⇒ ghi bù số 77, không gửi tờ mới', buLai.ma === 201 && !cu.gui.length && dbCu.to[0]?.invoiceNumber === '77' && dbCu.to[0]?.id === 'hd1A', [buLai.than?.error, cu.gui, dbCu.to])
+        const lap2 = vnptGia(), dbLap = await khoTra([[quat, 5, 5, 500_000]], { quay: [[0, 1]] })
+        const banGhi = (id: string, code: string) => ({ id, transactionId: 't1', invoiceType: 'ADJUSTMENT', status: 'SENT', invoiceNumber: '900', adjustsInvoiceId: 'hd1', adjustReturnCode: code, totalAmount: -100_000, items: [dongHd(1, 100_000)] })
+        dbLap.to.push(banGhi('b1', 'RT-0'), banGhi('b2', 'RT-1'))
+        const that = await lap(dbLap)
+        ok('J16. bản ghi thứ hai cùng số 900 (lỗi cũ để lại) không phải một tờ ⇒ vẫn lập được tờ thật cho phiếu trả đó', that.ma === 201 && lap2.to.size === 1 && dbLap.to[2]?.invoiceNumber === '1001', [that.than?.error, dbLap.to.length])
+        const doi = vnptGia(), dbDoi = await khoTra([[quat, 5, 5, 500_000]], { quay: [[0, 1]] }), hai = await Promise.all([lap(dbDoi), lap(dbDoi)])
+        ok('J17. bấm hai lần cùng lúc ⇒ một tờ, một bản ghi, hai lượt cùng số', doi.to.size === 1 && dbDoi.to.length === 1 && hai.every(h => h.ma === 201 && h.than.data.adjustment.invoiceNumber === '1001'), hai.map(h => [h.ma, h.than?.error]))
+        const tuDo = vnptGia(), dbTuDo = await khoTra([[quat, 5, 5, 500_000]], { quay: [[0, 1]] })
+        for (let i = 0; i < 2; i++) await goiDuong(dbTuDo, 'post', '/:id/adjust', { params: { id: 'hd1' }, body: { reason: 'Giảm theo thoả thuận', items: [dongHd(1, 100_000)] } })
+        ok('J18. hai lần giảm không theo phiếu trả nào ⇒ cũng hai tờ', tuDo.to.size === 2 && dbTuDo.to.map((t: any) => t.invoiceNumber).join() === '1001,1002', dbTuDo.to.length)
+        const giong = vnptGia(), dbGiong = await khoTra([[quat, 2, 2, 200_000], [quat, 2, 2, 200_000]], { quay: [[0, 2]] }), traTiep: number[] = [(await lap(dbGiong)).ma]
+        for (const code of ['RT-2', 'RT-3']) {
+            dbGiong.lapTra(code, { quay: [[code === 'RT-2' ? 1 : 0, code === 'RT-2' ? 2 : 1]] })
+            traTiep.push((await goiDuong(dbGiong, 'post', '/:id/adjust', { params: { id: 'hd1' }, body: { returnCode: code } })).ma)
+        }
+        ok('J19. hoá đơn có hai dòng giống hệt nhau: trả từng dòng thì được cả hai, trả nữa thì hết', traTiep.join() === '201,201,400' && giong.to.size === 2, traTiep)
+
+        const NAM: Ban[] = [[quat, 5, 5, 500_000]], soGhi = (db: any) => db.to.map((t: any) => `${t.invoiceNumber}:${t.status}:${t.adjustReturnCode}:${t.totalAmount}`).join()
+        const suaLyDo = vnptGia(), dbSua = await khoTra(NAM, { quay: [[0, 1]] })
+        await matSo(suaLyDo, dbSua, { reason: 'Khách trả hàng — phiếu trả RT-1', items: [dongHd(1, 100_000)] })
+        const bamLai = await gui(dbSua, { reason: 'Khách trả', items: [dongHd(1, 100_000)] })
+        ok('J20. tờ đã phát hành mà sổ chưa ghi, người lập xoá mất mã phiếu trả rồi bấm lại ⇒ ghi bù đúng tờ của phiếu trả đó, không ra tờ thứ hai',
+            bamLai.ma === 201 && suaLyDo.to.size === 1 && soGhi(dbSua) === '1001:SENT:RT-1:-100000', [bamLai.ma, bamLai.than?.error, suaLyDo.gui, soGhi(dbSua)])
+        const huyGiua = vnptGia(), dbHuy = await khoTra(NAM, { quay: [[0, 1]] })
+        await matSo(huyGiua, dbHuy, { returnCode: 'RT-1' })
+        const het = await gui(dbHuy, { toanBo: true, reason: 'Phiếu bán đã huỷ — phiếu HD1' }), sauHet = soGhi(dbHuy), not = await gui(dbHuy, { toanBo: true })
+        ok('J21. … hoặc phiếu bán bị huỷ ở giữa ⇒ ghi bù tờ của phiếu trả rồi dừng (409); lập lại thì chỉ giảm nốt 400.000đ',
+            het.ma === 409 && /RT-1 đã có hoá đơn điều chỉnh số 1001/.test(het.than?.error || '') && sauHet === '1001:SENT:RT-1:-100000'
+            && not.ma === 201 && huyGiua.to.size === 2 && soGhi(dbHuy) === '1001:SENT:RT-1:-100000,1002:SENT:null:-400000', [het.ma, het.than?.error, sauHet, not.than?.error, soGhi(dbHuy)])
+        const khongMa = vnptGia(), dbKhong = await khoTra(NAM, { quay: [[0, 1]] })
+        await matSo(khongMa, dbKhong, { toanBo: true })
+        const xen = await gui(dbKhong, { returnCode: 'RT-1' })
+        ok('J22. tờ sổ chưa ghi không thuộc phiếu trả nào ⇒ 409 chỉ về cổng nhà cung cấp, không gửi, không ghi', xen.ma === 409 && /số 1001/.test(xen.than?.error || '') && khongMa.to.size === 1 && !dbKhong.to.length, [xen.ma, xen.than?.error, dbKhong.to])
+        const biHuy = vnptGia(), dbBiHuy = await khoTra(NAM, { quay: [[0, 1]] })
+        await lap(dbBiHuy); Object.assign(dbBiHuy.to[0], { status: 'CANCELLED', cancelReason: 'bấm nhầm', cancelledAt: new Date() })
+        const lapLai = await lap(dbBiHuy)
+        ok('J23. tờ bị bấm Huỷ trong sổ (nhà cung cấp vẫn còn) mà lập lại ⇒ bản ghi trở về còn hiệu lực, không ra tờ mới',
+            lapLai.ma === 201 && biHuy.to.size === 1 && soGhi(dbBiHuy) === '1001:SENT:RT-1:-100000' && dbBiHuy.to[0].cancelledAt === null, [lapLai.than?.error, soGhi(dbBiHuy)])
     }
 
     console.log(`\n${dat} đạt, ${hong} hỏng`)

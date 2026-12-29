@@ -14,9 +14,12 @@
  *   1. trùng Fkey + tra ra số  → phải trả THÀNH CÔNG kèm đúng số hoá đơn;
  *   2. trùng Fkey + tra không ra → phải báo đúng bản chất và CẤM phát hành lại;
  *   3. lỗi thật (chứng thư, timeout…) → vẫn phải là lỗi, không được nuốt.
+ *
+ * Thêm 29/12/2026: mỗi lần ĐIỀU CHỈNH một khoá riêng (bản cũ dùng chung '<id>A' nên khách trả lần hai không ra tờ nào mà sổ vẫn ghi);
+ * tra Fkey mà KHÔNG HỎI ĐƯỢC thì phải nói ra, đừng trả lời như là "không có tờ nào".
  */
 
-import { VnptProvider } from '../src/services/einvoice/vnpt'
+import { VnptProvider, fkeyCuaBanGhi, khoaDieuChinh } from '../src/services/einvoice/vnpt'
 
 let dat = 0, hong = 0
 function ok(ten: string, dk: boolean, thucTe?: any) {
@@ -112,6 +115,42 @@ async function main() {
         const r: any = await p[timHamPhatHanh(p)](CONFIG, DATA)
         ok('thành công', r.success === true, r)
         ok('không gọi tra Fkey thừa', soLanTra() === 0, soLanTra())
+    }
+
+    console.log('\n▶ Điều chỉnh nhiều lần → mỗi lần một khoá\n')
+
+    {
+        const ID = 'cmyaaaaaaaaaaaaaaaaaaaaaa', k1 = khoaDieuChinh(ID, 'phiếu trả RT-1'), k2 = khoaDieuChinh(ID, 'phiếu trả RT-2')
+        ok('hai phiếu trả → hai khoá', k1 !== k2, [k1, k2])
+        ok('cùng phiếu trả → cùng khoá (bấm lại thì nhận ra tờ đã phát hành)', khoaDieuChinh(ID, 'phiếu trả RT-1') === k1)
+        ok('vừa khuôn Fkey: chữ và số, tối đa 36', [k1, khoaDieuChinh('a'.repeat(40), 'x')].every(k => /^[A-Za-z0-9]{1,36}$/.test(k)), k1)
+        const dieuChinh = (id: string) => fkeyCuaBanGhi({ id, transactionId: 'tx1', invoiceType: 'ADJUSTMENT', adjustsInvoiceId: ID })
+        ok('tờ điều chỉnh mới: khoá chính là id của bản ghi', dieuChinh(k1) === k1, dieuChinh(k1))
+        ok('tờ điều chỉnh lập bằng bản cũ (id thường): <id gốc>A', dieuChinh('cmybbbbbbbbbbbbbbbbbbbbbb') === `${ID}A`, dieuChinh('cmybbbbbbbbbbbbbbbbbbbbbb'))
+        ok('hoá đơn thay thế: <id bị thay>R', fkeyCuaBanGhi({ id: 'x', transactionId: 'tx1', invoiceType: 'REPLACEMENT', replacesInvoiceId: ID }) === `${ID}R`)
+        ok('hoá đơn bán: mã phiếu bán', fkeyCuaBanGhi({ id: 'x', transactionId: 'tx-1', invoiceType: 'SALE' }) === 'tx1')
+    }
+
+    console.log('\n▶ Tra Fkey: "không có" khác "không hỏi được"\n')
+
+    {
+        const p: any = new (VnptProvider as any)()
+        p.login = async () => { throw new Error('mất mạng (giả)') }
+        const hong = await p.findByFkey(CONFIG, 'x')
+        ok('không đăng nhập được → found = false KÈM lý do', hong.found === false && /mất mạng/.test(hong.loi || ''), hong)
+        p.login = async () => ({ token: 'x' })
+        p.traFkey = async () => ({ found: false })
+        const khongCo = await p.findByFkey(CONFIG, 'x')
+        ok('hỏi được, không có tờ nào → không kèm lý do', khongCo.found === false && !khongCo.loi, khongCo)
+
+        let lanVao = 0; const daTra: string[] = []
+        p.login = async () => { lanVao++; return { token: 'x' } }
+        p.traFkey = async (_: any, k: string) => { daTra.push(k); return k === 'b' ? { found: true, invoiceNumber: '12' } : { found: false } }
+        const nhieu = await p.timTrongCacFkey(CONFIG, ['a', 'b', 'c'])
+        ok('tra nhiều khoá: đăng nhập một lần, dừng ở tờ đầu tiên có thật', nhieu.fkey === 'b' && nhieu.invoiceNumber === '12' && lanVao === 1 && daTra.join() === 'a,b', [nhieu, lanVao, daTra])
+        p.traFkey = async () => { throw new Error('đứt mạng (giả)') }
+        const dut = await p.timTrongCacFkey(CONFIG, ['a'])
+        ok('… đứt mạng giữa chừng → kèm lý do, không coi là «không có»', dut.found === false && /đứt mạng/.test(dut.loi || ''), dut)
     }
 
     console.log(`\n${dat}/${dat + hong} ca đạt`)

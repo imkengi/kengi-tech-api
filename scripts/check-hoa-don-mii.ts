@@ -93,7 +93,7 @@ function csdl(k: KichBan = {}) {
                 return (k.vuTra || []).filter(v => v.sn === p[0] && v.trangThai !== 'DA_HUY')
             }
             if (sql.includes('"ImportReceiptItem"')) return (p[0] as string[]).map(s => ({ k: s, q: k.tonNhap ?? 50 }))
-            if (sql.includes('FROM "TransactionItem" i JOIN "Transaction" t')) return []
+            if (sql.includes(`e."invoiceType" <> 'ADJUSTMENT'`)) return []
             if (sql.includes(`adj."invoiceType" = 'ADJUSTMENT'`)) return []
             throw new Error(`SQL lạ: ${sql.slice(0, 80)}`)
         },

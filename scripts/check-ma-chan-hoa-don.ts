@@ -256,11 +256,11 @@ function taoPrisma(db: Db, o: { choGhi?: boolean; hong?: string[]; sauDocNhap?: 
         }
         return [...theo.values()].sort((a, b) => a.ngay.localeCompare(b.ngay))
     }
-    // "Đã bán" = dòng GỐC của phiếu đã có HĐ issued/SENT, COALESCE(NULLIF(baseQuantity,0), quantity)
+    // "Đã bán" = dòng GỐC của phiếu có HĐ issued/SENT, kể cả phiếu đã huỷ (HĐ còn hiệu lực), COALESCE(NULLIF(baseQuantity,0), quantity)
     const daBan = (keys: string[]) => {
         const tong: Record<string, number> = {}
         for (const t of Object.values(db.phieu)) {
-            if (!TRANG_THAI_BAN.includes(t.status) || !daXuatHd(db, t.id)) continue
+            if (!daXuatHd(db, t.id)) continue
             for (const it of t.items) {
                 const k = khoa(it.sku)
                 if (!keys.includes(k)) continue
@@ -283,7 +283,7 @@ function taoPrisma(db: Db, o: { choGhi?: boolean; hong?: string[]; sauDocNhap?: 
                 o.sauDocNhap?.(++lanDocNhap)
                 return kq
             }
-            if (sql.includes('FROM "TransactionItem" i JOIN "Transaction" t')) { vo('daBan'); return daBan(params[0]) }
+            if (sql.includes(`e."invoiceType" <> 'ADJUSTMENT'`)) { vo('daBan'); return daBan(params[0]) }
             if (sql.includes(`adj."invoiceType" = 'ADJUSTMENT'`)) { vo('traLai'); return theoKhoa(db.traLai, params[0]) }
             if (sql.includes(`LIKE 'ONLINE-SPE-%'`)) return []
             if (sql.includes('"DeviceToken"')) return []

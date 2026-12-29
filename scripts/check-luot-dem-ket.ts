@@ -321,7 +321,7 @@ function csdlGia(n: number, khi: Khi = () => { }, o: { combo?: boolean; cauHinh?
             // Cửa hàng không bán Shopee MII: chưa có bảng khiếu nại riêng của kênh này; cũng chưa có bảng giữ số phí của đơn đã dọn
             if (/to_regclass\('"(Mii(TraHang|DoiSoat)|PhiSanDon)"'\)/.test(sql)) { await khi('dò bảng MII', ''); return [{ co: false }] }
             if (sql.includes('"ImportReceiptItem"')) { await khi('tồn nhập', ''); return [{ k: 'test-x', q: 10_000 }] }
-            if (sql.includes('FROM "TransactionItem" i JOIN "Transaction" t') || sql.includes(`adj."invoiceType" = 'ADJUSTMENT'`)) return []
+            if (sql.includes(`e."invoiceType" <> 'ADJUSTMENT'`) || sql.includes(`adj."invoiceType" = 'ADJUSTMENT'`)) return []
             if (sql.includes(`LIKE 'ONLINE-SPE-%'`)) { await khi('soát HĐ đã xuất', ''); return [] }
             if (sql.includes('"DeviceToken"')) return []
             throw new Error(`SQL lạ (bộ soát chưa biết): ${sql.replace(/\s+/g, ' ').slice(0, 80)}`)

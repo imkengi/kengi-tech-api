@@ -26,6 +26,7 @@
 // Config cũ đang lưu https://gateway-hst.vnpt-invoice.com.vn (host bộ cũ) —
 // provider tự thử lần lượt các ứng viên gốc và nhớ gốc nào đăng nhập được.
 
+import { createHash } from 'node:crypto'
 import { IEInvoiceProvider, EInvoiceProviderConfig, EInvoiceData, IssueResult, CancelResult, ConnectionTestResult } from './types'
 import { AN_HAN_MS, coHan, laLoiQuaHan } from '../../lib/coHan'
 import { moTaLoi } from '../../lib/gomLoi'
@@ -66,6 +67,32 @@ const laQuaHan = (e: any): boolean => laLoiQuaHan(e) || e?.quaHan === true
  * Fkey đó để trỏ về hoá đơn gốc). */
 export function vnptFkey(src: string): string {
     return String(src || '').replace(/[^A-Za-z0-9]/g, '').slice(0, 36)
+}
+
+const dauKhoaDieuChinh = (idGoc: string): string => `${vnptFkey(idGoc).slice(0, 27)}A`
+
+/**
+ * Fkey của tờ ĐIỀU CHỈNH: mỗi việc một khoá riêng, bấm lại cùng việc thì ra đúng khoá cũ. `viec` = phiếu trả nào, hoặc lần thứ mấy khi không theo phiếu trả.
+ *
+ * Trước 29/12/2026 mọi lần điều chỉnh của một hoá đơn dùng chung '<id gốc>A'. Khách trả lần hai thì VNPT báo trùng Fkey, máy tra ra tờ LẦN ĐẦU rồi ghi thêm
+ * một bản ghi mang số của tờ đó: tờ thứ hai không hề được phát hành mà sổ ghi là có.
+ */
+export function khoaDieuChinh(idGoc: string, viec: string): string {
+    return `${dauKhoaDieuChinh(idGoc)}${createHash('sha256').update(viec).digest('hex').slice(0, 8)}`
+}
+
+/**
+ * Fkey bên VNPT của một bản ghi hoá đơn, để tra số, tải tệp, điều chỉnh, ghi bù.
+ *  - bán hàng: mã phiếu bán;
+ *  - thay thế: '<id hoá đơn bị thay>R';
+ *  - điều chỉnh: chính là id của bản ghi (xem khoaDieuChinh). Tờ lập trước 29/12/2026 mang id thường ⇒ '<id hoá đơn gốc>A'.
+ */
+export function fkeyCuaBanGhi(h: { id: string; transactionId?: string | null; invoiceType?: string | null; adjustsInvoiceId?: string | null; replacesInvoiceId?: string | null }): string {
+    if (h.invoiceType === 'ADJUSTMENT' && h.adjustsInvoiceId) {
+        return vnptFkey(h.id.startsWith(dauKhoaDieuChinh(h.adjustsInvoiceId)) ? h.id : `${h.adjustsInvoiceId}A`)
+    }
+    if (h.invoiceType === 'REPLACEMENT' && h.replacesInvoiceId) return vnptFkey(`${h.replacesInvoiceId}R`)
+    return vnptFkey(h.transactionId || h.id)
 }
 
 // Nhớ gốc API đăng nhập được theo apiUrl cấu hình (đỡ dò lại mỗi lần phát hành)
@@ -158,8 +185,7 @@ export class VnptProvider implements IEInvoiceProvider {
      * Lời gọi PHÁT HÀNH hoá đơn BÁN. Hỏng giữa chừng — quá hạn, đứt mạng — thì KHÔNG biết VNPT đã phát hành hay chưa, nên tra
      * lại theo Fkey (chỉ đọc) trước khi báo hỏng: đã có số thì đó là thành công, đừng để hoá đơn thật nằm ngoài sổ tới lượt sau.
      * Tra chưa thấy thì ném lỗi gốc; chạy lại vẫn an toàn vì VNPT chống trùng theo Fkey.
-     * CHỈ dùng cho hoá đơn bán: Fkey của nó là CHÍNH phiếu bán nên tra ra là đúng tờ đó. Điều chỉnh/thay thế mang Fkey của hoá
-     * đơn gốc + 'A'/'R' — tra ra có thể là bản điều chỉnh LẦN TRƯỚC, ghi nhận nhầm là cộng tồn kho thuế hai lần.
+     * CHỈ dùng cho hoá đơn bán. Điều chỉnh tự tra lại ở POST /einvoice/:id/adjust, theo khoá riêng của từng lần (khoaDieuChinh).
      */
     private async phatHanh(s: SaasSession, body: any, fkey: string): Promise<
         { r: { status: number; json: any; raw: string }; daCo?: undefined } | { daCo: IssueResult; r?: undefined }> {
@@ -505,12 +531,28 @@ export class VnptProvider implements IEInvoiceProvider {
      * Dùng để cứu trường hợp phát hành sang VNPT xong nhưng lưu DB hỏng: hoá đơn
      * có thật bên thuế mà hệ thống trắng thông tin, phát hành lại thì VNPT chặn
      * vì trùng Fkey → tra về rồi ghi bản ghi cho khớp.
+     * `loi` có = KHÔNG HỎI ĐƯỢC (đứt mạng, đăng nhập hỏng), khác hẳn «VNPT không có tờ này»: nơi sắp phát hành phải dừng, đừng coi là chưa có.
      */
-    async findByFkey(config: EInvoiceProviderConfig, fkey: string): Promise<{ found: boolean; invoiceNumber?: string; lookupCode?: string; messageCode?: string; sent?: boolean; raw?: any }> {
+    async findByFkey(config: EInvoiceProviderConfig, fkey: string): Promise<{ found: boolean; loi?: string; invoiceNumber?: string; lookupCode?: string; messageCode?: string; sent?: boolean; raw?: any }> {
         try {
             return await this.traFkey(await this.login(config), fkey)
-        } catch {
+        } catch (e: any) {
+            return { found: false, loi: moTaLoi(e) }
+        }
+    }
+
+    /** Tra lần lượt nhiều Fkey trên MỘT phiên đăng nhập, dừng ở tờ ĐẦU TIÊN có thật (`fkey` = khoá của tờ đó). `loi` như findByFkey. */
+    async timTrongCacFkey(config: EInvoiceProviderConfig, fkeys: string[]): Promise<{ found: boolean; fkey?: string; loi?: string; invoiceNumber?: string; lookupCode?: string }> {
+        if (!fkeys.length) return { found: false }
+        try {
+            const s = await this.login(config)
+            for (const fkey of fkeys) {
+                const kq = await this.traFkey(s, fkey)
+                if (kq.found) return { found: true, fkey, invoiceNumber: kq.invoiceNumber, lookupCode: kq.lookupCode }
+            }
             return { found: false }
+        } catch (e: any) {
+            return { found: false, loi: moTaLoi(e) }
         }
     }
 

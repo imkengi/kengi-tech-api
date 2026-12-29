@@ -13678,7 +13678,7 @@ router.post('/einvoice-fkey-repair', async (req: Request, res: Response) => {
         const cfgRow: any = await getActiveConfig(prisma).catch(() => null)
         if (!cfgRow) return res.status(400).json({ success: false, error: 'Cửa hàng chưa cấu hình nhà cung cấp hoá đơn điện tử' })
 
-        const { VnptProvider, vnptFkey } = await import('../services/einvoice/vnpt')
+        const { VnptProvider, fkeyCuaBanGhi } = await import('../services/einvoice/vnpt')
         const vnpt: any = new (VnptProvider as any)()
 
         const ds: any[] = await prisma.eInvoice.findMany({
@@ -13696,10 +13696,7 @@ router.post('/einvoice-fkey-repair', async (req: Request, res: Response) => {
         const ketQua: any[] = []
         let suaDuoc = 0, khongThay = 0
         for (const h of ungVien) {
-            // Fkey theo loại hoá đơn — cùng công thức với luồng phát hành
-            const fkey = h.invoiceType === 'ADJUSTMENT' && h.adjustsInvoiceId ? vnptFkey(`${h.adjustsInvoiceId}A`)
-                : h.invoiceType === 'REPLACEMENT' && h.replacesInvoiceId ? vnptFkey(`${h.replacesInvoiceId}R`)
-                    : vnptFkey(h.transactionId || h.id)
+            const fkey = fkeyCuaBanGhi(h)
             let kq: any
             try { kq = await vnpt.findByFkey(cfgRow, fkey) } catch (e: any) { kq = { found: false, loi: String(e?.message || e) } }
 
