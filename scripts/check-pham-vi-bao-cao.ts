@@ -142,6 +142,9 @@ async function main() {
     ca('E2 lịch sử thẻ kho: điều kiện chi nhánh nằm trong AND (không đè OR tìm kiếm)', /whereChiNhanh\(await phamViBaoCao\(req\)\)/.test(lichSu) && /where\.AND = \[/.test(lichSu))
     const tc = doc('src/routes/financialReports.ts')
     ca('E3 Tài chính: khoá đệm mang phạm vi', /reports:financial:\$\{khoaPhamVi\(pv\)\}:\$\{period\}/.test(tc))
+    ca('E3b Tài chính: giá vốn + số bán theo ĐƠN VỊ GỐC (28/12/2026 — nhân ti.quantity thì bán 1 Thùng 6 cái chỉ tính vốn 1 cái)',
+        /SL_GOC = 'COALESCE\(NULLIF\(ti\."baseQuantity", 0\), ti\.quantity\)'/.test(tc) && (tc.match(/\$\{SL_GOC\}/g) || []).length === 4
+        && !/costPrice[^\n]{0,20}\* ?ti\.quantity\b/.test(tc.replace(/queryBQ\([^\n]*/g, '')))
     ca('E4 Tài chính: chọn chi nhánh thì KHÔNG đi BigQuery (bảng BQ không có chi nhánh)', /isBigQueryEnabled\(\) && !pv\.id/.test(tc))
     ca('E5 Tài chính: mọi câu Transaction / Expense có kỳ đều lọc chi nhánh', (tc.match(/sqlChiNhanh\(/g) || []).length >= 9, (tc.match(/sqlChiNhanh\(/g) || []).length)
     ca('E6 Tài chính: công nợ khách không tách được ⇒ null + kê tên, không ghi 0', /coCn \? Promise\.resolve\(null\)/.test(tc) && /chungCaCuaHang: coCongNo \? \[\] : \['accountsReceivable', 'debtCollected'\]/.test(tc))

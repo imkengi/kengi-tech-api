@@ -144,6 +144,106 @@ export function donViCuaDong(
     return { donVi: null, heSo }
 }
 
+/* ═══════════════════════════════════════════════════════════════════════════════
+ *  TRẢ THEO TỪNG DÒNG PHIẾU — 28/12/2026
+ *
+ *  Một phiếu có thể có nhiều dòng CÙNG MÃ: 1 Thùng + 2 Cái, hoặc cùng đơn vị mà khác giá. Trước đây trả hàng chỉ nhận mã hàng rồi chia lần lượt từ
+ *  dòng trên xuống ⇒ khách trả 1 Cái 990.000 mà máy hoàn 1 Thùng 5.400.000 và cộng kho 6. Nay nơi gọi gửi kèm `dongId` (id dòng, có ở lượt xem
+ *  trước); chỉ gửi mã hàng thì vẫn chia như cũ (app bản cũ, tích hợp ngoài).
+ *
+ *  ReturnItem không lưu dòng nào — chỉ mã, số lượng theo đơn vị đã bán và đơn giá thực hoàn — nên số đã trả của từng dòng ở các lần TRƯỚC phải suy
+ *  lại: chiaSoDaTra khớp mã + đơn giá thực hoàn, phần không khớp giá nào mới chia theo thứ tự dòng.
+ * ═══════════════════════════════════════════════════════════════════════════════ */
+export interface DongPhieuTra { id: string; productId: string; quantity: number; lineTotal: number }
+/** Phần của phiếu bán cần để tính giá thực trả: `giamGiaPhieu` = tienGiamGiaPhieu(phiếu) (lib/autoJournal). */
+export interface PhieuTinhTra { subtotal: number; giamGiaPhieu: number }
+export interface MonDaTra { productId?: string | null; quantity?: number | null; unitPrice?: number | null }
+
+/** Tiền thật của cả dòng: thành tiền (đã trừ chiết khấu dòng) bớt phần giảm giá của cả phiếu, chia theo tỷ trọng. */
+const tienThucCuaDong = (d: { lineTotal: number }, p: PhieuTinhTra): number =>
+    d.lineTotal - (p.subtotal > 0 ? p.giamGiaPhieu * (d.lineTotal / p.subtotal) : 0)
+
+/** Tiền hàng hoàn khi trả `sl` đơn vị của dòng (chưa gồm VAT). */
+export function giaTriTraCuaDong(d: { quantity: number; lineTotal: number }, sl: number, p: PhieuTinhTra): number {
+    if (!d.quantity || !(sl > 0)) return 0
+    return Math.round(tienThucCuaDong(d, p) * sl / d.quantity)
+}
+
+/**
+ * Chia các món đã trả xuống từng dòng phiếu. `theoDong`: id dòng → số đã trả (theo đơn vị của dòng); `dongCuaMon[k]`: dòng của món thứ k (null =
+ * mã không có trên phiếu, hoặc dòng đã hết chỗ).
+ *
+ * Mỗi món trong phiếu trả là của ĐÚNG MỘT dòng, đơn giá = tiền hoàn / số lượng làm tròn đồng ⇒ lệch giá thực của dòng không quá 1đ. Món khớp giá được
+ * xếp trước HẾT, rồi mới tới món không khớp (phiếu trả lập trước 02/12/2026 ghi giá gộp) — xếp lẫn thì món không rõ giá giành mất chỗ của món rõ.
+ * Hai dòng cùng mã cùng giá mà khác đơn vị (chỉ gặp ở quà tặng 0đ) thì không phân biệt được ⇒ theo thứ tự dòng.
+ */
+export function chiaSoDaTra(dong: DongPhieuTra[], daTra: MonDaTra[], p: PhieuTinhTra): { theoDong: Map<string, number>; dongCuaMon: Array<string | null> } {
+    const theoDong = new Map<string, number>(dong.map(d => [d.id, 0]))
+    const dongCuaMon: Array<string | null> = daTra.map(() => null)
+    const con = daTra.map(m => Math.max(0, Number(m?.quantity) || 0))
+    const conCho = (d: DongPhieuTra) => Math.max(0, d.quantity - (theoDong.get(d.id) || 0))
+    const xep = (k: number, d: DongPhieuTra) => {
+        const n = Math.min(con[k]!, conCho(d))
+        if (!(n > 0)) return
+        theoDong.set(d.id, (theoDong.get(d.id) || 0) + n)
+        con[k] = con[k]! - n
+        dongCuaMon[k] ??= d.id
+    }
+    daTra.forEach((m, k) => {
+        if (!m?.productId || m.unitPrice == null) return
+        const khop = dong.filter(d => d.productId === m.productId && d.quantity > 0
+            && Math.abs(tienThucCuaDong(d, p) / d.quantity - Number(m.unitPrice)) <= 1.001)
+        const du = khop.find(d => conCho(d) >= con[k]!)
+        for (const d of du ? [du] : khop) xep(k, d)
+    })
+    daTra.forEach((m, k) => {
+        if (m?.productId) for (const d of dong) if (d.productId === m.productId) xep(k, d)
+    })
+    return { theoDong, dongCuaMon }
+}
+
+/** Gắn `donVi` + `heSo` cho từng món của các phiếu trả (ReturnItem không lưu đơn vị) để giao diện ghi được «1 Thùng», «1 Cái». */
+export function ganDonViMonTra<T extends { status?: string | null; items?: any[] | null }>(phieuTra: T[], dong: Array<DongPhieuTra & { product?: any }>, p: PhieuTinhTra): T[] {
+    const theoMon = new Map<any, { donVi: string | null; heSo: number }>()
+    const suy = (mon: any[]) => {
+        const { dongCuaMon } = chiaSoDaTra(dong, mon, p)
+        mon.forEach((m, k) => {
+            const d = dong.find(x => x.id === dongCuaMon[k])
+            if (d) theoMon.set(m, donViCuaDong(d, d.product))
+        })
+    }
+    // Phiếu trả bị từ chối / huỷ không chiếm chỗ của phiếu còn hiệu lực ⇒ suy riêng từng phiếu
+    const hieuLuc = (r: T) => !PHIEU_TRA_KHONG_TINH.includes(String(r.status))
+    suy(phieuTra.filter(hieuLuc).flatMap(r => r.items || []))
+    for (const r of phieuTra) if (!hieuLuc(r)) suy(r.items || [])
+    return phieuTra.map(r => ({ ...r, items: (r.items || []).map(m => ({ ...m, ...(theoMon.get(m) || { donVi: null, heSo: 1 }) })) }))
+}
+
+/**
+ * Giá vốn hàng đã nhập lại kho của một phiếu trả, để GHI BÙ bút toán Nợ 156 / Có 632 (Đối chiếu sổ sách, Đồng bộ bút toán).
+ * Số lượng lấy ở THẺ KHO — đúng số đã cộng vào tồn, theo đơn vị gốc. ReturnItem.quantity của phiếu trả ở quầy tính theo đơn vị ĐÃ BÁN: trả 1 Thùng
+ * 6 cái mà nhân giá vốn 1 cái là ghi thiếu 5 cái. Mã không có dòng thẻ kho nào theo phiếu trả này ⇒ dùng số trên phiếu trả như trước.
+ */
+export async function giaVonHangTraLai(prisma: any, ret: { code: string; items?: any[] | null }): Promise<number> {
+    const soLuong = new Map<string, number>()
+    for (const i of ret.items || []) {
+        if (i?.productId && i.restocked) soLuong.set(i.productId, (soLuong.get(i.productId) || 0) + (Number(i.quantity) || 0))
+    }
+    if (!soLuong.size) return 0
+    const theKho: any[] = await prisma.inventoryTransaction.findMany({
+        where: { type: 'return', referenceId: ret.code, productId: { in: [...soLuong.keys()] } },
+        select: { productId: true, quantity: true },
+    }) || []
+    const daNhap = new Map<string, number>()
+    for (const t of theKho) daNhap.set(t.productId, (daNhap.get(t.productId) || 0) + (Number(t.quantity) || 0))
+    let giaVon = 0
+    for (const [ma, sl] of soLuong) {
+        const sp = await prisma.product.findUnique({ where: { id: ma }, select: { costPrice: true } })
+        giaVon += (Number(sp?.costPrice) || 0) * (daNhap.get(ma) ?? sl)
+    }
+    return giaVon
+}
+
 /** Nợ còn lại của MỘT phiếu bán: chỉ phiếu 'partial'; trừ phần đã trừ nợ bằng hàng trả. */
 export function noConLaiCuaPhieu(t: { status?: string | null; total?: number | null; amountReceived?: number | null }, truNo = 0): number {
     if (t?.status !== 'partial') return 0

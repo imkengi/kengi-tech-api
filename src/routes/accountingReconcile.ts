@@ -22,7 +22,7 @@ import { errMsg } from '../lib/errorResponse'
 import { createJournalEntriesForTransaction, type LoiBut } from '../lib/autoJournal'
 import { postImportReceiptJournal, postExpenseJournal, traNccDaCoTrenSo, postReturnJournal, postReturnCashOut, postStockAdjustJournal } from '../lib/autoJournalPurchase'
 import { soatSoSach, LOAI_KHO_DA_CO_BUT_TOAN } from '../lib/reconcile'
-import { TRANG_THAI_TRA_VAO_SO, boPhieuTraDonSanDaHuy, canButToanChiTien, cachChiTienCuaPhieuTra } from '../lib/traHangPhieu'
+import { TRANG_THAI_TRA_VAO_SO, boPhieuTraDonSanDaHuy, canButToanChiTien, cachChiTienCuaPhieuTra, giaVonHangTraLai } from '../lib/traHangPhieu'
 import { requirePermission } from '../middleware/permissionMiddleware'
 import { ROLE_PERMISSIONS } from '../lib/rolePermissions'
 import { ngayVN, mocNgayLoc } from '../lib/vnTime'
@@ -186,12 +186,7 @@ router.post('/reconcile/fix', authMiddleware, GHI_BU, async (req: AuthRequest, r
         for (const ret of retsLo) {
             // Đã giảm doanh thu, chỉ thiếu phần tiền chi lại khách
             if (daGhi(`RET-${ret.code}`)) { await ghiChi(ret); continue }
-            let giaVon = 0
-            for (const it of (ret as any).items ?? []) {
-                if (!it.productId || !it.restocked) continue
-                const p = await prisma.product.findUnique({ where: { id: it.productId }, select: { costPrice: true } })
-                giaVon += (p?.costPrice ?? 0) * (it.quantity ?? 0)
-            }
+            const giaVon = await giaVonHangTraLai(prisma, ret as any)
             let vatTra = 0
             if (ret.transactionId) {
                 const goc = await prisma.transaction.findUnique({ where: { id: ret.transactionId }, select: { tax: true, total: true } })

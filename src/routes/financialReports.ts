@@ -8,6 +8,12 @@ import { phamViBaoCao, khoaPhamVi, whereChiNhanh, sqlChiNhanh, sqlTonChiNhanh, C
 
 const router = Router()
 
+/* Số lượng theo ĐƠN VỊ GỐC của một dòng bán (1 Thùng 6 cái = 6) — cùng công thức với lib/queries.ts. Product.costPrice là giá vốn của MỘT đơn vị
+ * gốc ⇒ giá vốn phải nhân số này. Trước 28/12/2026 trang này nhân ti.quantity (số theo đơn vị bán): bán 1 Thùng 6 cái chỉ tính vốn 1 cái, lãi
+ * hiện cao hơn thật. Bản ghi cũ chưa có baseQuantity (= 0) thì dùng quantity.
+ * (Nhánh BigQuery bên dưới chưa sửa được: bảng transaction_items ở đó không có cột này, và routes/sync.ts chưa đẩy dòng hàng nào lên.) */
+const SL_GOC = 'COALESCE(NULLIF(ti."baseQuantity", 0), ti.quantity)'
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // GET /api/reports/financial?period=thisMonth|lastMonth|3months|6months|year
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -200,7 +206,7 @@ async function buildReportFromPrisma(prisma: any, startDate: Date, endDate: Date
                 COALESCE(SUM(t.tax), 0) AS total_tax,
                 COUNT(DISTINCT t.id) AS total_orders,
                 COALESCE((
-                    SELECT SUM(p.\"costPrice\" * ti.quantity)
+                    SELECT SUM(p.\"costPrice\" * ${SL_GOC})
                     FROM \"TransactionItem\" ti
                     JOIN \"Transaction\" t2 ON t2.id = ti.\"transactionId\"
                     LEFT JOIN \"Product\" p ON p.id = ti.\"productId\"
@@ -293,7 +299,7 @@ async function buildReportFromPrisma(prisma: any, startDate: Date, endDate: Date
              ) d
              LEFT JOIN (
                 SELECT date_trunc('${bucketUnit}', t2.\"createdAt\" + interval '7 hours') AS bucket,
-                       SUM(p.\"costPrice\" * ti.quantity) AS cogs
+                       SUM(p.\"costPrice\" * ${SL_GOC}) AS cogs
                 FROM \"TransactionItem\" ti
                 JOIN \"Transaction\" t2 ON t2.id = ti.\"transactionId\"
                 LEFT JOIN \"Product\" p ON p.id = ti.\"productId\"
@@ -330,8 +336,8 @@ async function buildReportFromPrisma(prisma: any, startDate: Date, endDate: Date
                 ti.\"productId\" AS product_id,
                 MAX(ti.\"productName\") AS name,
                 COALESCE(SUM(ti.\"lineTotal\"), 0) AS revenue,
-                COALESCE(SUM(ti.quantity), 0) AS quantity,
-                COALESCE(SUM(COALESCE(p.\"costPrice\", 0) * ti.quantity), 0) AS cost
+                COALESCE(SUM(${SL_GOC}), 0) AS quantity,
+                COALESCE(SUM(COALESCE(p.\"costPrice\", 0) * ${SL_GOC}), 0) AS cost
              FROM \"TransactionItem\" ti
              JOIN \"Transaction\" t ON t.id = ti.\"transactionId\"
              LEFT JOIN \"Product\" p ON p.id = ti.\"productId\"

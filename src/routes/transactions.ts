@@ -16,7 +16,9 @@ import { nguonCuaPhieu, nguonThatCuaPhieu, nguonThatCuaCacPhieu, lyDoChanPhieu, 
 import { ngayButToan } from '../lib/vnTime'
 import { BAN_LUI_TOI_DA_NGAY, SO_PHIEU_MAY, chuBoPhieu, gioBanCuaMay, laPhieuDaGhi } from '../lib/banNgoaiTuyen'
 import { khoaSoChan } from '../lib/periodLock'
-import { traHangTheoPhieu, noConLaiCuaPhieu, phanTruNoCuaPhieuTra, cachHoanPhieuTra, donViCuaDong, PHIEU_TRA_KHONG_TINH } from '../lib/traHangPhieu'
+import {
+    traHangTheoPhieu, noConLaiCuaPhieu, phanTruNoCuaPhieuTra, cachHoanPhieuTra, donViCuaDong, giaTriTraCuaDong, chiaSoDaTra, ganDonViMonTra, PHIEU_TRA_KHONG_TINH,
+} from '../lib/traHangPhieu'
 import { postReturnJournal, postReturnCashOut } from '../lib/autoJournalPurchase'
 import { emitStockChanged, webhooksActive, emitEntityEvent } from '../lib/webhookDispatch'
 import { moTaLoi } from '../lib/gomLoi'
@@ -882,7 +884,10 @@ router.get('/:id', authMiddleware, requirePermission('pos.view'), async (req: Au
                 nhanNguon: NHAN_NGUON[nguon],
                 viecDuocLam: viec,
                 lyDoKhongLam,
-                phieuTra: phieuTra ? phieuTra.map((r: any) => ({ ...r, truNo: phanTruNoCuaPhieuTra(r), createdAt: r.createdAt?.toISOString?.() ?? r.createdAt })) : null,
+                phieuTra: phieuTra
+                    ? ganDonViMonTra<any>(phieuTra, transaction.items as any, { subtotal: Number(transaction.subtotal) || 0, giamGiaPhieu: tienGiamGiaPhieu(transaction as any) })
+                        .map((r: any) => ({ ...r, truNo: phanTruNoCuaPhieuTra(r), createdAt: r.createdAt?.toISOString?.() ?? r.createdAt }))
+                    : null,
                 daTraHang: phieuTra ? conHieuLuc.reduce((s: number, r: any) => s + (Number(r.totalRefund) || 0), 0) : null,
                 conNo: transaction.status === 'partial' ? (phieuTra ? noConLaiCuaPhieu(transaction as any, truNo) : null) : 0,
                 dauHuy: transaction.status === 'voided' ? docDauHuy(transaction.notes) : null,
@@ -2328,6 +2333,8 @@ router.put('/:id/pay-debt', authMiddleware, requirePermission('pos.create_order'
  * vốn, tiền chi trả khách của mọi lần trả ở quầy đều nằm ngoài sổ (soát 13/10 + 02/12/2026).
  * Tiền hoàn = giá THỰC TRẢ (đã trừ giảm giá dòng + phần giảm giá đơn) + phần VAT nếu phiếu có thuế. Phiếu còn nợ ⇒
  * trừ vào nợ của phiếu TRƯỚC, phần dư mới chi tiền (body.hoanTien 'tien_mat' | 'chuyen_khoan', mặc định tiền mặt).
+ * body.returnItems = [{ dongId, productId, quantity }] ⇒ trả ĐÚNG dòng đó (dongId = dong[].id của lượt xem trước); chỉ gửi { productId, quantity }
+ * thì chia lần lượt từ dòng trên xuống như trước 28/12/2026 — phiếu có 1 Thùng + 2 Cái cùng một hàng thì trả 1 là trả cả Thùng.
  * body.xemTruoc = true ⇒ chỉ tính, KHÔNG ghi — POS / trang Giao dịch hiện đúng con số máy chủ sẽ ghi.
  * Bút toán ghi SAU khi lưu (như huỷ phiếu): RET-/RETVAT-/RETCOGS- + RETCHI- (phần chi tiền khi vừa trừ nợ vừa chi).
  * Hỏng thì ghi ERROR; Đối chiếu sổ sách ghi bù được (quét cả phiếu trả 'completed'). Bộ soát: check:tra-hang-pos. */
@@ -2395,83 +2402,88 @@ router.put('/:id/return', authMiddleware, requirePermission('pos.create_order'),
             },
             select: {
                 code: true, totalRefund: true, refundAmount: true, refundMethod: true,
-                items: { select: { productId: true, quantity: true } },
+                items: { select: { productId: true, quantity: true, unitPrice: true } },
             },
+            orderBy: { createdAt: 'asc' },
         })
-        const daTraTheoMa = new Map<string, number>()
-        for (const r of phieuTraTruoc || []) {
-            for (const i of r.items || []) {
-                if (!i.productId) continue
-                daTraTheoMa.set(i.productId, (daTraTheoMa.get(i.productId) || 0) + (Number(i.quantity) || 0))
-            }
-        }
-        /* Phiếu có thể có NHIỀU DÒNG CÙNG MÃ (POS "+" nhân dòng để bán giá khác; client chỉ gửi productId). Bản cũ áp
-         * cùng một số lượng cho MỌI dòng cùng mã ⇒ xin trả 1 mà cộng kho 2, hoàn tiền hai dòng. Giờ chia số trả lần
-         * lượt theo thứ tự dòng — số đã trả ở các lần trước cũng chia đúng thứ tự đó. Khoá = id DÒNG, không phải mã. */
-        const daTraDong = new Map<string, number>()
-        {
-            const conMa = new Map(daTraTheoMa)
-            for (const it of existing.items) {
-                const c = conMa.get(it.productId) || 0
-                const lay = Math.min(it.quantity, c)
-                daTraDong.set(it.id, lay)
-                conMa.set(it.productId, c - lay)
-            }
-        }
+        /* Phiếu có thể có NHIỀU DÒNG CÙNG MÃ (1 Thùng + 2 Cái, hoặc POS "+" nhân dòng để bán giá khác) ⇒ mọi số đếm khoá theo id DÒNG, không theo mã.
+         * Phiếu trả không lưu dòng nào nên số đã trả ở các lần trước được khớp lại theo mã + đơn giá thực hoàn (lib/traHangPhieu chiaSoDaTra). */
+        const phieuTinh = { subtotal: Number(existing.subtotal) || 0, giamGiaPhieu: tienGiamGiaPhieu(existing as any) }
+        const { theoDong: daTraDong } = chiaSoDaTra(existing.items, (phieuTraTruoc || []).flatMap((r: any) => r.items || []), phieuTinh)
         const conDong = (it: { id: string; quantity: number }) => Math.max(0, it.quantity - (daTraDong.get(it.id) || 0))
 
-        // Số xin trả theo mã hàng (không gửi danh sách ⇒ trả hết phần còn lại của cả phiếu; xem trước thì chưa chọn gì)
-        const xinTheoMa = new Map<string, number>()
+        /* SỐ TRẢ LẦN NÀY của từng dòng (khoá = id dòng). Món gửi kèm dongId trả đúng dòng đó; món chỉ có productId chia lần lượt vào phần còn lại của các
+         * dòng cùng mã. Không gửi danh sách ⇒ trả hết phần còn lại của cả phiếu (xem trước thì chưa chọn gì). */
+        const traDong = new Map<string, number>()
+        const conChon = (it: { id: string; quantity: number }) => conDong(it) - (traDong.get(it.id) || 0)
+        const tuChoi = (error: string) => { res.status(400).json({ success: false, error }) }
+        const soXinHong = (xin: number, ten: string): string | null => {
+            if (!Number.isFinite(xin)) return null
+            if (xin < 0) return 'Số lượng trả không được âm'
+            return Number.isInteger(xin) ? null : `Số lượng trả của "${ten}" phải là số nguyên theo đơn vị đã bán`
+        }
         if (Array.isArray(returnItems) && returnItems.length > 0) {
             /* ⚠ KHÔNG ĐƯỢC TIN SỐ LƯỢNG TRẢ TỪ CLIENT: kẹp theo số đã bán / còn trả được, vượt thì TỪ CHỐI chứ không kẹp
              * âm thầm (kẹp thì người bấm tưởng đã trả 100 trong khi hệ chỉ ghi 1). Gửi quantity:100 cho món bán 1 cái
              * từng sinh phiếu trả 20 triệu + cộng khống 99 cái vào kho. */
+            // 1. Món gửi kèm dòng. Dòng không còn / lệch mã ⇒ báo tải lại, không bỏ qua: bỏ qua là hoàn thiếu mà người bấm không biết.
+            const xinTheoDong = new Map<string, number>()
             for (const ri of returnItems) {
+                if (!ri?.dongId) continue
+                const d = existing.items.find(i => i.id === ri.dongId && (!ri.productId || i.productId === ri.productId))
+                if (!d) return tuChoi(`Phiếu ${existing.receiptNumber} không có dòng hàng vừa chọn — tải lại phiếu rồi chọn lại.`)
+                const xin = Number(ri.quantity)
+                const hong = soXinHong(xin, d.productName)
+                if (hong) return tuChoi(hong)
+                if (xin > 0) xinTheoDong.set(d.id, (xinTheoDong.get(d.id) || 0) + xin)
+                else if (!xemTruoc) return tuChoi(`Chưa ghi số lượng trả của "${d.productName}"`)
+            }
+            for (const d of existing.items) {
+                const xin = xinTheoDong.get(d.id) || 0
+                if (!(xin > 0)) continue
+                const conLai = conDong(d)
+                if (xin > conLai) {
+                    const { donVi } = donViCuaDong(d, d.product)
+                    const dv = donVi ? ` ${donVi}` : ''
+                    return tuChoi(conLai === d.quantity
+                        ? `Số lượng trả (${xin}) vượt quá số đã bán (${d.quantity}${dv}) của "${d.productName}"`
+                        : `Số lượng trả (${xin}) vượt quá số còn trả được (${conLai}${dv}) của "${d.productName}" — đã bán ${d.quantity}, đã trả ${d.quantity - conLai} ở các lần trước`)
+                }
+                traDong.set(d.id, xin)
+            }
+            // 2. Món chỉ có mã hàng
+            const xinTheoMa = new Map<string, number>()
+            for (const ri of returnItems) {
+                if (ri?.dongId) continue
                 const cacDong = existing.items.filter(i => i.productId === ri?.productId)
                 if (!cacDong.length) continue
                 const xin = Number(ri.quantity)
-                if (Number.isFinite(xin) && xin < 0) {
-                    res.status(400).json({ success: false, error: 'Số lượng trả không được âm' })
-                    return
-                }
-                if (Number.isFinite(xin) && xin > 0 && !Number.isInteger(xin)) {
-                    res.status(400).json({ success: false, error: `Số lượng trả của "${cacDong[0].productName}" phải là số nguyên theo đơn vị đã bán` })
-                    return
-                }
-                const conLai = cacDong.reduce((s, d) => s + conDong(d), 0)
+                const hong = soXinHong(xin, cacDong[0].productName)
+                if (hong) return tuChoi(hong)
                 // Bỏ trống / 0 → trả hết phần còn lại của mã này (nếp cũ "trả trọn dòng"); xem trước thì 0 = chưa chọn
-                const soXin = (Number.isFinite(xin) && xin > 0) ? xin : (xemTruoc ? 0 : conLai)
+                const soXin = xin > 0 ? xin : (xemTruoc ? 0 : cacDong.reduce((s, d) => s + conChon(d), 0))
                 if (soXin > 0) xinTheoMa.set(ri.productId, (xinTheoMa.get(ri.productId) || 0) + soXin)
             }
             for (const [ma, xin] of xinTheoMa) {
                 const cacDong = existing.items.filter(i => i.productId === ma)
                 const daBan = cacDong.reduce((s, d) => s + d.quantity, 0)
-                const conLai = cacDong.reduce((s, d) => s + conDong(d), 0)
+                const conLai = cacDong.reduce((s, d) => s + conChon(d), 0)
                 if (xin > conLai) {
                     const ten = cacDong[0]?.productName
-                    res.status(400).json({
-                        success: false,
-                        error: conLai === daBan
-                            ? `Số lượng trả (${xin}) vượt quá số đã bán (${daBan}) của "${ten}"`
-                            : `Số lượng trả (${xin}) vượt quá số còn trả được (${conLai}) của "${ten}" — đã bán ${daBan}, đã trả ${daBan - conLai} ở các lần trước`,
-                    })
-                    return
+                    const daTra = cacDong.reduce((s, d) => s + (daTraDong.get(d.id) || 0), 0)
+                    return tuChoi(conLai === daBan
+                        ? `Số lượng trả (${xin}) vượt quá số đã bán (${daBan}) của "${ten}"`
+                        : `Số lượng trả (${xin}) vượt quá số còn trả được (${conLai}) của "${ten}" — đã bán ${daBan}, đã trả ${daTra} ở các lần trước`)
+                }
+                let can = xin
+                for (const it of cacDong) {
+                    const lay = Math.min(conChon(it), can)
+                    if (lay > 0) traDong.set(it.id, (traDong.get(it.id) || 0) + lay)
+                    can -= lay
                 }
             }
         } else if (!xemTruoc) {
-            for (const it of existing.items) xinTheoMa.set(it.productId, (xinTheoMa.get(it.productId) || 0) + conDong(it))
-        }
-
-        // Chia số trả của từng mã xuống các DÒNG (lần lượt), id dòng → SL trả lần này
-        const traDong = new Map<string, number>()
-        for (const [ma, tongXin] of xinTheoMa) {
-            let can = tongXin
-            for (const it of existing.items) {
-                if (it.productId !== ma || can <= 0) continue
-                const lay = Math.min(conDong(it), can)
-                if (lay > 0) traDong.set(it.id, lay)
-                can -= lay
-            }
+            for (const it of existing.items) traDong.set(it.id, conDong(it))
         }
         const itemsToReturn = existing.items.filter(i => (traDong.get(i.id) || 0) > 0)
         if (itemsToReturn.length === 0 && !xemTruoc) {
@@ -2489,15 +2501,10 @@ router.put('/:id/return', authMiddleware, requirePermission('pos.create_order'),
          * cấp đơn phân bổ theo tỷ trọng lineTotal — không dùng unitPrice thô (hoàn dư cho đơn có giảm giá). Phiếu có
          * thuế GTGT (total = tiền hàng − giảm giá + thuế) ⇒ cộng phần thuế tương ứng: bản cũ hoàn thiếu đúng phần VAT
          * khách đã trả (soát 02/12/2026 A21), trả toàn bộ thì phiếu trả nhỏ hơn số khách đã trả. */
-        const orderDiscountAmount = tienGiamGiaPhieu(existing as any)
-        const giaTriDong = (item: { lineTotal: number; quantity: number }, qty: number) => {
-            if (!item.quantity || !(qty > 0)) return 0
-            const discountShare = existing.subtotal > 0 ? orderDiscountAmount * (item.lineTotal / existing.subtotal) : 0
-            return Math.round((item.lineTotal - discountShare) * qty / item.quantity)
-        }
+        const giaTriDong = (item: { lineTotal: number; quantity: number }, qty: number) => giaTriTraCuaDong(item, qty, phieuTinh)
         const tienHang = itemsToReturn.reduce((sum, item) => sum + giaTriDong(item, traDong.get(item.id) || 0), 0)
         const thue = Math.max(0, Number(existing.tax) || 0)
-        const coSoThue = (Number(existing.subtotal) || 0) - orderDiscountAmount
+        const coSoThue = phieuTinh.subtotal - phieuTinh.giamGiaPhieu
         const vatTra = thue > 0 && coSoThue > 0 ? Math.round(thue * tienHang / coSoThue) : 0
         const returnTotal = tienHang + vatTra
 
@@ -2562,6 +2569,7 @@ router.put('/:id/return', authMiddleware, requirePermission('pos.create_order'),
             const qty = traDong.get(item.id) || 0
             const { donVi } = donViCuaDong(item, item.product)
             return {
+                dongId: item.id,
                 productName: item.productName,
                 sku: item.sku,
                 quantity: qty,

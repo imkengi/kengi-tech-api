@@ -9,7 +9,7 @@ import { requirePermission, coQuyen } from '../middleware/permissionMiddleware'
 import { docTheoLo, xepTheoNgayChungTu, tinhSoS2c, soLuongGoc, docPhiSanTheoMaDon, maDonCuaPhieu, phiSanKy, type PhiSanCuaKy, type QuyetToanDon, theoNgayChungTu, sqlNgayChungTuTrongKy, CHON_PHIEU_S2C, CHON_PHIEU_S2D, CHON_PHIEU_TON, CHON_HANG_DONG_NHAP } from '../lib/soHoKinhDoanh'
 import { createJournalEntriesForTransaction, AUTO_JOURNAL_REF_TYPES, PLATFORM_AR, tienGiamGiaPhieu, type LoiBut } from '../lib/autoJournal'
 import { postImportReceiptJournal, postExpenseJournal, postReturnJournal, postReturnCashOut } from '../lib/autoJournalPurchase'
-import { TRANG_THAI_TRA_VAO_SO, boPhieuTraDonSanDaHuy, canButToanChiTien, cachChiTienCuaPhieuTra } from '../lib/traHangPhieu'
+import { TRANG_THAI_TRA_VAO_SO, boPhieuTraDonSanDaHuy, canButToanChiTien, cachChiTienCuaPhieuTra, giaVonHangTraLai } from '../lib/traHangPhieu'
 import { COA_SEED, accountName } from '../lib/chartOfAccounts'
 import { enforcePeriodLock, assertNotLocked } from '../lib/periodLock'
 import { ngayVN, ngayButToan, ngayVNCuaMoc, mocNgayLoc } from '../lib/vnTime'
@@ -2751,13 +2751,8 @@ router.post('/auto-journal', authMiddleware, TAO_BUT_TOAN, async (req: AuthReque
                     for (const entry of c.created) { created.push(entry); existingRefs.add(entry.ref) }
                 }
                 if (existingRefs.has(`RET-${ret.code}`)) continue
-                // Giá vốn hàng nhập lại: chỉ tính dòng đã đánh dấu restocked
-                let giaVon = 0
-                for (const it of (ret as any).items ?? []) {
-                    if (!it.productId || !it.restocked) continue
-                    const p = await prisma.product.findUnique({ where: { id: it.productId }, select: { costPrice: true } })
-                    giaVon += (p?.costPrice ?? 0) * (it.quantity ?? 0)
-                }
+                // Giá vốn hàng nhập lại: chỉ tính dòng đã đánh dấu restocked, số lượng theo đơn vị gốc
+                const giaVon = await giaVonHangTraLai(prisma, ret as any)
                 let vatTra = 0
                 if (ret.transactionId) {
                     const goc = await prisma.transaction.findUnique({ where: { id: ret.transactionId }, select: { tax: true, total: true } })

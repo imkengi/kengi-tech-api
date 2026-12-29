@@ -10,11 +10,14 @@
  * (RET-/RETVAT-/RETCOGS-/RETCHI-), trừ nợ của PHIẾU trước rồi mới chi tiền, cộng phần VAT, xem trước không ghi,
  * chặn phiếu đồng bộ (KiotViet / sàn); thu nợ trừ phần đã trừ nợ bằng hàng trả, giành phiếu, ghi sổ theo đúng số thu.
  *
+ * Trả theo từng DÒNG 28/12/2026 (nhóm ca "28/12"): phiếu có 1 Thùng + 2 Cái cùng một hàng thì chọn được dòng nào trả dòng đó, đúng tiền, đúng kho.
+ *
  * Không DB: lấy đúng các bước của tuyến trong router, bỏ authMiddleware (gắn sẵn req.user), chạy requirePermission
  * + handler thật với storePrisma giả. Giả lập đúng hành vi Prisma: `create` KHÔNG include ⇒ bỏ mọi quan hệ lồng;
  * `$transaction(fn)` chạy fn trên chính prisma giả; `transaction.updateMany` đổi phiếu giả (có điều kiện thì soát).
  */
 import transactionsRouter from '../src/routes/transactions'
+import { chiaSoDaTra, ganDonViMonTra, giaTriTraCuaDong, giaVonHangTraLai } from '../src/lib/traHangPhieu'
 
 let loi = 0, tong = 0
 const dung = (ten: string, ok: boolean, chiTiet?: unknown) => {
@@ -52,6 +55,8 @@ function taoPrismaGia(phieu: any, khach: any, traTruoc: any[] = [], tc: TuyChonG
     const noKhach: any[] = []   // DebtEntry đã ghi
     const phieuTra: any[] = []  // ReturnOrder đã tạo (data đầy đủ, kể cả items.create)
     const thanhToan: any[] = [] // Payment đã tạo
+    const theKho: any[] = []    // InventoryTransaction đã ghi
+    const congTon: any[] = []   // Product.stock đã cộng / trừ
     const ghi = (s: string) => goi.push(s)
     const mau: Record<string, Record<string, (a?: any) => any>> = {
         transaction: {
@@ -70,13 +75,16 @@ function taoPrismaGia(phieu: any, khach: any, traTruoc: any[] = [], tc: TuyChonG
             findFirst: () => traTruoc[0] || null,
         },
         product: {
-            update: (a: any) => ({ id: a.where.id, sku: 'A1', name: 'Hàng A', stock: 10, costPrice: 50000 }),
+            update: (a: any) => {
+                congTon.push({ id: a.where.id, sl: Number(a.data?.stock?.increment ?? -a.data?.stock?.decrement) })
+                return { id: a.where.id, sku: 'A1', name: 'Hàng A', stock: 10, costPrice: 50000 }
+            },
             findUnique: () => ({ name: 'Hàng A', sku: 'A1', costPrice: 50000 }),
         },
         branch: { findFirst: () => null, findUnique: () => null },
         warehouse: { findFirst: () => ({ id: 'w1', type: 'main', isDefault: true }), create: () => ({ id: 'w1' }) },
         warehouseStock: { upsert: () => ({}), findUnique: () => null, update: () => ({}) },
-        inventoryTransaction: { create: () => ({}) },
+        inventoryTransaction: { create: (a: any) => { theKho.push(a.data); return {} } },
         customer: { findUnique: () => khach, update: () => khach },
         debtEntry: { create: (a: any) => { noKhach.push(a.data); return {} } },
         payment: { create: (a: any) => { thanhToan.push(a.data); return { id: 'pay1', ...a.data } } },
@@ -98,14 +106,14 @@ function taoPrismaGia(phieu: any, khach: any, traTruoc: any[] = [], tc: TuyChonG
             })
         },
     })
-    return { prisma, goi, so, noKhach, phieuTra, thanhToan }
+    return { prisma, goi, so, noKhach, phieuTra, thanhToan, theKho, congTon }
 }
 
-async function goiTuyen(body: any, phieu: any, khach: any = null, traTruoc: any[] = [], duong = '/:id/return', tc: TuyChonGia = {}) {
-    const buoc = cacBuoc(transactionsRouter, 'put', duong)
+async function goiTuyen(body: any, phieu: any, khach: any = null, traTruoc: any[] = [], duong = '/:id/return', tc: TuyChonGia = {}, cach = 'put') {
+    const buoc = cacBuoc(transactionsRouter, cach, duong)
     const gia = taoPrismaGia(phieu, khach, traTruoc, tc)
     const req: any = {
-        params: { id: phieu.id }, body, headers: {}, method: 'PUT', originalUrl: `/api/transactions/${phieu.id}${duong.slice(4)}`,
+        params: { id: phieu.id }, body, query: {}, headers: {}, method: cach.toUpperCase(), originalUrl: `/api/transactions/${phieu.id}${duong.slice(4)}`,
         storePrisma: gia.prisma, user: { userId: 'u1', email: 'a@b.c', role: 'admin', storeSchema: 'store_thu' },
     }
     const res: any = { ma: 200, than: null as any, status(c: number) { this.ma = c; return this }, json(b: any) { this.than = b; return this } }
@@ -254,6 +262,121 @@ async function main() {
     dung('02/12 phiếu pending ⇒ 400, không ghi', cho.ma === 400 && !daGhi(cho.goi), { ma: cho.ma, than: cho.than })
     const le = await traHang({ reason: 'x', returnItems: [{ productId: 'p1', quantity: 1.5 }] }, phieuMau())
     dung('02/12 SL lẻ 1.5 ⇒ 400, không ghi', le.ma === 400 && !daGhi(le.goi), { ma: le.ma, than: le.than })
+
+    // ════════ 28/12/2026: TRẢ THEO TỪNG DÒNG — 1 Thùng 6 cái 5.400.000 (dT) + 2 Cái 990.000 (dC) của cùng một hàng, vốn 700.000 một cái ════════
+    const spNoi = { costPrice: 700000, baseUnit: 'Cái', unitConversions: [{ fromUnit: 'Cái', toUnit: 'Thùng', conversionRate: 6 }] }
+    const thungCai = (them: any = {}) => ({
+        ...phieuMau(), subtotal: 7380000, total: 7380000, amountReceived: 7380000, payments: [{ type: 'cash', amount: 7380000 }],
+        items: [
+            { id: 'dT', productId: 'noi', productName: 'Nồi', sku: 'NOI', quantity: 1, baseQuantity: 6, unitPrice: 5400000, lineTotal: 5400000, discount: 0, product: spNoi },
+            { id: 'dC', productId: 'noi', productName: 'Nồi', sku: 'NOI', quantity: 2, baseQuantity: 2, unitPrice: 990000, lineTotal: 1980000, discount: 0, product: spNoi },
+        ] as any[],
+        ...them,
+    })
+    /** Phiếu trả đã lập trước, mỗi món [số lượng, đơn giá thực hoàn] của nồi */
+    const rtNoi = (code: string, mon: [number, number][], them: any = {}) => ({ code, status: 'completed', items: mon.map(([quantity, unitPrice]) => ({ productId: 'noi', productName: 'Nồi', quantity, unitPrice })), ...them })
+    const chon = (...mon: [string, number][]) => mon.map(([dongId, quantity]) => ({ dongId, productId: 'noi', quantity }))
+    const dongXem = (r: any) => (r.than?.data?.dong || []).map((d: any) => `${d.id}:${d.daTra}/${d.conTra}/${d.soLuongTra}`).join(' ')
+    const khoCong = (r: any) => r.congTon.map((c: any) => c.sl).join(',')
+
+    const d1 = await traHang({ xemTruoc: true, returnItems: chon(['dC', 1]) }, thungCai())
+    dung('28/12 xem trước trả 1 Cái ⇒ hoàn 990.000, đúng dòng Cái, dòng Thùng 0, có tên đơn vị, KHÔNG ghi',
+        d1.ma === 200 && d1.than?.data?.tongHoan === 990000 && dongXem(d1) === 'dT:0/1/0 dC:0/2/1' && d1.than.data.dong.map((d: any) => `${d.donVi}×${d.heSo}`).join(' ') === 'Thùng×6 Cái×1' && !daGhi(d1.goi), { ma: d1.ma, than: d1.than })
+    const d2 = await traHang({ reason: 'x', returnItems: chon(['dC', 1]) }, thungCai())
+    dung('28/12 trả 1 Cái ⇒ hoàn 990.000, cộng kho 1, giá vốn 700.000, phiếu vẫn completed (bản trước: 5.400.000, cộng kho 6)',
+        d2.ma === 200 && d2.than?.data?.returnOrder?.totalRefund === 990000 && khoCong(d2) === '1' && d2.theKho[0]?.quantity === 1 && ref(d2.so, 'RETCOGS-RT-0007')?.amount === 700000 && ref(d2.so, 'RET-RT-0007')?.amount === 990000 && d2.than.data.status === 'completed',
+        { ma: d2.ma, ro: d2.than?.data?.returnOrder, kho: d2.congTon, so: d2.so })
+    dung('28/12 phiếu trả lưu 1 món × 990.000; câu trả lời có dongId + đơn vị, không ghi hai trường đó xuống CSDL',
+        d2.phieuTra[0]?.items?.create?.length === 1 && d2.phieuTra[0].items.create[0].quantity === 1 && d2.phieuTra[0].items.create[0].unitPrice === 990000 && !('dongId' in d2.phieuTra[0].items.create[0]) && !('donVi' in d2.phieuTra[0].items.create[0])
+        && d2.than?.data?.returnOrder?.items?.[0]?.dongId === 'dC' && d2.than.data.returnOrder.items[0].donVi === 'Cái', { pt: d2.phieuTra[0]?.items, ro: d2.than?.data?.returnOrder?.items })
+    const d3 = await traHang({ reason: 'x', returnItems: chon(['dT', 1]) }, thungCai())
+    dung('28/12 trả 1 Thùng ⇒ hoàn 5.400.000, cộng kho 6, giá vốn 4.200.000', d3.ma === 200 && d3.than?.data?.returnOrder?.totalRefund === 5400000 && khoCong(d3) === '6' && ref(d3.so, 'RETCOGS-RT-0007')?.amount === 4200000, { ma: d3.ma, ro: d3.than?.data?.returnOrder, kho: d3.congTon })
+    const d4 = await traHang({ reason: 'x', returnItems: chon(['dT', 1], ['dC', 2]) }, thungCai())
+    dung('28/12 trả cả hai dòng ⇒ hoàn 7.380.000, cộng kho 6 + 2, phiếu returned', d4.ma === 200 && d4.than?.data?.returnOrder?.totalRefund === 7380000 && khoCong(d4) === '6,2' && d4.than.data.status === 'returned', { ma: d4.ma, ro: d4.than?.data?.returnOrder, kho: d4.congTon })
+
+    // Các lần trả trước: nhận ra đúng dòng theo giá
+    const d5 = await traHang({ xemTruoc: true }, thungCai(), null, [rtNoi('RT-0005', [[1, 990000]])])
+    dung('28/12 lần trước trả 1 Cái ⇒ dòng Cái đã trả 1 còn 1, dòng Thùng chưa trả', dongXem(d5) === 'dT:0/1/0 dC:1/1/0', dongXem(d5))
+    const d6 = await traHang({ xemTruoc: true }, thungCai(), null, [rtNoi('RT-0005', [[1, 990000]]), rtNoi('RT-0006', [[1, 5400000]])])
+    dung('28/12 lần trước trả Cái rồi trả Thùng ⇒ Thùng hết, Cái còn 1', dongXem(d6) === 'dT:1/0/0 dC:1/1/0', dongXem(d6))
+    const d7 = await traHang({ reason: 'x', returnItems: chon(['dC', 1]) }, thungCai(), null, [rtNoi('RT-0005', [[1, 990000]]), rtNoi('RT-0006', [[1, 5400000]])])
+    dung('28/12 trả nốt Cái cuối cùng ⇒ hoàn 990.000, cộng kho 1, phiếu returned', d7.ma === 200 && d7.than?.data?.returnOrder?.totalRefund === 990000 && khoCong(d7) === '1' && d7.than.data.status === 'returned', { ma: d7.ma, ro: d7.than?.data?.returnOrder })
+    const d8 = await traHang({ reason: 'x' }, thungCai(), null, [rtNoi('RT-0005', [[1, 990000]])])
+    dung('28/12 đã trả 1 Cái, không gửi danh sách ⇒ trả nốt Thùng + 1 Cái = 6.390.000, cộng kho 6 + 1', d8.ma === 200 && d8.than?.data?.returnOrder?.totalRefund === 6390000 && khoCong(d8) === '6,1' && d8.than.data.status === 'returned', { ma: d8.ma, ro: d8.than?.data?.returnOrder, kho: d8.congTon })
+
+    // Chặn theo từng dòng, nêu đúng đơn vị, không ghi gì
+    const chanDong: [string, any, any[], RegExp][] = [
+        ['2 Thùng khi bán 1 Thùng', { returnItems: chon(['dT', 2]) }, [], /vượt quá số đã bán \(1 Thùng\) của "Nồi"/],
+        ['2 Cái khi chỉ còn 1', { returnItems: chon(['dC', 2]) }, [rtNoi('RT-0005', [[1, 990000]])], /còn trả được \(1 Cái\) của "Nồi" — đã bán 2, đã trả 1/],
+        ['cùng dòng gửi hai lần, cộng lại quá số bán', { returnItems: chon(['dC', 1], ['dC', 2]) }, [], /Số lượng trả \(3\) vượt quá số đã bán \(2 Cái\)/],
+        ['2 Cái đích danh + 2 theo mã hàng khi chỉ còn 1 Thùng', { returnItems: [...chon(['dC', 2]), { productId: 'noi', quantity: 2 }] }, [], /còn trả được \(1\) của "Nồi"/],
+        ['dòng không có trên phiếu', { returnItems: chon(['dX', 1]) }, [], /không có dòng hàng vừa chọn — tải lại phiếu/],
+        ['dòng của mã khác', { returnItems: [{ dongId: 'dC', productId: 'p1', quantity: 1 }] }, [], /không có dòng hàng vừa chọn/],
+        ['số lượng 0', { returnItems: chon(['dC', 0]) }, [], /Chưa ghi số lượng trả của "Nồi"/],
+        ['thiếu số lượng', { returnItems: [{ dongId: 'dC', productId: 'noi' }] }, [], /Chưa ghi số lượng trả của "Nồi"/],
+        ['số lượng âm', { returnItems: chon(['dC', -1]) }, [], /không được âm/],
+        ['số lượng lẻ', { returnItems: chon(['dC', 1.5]) }, [], /phải là số nguyên/],
+    ]
+    for (const [ten, than, truoc, cau] of chanDong) {
+        const r = await traHang({ reason: 'x', ...than }, thungCai(), null, truoc)
+        dung(`28/12 chặn: ${ten} ⇒ 400, không ghi`, r.ma === 400 && cau.test(r.than?.error) && !daGhi(r.goi), { ma: r.ma, than: r.than })
+    }
+    const d9 = await traHang({ xemTruoc: true, returnItems: chon(['dT', 0], ['dC', 0]) }, thungCai())
+    dung('28/12 xem trước với số 0 ⇒ 200, chưa chọn gì', d9.ma === 200 && d9.than?.data?.tongHoan === 0, { ma: d9.ma, than: d9.than })
+
+    // Nơi gọi cũ chỉ gửi mã hàng: y như trước; trộn hai kiểu thì dòng đích danh được giữ chỗ trước
+    const d10 = await traHang({ reason: 'x', returnItems: [{ productId: 'noi', quantity: 1 }] }, thungCai())
+    dung('28/12 chỉ gửi mã hàng ⇒ vẫn chia từ dòng trên xuống như cũ (1 Thùng)', d10.ma === 200 && d10.than?.data?.returnOrder?.totalRefund === 5400000, { ma: d10.ma, ro: d10.than?.data?.returnOrder })
+    const d11 = await traHang({ reason: 'x', returnItems: [{ productId: 'noi', quantity: 2 }, { dongId: 'dC', productId: 'noi', quantity: 1 }] }, thungCai())
+    dung('28/12 trộn hai kiểu ⇒ dòng đích danh trước, mã hàng lấy phần còn lại: 1 Thùng + 2 Cái', d11.ma === 200 && d11.than?.data?.returnOrder?.totalRefund === 7380000 && khoCong(d11) === '6,2', { ma: d11.ma, than: d11.than, kho: d11.congTon })
+
+    // Giảm giá phiếu, VAT, ghi nợ
+    const giam = () => thungCai({ discount: 738000, total: 6642000, amountReceived: 6642000 })
+    const d12 = await traHang({ reason: 'x', returnItems: chon(['dC', 1]) }, giam())
+    dung('28/12 phiếu giảm 10% ⇒ trả 1 Cái hoàn 891.000', d12.ma === 200 && d12.than?.data?.returnOrder?.totalRefund === 891000 && d12.phieuTra[0].items.create[0].unitPrice === 891000, { ma: d12.ma, ro: d12.than?.data?.returnOrder })
+    const d13 = await traHang({ xemTruoc: true }, giam(), null, [rtNoi('RT-0005', [[1, 891000]])])
+    dung('28/12 phiếu giảm 10%, lần trước hoàn 891.000 ⇒ nhận ra là 1 Cái', dongXem(d13) === 'dT:0/1/0 dC:1/1/0', dongXem(d13))
+    const d14 = await traHang({ reason: 'x', returnItems: chon(['dC', 1]) }, thungCai({ tax: 738000, total: 8118000, amountReceived: 8118000 }))
+    dung('28/12 phiếu có VAT 10% ⇒ trả 1 Cái hoàn 1.089.000 (gồm VAT 99.000)', d14.ma === 200 && d14.than?.data?.returnOrder?.totalRefund === 1089000 && ref(d14.so, 'RETVAT-RT-0007')?.amount === 99000, { ma: d14.ma, ro: d14.than?.data?.returnOrder, so: d14.so })
+    const d15 = await traHang({ reason: 'x', returnItems: chon(['dC', 1]) }, thungCai({ status: 'partial', customerId: 'c1', customerName: 'Chị Lan', amountReceived: 6880000 }), { id: 'c1', name: 'Chị Lan', phone: '090', debt: 500000 })
+    dung('28/12 phiếu còn nợ 500.000 ⇒ trả 1 Cái trừ hết nợ, chi lại 490.000', d15.ma === 200 && d15.than?.data?.returnOrder?.truNo === 500000 && d15.than.data.returnOrder.tienChi === 490000 && d15.noKhach[0]?.amount === 500000, { ma: d15.ma, ro: d15.than?.data?.returnOrder })
+
+    // Chi tiết phiếu: các lần đã trả ghi đúng đơn vị
+    const xemPhieu = await goiTuyen({}, thungCai(), null, [rtNoi('RT-0005', [[1, 5400000]], { status: 'cancelled' }), rtNoi('RT-0006', [[1, 990000]]), rtNoi('RT-0007', [[1, 5400000]])], '/:id', {}, 'get')
+    dung('28/12 GET phiếu ⇒ lần trả ghi «1 Cái», «1 Thùng»; phiếu trả đã huỷ không giành chỗ của phiếu còn hiệu lực',
+        xemPhieu.ma === 200 && xemPhieu.than?.data?.phieuTra?.map((r: any) => r.items.map((i: any) => `${i.quantity} ${i.donVi}×${i.heSo}`).join('+')).join(' | ') === '1 Thùng×6 | 1 Cái×1 | 1 Thùng×6', { ma: xemPhieu.ma, pt: xemPhieu.than?.data?.phieuTra || xemPhieu.than })
+
+    // Hàm chia số đã trả: món rõ giá xếp trước món không rõ giá, thứ tự lập phiếu không làm đổi kết quả
+    const hai = thungCai().items, khongGiam = { subtotal: 7380000, giamGiaPhieu: 0 }
+    const chia = (mon: any[], p = khongGiam, dong: any[] = hai) => [...chiaSoDaTra(dong, mon.map(([quantity, unitPrice, productId = 'noi']: any) => ({ productId, quantity, unitPrice })), p).theoDong].map(([k, v]) => `${k}:${v}`).join(' ')
+    dung('28/12 chia: món không khớp giá nào (phiếu trả bản cũ) theo thứ tự dòng, nhưng sau món rõ giá', chia([[1, 123], [1, 5400000]]) === 'dT:1 dC:1' && chia([[1, 123]]) === 'dT:1 dC:0' && chia([[2, null], [1, 990000]]) === 'dT:1 dC:2', [chia([[1, 123], [1, 5400000]]), chia([[1, 123]]), chia([[2, null], [1, 990000]])])
+    const cuaDong = (mon: [number, number][], dong: any[] = hai) => chiaSoDaTra(dong, mon.map(([quantity, unitPrice]) => ({ productId: 'noi', quantity, unitPrice })), { subtotal: 0, giamGiaPhieu: 0 }).dongCuaMon.join(',')
+    dung('28/12 chia: từng món về đúng dòng của nó, món không rõ giá không giành chỗ của món rõ giá', cuaDong([[1, 123], [1, 5400000]]) === 'dC,dT' && cuaDong([[1, 990000], [1, 5400000], [1, 990000], [1, 990000]]) === 'dC,dT,dC,', [cuaDong([[1, 123], [1, 5400000]]), cuaDong([[1, 990000], [1, 5400000], [1, 990000], [1, 990000]])])
+    dung('28/12 chia: mã lạ / quá số bán thì bỏ phần dư, không âm, không lỗi', chia([[5, 990000], [1, 990000, 'khac'], [1, 990000, null]]) === 'dT:1 dC:2', chia([[5, 990000], [1, 990000, 'khac'], [1, 990000, null]]))
+    const cungGia = [{ id: 'a', productId: 'noi', quantity: 3, lineTotal: 300 }, { id: 'b', productId: 'noi', quantity: 5, lineTotal: 500 }, { id: 'c', productId: 'noi', quantity: 1, lineTotal: 550 }]
+    dung('28/12 chia: hai dòng cùng giá ⇒ món nằm gọn trong một dòng được ưu tiên; hết chỗ mới tách, không tràn sang dòng khác giá', chia([[4, 100]], { subtotal: 1350, giamGiaPhieu: 0 }, cungGia) === 'a:0 b:4 c:0' && chia([[4, 100], [3, 100]], { subtotal: 1350, giamGiaPhieu: 0 }, cungGia) === 'a:3 b:4 c:0' && chia([[2, 100], [3, 100], [3, 100]], { subtotal: 1350, giamGiaPhieu: 0 }, cungGia) === 'a:3 b:5 c:0',
+        [chia([[4, 100], [3, 100]], { subtotal: 1350, giamGiaPhieu: 0 }, cungGia), chia([[2, 100], [3, 100], [3, 100]], { subtotal: 1350, giamGiaPhieu: 0 }, cungGia)])
+    // Đơn giá lưu làm tròn đồng (tiền hoàn / số lượng) vẫn phải nhận ra dòng: thử mọi số lượng với giá lẻ + giảm giá phiếu lẻ
+    let lech = 0, thu = 0
+    for (let gia = 9990; gia < 10040; gia += 7) for (const giamGiaPhieu of [0, 1, 777, 12345]) {
+        const dong = [{ id: 'x', productId: 'noi', quantity: 7, lineTotal: gia * 7 - 3 }, { id: 'y', productId: 'noi', quantity: 11, lineTotal: Math.round(gia * 11 * 0.97) }]
+        const p = { subtotal: dong[0].lineTotal + dong[1].lineTotal, giamGiaPhieu }
+        for (const d of dong) for (let sl = 1; sl <= d.quantity; sl++) {
+            thu++
+            const kq = chiaSoDaTra(dong, [{ productId: 'noi', quantity: sl, unitPrice: Math.round(giaTriTraCuaDong(d, sl, p) / sl) }], p)
+            if (kq.dongCuaMon[0] !== d.id || kq.theoDong.get(d.id) !== sl) lech++
+        }
+    }
+    dung(`28/12 chia: ${thu} lượt giá lẻ, giảm giá lẻ ⇒ luôn nhận ra đúng dòng`, lech === 0 && thu > 500, { lech, thu })
+    dung('28/12 gắn đơn vị: món không có trên phiếu ⇒ để trống, không bịa', ganDonViMonTra([{ items: [{ productId: 'khac', quantity: 1, unitPrice: 1 }, { productId: null, quantity: 1, unitPrice: 990000 }] }], hai, khongGiam)[0].items!.every((i: any) => i.donVi === null && i.heSo === 1))
+
+    // Ghi bù bút toán giá vốn (Đối chiếu sổ sách, Đồng bộ bút toán): số lượng theo thẻ kho, không theo đơn vị đã bán
+    const giaKho = (theKho: any[]) => ({ inventoryTransaction: { findMany: async (a: any) => { hoiKho = a.where; return theKho } }, product: { findUnique: async () => ({ costPrice: 700000 }) } })
+    let hoiKho: any = null
+    const monTra = [{ productId: 'noi', quantity: 1, restocked: true }, { productId: 'noi', quantity: 1, restocked: true }, { productId: 'hong', quantity: 9, restocked: false }]
+    const gv = await giaVonHangTraLai(giaKho([{ productId: 'noi', quantity: 6 }, { productId: 'noi', quantity: 1 }]), { code: 'RT-0009', items: monTra })
+    dung('28/12 ghi bù: trả 1 Thùng + 1 Cái ⇒ giá vốn 7 cái = 4.900.000 (bản trước 1.400.000), chỉ hỏi thẻ kho của đúng phiếu trả', gv === 4900000 && hoiKho?.referenceId === 'RT-0009' && hoiKho?.type === 'return' && JSON.stringify(hoiKho?.productId?.in) === '["noi"]', { gv, hoiKho })
+    dung('28/12 ghi bù: không có thẻ kho ⇒ dùng số trên phiếu trả như trước; hàng không nhập lại ⇒ 0', await giaVonHangTraLai(giaKho([]), { code: 'X', items: monTra }) === 1400000 && await giaVonHangTraLai(giaKho([]), { code: 'X', items: [monTra[2]] }) === 0)
 
     // ════════ THU NỢ THEO PHIẾU (02/12/2026) ════════
     const buocThu = cacBuoc(transactionsRouter, 'put', '/:id/pay-debt')
