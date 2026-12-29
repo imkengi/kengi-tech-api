@@ -177,6 +177,7 @@ function soTrongBoNho() {
         }
     }
     const phieu = bang({ returnedAt: null, transactionDate: null, notes: null, createdByName: null }, 'receiptNumber')
+    const phieuTra = bang({}, 'code')
     const b = {
         transaction: {
             ...phieu,
@@ -190,6 +191,15 @@ function soTrongBoNho() {
         },
         customer: bang(), debtEntry: bang(), cashReceipt: bang({ status: 'active' }), journalEntry: bang({}, 'reference'), expense: bang(),
         kiotVietConfig: bang(), kiotVietMap: bang(),
+        payment: {
+            create: async ({ data }: any) => {
+                const p = { id: `x${++dem}`, reference: null, ...data }, t = phieu.ds.find((d) => d.id === data.transactionId)
+                t.payments = [...t.payments, p]
+                return p
+            },
+        },
+        returnOrder: { ...phieuTra, create: ({ data }: any) => phieuTra.create({ data: { ...data, items: data.items.create } }) },
+        $queryRawUnsafe: async (sql: string) => (sql.includes('nextval') ? [{ n: ++dem }] : []),
         storeSettings: { findFirst: async () => ({ allowNegativeStock: true, autoCreateJournalEntries: true }) },
     }
     for (const id of ['A', 'B']) b.customer.ds.push({ id, name: `Khách ${id}`, code: id, phone: null, debt: 0 })
@@ -214,6 +224,12 @@ function soTrongBoNho() {
             ok(await chayRoute(prisma, 'post', '/:id/revise', { newTransactionId: moi.id, newReceiptNumber: moi.receiptNumber }, goc.id))
             return moi
         },
+        /** thu nợ trên chính hoá đơn (khác «Thu nợ» theo khách ở `thu`) */
+        thuTrenPhieu: async (goc: any, tien: number) => ok(await chayRoute(prisma, 'put', '/:id/pay-debt', { amount: tien, paymentType: 'cash' }, goc.id)),
+        /** nút Huỷ phiếu */
+        huy: async (goc: any) => ok(await chayRoute(prisma, 'put', '/:id/void', { reason: 'thử' }, goc.id)),
+        /** nút Trả hàng, `sl` món */
+        tra: async (goc: any, sl: number) => ok(await chayRoute(prisma, 'put', '/:id/return', { returnItems: [{ productId: 'p1', quantity: sl }], reason: 'thử' }, goc.id)),
         chot: async () => {
             const tong = (ds: any[], f: (d: any) => number) => ds.reduce((s, d) => s + f(d), 0)
             const no = Object.fromEntries(b.customer.ds.map((k) => [k.id, k.debt]))
@@ -457,23 +473,41 @@ async function main() {
      * chịu cho khách A = 300.000. Số âm = khách trả trước. */
     type So = ReturnType<typeof soTrongBoNho>
     const NGHIN = 1000
+    const caCua = (cach: string) => async (ten: string, phai: { A: number; B?: number; tien: number }, lam: (s: So) => Promise<any>) => {
+        const s = soTrongBoNho()
+        await lam(s)
+        const c = await s.chot()
+        const A = phai.A * NGHIN, B = (phai.B || 0) * NGHIN
+        dung(`${cach}: ${ten} ⇒ A ${phai.A}k, B ${phai.B || 0}k; sổ nợ, TK 131 khớp; Dòng Tiền thu ${phai.tien}k`,
+            c.no.A === A && c.no.B === B && c.so.A === A && c.so.B === B && c.tk131 === A + B && c.dongTien === phai.tien * NGHIN, c)
+    }
+    /** phiếu gốc 3 món của A, thêm phiếu khác `khac` món nếu có, rồi A trả chung `tien` */
+    const daThu = async (s: So, tien: number, khac = 0) => {
+        const goc = await s.ban('A', 3)
+        if (khac) await s.ban('A', khac)
+        return { goc, phieuThu: await s.thu('A', tien) }
+    }
+    /** Số dư của A không chứa nợ của phiếu gốc ⇒ chỉ trừ tới 0, không bịa ra khoản trả trước */
+    const keVe0 = async (cach: string, noB: number, lam: (s: So, goc: any) => Promise<any>) => {
+        for (const [ten, truoc] of [
+            ['nợ khách A do KiotViet giữ (đồng bộ vừa ghi đè còn 60k)', (s: So) => {
+                s.b.kiotVietConfig.ds.push({ id: 'default', enabled: true, syncCustomers: true })
+                s.b.kiotVietMap.ds.push({ entity: 'customer', localId: 'A' })
+            }],
+            ['phiếu gốc không có dòng sổ nợ, khách A nợ 60k', (s: So) => { s.b.debtEntry.ds.length = 0 }],
+        ] as [string, (s: So) => void][]) {
+            const s = soTrongBoNho(), g = await s.ban('A', 3)
+            truoc(s)
+            s.b.customer.ds.find((k) => k.id === 'A').debt = 60000
+            await lam(s, g)
+            const { no } = await s.chot()
+            dung(`${cach}: ${ten} ⇒ A 0k, B ${noB}k`, no.A === 0 && no.B === noB * NGHIN, no)
+        }
+    }
     for (const haiBuoc of [false, true]) {
         const cach = haiBuoc ? 'hai bước' : 'một bước'
-        const ca = async (ten: string, phai: { A: number; B?: number; tien: number }, lam: (s: So) => Promise<any>) => {
-            const s = soTrongBoNho()
-            await lam(s)
-            const c = await s.chot()
-            const A = phai.A * NGHIN, B = (phai.B || 0) * NGHIN
-            dung(`${cach}: ${ten} ⇒ A ${phai.A}k, B ${phai.B || 0}k; sổ nợ, TK 131 khớp; Dòng Tiền thu ${phai.tien}k`,
-                c.no.A === A && c.no.B === B && c.so.A === A && c.so.B === B && c.tk131 === A + B && c.dongTien === phai.tien * NGHIN, c)
-        }
+        const ca = caCua(cach)
         const sua = (s: So, goc: any, khach: string, sl: number) => s.sua(haiBuoc, goc, khach, sl)
-        /** phiếu gốc 3 món của A, thêm phiếu khác `khac` món nếu có, rồi A trả chung `tien` */
-        const daThu = async (s: So, tien: number, khac = 0) => {
-            const goc = await s.ban('A', 3)
-            if (khac) await s.ban('A', khac)
-            return { goc, phieuThu: await s.thu('A', tien) }
-        }
         await ca('chưa trả đồng nào, sửa y nguyên', { A: 300, tien: 0 }, async (s) => sua(s, await s.ban('A', 3), 'A', 3))
         await ca('chưa trả đồng nào, đổi sang khách B', { A: 0, B: 300, tien: 0 }, async (s) => sua(s, await s.ban('A', 3), 'B', 3))
         await ca('đã trả chung đủ, sửa y nguyên', { A: 0, tien: 300 }, async (s) => sua(s, (await daThu(s, 300000)).goc, 'A', 3))
@@ -494,21 +528,46 @@ async function main() {
             await sua(s, (await daThu(s, 300000)).goc, 'A', 1)
             await sua(s, await s.ban('A', 3), 'A', 3)
         })
-        // số dư không chứa nợ của phiếu gốc ⇒ chỉ trừ tới 0, không bịa ra khoản trả trước
-        const keVe0 = async (ten: string, noA: number, truoc: (s: So) => void) => {
-            const s = soTrongBoNho(), g = await s.ban('A', 3)
-            truoc(s)
-            s.b.customer.ds.find((k) => k.id === 'A').debt = noA
-            await sua(s, g, 'B', 3)
-            const { no } = await s.chot()
-            dung(`${cach}: ${ten}, đổi sang khách B ⇒ A 0k, B 300k`, no.A === 0 && no.B === 300000, no)
-        }
-        await keVe0('nợ khách A do KiotViet giữ (đồng bộ vừa ghi đè còn 60k)', 60000, (s) => {
-            s.b.kiotVietConfig.ds.push({ id: 'default', enabled: true, syncCustomers: true })
-            s.b.kiotVietMap.ds.push({ entity: 'customer', localId: 'A' })
-        })
-        await keVe0('phiếu gốc không có dòng sổ nợ, khách A nợ 60k', 60000, (s) => { s.b.debtEntry.ds.length = 0 })
+        await keVe0(`${cach}, đổi sang khách B`, 300, (s, g) => sua(s, g, 'B', 3))
     }
+
+    /* 10. 29/12/2026 — vẫn khách đã trả chung như mục 9, rồi bấm nút Huỷ phiếu hoặc Trả hàng: tiền khách đã trả phải thành khoản trả trước. */
+    for (const [cach, lam] of [
+        ['nút Huỷ', (s: So, g: any) => s.huy(g)],
+        ['nút Trả hàng, trả hết', (s: So, g: any) => s.tra(g, 3)],
+    ] as [string, (s: So, g: any) => Promise<any>][]) {
+        const ca = caCua(cach)
+        await ca('chưa trả đồng nào', { A: 0, tien: 0 }, async (s) => lam(s, await s.ban('A', 3)))
+        await ca('đã trả chung đủ', { A: -300, tien: 300 }, async (s) => lam(s, (await daThu(s, 300000)).goc))
+        await ca('đã trả chung 100k', { A: -100, tien: 100 }, async (s) => lam(s, (await daThu(s, 100000)).goc))
+        await ca('còn nợ phiếu khác 200k, đã trả chung 300k', { A: -100, tien: 300 }, async (s) => lam(s, (await daThu(s, 300000, 2)).goc))
+        await ca('đã trả chung đủ, rồi huỷ phiếu thu', { A: 0, tien: 0 }, async (s) => {
+            const { goc, phieuThu } = await daThu(s, 300000)
+            await lam(s, goc)
+            await s.huyThu(phieuThu)
+        })
+        await ca('đã trả chung đủ, sửa phiếu y nguyên rồi mới bấm', { A: -300, tien: 300 }, async (s) => lam(s, await s.sua(false, (await daThu(s, 300000)).goc, 'A', 3)))
+        await keVe0(cach, 0, lam)
+    }
+    await caCua('nút Huỷ')('thu nợ trên phiếu 100k chen vào giữa lúc đọc và lúc huỷ', { A: 0, tien: 0 }, async (s) => {
+        const goc = await s.ban('A', 3), giu = s.b.transaction.updateMany
+        s.b.transaction.updateMany = async (a: any) => { s.b.transaction.updateMany = giu; await s.thuTrenPhieu(goc, 100000); return giu(a) }
+        await s.huy(goc)
+    })
+    const caTra = caCua('nút Trả hàng')
+    await caTra('chưa trả đồng nào, trả 1 món', { A: 200, tien: 0 }, async (s) => s.tra(await s.ban('A', 3), 1))
+    await caTra('đã trả chung đủ, trả 1 món', { A: -100, tien: 300 }, async (s) => s.tra((await daThu(s, 300000)).goc, 1))
+    await caTra('đã trả chung đủ, trả 1 món rồi trả nốt 2 món', { A: -300, tien: 300 }, async (s) => {
+        const { goc } = await daThu(s, 300000)
+        await s.tra(goc, 1)
+        await s.tra(goc, 2)
+    })
+    await caTra('lúc bán đưa 100k tiền mặt, trả chung 200k, trả hết (chi lại 100k tiền mặt)', { A: -200, tien: 300 }, async (s) => {
+        const goc = await s.ban('A', 3, { amountReceived: 100000, payments: [{ type: 'cash', amount: 100000 }, { type: 'credit', amount: 200000 }] })
+        await s.thu('A', 200000)
+        await s.tra(goc, 3)
+        dung('… phần chi lại khách đúng 100k, phần trừ nợ đúng 200k', s.b.returnOrder.ds.length === 1 && s.b.returnOrder.ds[0].refundAmount === 100000 && s.b.returnOrder.ds[0].totalRefund === 300000, s.b.returnOrder.ds)
+    })
 
     console.log(`\n${tong - loi}/${tong} ca đạt${loi ? ` — ${loi} HỎNG` : ''}`)
     process.exit(loi ? 1 : 0)
