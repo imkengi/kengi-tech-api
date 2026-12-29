@@ -6,9 +6,10 @@ import { CreateExpenseSchema, UpdateExpenseSchema } from '../schemas'
 import { cacheGet, cacheSet, cacheDel } from '../lib/cache'
 import { enforcePeriodLock } from '../lib/periodLock'
 import { emitEntityEvent } from '../lib/webhookDispatch'
-import { postExpenseJournal, refsOfExpense, reverseJournalRefs } from '../lib/autoJournalPurchase'
+import { postExpenseJournal } from '../lib/autoJournalPurchase'
 import { mocNgayLoc } from '../lib/vnTime'
 import { duyetPhieuChi, expensePayload, loaiHinhCuaHang } from '../lib/duyetPhieuChi'
+import { huyPhieuChi } from '../lib/huyPhieuChi'
 
 const router = Router()
 
@@ -157,53 +158,17 @@ router.post('/:id/cancel', authMiddleware, requireRole('admin', 'manager'), asyn
     try {
         const prisma = req.storePrisma! as any
         const id = String(req.params.id)
-        const { reason } = req.body
-
-        const existing = await prisma.expense.findUnique({ where: { id } })
+        const existing = await prisma.expense.findUnique({ where: { id }, select: { branchId: true } })
         if (!existing) return res.status(404).json({ success: false, error: 'Không tìm thấy phiếu chi' })
         if (!canAccessBranch(req, existing.branchId)) return res.status(404).json({ success: false, error: 'Không tìm thấy phiếu chi' })
-        if (existing.status === 'cancelled') return res.status(400).json({ success: false, error: 'Phiếu chi đã bị hủy trước đó' })
 
-        /* Huỷ phiếu + BÚT TOÁN ĐẢO + dòng ngân hàng hoàn lại: cùng một khối. Bản cũ đảo sổ bằng
-         * `reverseJournalRefs(...).catch(() => {})` — catch RỖNG: phiếu thành 'cancelled' mà sổ
-         * vẫn giữ nguyên khoản chi, không ai biết (20/08/2026). */
-        const expense = await prisma.$transaction(async (t: any) => {
-            const row = await t.expense.update({
-                where: { id },
-                data: {
-                    status: 'cancelled',
-                    cancelledAt: new Date(),
-                    cancelReason: reason?.trim() || null,
-                },
-            })
-
-            // Đảo dòng ngân hàng nếu phiếu chi trả từ tài khoản ngân hàng
-            if (existing.bankAccountId) {
-                await t.bankTransaction.create({
-                    data: {
-                        bankAccountId: existing.bankAccountId,
-                        // Huỷ phiếu chi = tiền quay lại ⇒ 'credit' (xem ghi chú ở cashReceipts.ts).
-                        type: 'credit',
-                        amount: existing.amount,
-                        description: `Hủy phiếu chi: ${existing.description}`,
-                        reference: `EXP-CANCEL-${existing.id}`,
-                        date: new Date(),
-                    },
-                })
-            }
-
-            /* Hủy phiếu chi thì phải ghi BÚT TOÁN ĐẢO, không xóa bút toán cũ — sổ kế
-             * toán sửa bằng bút toán đảo mới giữ được dấu vết kiểm toán. */
-            await reverseJournalRefs(t, refsOfExpense(existing.id), {
-                branchId: existing.branchId || null, userId: req.user?.userId || null,
-            })
-            return row
+        // Huỷ + bút toán đảo + dòng ngân hàng cùng khối, xoá bộ đệm, phát sự kiện — lib/huyPhieuChi (đường quản trị dùng chung)
+        const expense = await huyPhieuChi(prisma, id, {
+            lyDo: req.body?.reason, userId: req.user?.userId || null, schema: req.user?.storeSchema,
         })
-
-        cacheDel(`${req.user?.storeSchema || 'default'}:expenses:*`).catch(() => {})
         res.json({ success: true, data: expense })
-        emitEntityEvent(prisma, 'expense.cancelled', expensePayload(expense), req.user?.storeSchema).catch(() => { })
-    } catch (err) {
+    } catch (err: any) {
+        if (err?.status) return res.status(err.status).json({ success: false, error: err.message })
         console.error('Cancel expense error:', err)
         res.status(500).json({ success: false, error: 'Lỗi khi hủy phiếu chi' })
     }

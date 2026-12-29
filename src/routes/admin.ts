@@ -15319,6 +15319,37 @@ router.post('/duyet-phieu-chi', async (req: Request, res: Response) => {
     }
 })
 
+/* HUỶ PHIẾU CHI GHI TRÙNG (29/12/2026) — một lần chi mà sổ có hai phiếu: hoá đơn, và dòng sao kê trả chính hoá đơn đó.
+ * POST /admin/huy-phieu-chi-trung {storeCode, bo, giu} — CHẠY THỬ: hai phiếu, dòng sao kê sẽ nối lại, bút toán, lý do bị
+ *      chặn (nếu có). Ghi thật cần `apply:true` + `kyVong:{tien}` đúng số tiền vừa thấy; huỷ bằng chính hàm của nút
+ *      «Huỷ phiếu» (lib/huyPhieuChi). */
+router.post('/huy-phieu-chi-trung', async (req: Request, res: Response) => {
+    try {
+        const b = req.body || {}, bo = String(b.bo || '').trim(), giu = String(b.giu || '').trim()
+        const store = await registryPrisma.store.findFirst({ where: { code: String(b.storeCode || '').trim() }, select: { schema: true } })
+        if (!store) return res.status(404).json({ success: false, error: 'Không thấy cửa hàng' })
+        if (!bo || !giu) return res.status(400).json({ success: false, error: 'Cần `bo` (phiếu huỷ) và `giu` (phiếu giữ)' })
+        const sp = getStorePrisma(store.schema)
+        const { huyPhieuChi, soatPhieuTrung } = await import('../lib/huyPhieuChi')
+        const soat = await soatPhieuTrung(sp, bo, giu)
+        if (b.apply !== true) return res.json({ success: true, data: { chayThu: true, ...soat } })
+        if (soat.chan.length) return res.status(409).json({ success: false, error: `Chưa huỷ được: ${soat.chan.join('; ')}` })
+        if (b.kyVong?.tien !== soat.bo?.tien) return res.status(409).json({ success: false, error: `Khác con số đã duyệt — KHÔNG huỷ. Phiếu đang là ${soat.bo?.tien}đ` })
+        const { loaiHinhCuaHang } = await import('../lib/duyetPhieuChi')
+        const lyDo = `Ghi trùng với phiếu ${giu}${soat.giu?.hoaDon ? ` (hoá đơn ${soat.giu.hoaDon})` : ''}`
+        const p = await huyPhieuChi(sp, bo, { lyDo, thayBang: giu, loaiHinh: await loaiHinhCuaHang(sp), schema: store.schema })
+        await sp.auditLog.create({
+            data: {
+                userName: 'admin (theo yêu cầu chủ shop)', action: 'huy-phieu-chi-trung', entity: 'Expense', entityId: bo,
+                details: JSON.stringify({ lyDo: String(b.lyDo || '').slice(0, 200), ...soat }),
+            },
+        })
+        res.json({ success: true, data: { daHuy: p?.status === 'cancelled', ...soat } })
+    } catch (e: any) {
+        res.status(e?.status || 500).json({ success: false, error: moTaLoi(e) })
+    }
+})
+
 /* TÌM THƯ THEO NGƯỜI GỬI / TIÊU ĐỀ (22/12/2026) — CHỈ ĐỌC, mở hộp readOnly: dò khoản chi định kỳ chưa vào sổ
  * (biên nhận không có hoá đơn XML, không có mẫu bóc sẵn). BẮT BUỘC có nguoiGui hoặc tieuDe — không lật thư chung chung.
  * GET /admin/tim-thu?storeCode=X&nguoiGui=…&tieuDe=…&tuNgay=&denNgay=[&n=20 (≤80)][&chars=600 (≤4000)] */

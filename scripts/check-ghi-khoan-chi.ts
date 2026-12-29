@@ -8,6 +8,8 @@
  *     chạy lại ⇒ không đẻ thêm; một khoản hỏng ⇒ khoản đó quay đầu trọn vẹn, khoản khác vẫn vào.
  *  D. Duyệt: đổi trạng thái + bút toán cùng khối; bút toán không vào được ⇒ báo lỗi và phiếu VẪN chờ.
  *  E. Soát văn bản: nút «Duyệt» và đường quản trị dùng CHUNG một hàm.
+ *  F. Huỷ phiếu (29/12/2026): chỉ bù dòng tiền do chính phiếu chép sang sao kê, không bịa «tiền vào» cho khoản chuyển thật;
+ *     huỷ phiếu ghi trùng ⇒ sổ còn đúng MỘT lần chi, dòng sao kê nối sang phiếu được giữ; không chắc là trùng ⇒ chặn.
  *
  * Dữ liệu GIẢ hoàn toàn (repo công khai).
  */
@@ -15,6 +17,7 @@ import fs from 'fs'
 import path from 'path'
 import { ghiKhoanChi, soatDauVaoKhoanChi, type KhoanChiVao } from '../src/lib/ghiKhoanChi'
 import { duyetPhieuChi } from '../src/lib/duyetPhieuChi'
+import { huyPhieuChi, soatPhieuTrung } from '../src/lib/huyPhieuChi'
 
 let dat = 0, hong = 0
 function ca(ten: string, dung: boolean, them: any = '') {
@@ -45,6 +48,7 @@ function cuaHangGia() {
     const bang = (ten: 'expense' | 'bankTransaction' | 'journalEntry' | 'bankAccount') => ({
         findMany: async ({ where, select }: any = {}) => st[ten].filter(x => khop(x, where)).map(x => chon(x, select)),
         findUnique: async ({ where, select }: any) => chon(st[ten].find(x => khop(x, where)), select),
+        findFirst: async ({ where, select }: any) => chon(st[ten].find(x => khop(x, where)), select),
         create: async ({ data }: any) => {
             st.soGhi++
             if (st.hongKhi?.(ten, data)) throw new Error('hỏng giả')
@@ -194,16 +198,114 @@ async function phanD() {
     ca('D4 phiếu trả NCC đổ từ MISA vốn không có bút toán riêng ⇒ vẫn duyệt được', rc.status === 'active' && st.journalEntry.length === soTruoc)
 }
 
+/** Hoá đơn 1.080.000 (thuế 80.000) + phiếu tự sinh từ dòng sao kê trả chính hoá đơn đó một ngày trước; phiếu sao kê đã vào sổ */
+function haiPhieuTrung(suaBo: any = {}, suaGiu: any = {}) {
+    const g = cuaHangGia()
+    g.st.bankTransaction.push({ id: 'dong1', type: 'debit', amount: 1_080_000, date: new Date('2026-08-04T08:00:00Z'), description: 'chuyen tien hang', reference: 'REF0000031', isReconciled: true, matchedExpenseId: 'bo' })
+    g.st.expense.push(
+        { id: 'bo', status: 'active', category: 'other', amount: 1_080_000, vatAmount: null, paidBy: 'bank', bankAccountId: 'tk1', branchId: null, date: new Date('2026-08-04T08:00:00Z'), description: 'Chi theo sao kê: chuyen tien hang', sourceRef: 'BANK-dong1', invoiceNo: null, ...suaBo },
+        { id: 'giu', status: 'active', category: 'Hoá đơn đầu vào', amount: 1_080_000, vatAmount: 80_000, paidBy: null, bankAccountId: null, branchId: null, date: new Date('2026-08-04T17:00:00Z'), description: 'HĐ giả', supplierName: 'NCC Giả', supplierTaxCode: '0000000000', invoiceSymbol: '1C26AAA', invoiceNo: '11', sourceRef: '0000000000|1C26AAA|11', ...suaGiu })
+    g.st.journalEntry.push({ id: 'j1', reference: 'EXP-bo', date: '2026-08-04', debitAccount: '6428', creditAccount: '112', amount: 1_080_000, description: 'chi' })
+    return g
+}
+const phieuCua = (st: any, id: string) => st.expense.find((e: any) => e.id === id)
+const tongNo = (st: any, tk: string) => st.journalEntry.reduce((s: number, j: any) => s + (j.debitAccount === tk ? j.amount : 0) - (j.creditAccount === tk ? j.amount : 0), 0)
+
+async function phanF() {
+    console.log('\nF. Huỷ phiếu')
+    const mot = (them: any, dong: any[] = []) => {
+        const g = cuaHangGia()
+        g.st.expense.push({ id: 'p', status: 'active', category: 'internet', amount: 200_000, paidBy: 'bank', bankAccountId: 'tk1', branchId: null, date: new Date('2026-09-05T03:00:00Z'), description: 'Phần mềm (giả)', sourceRef: null, ...them })
+        g.st.bankTransaction.push(...dong)
+        g.st.journalEntry.push({ id: 'j', reference: 'EXP-p', date: '2026-09-05', debitAccount: '6422', creditAccount: '112', amount: 200_000 })
+        return g
+    }
+    const f1 = mot({}, [{ id: 'chep', type: 'debit', amount: 200_000, reference: 'EXP-p' }])
+    const r1 = await huyPhieuChi(f1.prisma, 'p', { lyDo: '  nhập nhầm ' })
+    const bu = f1.st.bankTransaction.find(b => b.reference === 'EXP-CANCEL-p')
+    ca('F1 phiếu lập tay trả từ tài khoản ⇒ huỷ, ghi lý do, bù đúng dòng Kengi đã chép, đảo bút toán', r1.status === 'cancelled' && r1.cancelReason === 'nhập nhầm' && r1.cancelledAt instanceof Date
+        && bu?.type === 'credit' && bu.amount === 200_000 && bu.bankAccountId === 'tk1' && f1.st.journalEntry.length === 2 && tongNo(f1.st, '6422') === 0 && f1.st.journalEntry[1].reference === 'VOID-EXP-p', f1.st)
+    const that = [{ id: 'sk', type: 'debit', amount: 200_000, reference: 'REF0000041', matchedExpenseId: 'p' }]
+    for (const [ten, them, dong] of [['sinh từ sao kê', { sourceRef: 'BANK-sk' }, that], ['hoá đơn nối dòng sao kê', { sourceRef: '0000000000|1C26AAA|9', invoiceNo: '9' }, that], ['trả thẻ', { sourceRef: 'CHI|THE-1' }, []]] as any[]) {
+        const f = mot(them, structuredClone(dong)); await huyPhieuChi(f.prisma, 'p')
+        ca(`F2 phiếu ${ten}: tiền đã ra thật ⇒ KHÔNG bịa dòng tiền vào, sổ vẫn đảo`, f.st.bankTransaction.length === dong.length && phieuCua(f.st, 'p').status === 'cancelled' && tongNo(f.st, '6422') === 0, f.st.bankTransaction)
+    }
+    const lan2 = await loiCua(() => huyPhieuChi(f1.prisma, 'p')), lac = await loiCua(() => huyPhieuChi(f1.prisma, 'khong-co'))
+    ca('F3 huỷ lần hai ⇒ 400, không thêm dòng bù / bút toán; mã lạ ⇒ 404', lan2?.status === 400 && lac?.status === 404 && f1.st.bankTransaction.length === 2 && f1.st.journalEntry.length === 2)
+    const f4 = mot({}, [{ id: 'chep', type: 'debit', amount: 200_000, reference: 'EXP-p' }]), docThat = f4.prisma.expense.findUnique
+    f4.prisma.expense.findUnique = async (a: any) => { const r = await docThat(a); f4.st.expense[0].status = 'cancelled'; return r }   // người khác vừa huỷ xong, sau lúc mình đọc
+    const e4 = await loiCua(() => huyPhieuChi(f4.prisma, 'p'))
+    ca('F4 hai lần bấm cùng lúc ⇒ lần sau 409, không sinh dòng bù thứ hai', e4?.status === 409 && f4.st.bankTransaction.length === 1 && f4.st.journalEntry.length === 1, e4?.message)
+
+    const a = haiPhieuTrung(), s0 = await soatPhieuTrung(a.prisma, 'bo', 'giu')
+    ca('F5 chạy thử hai phiếu trùng: không ghi gì, thông, báo đúng dòng sao kê + bút toán', a.st.soGhi === 0 && !s0.chan.length && s0.dongSaoKe.length === 1 && s0.daoButToan === 1 && s0.ghiButToan
+        && s0.bo?.tien === 1_080_000 && s0.bo?.ngay === '2026-08-04' && s0.giu?.ngay === '2026-08-05' && s0.giu?.hoaDon === '0000000000|1C26AAA|11', s0)
+    await huyPhieuChi(a.prisma, 'bo', { thayBang: 'giu', loaiHinh: 'individual', lyDo: 'trùng' })
+    const moi = a.st.journalEntry.find(j => j.reference === 'EXP-giu')
+    ca('F6 huỷ phiếu trùng (hộ): sổ còn đúng MỘT lần chi, bút toán của hoá đơn đúng ngày hoá đơn, Có 112, cả tiền thuế', phieuCua(a.st, 'bo').status === 'cancelled' && phieuCua(a.st, 'giu').status === 'active'
+        && tongNo(a.st, '6428') === 1_080_000 && tongNo(a.st, '112') === -1_080_000 && a.st.journalEntry.length === 3 && moi?.date === '2026-08-05' && moi.creditAccount === '112' && moi.amount === 1_080_000, a.st.journalEntry)
+    ca('F7 dòng sao kê thật nối sang phiếu được giữ, phiếu đó thành trả qua ngân hàng; sao kê không thêm dòng nào', a.st.bankTransaction.length === 1 && a.st.bankTransaction[0].matchedExpenseId === 'giu' && a.st.bankTransaction[0].isReconciled
+        && phieuCua(a.st, 'giu').paidBy === 'bank' && phieuCua(a.st, 'giu').bankAccountId === 'tk1', a.st.bankTransaction)
+    const c = haiPhieuTrung(); await huyPhieuChi(c.prisma, 'bo', { thayBang: 'giu', loaiHinh: 'company' })
+    ca('F8 công ty: phiếu được giữ tách thuế đầu vào 1331', tongNo(c.st, '6428') === 1_000_000 && tongNo(c.st, '1331') === 80_000 && tongNo(c.st, '112') === -1_080_000, c.st.journalEntry)
+    const d = haiPhieuTrung(); d.st.journalEntry.push({ id: 'j2', reference: 'EXP-giu', date: '2026-08-05', debitAccount: '6428', creditAccount: '111', amount: 1_080_000 })
+    await huyPhieuChi(d.prisma, 'bo', { thayBang: 'giu', loaiHinh: 'individual' })
+    ca('F9 phiếu được giữ đã vào sổ ⇒ không ghi lần hai', d.st.journalEntry.length === 3 && tongNo(d.st, '6428') === 1_080_000, d.st.journalEntry)
+    const k = haiPhieuTrung(); k.st.khoaDen = '2026-08-31'; k.st.journalEntry.push({ id: 'j2', reference: 'EXP-giu', date: '2026-08-05', debitAccount: '6428', creditAccount: '112', amount: 1_080_000 })
+    ca('F9b kỳ đã khoá nhưng hoá đơn đã vào sổ từ trước ⇒ vẫn huỷ được phiếu trùng (bút toán đảo ghi ngày hôm nay)', !(await soatPhieuTrung(k.prisma, 'bo', 'giu')).chan.length
+        && (await huyPhieuChi(k.prisma, 'bo', { thayBang: 'giu', loaiHinh: 'individual' })).status === 'cancelled' && tongNo(k.st, '6428') === 1_080_000, k.st.journalEntry)
+    // Trùng chiều ngược lại: hoá đơn đã nối dòng sao kê thật, phiếu thừa là phiếu lập tay (Kengi có chép thêm một dòng tiền ra)
+    const t = haiPhieuTrung({ sourceRef: null }); t.st.bankTransaction[0].matchedExpenseId = 'giu'
+    t.st.bankTransaction.push({ id: 'chep', type: 'debit', amount: 1_080_000, reference: 'EXP-bo', bankAccountId: 'tk1', date: new Date('2026-08-04T08:00:00Z') })
+    const st = await soatPhieuTrung(t.prisma, 'bo', 'giu'); await huyPhieuChi(t.prisma, 'bo', { thayBang: 'giu', loaiHinh: 'individual' })
+    ca('F9c phiếu thừa lập tay, hoá đơn đã có dòng sao kê riêng ⇒ bù dòng đã chép, dòng sao kê thật giữ nguyên', !st.chan.length && st.dongSaoKe.length === 0 && t.st.bankTransaction.length === 3
+        && t.st.bankTransaction[0].matchedExpenseId === 'giu' && t.st.bankTransaction.some(b => b.reference === 'EXP-CANCEL-bo' && b.type === 'credit') && tongNo(t.st, '6428') === 1_080_000, { st, dong: t.st.bankTransaction })
+
+    const thu = async (ten: string, mau: RegExp, g: any, bo = 'bo', giu = 'giu') => {
+        const truoc = JSON.stringify([g.st.expense, g.st.bankTransaction, g.st.journalEntry])
+        const s = await soatPhieuTrung(g.prisma, bo, giu), e = await loiCua(() => huyPhieuChi(g.prisma, bo, { thayBang: giu, loaiHinh: 'individual' }))
+        ca(`F10 chặn: ${ten}`, s.chan.some(x => mau.test(x)) && [400, 404, 409].includes(e?.status) && JSON.stringify([g.st.expense, g.st.bankTransaction, g.st.journalEntry]) === truoc, { chan: s.chan, loi: e?.message })
+    }
+    await thu('khác số tiền', /số tiền khác nhau/, haiPhieuTrung({}, { amount: 1_081_000 }))
+    await thu('cách nhau hơn một tuần', /cách nhau hơn/, haiPhieuTrung({}, { date: new Date('2026-08-12T17:00:00Z') }))
+    await thu('hai hoá đơn khác nhau', /hai hoá đơn khác nhau/, haiPhieuTrung({ invoiceNo: '12', invoiceSymbol: '1C26AAA', supplierTaxCode: '0000000000' }))
+    await thu('định huỷ phiếu có hoá đơn, giữ phiếu không', /đổi lại hai phiếu/, haiPhieuTrung(), 'giu', 'bo')
+    await thu('trả nhà cung cấp', /công nợ/, haiPhieuTrung({ category: 'supplier_payment' }))
+    await thu('phiếu giữ đã bị huỷ', /không có hiệu lực/, haiPhieuTrung({}, { status: 'cancelled' }))
+    await thu('phiếu giữ còn chờ duyệt', /không có hiệu lực/, haiPhieuTrung({}, { status: 'pending' }))
+    await thu('phiếu huỷ đã huỷ rồi', /không còn hiệu lực/, haiPhieuTrung({ status: 'cancelled' }))
+    await thu('hai mã giống nhau', /giống nhau/, haiPhieuTrung(), 'bo', 'bo')
+    await thu('mã lạ', /không thấy phiếu được giữ/, haiPhieuTrung(), 'bo', 'khong-co')
+    const hai = haiPhieuTrung(); hai.st.bankTransaction.push({ id: 'dong2', type: 'debit', amount: 1_080_000, date: new Date('2026-08-05T08:00:00Z'), description: 'lan hai', matchedExpenseId: 'giu' })
+    await thu('hoá đơn đã nối một lần chuyển KHÁC', /một lần chuyển tiền riêng/, hai)
+    const daoRoi = haiPhieuTrung(); daoRoi.st.journalEntry.push({ id: 'j3', reference: 'VOID-EXP-bo', date: '2026-08-06', debitAccount: '112', creditAccount: '6428', amount: 1_080_000 })
+    await thu('bút toán đã bị đảo từ trước', /đã bị đảo/, daoRoi)
+    const khoa = haiPhieuTrung(); khoa.st.khoaDen = '2026-08-31'
+    await thu('kỳ của hoá đơn đã khoá sổ mà hoá đơn chưa vào sổ', /khoá sổ/, khoa)
+    const gay = haiPhieuTrung(); gay.st.hongKhi = (b, x) => b === 'journalEntry' && x.reference === 'EXP-giu'
+    const conSoat = console.error; console.error = () => {}
+    const eg = await loiCua(() => huyPhieuChi(gay.prisma, 'bo', { thayBang: 'giu', loaiHinh: 'individual' }))
+    console.error = conSoat
+    ca('F11 không ghi được bút toán của hoá đơn ⇒ báo lỗi, quay đầu trọn vẹn: phiếu trùng còn hiệu lực, sao kê còn nối phiếu cũ', !!eg && phieuCua(gay.st, 'bo').status === 'active'
+        && gay.st.journalEntry.length === 1 && gay.st.bankTransaction[0].matchedExpenseId === 'bo' && !phieuCua(gay.st, 'giu').bankAccountId, eg?.message)
+}
+
 function phanE() {
     console.log('\nE. Soát văn bản')
     const ex = doc('src/routes/expenses.ts'), ad = doc('src/routes/admin.ts'), pkg = JSON.parse(doc('package.json'))
     const nut = ex.slice(ex.indexOf("router.post('/:id/approve'"), ex.indexOf("router.delete('/:id'"))
     ca('E1 nút «Duyệt» trên web gọi duyetPhieuChi, không tự ghi sổ riêng', /await duyetPhieuChi\(prisma, id/.test(nut) && !/postExpenseJournal/.test(nut))
     const g = ad.slice(ad.indexOf("router.post('/ghi-khoan-chi'"), ad.indexOf("router.post('/duyet-phieu-chi'"))
-    const d = ad.slice(ad.indexOf("router.post('/duyet-phieu-chi'"), ad.indexOf('/* TÌM THƯ THEO NGƯỜI GỬI'))
+    const d = ad.slice(ad.indexOf("router.post('/duyet-phieu-chi'"), ad.indexOf('/* HUỶ PHIẾU CHI GHI TRÙNG'))
+    const h = ad.slice(ad.indexOf("router.post('/huy-phieu-chi-trung'"), ad.indexOf('/* TÌM THƯ THEO NGƯỜI GỬI'))
+    const nutHuy = ex.slice(ex.indexOf("router.post('/:id/cancel'"), ex.indexOf("router.post('/:id/approve'"))
     ca('E2 ghi khoản chi: mặc định chạy thử, ghi thật cần apply === true và truyền kyVong', /const ghi = b\.apply === true/.test(g) && /kyVong: b\.kyVong/.test(g))
     ca('E3 duyệt danh sách: cần ids + đúng con số, cùng hàm với nút trên web', /b\.apply !== true/.test(d) && /b\.kyVong\?\.so !== cho\.length/.test(d) && /await duyetPhieuChi\(sp, e\.id/.test(d))
-    ca('E4 cả hai để lại nhật ký', /auditLog\.create/.test(g) && /auditLog\.create/.test(d))
+    ca('E4 cả ba để lại nhật ký', [g, d, h].every(x => /auditLog\.create/.test(x)))
+    ca('E6 nút «Huỷ phiếu» trên web gọi huyPhieuChi, soát chi nhánh trước, không tự ghi sao kê / sổ', /await huyPhieuChi\(prisma, id/.test(nutHuy) && !/bankTransaction|reverseJournalRefs/.test(nutHuy)
+        && nutHuy.indexOf('canAccessBranch(') > 0 && nutHuy.indexOf('canAccessBranch(') < nutHuy.indexOf('huyPhieuChi('))
+    ca('E7 huỷ phiếu trùng: mặc định chạy thử, bị chặn thì dừng, đúng số tiền đã duyệt mới huỷ, cùng hàm với nút trên web', h.indexOf('b.apply !== true') > 0 && h.indexOf('b.apply !== true') < h.indexOf('soat.chan.length')
+        && h.indexOf('soat.chan.length') < h.indexOf('b.kyVong?.tien !== soat.bo?.tien') && h.indexOf('b.kyVong?.tien') < h.indexOf('await huyPhieuChi(sp, bo'))
     ca('E5 có trong check:all', String(pkg.scripts['check:all-goc']).includes('check:ghi-khoan-chi'))
 }
 
@@ -212,6 +314,7 @@ function phanE() {
     await phanB()
     await phanC()
     await phanD()
+    await phanF()
     phanE()
     console.log(`\n${dat} đạt, ${hong} hỏng`)
     process.exit(hong ? 1 : 0)
