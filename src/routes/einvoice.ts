@@ -45,6 +45,8 @@ import { hoaDonCuaKhach, mstHopLe } from '../lib/hoaDonKhach'
 import { traMst } from '../lib/traMst'
 import { docDauHuy } from '../lib/nguonPhieu'
 import { nguonPhieuTra } from '../lib/traHangPhieu'
+import { coTenTrenHoaDon, dongDieuChinh, tenSoSanh, type MonTra } from '../lib/dongDieuChinh'
+import { tienGiamGiaPhieu } from '../lib/autoJournal'
 import { DAU_DAO_HOAN_TIEN, laLoiKetNoiCsdl } from '../lib/donHoanTienSan'
 import { laPhieuMii, NEN_TANG_MII, snTuPhieuMii } from '../lib/miiShopee'
 import { coNguoiMuaTay, mocTuXuatMii, phieuTheoGiaKhach, sqlKhachTra, type GiaKhachTra } from '../lib/hoaDonMii'
@@ -52,7 +54,7 @@ import { sqlTienDoiSoat } from '../lib/doiSoatMii'
 import { coBangMiiLuoi, docHoaDonMii } from '../services/giaKhachMii'
 import {
     CO_CHO_DUYET, TRAN_GOI_NCC_MOI_DEM, TRAN_QUET_MOI_DEM, mocQuetDem, chayLuotDem, moTaChamTran,
-    khoaMaCuaDong, thieuTonThue, gomMaChan, demKetQua,
+    khoaMa, khoaMaCuaDong, thieuTonThue, gomMaChan, demKetQua,
 } from '../lib/maChanHoaDon'
 import type { TonThue, PhieuMoPhong, KetQuaPhieu, MaChan, ThieuMotMa } from '../lib/maChanHoaDon'
 
@@ -1439,26 +1441,57 @@ const TRA_LAI_CU = `
 //  SỐ LƯỢNG được giảm trừ, và nó là thứ đã gửi cơ quan thuế. Không phải dò phiếu
 //  trả, không phụ thuộc notes người lập gõ tay, không phụ thuộc transactionId của
 //  phiếu trả (đơn sàn luôn null) — ba thứ từng làm cộng hụt/cộng nhầm.
-//  Quy đổi về ĐƠN VỊ GỐC bằng tỉ lệ của dòng bán tương ứng trên HĐ gốc
-//  (baseQuantity/quantity), vì nhánh "đã bán" trừ theo đơn vị gốc.
+//
+//  Quy đổi về ĐƠN VỊ GỐC (nhánh "đã bán" trừ theo đơn vị gốc). Dòng điều chỉnh ghi
+//  theo đơn vị của HOÁ ĐƠN GỐC ⇒ hệ số = số gốc của dòng bán / số trên dòng hoá đơn
+//  gốc. Trước 29/12/2026 lấy số gốc / số ĐÃ BÁN của dòng bán đầu tiên cùng tên:
+//  bán 1 Thùng 6 cái, hoá đơn ghi 6 Cái, giảm cả 6 thì cộng lại 36.
+//   · Ghép dòng bán với dòng hoá đơn gốc cùng tên theo thứ tự thành tiền rồi số
+//     lượng. Hai bên khác số dòng (hoặc hoá đơn cũ không lưu dòng) thì không ghép,
+//     dùng đơn giá theo đơn vị đã bán.
+//   · Nhiều dòng cùng tên (1 Thùng + 2 Cái): lấy dòng có đơn giá đúng bằng đơn giá
+//     trên dòng điều chỉnh.
+//   · Người lập sửa tay thành đơn giá theo đơn vị đã bán thì số lượng cũng theo đơn
+//     vị đó ⇒ đơn giá đã bán đứng sau, chỉ dùng khi khớp đúng đồng.
+//   · Vẫn hoà (hoá đơn cũ không lưu dòng, Thùng bán cùng giá với Cái) thì lấy hệ số
+//     nhỏ: thà cộng thiếu còn hơn cho xuất quá số hàng có hoá đơn đầu vào.
+//  Làm tròn 6 số lẻ: 0,1667 Thùng × 6 phải ra đúng 1, thiếu 1 phần tỷ là chốt tồn
+//  kho thuế chặn oan.
 // ═══════════════════════════════════════════════════════════════════════════════
 const TRA_LAI_SELECT = `
     SELECT LOWER(TRIM(COALESCE(NULLIF(TRIM(ti.sku), ''), NULLIF(TRIM(p.sku), ''), ''))) AS k,
-           COALESCE(SUM(ABS(ai.quantity) * CASE
-               WHEN ti.quantity IS NOT NULL AND ti.quantity > 0
-                   THEN COALESCE(NULLIF(ti."baseQuantity", 0), ti.quantity)::float8 / ti.quantity
-               ELSE 1 END), 0)::float8 AS q,
+           COALESCE(ROUND(SUM(ABS(ai.quantity) * ti.he_so)::numeric, 6), 0)::float8 AS q,
            MIN(ai."itemName") AS any_name
     FROM "EInvoice" adj
     JOIN "EInvoiceItem" ai ON ai."eInvoiceId" = adj.id
     JOIN "EInvoice" goc ON goc.id = adj."adjustsInvoiceId"
-    -- Dòng bán tương ứng trên HĐ gốc: khớp theo TÊN HÀNG (dòng điều chỉnh được
-    -- dựng từ chính tên trên HĐ gốc) để lấy mã kho + tỉ lệ quy đổi đơn vị
     LEFT JOIN LATERAL (
-        SELECT ti2.sku, ti2.quantity, ti2."baseQuantity", ti2."productId"
-        FROM "TransactionItem" ti2
-        WHERE ti2."transactionId" = goc."transactionId"
-          AND LOWER(TRIM(ti2."productName")) = LOWER(TRIM(ai."itemName"))
+        WITH ban AS (
+            SELECT b.*, ROW_NUMBER() OVER (ORDER BY b.tien, b.sl_goc, b.id) AS stt, COUNT(*) OVER () AS so_dong
+            FROM (
+                SELECT ti2.id, ti2.sku, ti2."productId", ti2.quantity::float8 AS sl_ban,
+                       COALESCE(NULLIF(ti2."baseQuantity", 0), ti2.quantity)::float8 AS sl_goc,
+                       CASE WHEN ti2."lineTotal" > 0 THEN ti2."lineTotal" ELSE ti2.quantity * ti2."unitPrice" END AS tien
+                FROM "TransactionItem" ti2
+                LEFT JOIN "Product" p2 ON p2.id = ti2."productId"
+                WHERE ti2."transactionId" = goc."transactionId" AND ti2.quantity > 0
+                  AND LOWER(TRIM(ai."itemName")) IN (LOWER(TRIM(ti2."productName")), LOWER(TRIM(p2.name)))
+            ) b
+        ), hd AS (
+            SELECT ABS(g.quantity) AS sl, ABS(g."unitPrice") AS gia,
+                   ROW_NUMBER() OVER (ORDER BY ABS(g.amount), ABS(g.quantity), g.id) AS stt, COUNT(*) OVER () AS so_dong
+            FROM "EInvoiceItem" g
+            WHERE g."eInvoiceId" = goc.id AND ABS(g.quantity) > 0
+              AND LOWER(TRIM(g."itemName")) = LOWER(TRIM(ai."itemName"))
+        )
+        SELECT x.sku, x."productId", x.he_so
+        FROM (
+            SELECT ban.sku, ban."productId", ban.sl_goc / hd.sl AS he_so, hd.gia, 0 AS thu_tu
+            FROM ban JOIN hd ON hd.stt = ban.stt AND hd.so_dong = ban.so_dong
+            UNION ALL
+            SELECT ban.sku, ban."productId", ban.sl_goc / ban.sl_ban, ban.tien / ban.sl_ban, 1 FROM ban
+        ) x
+        ORDER BY (ABS(x.gia - ABS(ai."unitPrice")) > 1), x.thu_tu, ABS(x.gia - ABS(ai."unitPrice")), x.he_so
         LIMIT 1
     ) ti ON TRUE
     LEFT JOIN "Product" p ON p.id = ti."productId"
@@ -3768,11 +3801,52 @@ router.post('/:id/replace', einvoiceAuth, requireRole('admin', 'manager'), async
 //  đó giá đó, số lượng = số lượng khách trả. KHÔNG gom thành một dòng "giảm X
 //  đồng" (cơ quan thuế không đối chiếu được, và mất luôn dấu vết mặt hàng).
 //  Trả về cả phần lệch so với tiền hoàn thực tế để người lập tự quyết.
+//  Tìm dòng + quy đổi đơn vị nằm ở lib/dongDieuChinh; ở đây chỉ đọc dữ liệu.
 // ═══════════════════════════════════════════════════════════════════════════════
-function chuanHoaTen(s: any): string {
-    return String(s || '').toLowerCase().replace(/\s+/g, ' ').trim()
+/** Tên rút gọn để so gần giống: bỏ phần trong ngoặc, ký tự lạ, chỉ giữ chữ + số. */
+const tenRutGon = (s: any): string => tenSoSanh(tenSoSanh(s)
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/[^a-z0-9à-ỹ\s]/gi, ' '))
+
+/**
+ * Món trên phiếu trả là mặt hàng nào của phiếu bán. Phiếu trả ở quầy ghi đúng mã của dòng bán. Phiếu trả đơn sàn ghi tên + SKU của SÀN ("[Freeship Toàn Quốc] Máy
+ * Xay Sinh Tố…"), mã hàng có khi là mã đã gộp, mã combo (phiếu bán ghi từng thành phần) hoặc trống ⇒ dò lần lượt mã hàng → combo → SKU → tên → phiếu chỉ có một mặt
+ * hàng → tên gần giống. Ra nhiều mặt hàng thì coi như không tìm được, không chọn hộ.
+ */
+async function timMatHangTra(prisma: any, it: any, dongPhieu: any[], chiGhiTien: boolean): Promise<MonTra[]> {
+    const mon = { ten: String(it.productName || ''), sku: it.sku || null, quantity: Number(it.quantity) || 1, unitPrice: Number(it.unitPrice) || 0 }
+    const la = (productId: string | null, canGia = false): MonTra[] => [{ ...mon, productId, canGia }]
+    const co = (id: any): boolean => !!id && dongPhieu.some(d => d.productId === id)
+    const chiMot = (ds: any[]): string | null => { const ma = new Set<string>(ds.map(d => d.productId)); return ma.size === 1 ? [...ma][0]! : null }
+    const theoTen = (khop: (ten: string) => boolean) => chiMot(dongPhieu.filter(d => [d.productName, d.product?.name].some(t => !!t && khop(t))))
+
+    if (co(it.productId)) return la(it.productId)
+    const docSp = (id: string) => prisma.product.findUnique({ where: { id }, select: { mergedIntoId: true, bundleId: true } })
+    let sp = it.productId ? await docSp(it.productId) : null
+    if (sp?.mergedIntoId) {
+        if (co(sp.mergedIntoId)) return la(sp.mergedIntoId)
+        sp = await docSp(sp.mergedIntoId)
+    }
+    const sku = khoaMa(it.sku)
+    const anhXa: any[] = sku ? await prisma.skuMapping.findMany({
+        where: { platformSku: { equals: String(it.sku).trim(), mode: 'insensitive' } }, select: { productId: true, bundleId: true },
+    }) : []
+    for (const bundleId of new Set([sp?.bundleId, ...anhXa.map(a => a.bundleId)])) {
+        if (!bundleId) continue
+        const tp = await expandComboItems(prisma, [{ ...mon, product: { bundleId }, lineTotal: mon.quantity * mon.unitPrice }])
+        if (tp.every(t => co(t.productId))) return tp.map(t => ({ ...mon, ten: t.productName, productId: t.productId, quantity: t.quantity, unitPrice: t.unitPrice }))
+    }
+    const chac = (sku && (chiMot(dongPhieu.filter(d => khoaMa(d.sku) === sku)) || chiMot(anhXa.filter(a => !a.bundleId && co(a.productId)))))
+        || theoTen(t => tenSoSanh(t) === tenSoSanh(it.productName))
+    if (chac) return la(chac)
+    const duyNhat = chiMot(dongPhieu)
+    if (duyNhat) return la(duyNhat, chiGhiTien || !!it.productId)
+    const a = tenRutGon(it.productName)
+    return la(a ? theoTen(t => { const b = tenRutGon(t); return !!b && (a.includes(b) || b.includes(a)) }) : null, true)
 }
-async function dungDongDieuChinh(prisma: any, original: any, returnCode: string) {
+
+export async function dungDongDieuChinh(prisma: any, original: any, returnCode: string) {
     const ro = await prisma.returnOrder.findFirst({
         where: { code: returnCode },
         include: { items: true },
@@ -3784,91 +3858,49 @@ async function dungDongDieuChinh(prisma: any, original: any, returnCode: string)
     const rateGoc = Number(original.vatAmount || 0) > 0 && goc > 0
         ? Math.round(Number(original.vatAmount) * 100 / goc) : 0
     const lam = (n: number) => Math.round(n)
+    const tienHoanThucTe = lam(Number(ro.totalRefund || ro.refundAmount || 0))
+    const dongTra: any[] = ro.items || []
 
-    // Dòng hàng của HĐ gốc để tra đơn giá/ĐVT/thuế suất.
-    // KHỚP THEO productId LÀ CHÍNH: tên trên phiếu trả đơn sàn là tên Shopee/TikTok
-    // ("[Freeship Toàn Quốc] Máy Xay Sinh Tố Đa Năng … 12 Tháng") còn hoá đơn ghi
-    // tên rút gọn trong kho ("Máy xay sinh tố Sunhouse SHD5114") → so tên trần
-    // luôn trượt. EInvoiceItem không lưu productId nên đi vòng qua giao dịch gốc.
-    const dongGoc: any[] = original.items || []
-    const txGoc = original.transactionId
+    /* EInvoiceItem không lưu mã hàng nên phải đi vòng qua phiếu bán. Đọc phiếu hỏng thì NÉM (29/12/2026, trước đây coi như không có phiếu): mọi món sẽ thành «không
+     * khớp» trong khi hoá đơn gốc có đủ dòng. */
+    const tx = original.transactionId
         ? await prisma.transaction.findUnique({
             where: { id: original.transactionId },
-            include: { items: true },
-        }).catch(() => null)
+            include: { items: { include: { product: { include: { unitConversions: true } } } } },
+        })
         : null
-    const txItems: any[] = txGoc?.items || []
+    const dongPhieu: any[] = tx?.items || []
+    const hoaDon: any[] = original.items || []
 
-    /** Tên rút gọn để so mờ: bỏ phần trong ngoặc, ký tự lạ, chỉ giữ chữ + số. */
-    const rutGon = (s: any) => chuanHoaTen(s)
-        .replace(/\[[^\]]*\]/g, ' ')
-        .replace(/\([^)]*\)/g, ' ')
-        .replace(/[^a-z0-9à-ỹ\s]/gi, ' ')
-        .replace(/\s+/g, ' ')
-        .trim()
-
-    const timDongGoc = (it: any) => {
-        // 1) Qua productId: phiếu trả → dòng giao dịch gốc → dòng hoá đơn cùng tên
-        if (it.productId) {
-            const tx = txItems.find((t: any) => t.productId === it.productId)
-            if (tx) {
-                const g = dongGoc.find((d: any) => chuanHoaTen(d.itemName) === chuanHoaTen(tx.productName))
-                if (g) return g
-            }
-        }
-        // 2) Trùng tên tuyệt đối
-        const bangTen = dongGoc.find((g: any) => chuanHoaTen(g.itemName) === chuanHoaTen(it.productName))
-        if (bangTen) return bangTen
-        // 3) Hoá đơn chỉ có ĐÚNG MỘT dòng → chính là nó
-        if (dongGoc.length === 1) return dongGoc[0]
-        // 4) So mờ: tên này chứa tên kia (sau khi bỏ ngoặc/ký tự lạ)
-        const a = rutGon(it.productName)
-        if (a) {
-            const mo = dongGoc.find((g: any) => {
-                const b = rutGon(g.itemName)
-                return !!b && (a.includes(b) || b.includes(a))
-            })
-            if (mo) return mo
-        }
-        return null
-    }
-
-    const items = (ro.items || []).map((it: any) => {
-        const g = timDongGoc(it)
-        // Đơn giá LẤY TỪ HĐ GỐC (giá đã xuất hoá đơn), không lấy giá ghi trên
-        // phiếu trả — hai số này lệch nhau khi bán có khuyến mãi/làm tròn.
-        const donGia = g ? Number(g.unitPrice || 0) : Number(it.unitPrice || 0)
-        const sl = Number(it.quantity || 1)
-        const thanhTien = lam(sl * donGia)
-        const rate = g ? Number(g.vatRate ?? rateGoc) : rateGoc
-        return {
-            itemName: g?.itemName || it.productName,
-            unitName: g?.unitName || 'Cái',
-            quantity: sl,
-            unitPrice: donGia,
-            amount: thanhTien,
-            vatRate: rate,
-            vatAmount: lam(thanhTien * rate / 100),
-            // Thông tin phụ cho màn xem trước (không gửi sang VNPT)
-            _khopHoaDonGoc: !!g,
-            _sku: it.sku || null,
-        }
-    })
-
-    if (items.length === 0) {
+    // Phiếu trả chỉ ghi số tiền (sàn không gửi danh sách hàng, hoặc nhập tay): một dòng không mã, đơn giá = cả tiền hoàn. Hoàn đúng bằng cả hoá đơn ⇒ giảm hết hoá đơn.
+    const chiGhiTien = dongTra.length === 1 && !dongTra[0].productId && !khoaMa(dongTra[0].sku) && Number(dongTra[0].quantity) === 1
+        && Math.abs(Number(dongTra[0].unitPrice) - tienHoanThucTe) <= 1
+    const caHoaDon: any = chiGhiTien && hoaDon.length ? dungDongDieuChinhToanBo(original) : null
+    let items: any[] = []
+    if (caHoaDon && Math.abs(caHoaDon.tongCong - tienHoanThucTe) <= hoaDon.length) {
+        items = caHoaDon.items
+    } else if (dongTra.length > 0) {
+        // Bung combo như lúc phát hành, trừ dòng mà hoá đơn gốc ghi thẳng tên combo (hoá đơn xuất trước khi khai combo)
+        const ban: any[] = []
+        for (const d of dongPhieu) ban.push(...(coTenTrenHoaDon(d, hoaDon) ? [d] : await expandComboItems(prisma, [d])))
+        const mon: MonTra[] = []
+        for (const it of dongTra) mon.push(...await timMatHangTra(prisma, it, dongPhieu, chiGhiTien))
+        items = dongDieuChinh({
+            phieu: { subtotal: Number(tx?.subtotal) || 0, giamGiaPhieu: tx ? tienGiamGiaPhieu(tx) : 0 },
+            dongPhieu, ban, hoaDon, mon, thueSuat: rateGoc,
+        })
+    } else {
         // Phiếu trả không có dòng hàng (hoàn tiền thuần) → buộc phải ghi 1 dòng tổng
-        const tien = lam(Number(ro.totalRefund || ro.refundAmount || 0))
         items.push({
             itemName: `Điều chỉnh giảm theo phiếu trả ${ro.code}`,
-            unitName: 'Lần', quantity: 1, unitPrice: tien, amount: tien,
-            vatRate: rateGoc, vatAmount: lam(tien * rateGoc / 100),
+            unitName: 'Lần', quantity: 1, unitPrice: tienHoanThucTe, amount: tienHoanThucTe,
+            vatRate: rateGoc, vatAmount: lam(tienHoanThucTe * rateGoc / 100),
             _khopHoaDonGoc: false, _sku: null,
         })
     }
 
     const tongTruocThue = items.reduce((s: number, i: any) => s + i.amount, 0)
     const tongThue = items.reduce((s: number, i: any) => s + (i.vatAmount || 0), 0)
-    const tienHoanThucTe = lam(Number(ro.totalRefund || ro.refundAmount || 0))
     return {
         items,
         returnCode: ro.code,
@@ -3989,6 +4021,14 @@ router.post('/:id/adjust', einvoiceAuth, requireRole('admin', 'manager'), async 
             // cái được phát hành, không có bản dựng thứ hai lệch nhau).
             const kq: any = await dungDongDieuChinh(prisma, original, bStr(b.returnCode))
             if (kq.loi) return res.status(404).json({ success: false, error: kq.loi })
+            // Gửi mỗi mã phiếu trả = chưa ai xem từng dòng ⇒ còn món chưa chắc thì dừng ở đây, không phát hành theo suy đoán
+            const chuaRo = kq.items.filter((i: any) => i._lyDo)
+            if (chuaRo.length) {
+                return res.status(400).json({
+                    success: false,
+                    error: `Phiếu trả ${kq.returnCode} có ${chuaRo.length} món chưa rõ thuộc dòng nào của hoá đơn gốc, xem lại từng dòng rồi mới phát hành. ${chuaRo.map((i: any) => `${i.itemName}: ${i._lyDo}`).join('. ')}`,
+                })
+            }
             rawItems = kq.items
         }
         // Phiếu bán đã huỷ (Cần điều chỉnh › điều chỉnh giảm TOÀN BỘ) — cùng hàm với /adjust-preview?toanBo=1
@@ -3998,7 +4038,7 @@ router.post('/:id/adjust', einvoiceAuth, requireRole('admin', 'manager'), async 
             rawItems = kq.items
         }
         // Bỏ field phụ dành cho màn xem trước trước khi tính toán/gửi VNPT
-        if (rawItems) rawItems = rawItems.map(({ _khopHoaDonGoc, _sku, ...giu }: any) => giu)
+        if (rawItems) rawItems = rawItems.map(({ _khopHoaDonGoc, _sku, _lyDo, ...giu }: any) => giu)
         if (!rawItems || rawItems.length === 0) {
             return res.status(400).json({ success: false, error: 'Thiếu dòng điều chỉnh — truyền items hoặc returnCode của phiếu trả' })
         }

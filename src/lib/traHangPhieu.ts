@@ -171,15 +171,17 @@ export function giaTriTraCuaDong(d: { quantity: number; lineTotal: number }, sl:
 
 /**
  * Chia các món đã trả xuống từng dòng phiếu. `theoDong`: id dòng → số đã trả (theo đơn vị của dòng); `dongCuaMon[k]`: dòng của món thứ k (null =
- * mã không có trên phiếu, hoặc dòng đã hết chỗ).
+ * mã không có trên phiếu, hoặc dòng đã hết chỗ); `phanCuaMon[k]`: món thứ k chia vào những dòng nào, mỗi dòng bao nhiêu (món ghi giá gộp thì nhiều dòng).
  *
  * Mỗi món trong phiếu trả là của ĐÚNG MỘT dòng, đơn giá = tiền hoàn / số lượng làm tròn đồng ⇒ lệch giá thực của dòng không quá 1đ. Món khớp giá được
  * xếp trước HẾT, rồi mới tới món không khớp (phiếu trả lập trước 02/12/2026 ghi giá gộp) — xếp lẫn thì món không rõ giá giành mất chỗ của món rõ.
  * Hai dòng cùng mã cùng giá mà khác đơn vị (chỉ gặp ở quà tặng 0đ) thì không phân biệt được ⇒ theo thứ tự dòng.
  */
-export function chiaSoDaTra(dong: DongPhieuTra[], daTra: MonDaTra[], p: PhieuTinhTra): { theoDong: Map<string, number>; dongCuaMon: Array<string | null> } {
+export function chiaSoDaTra(dong: DongPhieuTra[], daTra: MonDaTra[], p: PhieuTinhTra): {
+    theoDong: Map<string, number>; dongCuaMon: Array<string | null>; phanCuaMon: Array<Array<{ id: string; sl: number }>>
+} {
     const theoDong = new Map<string, number>(dong.map(d => [d.id, 0]))
-    const dongCuaMon: Array<string | null> = daTra.map(() => null)
+    const phanCuaMon: Array<Array<{ id: string; sl: number }>> = daTra.map(() => [])
     const con = daTra.map(m => Math.max(0, Number(m?.quantity) || 0))
     const conCho = (d: DongPhieuTra) => Math.max(0, d.quantity - (theoDong.get(d.id) || 0))
     const xep = (k: number, d: DongPhieuTra) => {
@@ -187,7 +189,7 @@ export function chiaSoDaTra(dong: DongPhieuTra[], daTra: MonDaTra[], p: PhieuTin
         if (!(n > 0)) return
         theoDong.set(d.id, (theoDong.get(d.id) || 0) + n)
         con[k] = con[k]! - n
-        dongCuaMon[k] ??= d.id
+        phanCuaMon[k]!.push({ id: d.id, sl: n })
     }
     daTra.forEach((m, k) => {
         if (!m?.productId || m.unitPrice == null) return
@@ -199,7 +201,7 @@ export function chiaSoDaTra(dong: DongPhieuTra[], daTra: MonDaTra[], p: PhieuTin
     daTra.forEach((m, k) => {
         if (m?.productId) for (const d of dong) if (d.productId === m.productId) xep(k, d)
     })
-    return { theoDong, dongCuaMon }
+    return { theoDong, dongCuaMon: phanCuaMon.map(x => x[0]?.id ?? null), phanCuaMon }
 }
 
 /** Gắn `donVi` + `heSo` cho từng món của các phiếu trả (ReturnItem không lưu đơn vị) để giao diện ghi được «1 Thùng», «1 Cái». */
