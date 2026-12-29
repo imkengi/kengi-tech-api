@@ -26,6 +26,10 @@ const sanCuaPhieu = (code: string) => code.startsWith('RTN-TT-') ? 'tiktok' : co
 const maVuSan = (code: string) => code.replace(/^RTN-(TT|SH)-/, '')
 
 /** Một phiếu trả theo mã phiếu / mã vụ của sàn / mã đơn. Đơn có nhiều vụ thì hỏi lại, không chọn bừa. */
+/** Khách kiện hàng không giống bài đăng — mã của Shopee, chữ của TikTok */
+const laKhacBaiDang = (r?: string | null): boolean => /^(DIFF_DESC|DIFFERENT_DESCRIPTION|EXPECTATION_FAILED|ITEM_NOT_FIT|SIZE_DEVIATION|LOOK_DEVIATION|DATE_DEVIATION|(SELLER_SENT_)?WRONG_ITEM)$/i.test(String(r || '').trim())
+    || /không (khớp|giống|đúng) (với )?(mô tả|mẫu|hình|ảnh)|khác (mô tả|mẫu|hình)|sai (hàng|mẫu|kích thước)|not (as described|match)|wrong (item|product)/i.test(String(r || '').normalize('NFC'))
+
 async function timPhieu(prisma: any, ma: unknown): Promise<{ phieu: any; don: any }> {
     const q = String(ma ?? '').trim()
     if (q.length < 5) throw new ToolError('Thiếu phieu — mã phiếu trả (RTN-…), lấy từ list_returns')
@@ -41,7 +45,7 @@ async function timPhieu(prisma: any, ma: unknown): Promise<{ phieu: any; don: an
     const phieu = chon[0]
     const don = phieu.originalInvoice ? await prisma.onlineOrder.findFirst({
         where: { OR: [{ orderNumber: phieu.originalInvoice }, { externalOrderId: phieu.originalInvoice }] },
-        select: { id: true, orderNumber: true, externalOrderId: true, trackingNumber: true, channelName: true, total: true, externalStatus: true, status: true },
+        select: { id: true, orderNumber: true, externalOrderId: true, trackingNumber: true, channelId: true, channelName: true, total: true, externalStatus: true, status: true },
     }) : null
     return { phieu, don }
 }
@@ -214,9 +218,9 @@ export const BAN_HANG_TRA_TOOLS: Tool[] = [
             const d = await goiLay(ctx, 'GET', `/api/online-orders/returns/${encodeURIComponent(phieu.id)}/bang-chung`, { hanMs: 60_000 })
             const ct = d?.chiTiet || {}
             const kq = ketQuaKhieuNai(phieu.notes), nhan = lanNhanCuoi(phieu.notes)
-            const keuHong = laLoiKyThuat(phieu.reason) || laLoiKyThuat(ct.khachLyDo)
+            const keuHong = laLoiKyThuat(phieu.reason) || laLoiKyThuat(ct.khachLyDo), keuKhacBai = laKhacBaiDang(phieu.reason) || laKhacBaiDang(ct.khachLyDo)
             const duLieu = {
-                phieu: phieu.code, san: tenSan(sanCuaPhieu(phieu.code)), gian: don?.channelName || null, maDon: don?.orderNumber || phieu.originalInvoice,
+                phieu: phieu.code, san: tenSan(sanCuaPhieu(phieu.code)), gian: don?.channelName || null, ...(don?.channelId ? { kenhId: don.channelId } : {}), maDon: don?.orderNumber || phieu.originalInvoice,
                 vanDonDi: don?.trackingNumber || null, vanDonVe: maVanDonTra(phieu.notes), tienDon: don?.total ?? null, soTienTra: phieu.totalRefund || phieu.refundAmount || ct.soTienHoan || null,
                 hang: hangTra(phieu), khieuNai: moTaKhieuNai(phieu.notes, phieu.status === 'refunded'), dangChoPhanXu: kq?.loai === 'cho',
                 trangThaiSan: ct.trangThai || null, hanTraLoi: gioChu(ct.hanXuLy),
@@ -224,6 +228,7 @@ export const BAN_HANG_TRA_TOOLS: Tool[] = [
                 hangVe: nhan ? `${nhan.luc} — ${nhan.tinhTrang}` : 'trạm quay CHƯA ghi nhận hàng về (có khi đã mở kiện mà chưa chọn tình trạng: xem find_packing_videos)',
                 ...(keuHong ? { thuMay: /video 2 giai đoạn/.test(nhan?.dong || '') ? 'đã quay phần thử máy — xem trong video mở hàng hoàn'
                     : 'Khách kêu máy hỏng mà CHƯA ghi nhận video thử máy. Nhắc người làm cắm điện thử và quay lại trước hạn: máy chạy thì khiếu nại bằng hình đó, máy hỏng thật thì để yên. Đừng khiếu nại bằng suy đoán.' } : {}),
+                ...(keuKhacBai ? { xemBaiDang: 'Khách kêu khác mô tả / khác mẫu: get_live_listing (kenh = kenhId, sku của món hàng, xem_anh: true) xem đúng bài khách đã đọc rồi mới kết luận.' } : {}),
                 videoKhach: (ct.videoKhach || []).map((v: any) => typeof v === 'string' ? v : v?.url || v?.video_url || v).slice(0, 5),
                 sanDoiBoSung: ct.sellerProof || null, ...(d?.quyetDinh ? { neuTuChoi: d.quyetDinh.nhan } : {}),
                 lyDoKhieuNai: (d?.lyDo || []).map((l: any) => ({ id: l.id, nhan: tenLyDo(l), yeuCau: l.yeuCau || undefined, oBangChung: (l.o || []).map((o: any) => ({ o: o.moduleIndex, batBuoc: o.batBuoc, yeuCau: o.yeuCau })) })),

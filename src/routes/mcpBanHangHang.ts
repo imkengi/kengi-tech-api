@@ -16,6 +16,7 @@ import {
 import { CAU_XEM_TRUOC, docCauHinh as docCauHinhShopee } from '../lib/shopeePilot'
 import { taoNhapDangTikTok, tuyChonDangTikTok } from '../lib/dangNhapTikTok'
 import { chonSoDo, docGoiDaKhai } from '../lib/goiHangDaKhai'
+import { docBaiDang, timBaiDang } from '../lib/baiDangTrenSan'
 
 /* ═══ CÔNG CỤ HÀNG HOÁ CHO AI (29/12/2026) — ảnh / mô tả, đăng sản phẩm, giá TikTok, đẩy tồn ═══════════════════════════════
  * Shopee đăng + đổi giá đã có ở mcpShopeeTools, Lazada đổi giá ở mcpLazadaTools; ở đây là phần còn thiếu của cả ba sàn.
@@ -142,6 +143,38 @@ const NOI_DUNG: Tool[] = [
                 } catch (e: any) { hong.push(`ảnh ${n}: ${String(e?.message || e).slice(0, 100)}`) }
             }
             return new NoiDungCoAnh({ ...chu, ...(hong.length ? { anhKhongXemDuoc: hong } : {}), ...(so.length > TRAN_ANH_XEM ? { conAnhChuaXem: so.slice(TRAN_ANH_XEM) } : {}), idTrongKho: p.id }, ra)
+        },
+    },
+    {
+        name: 'get_live_listing',
+        description: 'Bài đăng ĐANG HIỆN trên một gian Shopee / TikTok, đọc thẳng từ sàn: tên, mô tả, thuộc tính, phân loại, giá, ảnh — đúng thứ khách nhìn thấy. Khách kêu hàng khác mô tả / khác mẫu thì so với bài này; mô tả trong Kengi (get_product_content) có thể khác.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                kenh: { type: 'string', description: 'Tên hoặc id của gian Shopee / TikTok' }, sku: { type: 'string', description: 'Mã hàng (trên sàn hoặc trong kho), hoặc mã bài đăng' },
+                xem_anh: { type: 'boolean', description: `Kèm ảnh của bài, tối đa ${TRAN_ANH_XEM} ảnh` },
+            },
+            required: ['kenh', 'sku'],
+        },
+        run: async (a, ctx) => {
+            const k = await chonKenh(ctx.prisma, a?.kenh, { san: ['shopee', 'tiktok'], viec: 'đọc bài đăng' }), q = String(a?.sku ?? '').trim()
+            if (!q) throw new ToolError('Thiếu sku')
+            const tim = await timBaiDang(ctx.prisma, k.id, q), gian = `${k.name} (${tenSan(k.platform)})`
+            // Bài mới đăng chưa có trong danh mục đã đồng bộ, nhưng có mã bài thì vẫn hỏi thẳng sàn được
+            const ma = tim[0]?.ma ?? (/^\d{6,}$/.test(q) ? q : null)
+            if (!ma) { const cu = await cauDanhMucCu(ctx.prisma, [k]); throw new ToolError(`Không thấy bài đăng nào của "${q}" trên gian ${gian}.${cu ? ` ${cu}` : ''} Có mã bài đăng thì truyền thẳng vào sku`) }
+            const b = await docBaiDang(ctx.prisma, k, ma)
+            const chu = {
+                gian, maBaiDang: ma, ten: b.ten, trangThai: b.trangThai, giaDangBan: b.gia, moTa: cat(b.moTa, 8000) || null, thuocTinh: b.thuocTinh, ...(b.phanLoai.length ? { phanLoai: b.phanLoai.slice(0, 60) } : {}), soAnh: b.anh.length,
+                ...(tim.length > 1 ? { baiKhacCungMa: tim.slice(1).map(t => ({ maBaiDang: t.ma, ten: t.ten, sku: t.sku })) } : {}),
+                luuY: 'Bài đang hiện LÚC NÀY — shop có thể đã sửa sau khi khách mua.',
+            }
+            if (a?.xem_anh !== true || !b.anh.length) return chu
+            const ra: { nhan: string; mime: string; b64: string }[] = [], hong: string[] = []
+            for (const [i, u] of b.anh.slice(0, TRAN_ANH_XEM).entries()) {
+                try { const x = await thuNhoAnh(await taiAnhVe(u), 800); ra.push({ nhan: `Ảnh ${i + 1} của bài đăng`, mime: x.mime, b64: x.b64 }) } catch (e: any) { hong.push(`ảnh ${i + 1}: ${String(e?.message || e).slice(0, 100)}`) }
+            }
+            return new NoiDungCoAnh({ ...chu, ...(hong.length ? { anhKhongXemDuoc: hong } : {}) }, ra)
         },
     },
     {

@@ -17,6 +17,7 @@ import { khoaViec } from '../src/routes/mcpBanHangHang'
 import { khoaSku, mocVN, soatFlash, ttFlash } from '../src/routes/mcpBanHangKm'
 import { TRAN_TONG_ANH, buocCua, cauDanhMucCu, cauSoCu, gioVnTrong, docMaPhieu, docVePhieu, hangCuaDon, matKetNoi, soKhoChuaTin, taoVePhieu } from '../src/lib/banHangAi'
 import { chonSoDo, docGoiDaKhai, goiTuShopee } from '../src/lib/goiHangDaKhai'
+import { baiTuShopee, baiTuTikTok, docBaiDang, timBaiDang } from '../src/lib/baiDangTrenSan'
 import { HAN_CONG_CU_MS, TIEU_DE_VE, _soVe, duocGoiNoiBo, nhanVe, phatVe } from '../src/lib/goiNoiBo'
 import { dungThuocTinh, moTaTikTok } from '../src/lib/dangNhapTikTok'
 import { mocGiay } from '../src/lib/khungHinhVideo'
@@ -325,6 +326,8 @@ async function main() {
     globalThis.fetch = (async (u: any, o: any) => /^https:\/\/cf\.shopee\.vn\//.test(String(u)) ? new Response(/hong/.test(String(u)) ? 'khong phai anh' : new Uint8Array(anhTot)) : fetchCu(u, o)) as any
     const vuAnh = await vuTra('', 'get_return', {}, { chiTiet: { anhKhach: ['a', 'hong', 'b'].map(x => `https://cf.shopee.vn/file/${x}`) } }).catch(e => ({ loi: e.message })) as any
     globalThis.fetch = fetchCu
+    const baiCua = async (khachLyDo: string) => !!(await vuTra('', 'get_return', { xem_anh: false }, { chiTiet: { khachLyDo } })).xemBaiDang
+    dung('vụ trả: khách kêu khác mô tả / khác mẫu thì chỉ sang bài đăng; kêu hỏng, thiếu thì không', await baiCua('DIFFERENT_DESCRIPTION') && await baiCua('WRONG_ITEM') && await baiCua('Sản phẩm không khớp với mô tả') && !await baiCua('FUNCTIONAL_DMG') && !await baiCua('ITEM_MISSING') && !await baiCua('Khách đổi ý'))
     dung('một ảnh khách gửi bị hỏng ⇒ vẫn đọc được vụ và các ảnh còn lại', vuAnh.soAnhKhach === 3 && vuAnh.anhKhongMoDuoc?.length === 1 && /^ảnh 2:/.test(vuAnh.anhKhongMoDuoc[0]), vuAnh)
     dung('mọi ảnh đưa AI xem đều qua cửa ảnh lớn', /loadImage\(await thuTruocNeuLon\(buf, canh\)\)/.test(nguon('src/lib/banHangAi.ts')) && !/loadImage\(/.test(['Don', 'Tra', 'Chat', 'Hang', 'Km'].map(x => nguon(`src/routes/mcpBanHang${x}.ts`)).join()))
     const kenh = [{ id: 'k2', name: 'Gian TikTok', platform: 'tiktok', shopId: '1', status: 'active', accessToken: 'BÍ-MẬT', tokenExpiresAt: null, lastSyncAt: null }]
@@ -438,6 +441,26 @@ async function main() {
     const chinTin = await docGoiDaKhai({ ...spGoi, onlineProduct: { findMany: async () => Array.from({ length: 9 }, (_, i) => ({ platform: 'shopee', platformProductId: String(i + 1), sku: 'DEN', channelId: 's' })) } }, { id: 'p', sku: 'DEN' },
         { shopee: async () => ({ getItemBaseInfo: async () => { docSan++; return [{ weight: '0.5' }] } }), tiktok: async () => { throw new Error('không được gọi') } })
     dung('số đo gói: mã có chín tin thì chỉ đọc bốn tin trên sàn', docSan === 4 && chinTin.khai.length === 4, { docSan, so: chinTin.khai.length })
+    // Bài đăng đang hiện trên sàn: khách kêu khác mô tả thì so với đúng bài khách đã đọc
+    const itS = {
+        item_name: 'Chảo thử 28cm', item_status: 'NORMAL', description: '', price_info: [{ current_price: 99000, original_price: 120000 }], image: { image_url_list: ['https://cf.shopee.vn/file/a'] },
+        description_info: { extended_description: { field_list: [{ field_type: 'text', text: 'Dùng bếp gas.' }, { field_type: 'image', image_info: { image_url: 'https://cf.shopee.vn/file/mo-ta' } }, { field_type: 'text', text: 'Không dùng bếp từ.' }] } },
+        attribute_list: [{ original_attribute_name: 'Chất liệu', attribute_value_list: [{ original_value_name: 'Nhôm' }] }, { original_attribute_name: 'Đường kính', attribute_value_list: [{ original_value_name: '28', value_unit: 'cm' }] }, { original_attribute_name: 'Trống', attribute_value_list: [] }],
+    }
+    const bS = baiTuShopee(itS)
+    dung('bài Shopee: mô tả chữ xen ảnh đọc đủ chữ và ảnh, giá đang bán, bỏ thuộc tính trống', bS.moTa === 'Dùng bếp gas.\nKhông dùng bếp từ.' && bS.anh.length === 2 && bS.gia === 99000 && bS.thuocTinh.join('|') === 'Chất liệu: Nhôm|Đường kính: 28 cm' && baiTuShopee({ ...itS, description: 'Mô tả thường' }).moTa === 'Mô tả thường', bS)
+    const bT = baiTuTikTok({ title: 'Đèn thử', status: 'ACTIVATE', description: '<p>Công suất&nbsp;10W</p><ul><li>Sáng &lt; 800 lm</li></ul>', product_attributes: [{ name: 'Điện áp', values: [{ name: '220V' }] }], skus: [{ sales_attributes: [{ name: 'Màu', value_name: 'Trắng' }], price: { sale_price: '88000', tax_exclusive_price: '90000' } }], main_images: [{ urls: ['https://p16.tiktok.test/1.jpg'] }] })
+    dung('bài TikTok: mô tả HTML thành chữ, có thuộc tính, phân loại, giá đang bán', bT.moTa === 'Công suất 10W\nSáng < 800 lm' && bT.thuocTinh.join() === 'Điện áp: 220V' && bT.phanLoai.join() === 'Trắng' && bT.gia === 88000 && bT.anh.length === 1, bT)
+    let hoiTin: any = null
+    const spBai = (tin: any[]): any => ({ product: { findFirst: async () => ({ id: 'p', sku: 'CHAO28' }) }, skuMapping: { findMany: async () => [{ platformSku: 'CHAO-28', productId: 'p' }] }, onlineProduct: { findMany: async (o: any) => { hoiTin = o; return tin } }, onlineChannel: { findUnique: async () => ({ id: 'k1' }) } })
+    const tinBai = await timBaiDang(spBai([{ platformProductId: '900002', name: 'Bộ 2 chảo', sku: 'BO2' }, { platformProductId: '900001', name: 'Chảo', sku: 'chao28' }]), 'k1', 'CHAO28')
+    dung('tìm bài đăng: chỉ trong gian đang hỏi, theo cả mã nối; bài mang đúng mã đứng trước', tinBai.map(t => t.ma).join() === '900001,900002' && hoiTin.where.channelId === 'k1' && /CHAO-28/.test(JSON.stringify(hoiTin.where)) && /localProductId/.test(JSON.stringify(hoiTin.where)), [tinBai, hoiTin?.where])
+    const kBai: any = { id: 'k1', name: 'Gian Thử', platform: 'shopee', shopId: '1', status: 'active', coToken: true, tokenHetHan: null }
+    let moLan = 0
+    const moBai = (it: any): any => ({ shopee: async () => { moLan++; return { getItemBaseInfo: async () => { if (it instanceof Error) throw it; return it ? [it] : [] }, getModelList: async () => [{ name: 'Đỏ' }, { name: 'Đen' }] } }, tiktok: async () => { throw new Error('không gọi') } })
+    dung('đọc bài đăng: có phân loại thì kê phân loại; bài đã xoá / sàn báo lỗi ⇒ nói rõ', (await docBaiDang(spBai([]), kBai, '1', moBai({ ...itS, has_model: true }))).phanLoai.join() === 'Đỏ,Đen' && /không còn bài đăng/.test(await loiCua(() => docBaiDang(spBai([]), kBai, '1', moBai(null)))) && /không trả bài đăng 1: sàn bận/.test(await loiCua(() => docBaiDang(spBai([]), kBai, '1', moBai(new Error('sàn bận'))))))
+    moLan = 0
+    dung('gian mất kết nối ⇒ không gọi sàn', /mất kết nối/.test(await loiCua(() => docBaiDang(spBai([]), { ...kBai, coToken: false }, '1', moBai(itS)))) && moLan === 0)
     const khongKhai: any = await cong('get_package_size').run({ sku: 'DEN' }, { ...ctx, prisma: { ...spGoi, onlineProduct: { findMany: async () => [] }, product: { findFirst: async () => ({ id: 'p', sku: 'DEN', name: 'Đèn' }) } } })
     dung('số đo gói: không gian nào khai ⇒ nhờ người cân, không đưa số', khongKhai.soDo === null && /nhờ người cân/.test(khongKhai.ketLuan) && /không ước lượng/.test(khongKhai.ketLuan), khongKhai)
     // Đang bán dưới giá sàn: AI chạy thử thấy "mỗi lần 10%" nên bỏ cuộc với đúng món đang lỗ ⇒ mọi chỗ báo giá phải nói được nâng thẳng

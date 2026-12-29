@@ -50,12 +50,12 @@ ChatGPT chưa nối được: bên đó chỉ nhận OAuth hoặc không đăng 
 
 ### Quy trình và công cụ
 
-72 công cụ khi bật đủ ba Pilot, 44 khi chưa bật Pilot nào. `tools/list` là bản đúng; dưới đây là bản đồ theo việc. `*` = mặc định **chỉ xem trước**, gọi lại với `lam_that: true` mới làm.
+73 công cụ khi bật đủ ba Pilot, 45 khi chưa bật Pilot nào. `tools/list` là bản đúng; dưới đây là bản đồ theo việc. `*` = mặc định **chỉ xem trước**, gọi lại với `lam_that: true` mới làm.
 
 | Việc | Công cụ | Phần của người |
 |---|---|---|
 | Bắt đầu buổi | `selling_overview`, `list_channels` | Kết nối lại gian mất token |
-| Nội dung hàng | `list_product_content` → `get_product_content` (xem ảnh) → `update_product_description`, `extract_product_features`, `set_cover_photo` | Chụp ảnh thật |
+| Nội dung hàng | `list_product_content` → `get_product_content` (xem ảnh) → `update_product_description`, `extract_product_features`, `set_cover_photo`; `get_live_listing` đọc bài đang hiện trên Shopee / TikTok | Chụp ảnh thật |
 | Đăng hàng | `listing_candidates` → `get_package_size` (cân nặng, kích thước gói đã khai ở gian khác) → `shopee_create_listing` · `lazada_create_listing` (nháp) · `tiktok_create_draft_listing`* (bản nháp trên Seller Center) | Duyệt nháp Lazada; hoàn tất + bấm Đăng trên TikTok |
 | Giá | `*_suggest_price` → `*_update_price` | Đặt Pilot ở Tự động thì giá mới ghi thật |
 | Tồn | `push_channel_stock`* (sổ kho chưa tin được thì trả danh sách mặt hàng cần kiểm thay vì đẩy; nói rõ mã nào chưa nối hàng trong kho) | Nhập hàng / kiểm kho cho đúng sổ, nối mã chưa nối |
