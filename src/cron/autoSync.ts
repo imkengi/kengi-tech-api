@@ -235,6 +235,7 @@ async function syncChannel(storePrisma: any, channel: any): Promise<{ imported: 
                         createdAt: new Date(order.createdAt),
                         items: {
                             create: order.items.map(item => ({
+                                externalItemId: item.externalItemId || null,
                                 productName: item.productName,
                                 sku: item.sku || null,
                                 quantity: item.quantity,

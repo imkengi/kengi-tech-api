@@ -45,7 +45,7 @@ async function timPhieu(prisma: any, ma: unknown): Promise<{ phieu: any; don: an
     const phieu = chon[0]
     const don = phieu.originalInvoice ? await prisma.onlineOrder.findFirst({
         where: { OR: [{ orderNumber: phieu.originalInvoice }, { externalOrderId: phieu.originalInvoice }] },
-        select: { id: true, orderNumber: true, externalOrderId: true, trackingNumber: true, channelId: true, channelName: true, total: true, externalStatus: true, status: true },
+        select: { id: true, orderNumber: true, externalOrderId: true, trackingNumber: true, channelId: true, channelName: true, total: true, externalStatus: true, status: true, items: { select: { sku: true, externalItemId: true } } },
     }) : null
     return { phieu, don }
 }
@@ -81,7 +81,11 @@ async function dauHangDaVe(ctx: ToolCtx, phieu: any, don: any): Promise<string |
 /** Trạm quay hai phần cho hàng kêu hỏng: _GD1 = mở hộp, _GD2 = thử máy; ghép xong thì tên không còn đuôi */
 const loaiVideo = (ten: unknown, hoan: boolean) => !hoan ? 'đóng gói' : /_GD1\.\w+$/i.test(String(ten)) ? 'mở hàng hoàn — mới có phần 1 (mở hộp)' : /_GD2\.\w+$/i.test(String(ten)) ? 'mở hàng hoàn — phần 2 (thử máy)' : 'mở hàng hoàn'
 
-const hangTra = (p: any) => (p.items || []).map((i: any) => ({ ten: i.productName, sku: i.sku, soLuong: i.quantity, donGia: i.unitPrice, ...(i.returnReason ? { lyDo: i.returnReason } : {}) }))
+/** maBaiDang = đúng bài khách đã mua: Shopee ghi mã bài ở dòng đơn; TikTok ghi mã DÒNG đơn ở đó nên không dùng được */
+const hangTra = (p: any, don?: any) => (p.items || []).map((i: any) => {
+    const bai = don && sanCuaPhieu(String(p.code)) === 'shopee' ? (don.items || []).find((d: any) => d.sku && d.sku === i.sku)?.externalItemId : null
+    return { ten: i.productName, sku: i.sku, ...(bai ? { maBaiDang: bai } : {}), soLuong: i.quantity, donGia: i.unitPrice, ...(i.returnReason ? { lyDo: i.returnReason } : {}) }
+})
 
 // ─── Bằng chứng ─────────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -222,13 +226,13 @@ export const BAN_HANG_TRA_TOOLS: Tool[] = [
             const duLieu = {
                 phieu: phieu.code, san: tenSan(sanCuaPhieu(phieu.code)), gian: don?.channelName || null, ...(don?.channelId ? { kenhId: don.channelId } : {}), maDon: don?.orderNumber || phieu.originalInvoice,
                 vanDonDi: don?.trackingNumber || null, vanDonVe: maVanDonTra(phieu.notes), tienDon: don?.total ?? null, soTienTra: phieu.totalRefund || phieu.refundAmount || ct.soTienHoan || null,
-                hang: hangTra(phieu), khieuNai: moTaKhieuNai(phieu.notes, phieu.status === 'refunded'), dangChoPhanXu: kq?.loai === 'cho',
+                hang: hangTra(phieu, don), khieuNai: moTaKhieuNai(phieu.notes, phieu.status === 'refunded'), dangChoPhanXu: kq?.loai === 'cho',
                 trangThaiSan: ct.trangThai || null, hanTraLoi: gioChu(ct.hanXuLy),
                 khachChonLyDo: ct.khachLyDo || null, sanXacDinhLai: ct.sanDanhGiaLai || null, khachGhiChu: ct.khachGhiChu || null,
                 hangVe: nhan ? `${nhan.luc} — ${nhan.tinhTrang}` : 'trạm quay CHƯA ghi nhận hàng về (có khi đã mở kiện mà chưa chọn tình trạng: xem find_packing_videos)',
                 ...(keuHong ? { thuMay: /video 2 giai đoạn/.test(nhan?.dong || '') ? 'đã quay phần thử máy — xem trong video mở hàng hoàn'
                     : 'Khách kêu máy hỏng mà CHƯA ghi nhận video thử máy. Nhắc người làm cắm điện thử và quay lại trước hạn: máy chạy thì khiếu nại bằng hình đó, máy hỏng thật thì để yên. Đừng khiếu nại bằng suy đoán.' } : {}),
-                ...(keuKhacBai ? { xemBaiDang: 'Khách kêu khác mô tả / khác mẫu: get_live_listing (kenh = kenhId, sku của món hàng, xem_anh: true) xem đúng bài khách đã đọc rồi mới kết luận.' } : {}),
+                ...(keuKhacBai ? { xemBaiDang: 'Khách kêu khác mô tả / khác mẫu: get_live_listing (kenh = kenhId, sku = maBaiDang hoặc sku của món hàng, xem_anh: true) xem đúng bài khách đã đọc, so với ảnh khách gửi, rồi mới kết luận. Ảnh khách ra một mẫu khác bài đăng thì có thể shop gửi nhầm: để người kiểm, đừng khiếu nại.' } : {}),
                 videoKhach: (ct.videoKhach || []).map((v: any) => typeof v === 'string' ? v : v?.url || v?.video_url || v).slice(0, 5),
                 sanDoiBoSung: ct.sellerProof || null, ...(d?.quyetDinh ? { neuTuChoi: d.quyetDinh.nhan } : {}),
                 lyDoKhieuNai: (d?.lyDo || []).map((l: any) => ({ id: l.id, nhan: tenLyDo(l), yeuCau: l.yeuCau || undefined, oBangChung: (l.o || []).map((o: any) => ({ o: o.moduleIndex, batBuoc: o.batBuoc, yeuCau: o.yeuCau })) })),

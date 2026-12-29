@@ -45,17 +45,23 @@ export function baiTuTikTok(d: any): BaiDang {
 
 export interface TinTim { ma: string; ten: string; sku: string | null }
 
-/** Các bài của một mã trên một gian. `q` = SKU trên sàn, SKU trong kho, hoặc mã bài đăng. Bài mang đúng SKU đó đứng trước. */
+/** Các bài của một mã trên một gian. `q` = SKU trên sàn, SKU trong kho, hoặc mã bài đăng. Bài mang đúng SKU đó đứng trước.
+ *  Bài có nhiều phân loại thì danh mục KHÔNG giữ mã từng phân loại ⇒ lần theo dòng đơn đã bán: Shopee ghi mã bài, TikTok chỉ có tên bài.
+ *  Tên ở dòng đơn Shopee kèm « [phân loại]» phía sau. */
 export async function timBaiDang(prisma: any, kenhId: string, q: string): Promise<TinTim[]> {
     const bang = { equals: q, mode: 'insensitive' as const }
     const hang = await prisma.product.findFirst({ where: { OR: [{ sku: bang }, { barcode: q }] }, select: { id: true, sku: true } })
     const noi: any[] = await prisma.skuMapping.findMany({ where: { OR: [{ platformSku: bang }, ...(hang ? [{ productId: hang.id }] : [])] }, select: { platformSku: true, productId: true } })
     const idHang = [...new Set([hang?.id, ...noi.map(m => m.productId)].filter(Boolean))]
     const sku = [...new Set([q, hang?.sku, ...noi.map(m => m.platformSku)].map(s => String(s || '').trim()).filter(Boolean))]
-    const tin: any[] = await prisma.onlineProduct.findMany({
-        where: { channelId: kenhId, OR: [{ platformProductId: q }, ...(idHang.length ? [{ localProductId: { in: idHang } }] : []), ...sku.map(s => ({ sku: { equals: s, mode: 'insensitive' } }))] },
-        select: { platformProductId: true, name: true, sku: true }, orderBy: { updatedAt: 'desc' }, take: 10,
-    })
+    const theoSku = sku.map(s => ({ sku: { equals: s, mode: 'insensitive' as const } }))
+    const doc = (OR: any[]): Promise<any[]> => prisma.onlineProduct.findMany({ where: { channelId: kenhId, OR }, select: { platformProductId: true, name: true, sku: true }, orderBy: { updatedAt: 'desc' }, take: 10 })
+    let tin = await doc([{ platformProductId: q }, ...(idHang.length ? [{ localProductId: { in: idHang } }] : []), ...theoSku])
+    if (!tin.length) {
+        const dong: any[] = await prisma.onlineOrderItem.findMany({ where: { OR: theoSku, onlineOrder: { channelId: kenhId } }, select: { externalItemId: true, productName: true }, orderBy: { onlineOrder: { createdAt: 'desc' } }, take: 30 })
+        const maBai = [...new Set(dong.map(d => d.externalItemId).filter(Boolean))], ten = [...new Set(dong.flatMap(d => [String(d.productName || ''), String(d.productName || '').replace(/ \[[^\]]*\]$/, '')]).filter(Boolean))]
+        if (maBai.length || ten.length) tin = await doc([{ platformProductId: { in: maBai } }, { name: { in: ten } }])
+    }
     const dung = (t: any) => t.platformProductId === q || String(t.sku || '').toLowerCase() === q.toLowerCase()
     return [...tin.filter(dung), ...tin.filter(t => !dung(t))].map(t => ({ ma: String(t.platformProductId), ten: t.name, sku: t.sku || null }))
 }

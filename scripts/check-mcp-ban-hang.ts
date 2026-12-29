@@ -269,10 +269,10 @@ async function main() {
     // ─── 4. Trả hàng, chat ──────────────────────────────────────────────────────────────
     const MA = ['SPXVN0000001', '250101AAAA0001']
     dung('bằng chứng: chỉ nhận video có đúng mã của vụ (kể cả đuôi A chiều về)', videoThuocVu('DON_SPXVN0000001_An_1.webm', MA) && videoThuocVu('HOAN_SPXVN0000001A_1200.webm', MA) && !videoThuocVu('DON_SPXVN0000002_An_1.webm', MA) && !videoThuocVu('DON_SPXVN00000011_An_1.webm', MA))
-    const vuTra = async (notes: string, ten = 'get_return', a: any = {}, them: any = {}) => {
-        const phieu = { id: 'v1', code: 'RTN-SH-2501010000001', originalInvoice: 'SPE-A1', status: 'pending', notes, items: [] }
+    const vuTra = async (notes: string, ten = 'get_return', a: any = {}, them: any = {}, phieuThem: any = {}) => {
+        const phieu = { id: 'v1', code: 'RTN-SH-2501010000001', originalInvoice: 'SPE-A1', status: 'pending', notes, items: [], ...phieuThem }
         tra = () => ({ j: { success: true, data: { chiTiet: {}, emailGoiY: 'cskh@thu.test', lyDo: [{ id: 12, nhan: 'Thiếu hàng', o: [] }], ...them } } })
-        const x: any = await cong(ten).run({ phieu: phieu.code, ...a }, { ...ctx, prisma: new Proxy({ returnOrder: { findMany: async () => [phieu] } } as any, { get: (t, k: string) => t[k] ?? prisma[k] }) })
+        const x: any = await cong(ten).run({ phieu: phieu.code, ...a }, { ...ctx, prisma: new Proxy({ returnOrder: { findMany: async () => [phieu] }, ...(phieuThem.don ? { onlineOrder: { findFirst: async () => phieuThem.don } } : {}) } as any, { get: (t, k: string) => t[k] ?? prisma[k] }) })
         return x instanceof NoiDungCoAnh ? x.duLieu as any : x
     }
     dung('vụ trả: việc tiếp theo tuỳ khiếu nại tới đâu — đang chờ sàn hoặc đã thắng thì không giục khiếu nại nữa', /dispute_return/.test((await vuTra('')).tiepTheo) && !/dispute_return/.test((await vuTra('[Khiếu nại] 08:00 01/01/2027 — thiếu hàng')).tiepTheo)
@@ -328,6 +328,8 @@ async function main() {
     globalThis.fetch = fetchCu
     const baiCua = async (khachLyDo: string) => !!(await vuTra('', 'get_return', { xem_anh: false }, { chiTiet: { khachLyDo } })).xemBaiDang
     dung('vụ trả: khách kêu khác mô tả / khác mẫu thì chỉ sang bài đăng; kêu hỏng, thiếu thì không', await baiCua('DIFFERENT_DESCRIPTION') && await baiCua('WRONG_ITEM') && await baiCua('Sản phẩm không khớp với mô tả') && !await baiCua('FUNCTIONAL_DMG') && !await baiCua('ITEM_MISSING') && !await baiCua('Khách đổi ý'))
+    const monTra = { items: [{ productName: 'Chảo', sku: 'CHAO28', quantity: 1 }], don: { orderNumber: 'SPE-A1', channelId: 'k1', items: [{ sku: 'KHAC', externalItemId: '900001' }, { sku: 'CHAO28', externalItemId: '900009' }] } }
+    dung('vụ trả Shopee: đưa đúng mã bài khách đã mua; TikTok ghi mã dòng đơn ở đó nên không đưa', (await vuTra('', 'get_return', { xem_anh: false }, {}, monTra)).hang[0].maBaiDang === '900009' && !('maBaiDang' in (await vuTra('', 'get_return', { xem_anh: false }, {}, { ...monTra, code: 'RTN-TT-2501010000001' })).hang[0]))
     dung('một ảnh khách gửi bị hỏng ⇒ vẫn đọc được vụ và các ảnh còn lại', vuAnh.soAnhKhach === 3 && vuAnh.anhKhongMoDuoc?.length === 1 && /^ảnh 2:/.test(vuAnh.anhKhongMoDuoc[0]), vuAnh)
     dung('mọi ảnh đưa AI xem đều qua cửa ảnh lớn', /loadImage\(await thuTruocNeuLon\(buf, canh\)\)/.test(nguon('src/lib/banHangAi.ts')) && !/loadImage\(/.test(['Don', 'Tra', 'Chat', 'Hang', 'Km'].map(x => nguon(`src/routes/mcpBanHang${x}.ts`)).join()))
     const kenh = [{ id: 'k2', name: 'Gian TikTok', platform: 'tiktok', shopId: '1', status: 'active', accessToken: 'BÍ-MẬT', tokenExpiresAt: null, lastSyncAt: null }]
@@ -455,6 +457,14 @@ async function main() {
     const spBai = (tin: any[]): any => ({ product: { findFirst: async () => ({ id: 'p', sku: 'CHAO28' }) }, skuMapping: { findMany: async () => [{ platformSku: 'CHAO-28', productId: 'p' }] }, onlineProduct: { findMany: async (o: any) => { hoiTin = o; return tin } }, onlineChannel: { findUnique: async () => ({ id: 'k1' }) } })
     const tinBai = await timBaiDang(spBai([{ platformProductId: '900002', name: 'Bộ 2 chảo', sku: 'BO2' }, { platformProductId: '900001', name: 'Chảo', sku: 'chao28' }]), 'k1', 'CHAO28')
     dung('tìm bài đăng: chỉ trong gian đang hỏi, theo cả mã nối; bài mang đúng mã đứng trước', tinBai.map(t => t.ma).join() === '900001,900002' && hoiTin.where.channelId === 'k1' && /CHAO-28/.test(JSON.stringify(hoiTin.where)) && /localProductId/.test(JSON.stringify(hoiTin.where)), [tinBai, hoiTin?.where])
+    // Bài có nhiều phân loại: danh mục không giữ mã phân loại, phải lần theo dòng đơn đã bán ở ĐÚNG gian đó
+    const hoiBai: any[] = [], hoiDong: any[] = [], spDon = (dong: any[]): any => ({ ...spBai([]), onlineProduct: { findMany: async (o: any) => { hoiBai.push(o); return hoiBai.length > 1 ? [{ platformProductId: '900009', name: 'Chảo nhiều cỡ', sku: null }] : [] } }, onlineOrderItem: { findMany: async (o: any) => { hoiDong.push(o); return dong } } })
+    const qua = await timBaiDang(spDon([{ externalItemId: '900009', productName: 'Chảo nhiều cỡ [28cm]' }, { externalItemId: null, productName: 'Chảo nhiều cỡ [24cm]' }]), 'k1', 'CHAO28')
+    dung('mã phân loại không có trong danh mục ⇒ lần theo dòng đơn của đúng gian đó: theo mã bài lẫn tên bài', qua[0]?.ma === '900009' && hoiDong[0].where.onlineOrder.channelId === 'k1' && hoiBai[1].where.channelId === 'k1' && JSON.stringify(hoiBai[1].where.OR) === '[{"platformProductId":{"in":["900009"]}},{"name":{"in":["Chảo nhiều cỡ [28cm]","Chảo nhiều cỡ","Chảo nhiều cỡ [24cm]"]}}]', [qua, hoiBai[1]?.where])
+    // Ba đường tạo đơn từ sàn đều phải ghi mã bài ở dòng hàng, không thì vụ trả không lần ra bài khách đã mua
+    const taoDon = ['src/cron/autoSync.ts', 'src/routes/onlineOrders.ts', 'src/routes/webhooks.ts'].map(f => ({ f, khoi: [...nguon(f).matchAll(/create: order(?:Detail)?\.items\.map\(\(?item[^{]*\{([\s\S]*?)\}\)/g)].map(m => m[1]) }))
+    dung('đơn kéo về / báo về đều ghi mã bài ở từng dòng hàng', taoDon.every(x => x.khoi.length > 0 && x.khoi.every(k => /externalItemId: item\.externalItemId/.test(k))), taoDon.map(x => [x.f, x.khoi.length]))
+    hoiBai.length = 0; dung('mã chưa từng bán ⇒ không thấy, không đoán bừa', !(await timBaiDang(spDon([]), 'k1', 'CHAO28')).length && hoiBai.length === 1)
     const kBai: any = { id: 'k1', name: 'Gian Thử', platform: 'shopee', shopId: '1', status: 'active', coToken: true, tokenHetHan: null }
     let moLan = 0
     const moBai = (it: any): any => ({ shopee: async () => { moLan++; return { getItemBaseInfo: async () => { if (it instanceof Error) throw it; return it ? [it] : [] }, getModelList: async () => [{ name: 'Đỏ' }, { name: 'Đen' }] } }, tiktok: async () => { throw new Error('không gọi') } })
