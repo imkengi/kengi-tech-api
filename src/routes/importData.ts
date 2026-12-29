@@ -16,6 +16,7 @@ import { requirePermission } from '../middleware/permissionMiddleware'
 import { PrismaClient as StorePrisma } from '../generated/store-client'
 import { adjustSellableStock, getOrCreateDefaultWarehouse, updateWarehouseStock } from '../lib/warehouseHelper'
 import { quyDoiDongMaGop } from '../lib/quyDoiMaGop'
+import { xemGiaVonTheKho, boTruong } from '../lib/anTruongTheoQuyen'
 
 // Helper: get the per-branch prisma client from request (injected by authMiddleware)
 function getPrisma(req: AuthRequest): StorePrisma {
@@ -1096,7 +1097,8 @@ router.post('/quick-product', authMiddleware, requirePermission('import.create',
         const costPrice = Math.max(0, Number(req.body?.costPrice) || 0)
 
         const dupe = await prisma.product.findFirst({ where: { name: { equals: name, mode: 'insensitive' } } })
-        if (dupe) { res.json({ success: true, data: dupe, existed: true }); return }
+        // Gõ trùng tên thì trả mã đang có — chỉ kèm giá vốn khi người gọi được xem
+        if (dupe) { res.json({ success: true, data: (await xemGiaVonTheKho(req)) ? dupe : boTruong(dupe, 'costPrice'), existed: true }); return }
 
         const category = await prisma.category.findFirst({ where: { name: { equals: 'Chưa phân loại', mode: 'insensitive' } } })
             || await prisma.category.create({ data: { name: 'Chưa phân loại' } })

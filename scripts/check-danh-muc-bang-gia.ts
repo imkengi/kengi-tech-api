@@ -304,7 +304,7 @@ async function main() {
             const sp = (id: string, stock: number, sellingPrice: number) => ({ id, categoryId: 'A1', stock, costPrice: 61_001, sellingPrice, minStock: 5, productType: 'goods', mergedIntoId: null })
             P.product.rows.push(sp('sp1', 4, 90_000), sp('sp2', 0, 110_000))
             for (const vai of ['admin', 'manager', 'cashier', 'staff', 'warranty', 'driver']) P.user.rows.push({ id: vai, permissions: '[]' })
-            P.user.rows.push({ id: 'rieng-hang', permissions: '["products.view"]' }, { id: 'rieng-nhom', permissions: '["categories.view"]' }, { id: 'rieng-don', permissions: '["orders.view"]' })
+            P.user.rows.push({ id: 'rieng-hang', permissions: '["products.view"]' }, { id: 'rieng-nhom', permissions: '["categories.view"]' }, { id: 'rieng-nhom-von', permissions: '["categories.view","products.view_cost"]' }, { id: 'rieng-don', permissions: '["orders.view"]' })
             return P
         }
         const vai = (id: string) => ({ ai: { userId: id, role: id.startsWith('rieng') ? 'staff' : id } })
@@ -330,10 +330,15 @@ async function main() {
             ]
             dung(`${id}: thêm / sửa / xoá / thống kê / chi tiết nhóm vẫn 403, không đổi gì`, kq.every(r => r.ma === 403) && JSON.stringify(P.category.rows) === truoc, kq.map(r => r.ma))
         }
-        for (const id of ['admin', 'manager', 'rieng-nhom']) {
+        for (const id of ['admin', 'manager', 'rieng-nhom-von']) {
             const r = await xem(tao(), id)
             const d = r.than?.data?.find((x: Hang) => x.id === 'A1') ?? {}
             dung(`${id}: đủ số liệu kho như cũ`, r.ma === 200 && JSON.stringify(SO_KHO.map(k => d[k])) === '[4,244004,360000,1,1,100000]' && d.productCount === 2, d)
+        }
+        {   // 29/12/2026: có «Danh mục › Xem» mà không có ô «Giá vốn» ⇒ đủ số kho, TRỪ giá trị kho (tính theo giá vốn)
+            const r = await xem(tao(), 'rieng-nhom')
+            const d = r.than?.data?.find((x: Hang) => x.id === 'A1') ?? {}
+            dung('rieng-nhom: đủ số liệu kho, trừ giá trị kho tính theo giá vốn', r.ma === 200 && JSON.stringify(SO_KHO.map(k => k in d ? d[k] : 'vắng')) === '[4,"vắng",360000,1,1,100000]' && d.productCount === 2 && !/244004|61001/.test(JSON.stringify(r)), d)
         }
 
         for (const [truoc, sau] of [['admin', 'cashier'], ['cashier', 'admin']] as const) {

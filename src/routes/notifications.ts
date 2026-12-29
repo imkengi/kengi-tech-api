@@ -3,6 +3,8 @@ import { authMiddleware, AuthRequest } from '../middleware/auth'
 import { cacheGet, cacheSet, cacheDel } from '../lib/cache'
 import { registryPrisma, getStorePrisma } from '../lib/prisma'
 import { duongPilotCuaTieuDe, NHOM_PILOT } from '../lib/pilotBaoChuShop'
+import { coQuyen } from '../middleware/permissionMiddleware'
+import { QUYEN_GIA_VON, QUYEN_TIEN_NCC, nguoiCoQuyen } from '../lib/anTruongTheoQuyen'
 
 const router = Router()
 
@@ -124,13 +126,30 @@ export function duLieuPush(title: string, body: string, extra: PushExtra = {}): 
     }
 }
 
+/** Tin mang giá vốn, lãi, tiền nợ nhà cung cấp cần quyền gì mới được thấy (29/12/2026) — chuông (GET /) và push dùng CHUNG bảng này. null = tin
+ *  cho mọi người. Tin Pilot kể vốn, lãi từng mã nên theo đúng luật mở trang Pilot (lib/quyenXemPilot); Facebook Pilot không có số đó. */
+export function quyenXemTin(type = '', title = ''): readonly string[] | null {
+    switch (type) {
+        case 'loi_nhuan_thap':                        // lãi từng đơn sàn
+        case 'weekly-brief': return QUYEN_GIA_VON     // vốn cần để nhập hàng, vốn nằm chết
+        case 'payment_due': return QUYEN_TIEN_NCC
+        case 'warning': {
+            const web = duongPilotCuaTieuDe(title)
+            return web && web !== '/pilot-facebook' ? QUYEN_GIA_VON : null
+        }
+    }
+    return null
+}
+
 /** Bắn push FCM tới mọi thiết bị đã đăng ký của store. Token chết (404/400
  * UNREGISTERED) bị xoá luôn. Mọi lỗi nuốt êm — push là phụ, không được làm
  * hỏng luồng chính. */
 export async function sendPushToStore(prisma: any, title: string, body: string, extra: PushExtra = {}): Promise<number> {
     try {
         await ensureDeviceTokenTable(prisma)
-        const chiNguoi = Array.isArray(extra.chiNguoi) ? [...new Set(extra.chiNguoi.filter(Boolean).map(String))] : null
+        const canQuyen = quyenXemTin(extra.type, title)
+        const chiNguoi = Array.isArray(extra.chiNguoi) ? [...new Set(extra.chiNguoi.filter(Boolean).map(String))]
+            : canQuyen ? await nguoiCoQuyen(prisma, canQuyen) : null
         if (chiNguoi && !chiNguoi.length) return 0
         const rows: any[] = chiNguoi
             ? await prisma.$queryRawUnsafe(
@@ -264,8 +283,20 @@ router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
     try {
         const schema = req.user?.storeSchema || 'default'
         const cacheKey = `${schema}:notifications:${JSON.stringify(req.query)}`
+        /* Đệm giữ bản ĐỦ của cả cửa hàng, bỏ tin sau khi đọc đệm. Chỉ hỏi quyền khi trong chuông CÓ tin cần quyền, mỗi bộ quyền một lần:
+         * web và app hỏi chuông 15 giây một lượt. */
+        const traVe = async (kq: any) => {
+            const duoc = new Map<readonly string[], boolean>()
+            const data: any[] = []
+            for (const tin of kq.data) {
+                const can = quyenXemTin(tin.type, tin.title)
+                if (can && !duoc.has(can)) duoc.set(can, await coQuyen(req, ...can))
+                if (!can || duoc.get(can)) data.push(tin)
+            }
+            res.json({ ...kq, data, count: data.length })
+        }
         const cached = await cacheGet(cacheKey)
-        if (cached) return res.json(cached)
+        if (cached) return await traVe(cached)
         const prisma = req.storePrisma!
         // Low stock products
         const lowStock = await prisma.product.findMany({
@@ -354,7 +385,7 @@ router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
         const _response = { success: true, data: notifications, count: notifications.length }
         // 15s — FE poll 15s, cache dài hơn là toast/chuông trễ oan
         await cacheSet(cacheKey, _response, 15)
-        res.json(_response)
+        await traVe(_response)
     } catch (err) {
         res.status(500).json({ success: false, error: 'Internal server error' })
     }

@@ -19,6 +19,7 @@ import {
     nguonThatCuaCacPhieuTra, dieuKienNguonTra, viecPhieuTra, lyDoKhoaPhieuTra, NHAN_NGUON_TRA, MOI_NHOM_TRA, nhomPhieuTra, laPhieuGiamGia,
     DAU_MA_GIAM_GIA, TRANG_THAI_CHO_XU_LY, conChoXuLy, daHoanChoKhach, dieuKienNhomTrangThai, type NguonPhieuTra,
 } from '../lib/traHangPhieu'
+import { xemGiaVon } from '../lib/anTruongTheoQuyen'
 
 const router = Router()
 
@@ -730,7 +731,8 @@ router.post('/:id/dispose', authMiddleware, requirePermission('returns.edit', 'r
             const sp = it.productId ? await prisma.product.findUnique({ where: { id: it.productId }, select: { costPrice: true } }) : null
             giaTri += (Number(it.quantity) || 0) * (sp ? Number(sp.costPrice) || 0 : Number(it.unitPrice) || 0)
         }
-        res.json({ success: true, data: { disposed: daHuy.length, total: r.items.length, giaTriHuy: Math.round(giaTri), boQuaViDaNhapKho: boQua, vaoKhoHu: !!khoHu } })
+        const xemVon = await xemGiaVon(req)
+        res.json({ success: true, data: { disposed: daHuy.length, total: r.items.length, ...(xemVon && { giaTriHuy: Math.round(giaTri) }), boQuaViDaNhapKho: boQua, vaoKhoHu: !!khoHu } })
     } catch (err) {
         console.error('Dispose return items error:', moTaLoi(err))
         res.status(500).json({ success: false, error: 'Internal server error' })

@@ -19,6 +19,7 @@ import { requirePermission } from '../middleware/permissionMiddleware'
 import { errorDetail } from '../lib/errorResponse'
 import { cacheDel } from '../lib/cache'
 import { phamViBaoCao } from '../lib/phamViBaoCao'
+import { boTruong, xemGiaVon } from '../lib/anTruongTheoQuyen'
 import {
     LoiKiemKho, DK_PHIEU, GIAO_DICH_KIEM_KHO, chiNhanhKiem, tonMay, taoPhieu, themHang, docDongDem, ghiSoDem, boHang,
     huyPhieuKiem, chotPhieu, lyDoChanChot,
@@ -58,6 +59,14 @@ const dangDong = (i: any) => ({
     soDem: i.countedQty, tonMay: i.countedQty == null ? null : i.systemQty, lech: i.countedQty == null ? null : i.variance,
 })
 
+/** Giá vốn từng dòng, giá trị thừa / thiếu (tính theo giá vốn) chỉ gửi cho người có ô giá vốn — lib/anTruongTheoQuyen (29/12/2026).
+ *  Người đếm hàng vẫn thấy đủ số lượng. */
+const boVon = (x: any) => {
+    const con: any = boTruong(x, 'giaTriThua', 'giaTriThieu')
+    if (Array.isArray(con.dong)) con.dong = con.dong.map((d: any) => boTruong(d, 'giaVon'))
+    return con
+}
+
 /** id → tên cho chi nhánh và nhân viên xuất hiện trên các phiếu. */
 async function bangTen(prisma: any, ds: any[]): Promise<Map<string, string>> {
     const gom = (...ks: string[]) => Array.from(new Set(ds.flatMap(p => ks.map(k => p[k])).filter(Boolean)))
@@ -79,9 +88,10 @@ router.get('/', authMiddleware, XEM, async (req: AuthRequest, res: Response) => 
         const tong = await prisma.inventoryCount.count({ where })
         const ds = await prisma.inventoryCount.findMany({ where, orderBy: { createdAt: 'desc' }, skip: (trang - 1) * soDong, take: soDong })
         const ten = await bangTen(prisma, ds)
+        const phieu = ds.map((p: any) => dangPhieu(p, ten))
         res.json({
             success: true,
-            data: { phieu: ds.map((p: any) => dangPhieu(p, ten)), tong, trang, soTrang: Math.max(1, Math.ceil(tong / soDong)), chanChot: await lyDoChanChot(prisma) },
+            data: { phieu: await xemGiaVon(req) ? phieu : phieu.map(boVon), tong, trang, soTrang: Math.max(1, Math.ceil(tong / soDong)), chanChot: await lyDoChanChot(prisma) },
         })
     } catch (e) { baoLoi(res, e, 'đọc danh sách phiếu kiểm kho') }
 })
@@ -107,14 +117,12 @@ router.get('/:id', authMiddleware, XEM, async (req: AuthRequest, res: Response) 
         const maVach: any[] = ds.length && p.status === 'draft'
             ? await prisma.product.findMany({ where: { id: { in: ds.map(i => i.refId) } }, select: { id: true, barcode: true } }) : []
         const vach = new Map(maVach.map(x => [x.id, x.barcode]))
-        res.json({
-            success: true,
-            data: {
-                ...dangPhieu(p, await bangTen(prisma, [p])),
-                chanChot: p.status === 'draft' ? await lyDoChanChot(prisma) : null,
-                dong: ds.map(i => ({ ...dangDong(i), maVach: vach.get(i.refId) || null, tonHienTai: ton.get(i.refId) ?? null })),
-            },
-        })
+        const data = {
+            ...dangPhieu(p, await bangTen(prisma, [p])),
+            chanChot: p.status === 'draft' ? await lyDoChanChot(prisma) : null,
+            dong: ds.map(i => ({ ...dangDong(i), maVach: vach.get(i.refId) || null, tonHienTai: ton.get(i.refId) ?? null })),
+        }
+        res.json({ success: true, data: await xemGiaVon(req) ? data : boVon(data) })
     } catch (e) { baoLoi(res, e, 'mở phiếu kiểm kho') }
 })
 
@@ -164,7 +172,8 @@ router.put('/:id/dong', authMiddleware, LAM, async (req: AuthRequest, res: Respo
         const dong = docDongDem(req.body?.dong)
         const cn = await chiNhanhKiem(prisma, p.branchId)
         const ds = await prisma.$transaction((tx: any) => ghiSoDem(tx, { phieuId: p.id, cn, dong }), GIAO_DICH_KIEM_KHO)
-        res.json({ success: true, data: { dong: ds.map(dangDong) } })
+        const data = { dong: ds.map(dangDong) }
+        res.json({ success: true, data: await xemGiaVon(req) ? data : boVon(data) })
     } catch (e) { baoLoi(res, e, 'lưu số đếm') }
 })
 
@@ -186,7 +195,8 @@ router.post('/:id/chot', authMiddleware, LAM, async (req: AuthRequest, res: Resp
         const schema = req.user?.storeSchema || 'default'
         for (const k of [`${schema}:inventory:*`, `${schema}:products:*`, `products:${schema}:*`]) cacheDel(k).catch(() => { })
         const { phieu, ...so } = kq
-        res.json({ success: true, data: { id: phieu.id, code: phieu.code, ...so } })
+        const data = { id: phieu.id, code: phieu.code, ...so }
+        res.json({ success: true, data: await xemGiaVon(req) ? data : boVon(data) })
     } catch (e) { baoLoi(res, e, 'chốt phiếu kiểm kho') }
 })
 

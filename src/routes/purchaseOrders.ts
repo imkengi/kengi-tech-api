@@ -7,6 +7,7 @@ import { quyDoiDongMaGop, LoiQuyDoiMaGop, type DaQuyDoi } from '../lib/quyDoiMaG
 import { ngayVN } from '../lib/vnTime'
 import { cacheDel } from '../lib/cache'
 import { nhapKhoCacDong, ghiSoPhieuNhap } from './importReceipts'
+import { xemTienDatHang, boTienDonDat } from '../lib/anTruongTheoQuyen'
 
 const router = Router()
 
@@ -46,7 +47,7 @@ router.get('/stats', authMiddleware, async (req: AuthRequest, res: Response) => 
         const byStatus: Record<string, number> = {}
         let totalValue = 0
         for (const o of all) { byStatus[o.status] = (byStatus[o.status] || 0) + 1; if (o.status !== 'cancelled') totalValue += o.totalAmount }
-        res.json({ success: true, data: { total: all.length, byStatus, totalValue } })
+        res.json({ success: true, data: { total: all.length, byStatus, ...((await xemTienDatHang(req)) && { totalValue }) } })
     } catch (err) {
         console.error('[purchase-orders] thống kê lỗi:', (err as any)?.message || err)
         res.status(500).json({ success: false, error: 'Không đọc được số liệu đơn đặt hàng — thử lại.' })
@@ -72,7 +73,8 @@ router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
             include: { items: true },
             orderBy: { createdAt: 'desc' },
         })
-        res.json({ success: true, data: orders })
+        const xemTien = await xemTienDatHang(req)
+        res.json({ success: true, data: xemTien ? orders : orders.map(boTienDonDat) })
     } catch (err) {
         console.error('[purchase-orders] đọc danh sách lỗi:', (err as any)?.message || err)
         res.status(500).json({ success: false, error: 'Không đọc được danh sách đơn đặt hàng — thử lại.' })
@@ -88,7 +90,7 @@ router.get('/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
             include: { items: true, supplier: true },
         })
         if (!po) return res.status(404).json({ success: false, error: 'Không tìm thấy đơn đặt hàng — có thể đã bị xoá' })
-        res.json({ success: true, data: po })
+        res.json({ success: true, data: (await xemTienDatHang(req)) ? po : boTienDonDat(po) })
     } catch (err) {
         console.error('[purchase-orders] đọc đơn lỗi:', (err as any)?.message || err)
         res.status(500).json({ success: false, error: 'Không đọc được đơn đặt hàng — thử lại.' })
@@ -192,7 +194,7 @@ router.put('/:id', authMiddleware, requireRole('admin', 'manager'), async (req: 
             })
         })
 
-        res.json({ success: true, data: po })
+        res.json({ success: true, data: (await xemTienDatHang(req)) ? po : boTienDonDat(po) })
     } catch (err) {
         console.error('[purchase-orders] sửa đơn lỗi:', (err as any)?.message || err)
         res.status(500).json({ success: false, error: 'Không lưu được đơn đặt hàng — chưa thay đổi gì, thử lại.' })
@@ -359,7 +361,11 @@ router.put('/:id/status', authMiddleware, requireRole('admin', 'manager'), async
             cacheDel(`${req.user?.storeSchema || 'default'}:suppliers:*`).catch(() => { })
         }
 
-        res.json({ success: true, data: po, phieuNhap: phieuMoi ? { id: phieuMoi.id, code: phieuMoi.code, tong: phieuMoi.totalCost } : null, canhBaoSo })
+        const xemTien = await xemTienDatHang(req)
+        res.json({
+            success: true, data: xemTien ? po : boTienDonDat(po),
+            phieuNhap: phieuMoi ? { id: phieuMoi.id, code: phieuMoi.code, ...(xemTien && { tong: phieuMoi.totalCost }) } : null, canhBaoSo,
+        })
     } catch (err) {
         console.error('Update PO status error:', err)
         res.status(500).json({ success: false, error: 'Không đổi được trạng thái đơn — chưa ghi gì, thử lại.' })

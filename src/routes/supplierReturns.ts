@@ -12,6 +12,7 @@
 import { Router, Response } from 'express'
 import { authMiddleware, AuthRequest, canAccessBranch, getBranchFilter, getBranchId } from '../middleware/auth'
 import { coQuyen, requirePermission } from '../middleware/permissionMiddleware'
+import { boTienPhieuTraNcc, boTruong, xemGiaVonTheKho, xemTienNcc } from '../lib/anTruongTheoQuyen'
 import { cacheDel } from '../lib/cache'
 import { chungTuPhieuTraNcc } from '../lib/chungTuPhieuTra'
 import { moTaLoi } from '../lib/gomLoi'
@@ -47,6 +48,12 @@ const gon = (p: any) => ({
     hdDieuChinhNgayVN: p.hdDieuChinhNgay ? ngayVN(p.hdDieuChinhNgay) : null,
     choHoaDon: p.status === 'completed' && !!p.canHoaDon && !p.hdDieuChinhSo,
 })
+
+/** Đường đọc mở cho cả người chỉ có «Tồn kho»: phiếu trả cho biết giá nhập và tiền với NCC y như phiếu nhập ⇒ cùng hai mức ẩn. */
+async function mucXem(req: AuthRequest): Promise<{ xemTien: boolean; xemGia: boolean }> {
+    const xemGia = await xemGiaVonTheKho(req)
+    return { xemGia, xemTien: xemGia || await xemTienNcc(req) }
+}
 
 /** Ngày gõ tay 'YYYY-MM-DD' = ngày VN (giữa trưa, để mọi phép đổi múi giờ vẫn ra đúng ngày); hôm nay ⇒ đúng giờ bấm. */
 function ngayGoTay(v: unknown): Date | null {
@@ -118,14 +125,17 @@ router.get('/', authMiddleware, requirePermission('import.view', 'inventory.view
         })
         const cho = await prisma.supplierReturn.aggregate({ where: { ...where, ...choHoaDon }, _count: true, _sum: { tienThue: true } })
         const huy = await prisma.supplierReturn.count({ where: { ...where, status: 'cancelled' } })
+        const muc = await mucXem(req)
         res.json({
             success: true,
             data: {
-                items: items.map(gon), total, page: trang, pageSize: co, totalPages: Math.ceil(total / co), khongLap,
+                items: items.map((p: any) => boTienPhieuTraNcc(gon(p), muc)), total, page: trang, pageSize: co, totalPages: Math.ceil(total / co), khongLap,
                 tong: {
-                    soPhieu: song._count || 0, soLuong: song._sum.soLuong || 0, tongTien: song._sum.tongTien || 0, hoanTien: song._sum.hoanTien || 0,
-                    truNo: (song._sum.truPhieu || 0) + (song._sum.truNoChung || 0),
-                    choHoaDon: { so: cho._count || 0, tienThue: cho._sum.tienThue || 0 }, daHuy: huy,
+                    soPhieu: song._count || 0, soLuong: song._sum.soLuong || 0,
+                    ...(muc.xemTien && {
+                        tongTien: song._sum.tongTien || 0, hoanTien: song._sum.hoanTien || 0, truNo: (song._sum.truPhieu || 0) + (song._sum.truNoChung || 0),
+                    }),
+                    choHoaDon: { so: cho._count || 0, ...(muc.xemTien && { tienThue: cho._sum.tienThue || 0 }) }, daHuy: huy,
                 },
             },
         })
@@ -149,7 +159,7 @@ router.get('/:id', authMiddleware, requirePermission('import.view', 'inventory.v
         const prisma = req.storePrisma! as any
         const p = (await coBangTraNcc(prisma)) ? await prisma.supplierReturn.findUnique({ where: { id: String(req.params.id) }, include: { items: true } }) : null
         if (!p || !canAccessBranch(req, p.branchId)) { res.status(404).json({ success: false, error: 'Không tìm thấy phiếu trả hàng' }); return }
-        res.json({ success: true, data: gon(p) })
+        res.json({ success: true, data: boTienPhieuTraNcc(gon(p), await mucXem(req)) })
     } catch (e) { traLoi(res, e, 'đọc phiếu', 'Không đọc được phiếu trả hàng — thử tải lại trang') }
 })
 
@@ -160,7 +170,11 @@ router.get('/:id/chung-tu', authMiddleware, requirePermission('import.view', 'in
         const co = await docPhieu(req, res)
         if (!co) return
         const p = await prisma.supplierReturn.findUnique({ where: { id: co.id }, include: { items: true } })
-        res.json({ success: true, data: await chungTuPhieuTraNcc(prisma, p, { butToan: await coQuyen(req, 'tax.view') }) })
+        const ct = await chungTuPhieuTraNcc(prisma, p, { butToan: await coQuyen(req, 'tax.view') })
+        res.json({
+            success: true,
+            data: (await mucXem(req)).xemTien ? ct : { ...ct, phieuNhap: ct.phieuNhap?.map((n: any) => boTruong(n, 'tien')) ?? null, phieuThu: ct.phieuThu && boTruong(ct.phieuThu, 'tien') },
+        })
     } catch (e) { traLoi(res, e, 'đọc chứng từ', 'Không đọc được chứng từ của phiếu trả — thử tải lại trang') }
 })
 
@@ -241,11 +255,14 @@ export async function lichSuTraCu(req: AuthRequest, res: Response) {
         if (!r) return
         const prisma = req.storePrisma! as any
         const ds: any[] = (await coBangTraNcc(prisma)) ? await prisma.supplierReturn.findMany({ where: { receiptId: r.id, status: 'completed' }, include: { items: true }, orderBy: { createdAt: 'desc' } }) : []
+        const muc = await mucXem(req)
         res.json({
             success: true,
             data: ds.map(p => ({
-                batchId: p.code, createdAt: p.createdAt.toISOString(), userName: p.userName, totalQty: p.soLuong, totalCost: p.tienHang,
-                items: p.items.map((i: any) => ({ productId: i.productId, productName: i.productName, productSku: i.productSku, quantity: i.quantity, unitPrice: i.unitPrice })),
+                batchId: p.code, createdAt: p.createdAt.toISOString(), userName: p.userName, totalQty: p.soLuong, ...(muc.xemTien && { totalCost: p.tienHang }),
+                items: p.items.map((i: any) => ({
+                    productId: i.productId, productName: i.productName, productSku: i.productSku, quantity: i.quantity, ...(muc.xemGia && { unitPrice: i.unitPrice }),
+                })),
             })),
         })
     } catch (e) { traLoi(res, e, 'lịch sử trả (đường cũ)', 'Không đọc được lịch sử trả hàng — thử tải lại trang') }

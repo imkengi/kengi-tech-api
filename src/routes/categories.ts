@@ -4,6 +4,7 @@ import { requirePermission, coQuyen } from '../middleware/permissionMiddleware'
 import { validate } from '../middleware/validate'
 import { CreateCategorySchema, UpdateCategorySchema } from '../schemas'
 import { cacheGet, cacheSet, cacheDel } from '../lib/cache'
+import { xemGiaVon, boTruong } from '../lib/anTruongTheoQuyen'
 
 const router = Router()
 
@@ -42,8 +43,11 @@ router.get('/', authMiddleware, requirePermission('categories.view', 'products.v
         const kemSoKho = await coQuyen(req, 'categories.view')
 
         const cacheKey = `${schema}:categories:${kemSoKho ? 'du' : 'gon'}:${format || 'flat'}:${parentId || ''}:${level || ''}`
+        // Giá trị kho tính theo giá vốn: có «Danh mục › Xem» mà không có ô «Giá vốn» thì bỏ, SAU khi đọc đệm (29/12/2026)
+        const traVe = async (kq: any) => res.json(!kemSoKho || format === 'tree' || await xemGiaVon(req)
+            ? kq : { ...kq, data: kq.data.map((c: any) => boTruong(c, 'totalStockValue')) })
         const cached = await cacheGet(cacheKey)
-        if (cached) return res.json(cached)
+        if (cached) return await traVe(cached)
 
         const where: any = {}
         if (parentId) where.parentId = parentId as string
@@ -127,7 +131,7 @@ router.get('/', authMiddleware, requirePermission('categories.view', 'products.v
             })
             const flatResponse = { success: true, data }
             await cacheSet(cacheKey, flatResponse, 300)
-            res.json(flatResponse)
+            await traVe(flatResponse)
         }
     } catch (err) {
         console.error('Get categories error:', err)

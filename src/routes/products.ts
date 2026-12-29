@@ -10,9 +10,22 @@ import { emitProductEvent } from '../lib/webhookDispatch'
 import { adjustSellableStock } from '../lib/warehouseHelper'
 import { apLocTon, lapBaoCaoTonKho } from '../lib/tonKho'
 import { loiGhiSanPham, loiXoaMaConTon } from '../lib/loiSanPham'
-import { QUYEN_GIA_VON } from '../lib/anTruongTheoQuyen'
+import { QUYEN_GIA_VON, xemGiaVon, boTruong, cheSoTien } from '../lib/anTruongTheoQuyen'
 
 const router = Router()
+
+/* GIÁ VỐN THEO QUYỀN (29/12/2026, lib/anTruongTheoQuyen): bốn đường đọc dưới đây mở cho cả người không có ô «Giá vốn» ⇒ bỏ trường
+ * SAU khi đọc bộ đệm. Bộ đệm dùng chung mọi người cùng cửa hàng và luôn giữ bản ĐỦ trường. */
+const boVonDanhSach = (r: any) => ({ ...r, data: { ...r.data, items: r.data.items.map((p: any) => boTruong(p, 'costPrice')) } })
+const boVonThongKe = (r: any) => ({ ...r, data: boTruong(r.data, 'giaTriVon', 'thieuGiaVon') })
+/** Nhóm hàng máy chủ xếp theo giá trị vốn — giữ thứ tự đó là vẫn lộ nhóm nào đọng vốn nhất, nên xếp lại theo số mã. */
+const boVonBaoCaoTon = (r: any) => ({
+    ...r, data: {
+        ...r.data,
+        tongQuan: boTruong(r.data.tongQuan, 'giaTriVon', 'thieuGiaVon'),
+        theoNhom: r.data.theoNhom.map((n: any) => boTruong(n, 'giaTriVon', 'thieuGiaVon')).sort((a: any, b: any) => b.soMa - a.soMa),
+    },
+})
 
 // ─── Products CRUD ──────────────────────────────────────────────────────────
 
@@ -27,17 +40,22 @@ router.get('/', authMiddleware, requirePermission('products.view'), async (req: 
         // every request showed main-branch stock.
         const branchContextId = (req.query.branchId as string) || (req.headers['x-branch-id'] as string) || getBranchId(req) || null
 
+        const xemVon = await xemGiaVon(req)
+        const traVe = (r: any) => res.json(xemVon ? r : boVonDanhSach(r))
+        // Xếp theo giá vốn cũng là đọc giá vốn ⇒ thiếu quyền thì xếp như mặc định (String: `?sortBy[]=` ra mảng)
+        const truyVan: any = !xemVon && String(req.query.sortBy) === 'costPrice' ? { ...req.query, sortBy: 'createdAt' } : req.query
+
         // Cache check — keyed on the branch context so two branches don't share a page.
         // ĐỆM THEO PHIÊN BẢN TỒN (09/11/2026): bản cũ đệm 300s trong bộ nhớ TỪNG bản Cloud Run và phiếu
         // bán không xoá ⇒ POS web / app PC / Android thấy tồn cũ tới 5 phút sau mỗi phiếu. Nay hỏi CSDL
         // phiên bản tồn TRƯỚC khi đọc dữ liệu — lệch là dựng lại, đúng trên mọi bản máy (lib/phienBanTon.ts).
-        const cacheKey = `products:${req.user?.storeSchema || 'default'}:${branchContextId || 'nobranch'}:${JSON.stringify(req.query)}`
+        const cacheKey = `products:${req.user?.storeSchema || 'default'}:${branchContextId || 'nobranch'}:${JSON.stringify(truyVan)}`
         const { data: cached, phienBan } = await docDemTheoTon(prisma, cacheKey)
-        if (cached) return res.json(cached)
+        if (cached) return traVe(cached)
 
         const {
             search, categoryId, brandId, stockStatus, productType, warehouseId,
-            page = '1', pageSize = '20', sortBy = 'createdAt', sortOrder = 'desc' } = req.query
+            page = '1', pageSize = '20', sortBy = 'createdAt', sortOrder = 'desc' } = truyVan
 
         // Note: Product table does not have branchId column, so no branch filtering
         const where: any = {}
@@ -251,7 +269,7 @@ router.get('/', authMiddleware, requirePermission('products.view'), async (req: 
         // 60s chỉ còn chặn trên cho thứ NẰM NGOÀI hai bảng tồn (tên danh mục/thương hiệu, ảnh, quy đổi
         // đơn vị) — tồn/giá/mã đã có phiên bản lo. Chú thích cũ ghi "60s" nhưng mã đặt 300.
         await ghiDemTheoTon(cacheKey, phienBan, response, 60)
-        res.json(response)
+        traVe(response)
     } catch (err) {
         console.error('Get products error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })
@@ -262,10 +280,12 @@ router.get('/', authMiddleware, requirePermission('products.view'), async (req: 
 router.get('/stats', authMiddleware, requirePermission('products.view'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
+        const xemVon = await xemGiaVon(req)
+        const traVe = (r: any) => res.json(xemVon ? r : boVonThongKe(r))
 
         const cacheKey = `product-stats:${req.user?.storeSchema || 'default'}`
         const { data: cached, phienBan } = await docDemTheoTon(prisma, cacheKey)   // lib/phienBanTon.ts
-        if (cached) return res.json(cached)
+        if (cached) return traVe(cached)
 
         // Note: Product table does not have branchId column
         const [total, outOfStock, allProducts] = await Promise.all([
@@ -332,7 +352,7 @@ router.get('/stats', authMiddleware, requirePermission('products.view'), async (
             }
         }
         await ghiDemTheoTon(cacheKey, phienBan, response, 120)
-        res.json(response)
+        traVe(response)
     } catch (err) {
         console.error('Get product stats error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })
@@ -360,12 +380,14 @@ router.get('/stats', authMiddleware, requirePermission('products.view'), async (
  * hình nói ra, đừng để tổng trông như đủ. Câu SQL + vị từ ở lib/tonKho.ts. */
 router.get('/bao-cao-ton-kho', authMiddleware, requirePermission('products.view', 'inventory.view', 'reports.view'), async (req: AuthRequest, res: Response) => {
     try {
+        const xemVon = await xemGiaVon(req)
+        const traVe = (r: any) => res.json(xemVon ? r : boVonBaoCaoTon(r))
         const cacheKey = `bao-cao-ton-kho:${req.user?.storeSchema || 'default'}`
         const { data: cached, phienBan } = await docDemTheoTon(req.storePrisma!, cacheKey)   // lib/phienBanTon.ts
-        if (cached) return res.json(cached)
+        if (cached) return traVe(cached)
         const response = { success: true, data: await lapBaoCaoTonKho(req.storePrisma!) }
         await ghiDemTheoTon(cacheKey, phienBan, response, 60)
-        res.json(response)
+        traVe(response)
     } catch (err) {
         console.error('Bao cao ton kho error:', err)
         res.status(500).json({ success: false, error: 'Không lập được báo cáo tồn kho' })
@@ -502,10 +524,11 @@ router.get('/:id', authMiddleware, requirePermission('products.view'), async (re
                 mergedInfo = { id: tgt.id, sku: tgt.sku, name: tgt.name, rate, stockGoc: tgt.stock || 0, donViGoc: tgt.baseUnit || '' }
             }
         }
+        const xemVon = await xemGiaVon(req)
         res.json({
             success: true,
             data: {
-                ...product,
+                ...(xemVon ? product : boTruong(product, 'costPrice')),
                 stock: stockOut,
                 mergedInto: mergedInfo,
                 branchStock,
@@ -675,10 +698,11 @@ router.post('/', authMiddleware, requirePermission('products.create'), validate(
             product.stock = tonDau
         }
 
+        const xemVon = await xemGiaVon(req)
         res.status(201).json({
             success: true,
             data: {
-                ...product,
+                ...(xemVon ? product : boTruong(product, 'costPrice')),
                 createdAt: product.createdAt.toISOString(),
                 updatedAt: product.updatedAt.toISOString()
             }
@@ -734,6 +758,12 @@ router.put('/:id', authMiddleware, requirePermission('products.edit'), validate(
         /* QUYỀN THEO Ô (10/12/2026): route chỉ đòi 'products.edit' — mà theo khớp họ, MỌI ô products.edit_*
          * (sửa thông tin, sửa ảnh…) đều thoả nó ⇒ người chỉ được sửa ảnh vẫn đổi được giá bán / giá vốn. Chỉ xét ô
          * THỰC SỰ đổi: form gửi lại cả giá cũ, bằng nhau thì không đòi quyền. */
+        /* GIÁ VỐN 0 TỪ NGƯỜI KHÔNG THẤY GIÁ VỐN = Ô TRỐNG (29/12/2026). Màn sửa hàng nạp sản phẩm rồi gửi lại cả thân; người không có ô
+         * «Giá vốn» nạp được bản KHÔNG có giá vốn, web và app cũ điền 0 vào chỗ trống ⇒ sửa mỗi cái tên là giá vốn về 0, mọi đơn sau đó
+         * lãi khống. Số khác 0 là người đó tự gõ ⇒ vẫn qua ô «Sửa giá vốn» như cũ. */
+        const xemVon = await xemGiaVon(req)
+        if (!xemVon && updates.costPrice !== undefined && !(Number(updates.costPrice) > 0)) delete updates.costPrice
+
         const doiGiaBan = updates.sellingPrice !== undefined && Number(updates.sellingPrice) !== Number(existing.sellingPrice)
         const doiGiaVon = updates.costPrice !== undefined && Number(updates.costPrice) !== Number(existing.costPrice)
         if (doiGiaBan && !(await coQuyen(req, 'products.edit_price'))) {
@@ -772,7 +802,7 @@ router.put('/:id', authMiddleware, requirePermission('products.edit'), validate(
         res.json({
             success: true,
             data: {
-                ...product,
+                ...(xemVon ? product : boTruong(product, 'costPrice')),
                 createdAt: product.createdAt.toISOString(),
                 updatedAt: product.updatedAt.toISOString()
             }
@@ -884,6 +914,8 @@ router.get('/:id/combo', authMiddleware, async (req: AuthRequest, res: Response)
         const bundle = await prisma.bundle.findUnique({ where: { id: product.bundleId } }).catch(() => null)
         let items: any[] = []
         try { items = JSON.parse(bundle?.items || '[]') } catch { items = [] }
+        // Bản khai thành phần chỉ có giá bán lẻ; combo lưu từ trang Combo giữ nguyên thứ trình duyệt gửi, có thể kèm giá vốn
+        if (!(await xemGiaVon(req))) items = items.map(i => boTruong(i, 'costPrice'))
         res.json({ success: true, data: bundle ? { bundleId: bundle.id, name: bundle.name, items } : null })
     } catch (err: any) {
         res.status(500).json({ success: false, error: err?.message || 'Lỗi đọc combo' })
@@ -909,10 +941,16 @@ router.post('/merge', authMiddleware, requireRole('admin', 'manager'), async (re
             mainUnit: b.mainUnit === 'source' ? 'source' : 'target',
             unitName: b.unitName ? String(b.unitName) : undefined,
         })
-        res.json({ success: true, dryRun, data })
+        res.json({
+            success: true, dryRun, data: (await xemGiaVon(req)) ? data : {
+                ...data, from: boTruong(data.from, 'costPrice'), to: boTruong(data.to, 'costPrice'),
+                after: data.after && boTruong(data.after, 'costPrice'), warning: cheSoTien(data.warning),
+            },
+        })
     } catch (err: any) {
         console.error('Merge product error:', err)
-        res.status(400).json({ success: false, error: err?.message || 'Lỗi gộp mã hàng' })
+        const loi = err?.message || 'Lỗi gộp mã hàng'
+        res.status(400).json({ success: false, error: (await xemGiaVon(req)) ? loi : cheSoTien(loi) })
     }
 })
 

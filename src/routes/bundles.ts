@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express'
 import { authMiddleware, getBranchFilter, AuthRequest, getBranchId } from '../middleware/auth'
 import { validate } from '../middleware/validate'
 import { CreateBundleSchema, UpdateBundleSchema } from '../schemas'
+import { xemGiaVon, boTruong } from '../lib/anTruongTheoQuyen'
 
 const router = Router()
 
@@ -61,6 +62,12 @@ router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
          * đáng để viết SQL thô. */
         const conLuot = (b: any) => !chiConBanDuoc || !b.maxUsage || (b.soldCount ?? 0) < b.maxUsage
         const daDoc = bundles.filter(conLuot).map(b => ({ ...b, items: docItems(b.items) }))
+
+        /* Quầy đọc danh sách này để bán combo ⇒ vẫn mở cho mọi người; thiếu ô «Giá vốn» thì trả combo không kèm vốn, lãi. Món trong
+         * combo là chuỗi JSON trình duyệt gửi lên lúc lưu, có thể mang sẵn costPrice ⇒ bỏ cả ở đó. */
+        if (!(await xemGiaVon(req))) {
+            return res.json({ success: true, data: daDoc.map(b => ({ ...b, items: b.items.map(i => boTruong(i || {}, 'costPrice')) })) })
+        }
 
         /* GIÁ VỐN COMBO — thiếu nó thì màn hình combo chỉ khoe "khách tiết kiệm
          * bao nhiêu" mà không ai thấy CỬA HÀNG còn lại bao nhiêu. Đặt giá combo
@@ -175,7 +182,7 @@ router.put('/:id', authMiddleware, validate(UpdateBundleSchema), async (req: Aut
         if (maxUsage !== undefined) data.maxUsage = maxUsage ? Number(maxUsage) : null
 
         const bundle = await prisma.bundle.update({ where: { id: bundleId }, data })
-        res.json({ success: true, data: { ...bundle, items: JSON.parse(bundle.items) } })
+        res.json({ success: true, data: { ...bundle, items: docItems(bundle.items).map(i => boTruong(i || {}, 'costPrice')) } })
     } catch (err) {
         res.status(500).json({ success: false, error: 'Internal server error' })
     }

@@ -36,6 +36,7 @@ import { requirePermission } from '../middleware/permissionMiddleware'
 import { guiLoi } from '../lib/errorResponse'
 import { khoHuHong, updateWarehouseStock, adjustSellableStock } from '../lib/warehouseHelper'
 import { chiTietKhoHuHong } from '../lib/chiTietKhoHuHong'
+import { xemGiaVon, boTruong } from '../lib/anTruongTheoQuyen'
 
 const router = Router()
 
@@ -77,6 +78,9 @@ router.get('/ton', authMiddleware, requirePermission(...QUYEN_XEM), async (req: 
         const { khoId, loi } = await layKho(req)
         if (loi) { res.status(400).json({ success: false, error: loi }); return }
         if (!khoId) { res.json({ success: true, data: { khoId: null, items: [], thieuKho: true } }); return }
+        // Kho, bảo hành xử hàng hư cần đủ danh sách; giá vốn chỉ kèm khi có ô «Giá vốn» (29/12/2026)
+        const xemVon = await xemGiaVon(req)
+        const boVon = (d: any) => boTruong(d, 'giaVonHienTai')
 
         /* MỖI LƯỢT NHẬP LÀ MỘT LÔ (04/09/2026 — chủ shop: "mỗi hàng hư sẽ mỗi kiểu,
          * không giống nhau được"). 5 cái Samsung hư không phải một cục: cái vỡ màn,
@@ -201,14 +205,14 @@ router.get('/ton', authMiddleware, requirePermission(...QUYEN_XEM), async (req: 
             console.warn('[damaged-warehouse/ton] đọc phiếu không lô hỏng:', e?.message || e)
             res.json({
                 success: true,
-                data: { khoId, items, chamTran: true, thieuNgoaiLo: true },
+                data: { khoId, items: xemVon ? items : items.map(boVon), chamTran: true, thieuNgoaiLo: true },
             })
             return
         }
 
         res.json({
             success: true,
-            data: { khoId, items, chamTran: chamTranCu || lo.length >= 500 },
+            data: { khoId, items: xemVon ? items : items.map(boVon), chamTran: chamTranCu || lo.length >= 500 },
         })
     } catch (err: any) { guiLoi(res, err, 'GET /damaged-warehouse/ton lỗi:') }
 })
@@ -223,7 +227,9 @@ router.get('/chi-tiet', authMiddleware, requirePermission(...QUYEN_XEM), async (
         const { khoId, loi } = await layKho(req)
         if (loi) { res.status(400).json({ success: false, error: loi }); return }
         if (!khoId) { res.json({ success: true, data: { khoId: null, hang: [], thieuKho: true } }); return }
-        const kq = await chiTietKhoHuHong(prisma, khoId)
+        const xemVon = await xemGiaVon(req)
+        const ct = await chiTietKhoHuHong(prisma, khoId)
+        const kq = xemVon ? ct : { ...ct, hang: ct.hang.map(h => boTruong(h, 'giaVon')), tong: boTruong(ct.tong, 'giaVon') }
         // Kho mẹ nhận hàng hư của cửa hàng này (09/10/2026) — trang báo để không ai tìm hàng hư ở đây
         const { moKhoMeHu } = await import('../lib/khoMeHu')
         const me = await moKhoMeHu(prisma).catch(() => null)
@@ -242,7 +248,8 @@ router.get('/nhat-ky', authMiddleware, requirePermission(...QUYEN_XEM), async (r
             orderBy: { createdAt: 'desc' },
             take: 500,
         })
-        res.json({ success: true, data: { soNgay, items: ds, chamTran: ds.length >= 500 } })
+        const xemVon = await xemGiaVon(req)
+        res.json({ success: true, data: { soNgay, items: xemVon ? ds : ds.map((d: any) => boTruong(d, 'giaVonMoi')), chamTran: ds.length >= 500 } })
     } catch (err: any) { guiLoi(res, err, 'GET /damaged-warehouse/nhat-ky lỗi:') }
 })
 
@@ -504,14 +511,14 @@ router.post('/xuat', authMiddleware, requirePermission(...QUYEN_SUA), async (req
             return { entry, giaVonSau, daTru }
         })
 
+        const xemVon = await xemGiaVon(req)
         res.status(201).json({
             success: true,
             data: {
-                entry: ketQua.entry,
+                entry: xemVon ? ketQua.entry : boTruong(ketQua.entry, 'giaVonMoi'),
                 veKhoChinh,
                 maDich: maDich === productId ? null : { id: dich.id, sku: dich.sku, name: dich.name },
-                giaVonMoiMoiCai: veKhoChinh ? giaVonNhap : null,
-                giaVonSauBinhQuan: ketQua.giaVonSau,
+                ...(xemVon && { giaVonMoiMoiCai: veKhoChinh ? giaVonNhap : null, giaVonSauBinhQuan: ketQua.giaVonSau }),
                 loDaTru: ketQua.daTru,
                 ghiChu: veKhoChinh
                     ? `Đã cộng ${quantity} vào tồn kho chính của ${dich.sku || dich.name}`

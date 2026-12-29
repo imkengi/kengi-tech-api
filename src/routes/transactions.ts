@@ -29,6 +29,7 @@ import { emitStockChanged, webhooksActive, emitEntityEvent, invoicePayload } fro
 import { moTaLoi } from '../lib/gomLoi'
 import { docNgayThuPhieuRiengKV } from '../lib/phieuThuKiotViet'
 import { traDonGiaoVePhieuGoc } from './shipping'
+import { xemGiaVon, boGiaVonPhieuBan } from '../lib/anTruongTheoQuyen'
 
 const router = Router()
 
@@ -388,7 +389,7 @@ router.get('/', authMiddleware, requirePermission('pos.view'), napPhamViBaoCao, 
         const response = {
             success: true,
             data: {
-                items: data,
+                items: (await xemGiaVon(req)) ? data : data.map(boGiaVonPhieuBan),
                 total: filteredTotal,
                 page: pageNum,
                 pageSize: size,
@@ -849,6 +850,7 @@ router.get('/:id', authMiddleware, requirePermission('pos.view'), async (req: Au
         const truNo = conHieuLuc.reduce((s: number, r: any) => s + phanTruNoCuaPhieuTra(r), 0)
         const chungTu = await hoaDonVaPhieuTraSan(prisma, transaction, phieuTra)
         const congTien = (giamGia: boolean) => phieuTra ? conHieuLuc.reduce((s: number, r: any) => s + (laPhieuGiamGia(r.code) === giamGia ? Number(r.totalRefund) || 0 : 0), 0) : null
+        const xemVon = await xemGiaVon(req)
 
         res.json({
             success: true,
@@ -856,7 +858,7 @@ router.get('/:id', authMiddleware, requirePermission('pos.view'), async (req: Au
                 ...transaction,
                 items: transaction.items.map((i: any) => {
                     const { donVi, heSo } = donViCuaDong(i, i.product)
-                    return { ...i, donVi, heSo, product: i.product ? { costPrice: i.product.costPrice } : undefined }
+                    return { ...i, donVi, heSo, product: xemVon && i.product ? { costPrice: i.product.costPrice } : undefined }
                 }),
                 customerPhone: transaction.customerPhone || kh?.phone || null,
                 customerAddress: kh?.address || null,
@@ -1856,7 +1858,7 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
         res.status(201).json({
             success: true,
             data: {
-                ...transaction,
+                ...boGiaVonPhieuBan(transaction),
                 createdAt: transaction.createdAt.toISOString(),
                 transactionDate: transaction.transactionDate?.toISOString() || transaction.createdAt.toISOString(),
             },
@@ -2127,7 +2129,7 @@ router.put('/:id/void', authMiddleware, requirePermission('pos.create_order'), a
         res.json({
             success: true,
             data: {
-                ...transaction,
+                ...boGiaVonPhieuBan(transaction),
                 createdAt: transaction.createdAt.toISOString(),
             },
         })
@@ -2309,7 +2311,7 @@ router.put('/:id/pay-debt', authMiddleware, requirePermission('pos.create_order'
         res.json({
             success: true,
             data: {
-                ...transaction,
+                ...boGiaVonPhieuBan(transaction),
                 createdAt: transaction?.createdAt ? new Date(transaction.createdAt).toISOString() : null,
                 daThu: payAmount,
                 conNo: Math.max(0, remainingDebt - payAmount),
@@ -2829,7 +2831,7 @@ router.put('/:id/return', authMiddleware, requirePermission('pos.create_order'),
         res.json({
             success: true,
             data: {
-                ...transaction,
+                ...boGiaVonPhieuBan(transaction),
                 createdAt: transaction.createdAt ? new Date(transaction.createdAt).toISOString() : null,
                 returnedAt: transaction.returnedAt ? new Date(transaction.returnedAt).toISOString() : null,
                 /* `items` = đúng những dòng vừa ghi vào ReturnItem. TRƯỚC 09/11/2026 chỗ này là JSON.parse(returnOrder.items)
@@ -2943,7 +2945,7 @@ router.put('/:id', authMiddleware, requirePermission('pos.create_order'), async 
         res.json({
             success: true,
             data: {
-                ...transaction,
+                ...boGiaVonPhieuBan(transaction),
                 createdAt: transaction.createdAt.toISOString(),
                 returnedAt: transaction.returnedAt?.toISOString(),
             },

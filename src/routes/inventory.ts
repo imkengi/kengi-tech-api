@@ -14,7 +14,7 @@ import { emitStockChanged } from '../lib/webhookDispatch'
 import { postStockAdjustJournal } from '../lib/autoJournalPurchase'
 import { docThamSoTonKho, cauTonKho } from '../lib/danhSachTonKho'
 import { quyDoiDongMaGop, LoiQuyDoiMaGop } from '../lib/quyDoiMaGop'
-import { xemGiaVonTheKho, dongGhiGiaBan, boGiaVonDongKho } from '../lib/anTruongTheoQuyen'
+import { xemGiaVon, xemGiaVonTheKho, xemTienNcc, dongGhiGiaBan, boGiaVonDongKho, boTruong, boTienPhieuNhap } from '../lib/anTruongTheoQuyen'
 import { traTuDoCu } from './supplierReturns'
 
 const router = Router()
@@ -407,6 +407,7 @@ function chiNhanhXemTon(req: AuthRequest): string {
 router.get('/overview', authMiddleware, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
+        const xemVon = await xemGiaVon(req)
         // THEO CHI NHÁNH: cộng theo tồn của kho chính thuộc chi nhánh (WarehouseStock)
         // thay vì tồn tổng của sản phẩm. Không có thì tính toàn cửa hàng như cũ.
         const branchId = chiNhanhXemTon(req)
@@ -444,13 +445,14 @@ router.get('/overview', authMiddleware, async (req: AuthRequest, res: Response) 
                 FROM "Product" p ${JOIN}
                 WHERE COALESCE(p."productType",'goods') <> 'service'
                   AND p."mergedIntoId" IS NULL`)
-        const theoDanhMuc = await prisma.$queryRawUnsafe(`
+        // Hai bảng dưới xếp theo giá trị vốn ⇒ thiếu quyền «Giá vốn» thì không trả cả bảng, thứ tự của nó cũng là giá vốn
+        const theoDanhMuc = !xemVon ? undefined : await prisma.$queryRawUnsafe(`
                 SELECT COALESCE(c.name,'Chưa phân loại') AS "danhMuc",
                        COALESCE(SUM(${ST} * p."costPrice"),0)::float8 AS "giaTri"
                 FROM "Product" p LEFT JOIN "Category" c ON c.id = p."categoryId" ${JOIN}
                 WHERE COALESCE(p."productType",'goods') <> 'service' AND p."mergedIntoId" IS NULL
                 GROUP BY 1 ORDER BY 2 DESC LIMIT 8`)
-        const top5 = await prisma.$queryRawUnsafe(`
+        const top5 = !xemVon ? undefined : await prisma.$queryRawUnsafe(`
                 SELECT p.id, p.sku, p.name, p."baseUnit" AS dvt, (${ST})::float8 AS stock, p."costPrice"::float8 AS "costPrice",
                        (${ST} * p."costPrice")::float8 AS "giaTri"
                 FROM "Product" p ${JOIN}
@@ -466,14 +468,18 @@ router.get('/overview', authMiddleware, async (req: AuthRequest, res: Response) 
         const giaTriVon = Number(t.giaTriVon) || 0
         const giaTriBan = Number(t.giaTriBan) || 0
         const loiNhuan = giaTriBan - giaTriVon
+        const data = {
+            ...t,
+            giaTriVon, giaTriBan, loiNhuanTiemNang: loiNhuan,
+            margin: giaTriBan > 0 ? Math.round((loiNhuan / giaTriBan) * 1000) / 10 : 0,
+            tbMoiSku: (t.soMaHang || 0) > 0 ? Math.round((Number(t.tongTonKho) || 0) / t.soMaHang) : 0,
+            theoDanhMuc, top5, canNhap,
+        }
         res.json({
             success: true,
-            data: {
-                ...t,
-                giaTriVon, giaTriBan, loiNhuanTiemNang: loiNhuan,
-                margin: giaTriBan > 0 ? Math.round((loiNhuan / giaTriBan) * 1000) / 10 : 0,
-                tbMoiSku: (t.soMaHang || 0) > 0 ? Math.round((Number(t.tongTonKho) || 0) / t.soMaHang) : 0,
-                theoDanhMuc, top5, canNhap,
+            data: xemVon ? data : {
+                ...boTruong(data, 'giaTriVon', 'loiNhuanTiemNang', 'margin', 'theoDanhMuc', 'top5'),
+                canNhap: (canNhap as any[]).map(p => boTruong(p, 'costPrice')),
             },
         })
     } catch (err: any) {
@@ -492,6 +498,11 @@ router.get('/ton-kho', authMiddleware, async (req: AuthRequest, res: Response) =
             const w = await prisma.warehouse.findFirst({ where: { type: 'main', isDefault: true, branchId }, select: { id: true } })
             ts.khoChiNhanhId = w?.id || null
         }
+        const xemVon = await xemGiaVon(req)
+        if (!xemVon) {   // lọc, xếp theo giá trị tồn là dò ra được giá vốn ⇒ bỏ lọc, xếp theo tồn
+            ts.giaTriTu = ts.giaTriDen = null
+            if (ts.sapXep === 'gia-tri') ts.sapXep = 'ton'
+        }
         const c = cauTonKho(ts)
         // TUẦN TỰ, không Promise.all — pool cửa hàng nhỏ (xem /overview)
         const tongRows: any[] = await prisma.$queryRawUnsafe(c.sqlTong, ...c.tham)
@@ -500,8 +511,9 @@ router.get('/ton-kho', authMiddleware, async (req: AuthRequest, res: Response) =
         res.json({
             success: true,
             data: {
-                dong, trang: ts.trang, soDong: ts.soDong, tong: t.tong, soTrang: Math.max(1, Math.ceil(t.tong / ts.soDong)),
-                tongTon: t.tongTon, tongGiaTri: t.tongGiaTri, theoKho: c.theoKho, theoChiNhanh: c.theoChiNhanh,
+                dong: xemVon ? dong : dong.map(d => boTruong(d, 'giaVon', 'giaTri')),
+                trang: ts.trang, soDong: ts.soDong, tong: t.tong, soTrang: Math.max(1, Math.ceil(t.tong / ts.soDong)),
+                tongTon: t.tongTon, ...(xemVon && { tongGiaTri: t.tongGiaTri }), theoKho: c.theoKho, theoChiNhanh: c.theoChiNhanh,
             },
         })
     } catch (err: any) {
@@ -603,7 +615,11 @@ router.get('/io-report', authMiddleware, async (req: AuthRequest, res: Response)
             }
         })
 
-        res.json({ success: true, data: report })
+        const xemVon = await xemGiaVon(req)
+        res.json({
+            success: true,
+            data: xemVon ? report : report.map(d => boTruong(d, 'costPrice', 'openingValue', 'inValue', 'outValue', 'closingValue')),
+        })
     } catch (err) {
         console.error('Inventory IO report error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })
@@ -619,8 +635,10 @@ router.get('/receipts', authMiddleware, async (req: AuthRequest, res: Response) 
             include: { items: true },
             orderBy: { createdAt: 'desc' },
         })
+        const xemGia = await xemGiaVonTheKho(req)
+        const xemTien = xemGia || await xemTienNcc(req)
         res.json(receipts.map(r => ({
-            ...r, createdAt: r.createdAt.toISOString(), updatedAt: r.updatedAt.toISOString(),
+            ...boTienPhieuNhap(r, { xemTien, xemGia }), createdAt: r.createdAt.toISOString(), updatedAt: r.updatedAt.toISOString(),
         })))
     } catch (err) {
         console.error('Get import receipts error:', err)

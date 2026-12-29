@@ -25,6 +25,7 @@ import {
     dungChiMuc, goiYVatTu, timVatTu, trangThaiLienKet, noiHang, boNoiHang, nhapLienKetPrtcode, boDau, docNhomChon, cayNhomHang,
     type ChiMucMisa, type DongNhap, type NhomHang,
 } from '../lib/misaLienKet'
+import { xemGiaVon } from '../lib/anTruongTheoQuyen'
 
 const router = Router()
 router.use(authMiddleware)
@@ -381,6 +382,7 @@ router.get('/lien-ket/xuat', XEM, async (req: AuthRequest, res: Response) => {
         const kn = await canKetNoi(req, res); if (!kn) return
         // thẻ "Chưa nối": không dòng nào có mã MISA ⇒ khỏi đọc tồn MISA (15–40 giây vô ích)
         const L = await locLienKet(req, kn, String(req.query.loc || 'chua') !== 'chua')
+        const xemVon = await xemGiaVon(req)
         const dong = L.daLoc.slice(0, TRAN_XUAT).map(h => {
             const l = L.lk.get(h.id)!
             const tonKengi = Number(h.stock) || 0
@@ -388,7 +390,7 @@ router.get('/lien-ket/xuat', XEM, async (req: AuthRequest, res: Response) => {
             const soMisa = tonMisa ? (tonMisa.kho ?? tonMisa.tong) : null
             return {
                 sku: h.sku, ten: h.name, nhom: L.tenNhom(h.categoryId), dvt: h.baseUnit,
-                giaVon: Number(h.costPrice) || 0, giaBan: Number(h.sellingPrice) || 0,
+                ...(xemVon && { giaVon: Number(h.costPrice) || 0 }), giaBan: Number(h.sellingPrice) || 0,
                 kieu: l.kieu, misa: vatTuGon(l.vt), maDaNoi: l.maDaNoi ?? null,
                 tonKengi, tonMisa,
                 // làm tròn 6 số lẻ: bỏ nhiễu dấu phẩy động của tồn MISA (0,1 + 0,2), giữ nguyên số lẻ thật (mét, kg)

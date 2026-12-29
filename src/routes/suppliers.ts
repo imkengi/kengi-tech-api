@@ -10,6 +10,7 @@ import { nextCode } from '../lib/codeGenerator'
 import { emitEntityEvent } from '../lib/webhookDispatch'
 import { conLaiPhieu } from '../lib/congNoNcc'
 import { coBangTraNcc, docPhieuTraCuaNcc, docTruPhieuNhap } from '../lib/traHangNcc'
+import { xemTienNcc, boTruong } from '../lib/anTruongTheoQuyen'
 
 const router = Router()
 
@@ -70,6 +71,10 @@ async function thongKeTheoNcc(prisma: any, ncc: { id: string; payable?: number |
     }
     return agg
 }
+
+/** Tiền với NCC: tổng nhập, còn nợ, số dư đầu kỳ. Danh sách NCC mở cho mọi người đăng nhập (chọn NCC lúc nhập hàng, bảo hành) ⇒ thiếu
+ *  quyền thì vẫn đủ NCC, chỉ không kèm ba số này (29/12/2026, lib/anTruongTheoQuyen). */
+const TIEN_NCC = ['totalValue', 'debt', 'payable'] as const
 
 /** Bản ghi NCC + số liệu tính động (danh sách và chi tiết dùng chung) */
 function ghepSoLieu(s: any, agg: Map<string, { orders: number; value: number; debt: number }>) {
@@ -137,7 +142,9 @@ router.get('/', authMiddleware, async (req: AuthRequest, res: Response) => {
 
         // Số đơn, tổng nhập, CÔNG NỢ phải trả hiện tại + tài khoản dùng để chuyển — tính động (cột lưu trên NCC luôn 0)
         const agg = await thongKeTheoNcc(prisma, suppliers as any[])
-        res.json({ success: true, data: suppliers.map(s => ghepSoLieu(s, agg)) })
+        const xemTien = await xemTienNcc(req)
+        const data = suppliers.map(s => ghepSoLieu(s, agg))
+        res.json({ success: true, data: xemTien ? data : data.map(s => boTruong(s, ...TIEN_NCC)) })
     } catch (err) {
         console.error('Get suppliers error:', err)
         res.status(500).json({ success: false, error: 'Không đọc được danh sách nhà cung cấp' })
@@ -155,7 +162,8 @@ router.get('/:id', authMiddleware, async (req: AuthRequest, res: Response) => {
         if (!supplier) return res.status(404).json({ success: false, error: 'Không tìm thấy nhà cung cấp — có thể đã bị xoá' })
         // Cùng cách tính với danh sách (thongKeTheoNcc) — trước đây màn chi tiết tự đếm cả phiếu nháp/đã huỷ, không có công nợ
         const agg = await thongKeTheoNcc(prisma, [supplier as any])
-        res.json({ success: true, data: ghepSoLieu(supplier, agg) })
+        const data = ghepSoLieu(supplier, agg)
+        res.json({ success: true, data: (await xemTienNcc(req)) ? data : boTruong(data, ...TIEN_NCC) })
     } catch (err) {
         console.error('Get supplier by ID error:', err)
         res.status(500).json({ success: false, error: 'Không đọc được nhà cung cấp' })
@@ -211,7 +219,8 @@ router.get('/:id/purchases', authMiddleware, async (req: AuthRequest, res: Respo
         // Sort newest first
         purchases.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
 
-        res.json(purchases)
+        const xemTien = await xemTienNcc(req)
+        res.json(xemTien ? purchases : purchases.map(p => boTruong(p, 'total')))
     } catch (err) {
         console.error('Get supplier purchases error:', err)
         res.status(500).json({ success: false, error: 'Không đọc được lịch sử nhập hàng của NCC' })
@@ -375,7 +384,8 @@ router.get('/:id/debt-history', authMiddleware, async (req: AuthRequest, res: Re
         // Return newest first
         history.reverse()
 
-        res.json({ success: true, data: history })
+        const xemTien = await xemTienNcc(req)
+        res.json({ success: true, data: xemTien ? history : history.map(d => boTruong(d, 'amount', 'balance')) })
     } catch (err) {
         console.error('Get supplier debt history error:', err)
         res.status(500).json({ success: false, error: 'Không đọc được lịch sử công nợ của NCC' })
@@ -456,7 +466,7 @@ router.put('/:id', authMiddleware, requireRole('admin', 'manager'), validate(Upd
                 bankBin, bankAccountNo, bankAccountName, groupId,
                     ...docDieuKhoanTuBody(req.body) },
         })
-        res.json({ success: true, data: supplier })
+        res.json({ success: true, data: (await xemTienNcc(req)) ? supplier : boTruong(supplier, 'totalValue', 'payable') })
         /* DỌN CACHE DANH SÁCH (03/09/2026). GET /suppliers cache 300 GIÂY, mà chỉ
          * lượt TẠO mới dọn — lượt SỬA thì không, nên sửa xong danh sách giữ số cũ
          * tới 5 phút. Người dùng thấy "sửa xong không lưu" y hệt lỗi 21/08 dù dữ

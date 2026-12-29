@@ -1422,6 +1422,7 @@ router.get('/products', authMiddleware, requirePermission('online_orders.view', 
             if (rate > 0) feeMap.set(r.sku, { rate, fee: r.fee, at: r.at })
         }
 
+        const xemVon = await xemGiaVon(req)
         const items = rawProducts.map(p => {
             const ch = channelMap.get(p.channelId)
             const configRate = ch?.commissionRate ?? 6
@@ -1429,7 +1430,7 @@ router.get('/products', authMiddleware, requirePermission('online_orders.view', 
             const actual = feeMap.get((p.sku || '').trim().toLowerCase())
             const commissionRate = actual ? Math.round(actual.rate * 10) / 10 : configRate
             const platformFee = Math.round(p.price * commissionRate / 100)
-            const costPrice = p.localProduct?.costPrice ?? undefined
+            const costPrice = xemVon ? p.localProduct?.costPrice ?? undefined : undefined
             return {
                 id: p.id,
                 channelId: p.channelId,
@@ -1500,7 +1501,8 @@ router.put('/products/:id/link', authMiddleware, requirePermission('online_order
             },
         })
 
-        res.json({ success: true, data: updated })
+        const xemVon = await xemGiaVon(req)
+        res.json({ success: true, data: xemVon || !updated.localProduct ? updated : { ...updated, localProduct: boTruong(updated.localProduct, 'costPrice') } })
     } catch (err: any) {
         console.error('Link product error:', err)
         res.status(500).json({ success: false, error: errMsg(err) })
@@ -2746,6 +2748,7 @@ import { processNewOrders, convertOnlineOrderToTransaction } from '../services/o
 import { layHoaDonKhachPhieuMoi } from '../lib/hoaDonKhachShopee'
 import { syncChannelReturns } from '../services/returnSync'
 import { luuDanhMucSan } from '../lib/shopeeTuQuan'
+import { xemGiaVon, boTruong, cheGiaSan } from '../lib/anTruongTheoQuyen'
 
 // GET /api/online-orders/channels/:id/auth-url
 router.get('/channels/:id/auth-url', authMiddleware, requirePermission('online_orders.manage', 'orders.edit'), async (req: AuthRequest, res: Response) => {
@@ -6444,7 +6447,11 @@ router.post('/channels/:id/push-price', authMiddleware, requirePermission('onlin
             deYenKhuyenMai: Array.isArray(req.body?.deYenKhuyenMai) ? req.body.deYenKhuyenMai.slice(0, 5000).map(String) : undefined,
         })
         if (!kq.ok) { res.status(kq.http).json({ success: false, error: kq.loi, ...(kq.data ? { data: kq.data } : {}) }); return }
-        res.json({ success: true, data: kq.data })
+        const boQua = kq.data?.viDuBoQua
+        res.json({
+            success: true,
+            data: !boQua?.length || await xemGiaVon(req) ? kq.data : { ...kq.data, viDuBoQua: boQua.map((x: any) => ({ ...x, lyDo: cheGiaSan(x.lyDo) })) },
+        })
     } catch (err: any) {
         console.error('Push price error:', err)
         res.status(500).json({ success: false, error: errMsg(err) })

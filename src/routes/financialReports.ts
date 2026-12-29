@@ -1,7 +1,8 @@
 import { Router, Response } from 'express'
 import { authMiddleware, AuthRequest } from '../middleware/auth'
 import { chayTheoDot } from '../lib/poolGuard'
-import { requirePermission } from '../middleware/permissionMiddleware'
+import { requirePermission, coQuyen } from '../middleware/permissionMiddleware'
+import { QUYEN_GIA_VON, boTruong } from '../lib/anTruongTheoQuyen'
 import { isBigQueryEnabled, queryBQ } from '../lib/bigquery'
 import { cacheGet, cacheSet } from '../lib/cache'
 import { hangTraTrongKy } from '../lib/hangTraTrongKy'
@@ -17,6 +18,24 @@ const router = Router()
  * cũng chưa trừ hàng khách trả: phiếu trả chưa được đẩy lên.) */
 const SL_GOC = 'COALESCE(NULLIF(ti."baseQuantity", 0), ti.quantity)'
 
+/** Báo cáo này mở cho MỌI ô của mục «Báo cáo tổng hợp» (Tồn kho, Khách hàng, Nhân viên…). Giá vốn, lãi trong đó chỉ dành cho người có ô «Giá vốn» /
+ *  «Lợi nhuận», hoặc mục «Báo cáo tài chính» — mục đó chính là trang này (29/12/2026, lib/anTruongTheoQuyen). */
+const QUYEN_LAI_LO = [...QUYEN_GIA_VON, 'financial_reports.view'] as const
+
+/** Bỏ giá vốn, lãi, nợ nhà cung cấp và mọi tổng cộng chúng vào (lấy tổng trừ các vế còn lại là ra). Doanh thu, chi phí, số đơn, tồn theo giá
+ *  bán vẫn đủ. */
+const boLaiLo = (d: any) => ({
+    ...d,
+    pnl: boTruong(d.pnl, 'cogs', 'grossProfit', 'grossMargin', 'operatingProfit', 'netProfit', 'netMargin'),
+    balance: { assets: boTruong(d.balance.assets, 'inventoryCost', 'total'), liabilities: {}, equity: {} },
+    cashflow: {
+        ...boTruong(d.cashflow, 'outflow', 'net'),
+        byActivity: { ...d.cashflow.byActivity, operating: boTruong(d.cashflow.byActivity.operating, 'outflow') },
+    },
+    dailyData: d.dailyData.map((n: any) => boTruong(n, 'cogs')),
+    topProducts: d.topProducts.map((p: any) => boTruong(p, 'cost', 'profit', 'margin')),
+})
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // GET /api/reports/financial?period=thisMonth|lastMonth|3months|6months|year
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -30,8 +49,11 @@ router.get('/', authMiddleware, requirePermission('reports.view'), async (req: A
          * bản đệm ⇒ nhân viên chi nhánh phụ có thể nhận số cả cửa hàng do người khác vừa xem. */
         const pv = await phamViBaoCao(req)
         const cacheKey = `${schema}:reports:financial:${khoaPhamVi(pv)}:${period}`
+        // Đệm giữ bản đủ, bỏ trường sau khi đọc đệm
+        const xemLai = await coQuyen(req, ...QUYEN_LAI_LO)
+        const traVe = (kq: any) => res.json(xemLai ? kq : { ...kq, data: boLaiLo(kq.data) })
         const cached = await cacheGet(cacheKey)
-        if (cached) return res.json(cached)
+        if (cached) return traVe(cached)
 
         const now = new Date()
 
@@ -72,7 +94,7 @@ router.get('/', authMiddleware, requirePermission('reports.view'), async (req: A
         if (isBigQueryEnabled() && !pv.id) {
             try {
                 const data = await buildReportFromBigQuery(startISO, endISO, period)
-                return res.json({ success: true, data, source: 'bigquery' })
+                return traVe({ success: true, data, source: 'bigquery' })
             } catch (bqErr: any) {
                 console.warn('[Report] BigQuery failed, falling back to Prisma:', bqErr.message)
             }
@@ -81,7 +103,7 @@ router.get('/', authMiddleware, requirePermission('reports.view'), async (req: A
         const data = await buildReportFromPrisma(prisma, startDate, endDate, period, pv)
         const response = { success: true, data, source: 'prisma' }
         await cacheSet(cacheKey, response, 300)
-        res.json(response)
+        traVe(response)
     } catch (err) {
         console.error('Financial report error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })

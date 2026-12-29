@@ -22,6 +22,7 @@ import { donDemNcc, huyTraCu, lichSuTraCu, traTheoPhieuCu } from './supplierRetu
 import { chuanSoPhieuNhap, gomPhieuNhapTrung, laCungTo, lanGhiPhieuNhap } from '../lib/cungToHoaDon'
 import { doiNamKyHieu, namVN } from '../lib/kyHieuHoaDon'
 import { cacheDel } from '../lib/cache'
+import { xemGiaVonTheKho, xemTienNcc, boTruong, boTienPhieuNhap } from '../lib/anTruongTheoQuyen'
 
 /* ─── PHỤ TRỢ CHUNG CHO TẠO / XÁC NHẬN / HUỶ / XOÁ PHIẾU (03/12/2026) ─────────────────────────── */
 
@@ -342,6 +343,7 @@ const router = Router()
 router.get('/duplicates', authMiddleware, requirePermission('import.view', 'inventory.view', 'payment_due.view'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
+        const xemTien = await xemTienNcc(req)
         const thang = Math.max(1, Math.min(36, Number((req.query as any)?.months) || 12))
         const tu = new Date(Date.now() - thang * 30 * 86400_000)
 
@@ -368,7 +370,7 @@ router.get('/duplicates', authMiddleware, requirePermission('import.view', 'inve
                  * phiếu gốc rồi mất luôn dữ liệu đúng. */
                 phieu: v.map((r: any, i: number) => ({
                     id: r.id, code: r.code,
-                    tien: Math.round(Number(r.totalCost) || 0),
+                    ...(xemTien && { tien: Math.round(Number(r.totalCost) || 0) }),
                     ngay: ngayVN(new Date(r.transactionDate || r.createdAt)),
                     laPhieuGoc: i === 0,
                 })),
@@ -412,9 +414,9 @@ router.get('/duplicates', authMiddleware, requirePermission('import.view', 'inve
             data: {
                 soThang: thang,
                 soCap: cap.length,
-                tongGhiThua: cap.reduce((s, c) => s + c.tienGhiThua, 0),
+                ...(xemTien && { tongGhiThua: cap.reduce((s, c) => s + c.tienGhiThua, 0) }),
                 soMaSeAmThem,
-                cap,
+                cap: xemTien ? cap : cap.map(c => boTruong(c, 'tienGhiThua')).sort((a, b) => b.phieu[0].ngay.localeCompare(a.phieu[0].ngay)),
                 biCat: catDs,
                 soPhieuDaSoi: ds.length,
                 ghiChu: cap.length === 0
@@ -1104,8 +1106,12 @@ router.get('/', authMiddleware, requirePermission('import.view', 'inventory.view
             const n = parseFloat(String(v))
             return Number.isFinite(n) ? n : null
         }
-        const minVal = amountMin ? numOrNull(amountMin) : null
-        const maxVal = amountMax ? numOrNull(amountMax) : null
+        /* Người chỉ có «Tồn kho» hay «Nhà cung cấp › Danh sách» vẫn xem được phiếu, nhưng không kèm tiền (29/12/2026). Lọc theo khoảng tiền
+         * cũng là dò ra tiền ⇒ bỏ lọc. */
+        const xemGia = await xemGiaVonTheKho(req)
+        const xemTien = xemGia || await xemTienNcc(req)
+        const minVal = amountMin && xemTien ? numOrNull(amountMin) : null
+        const maxVal = amountMax && xemTien ? numOrNull(amountMax) : null
         if (minVal !== null || maxVal !== null) {
             where.totalCost = {}
             if (minVal !== null) where.totalCost.gte = minVal
@@ -1176,7 +1182,7 @@ router.get('/', authMiddleware, requirePermission('import.view', 'inventory.view
         const summary = {
             conNo: {
                 so: noAgg._count || 0,
-                tien: Math.max(0, Math.round((noAgg._sum.totalCost || 0) - (noAgg._sum.paidAmount || 0))),
+                ...(xemTien && { tien: Math.max(0, Math.round((noAgg._sum.totalCost || 0) - (noAgg._sum.paidAmount || 0))) }),
             },
             processing: byStatus['processing'] || 0,
             theoTrangThai: byStatus,
@@ -1185,9 +1191,11 @@ router.get('/', authMiddleware, requirePermission('import.view', 'inventory.view
             completed: byStatus['completed'] || 0,
             cancelled: byStatus['cancelled'] || 0,
             returned: soCoTra,
-            totalValue: completedValue,
-            avgValue: completedAgg._count ? Math.round(completedValue / completedAgg._count) : 0,
-            topSuppliers: topSup.map((t: any) => ({ name: t.supplierName || 'Không có NCC', value: t._sum.totalCost || 0 })),
+            ...(xemTien && {
+                totalValue: completedValue,
+                avgValue: completedAgg._count ? Math.round(completedValue / completedAgg._count) : 0,
+                topSuppliers: topSup.map((t: any) => ({ name: t.supplierName || 'Không có NCC', value: t._sum.totalCost || 0 })),
+            }),
         }
 
         res.json({
@@ -1195,7 +1203,7 @@ router.get('/', authMiddleware, requirePermission('import.view', 'inventory.view
             data: {
                 summary,
                 items: receipts.map(r => ({
-                    ...r,
+                    ...boTienPhieuNhap(r, { xemTien, xemGia }),
                     createdAt: r.createdAt.toISOString(),
                     // Ngày theo GIỜ VN: hạn suy lưu 00:00 VN (= 17:00Z hôm trước) — cắt chuỗi UTC ra sớm một ngày
                     importDate: (r as any).transactionDate ? ngayVN((r as any).transactionDate) : null,
@@ -1203,7 +1211,7 @@ router.get('/', authMiddleware, requirePermission('import.view', 'inventory.view
                     dueDate: (r as any).dueDate ? ngayVN((r as any).dueDate) : null,
                     updatedAt: r.updatedAt.toISOString(),
                     // Phần paidAmount là HÀNG TRẢ cấn vào phiếu, không phải tiền đã trả NCC
-                    truHangTra: truHangTra.get(r.id) || 0,
+                    ...(xemTien && { truHangTra: truHangTra.get(r.id) || 0 }),
                     // returnedQtyMap: productId -> returnedQuantity (stored directly on items)
                     returnedQtyMap: Object.fromEntries(
                         (r.items || []).map((i: any) => [i.productId, i.returnedQuantity ?? 0])
@@ -1246,11 +1254,13 @@ router.get('/:id', authMiddleware, requirePermission('import.view', 'inventory.v
         const returnedQtyMap: Record<string, number> = Object.fromEntries(
             receipt.items.map(i => [i.productId, (i as any).returnedQuantity ?? 0])
         )
+        const xemGia = await xemGiaVonTheKho(req)
+        const xemTien = xemGia || await xemTienNcc(req)
         res.json({
             success: true,
             data: {
-                ...receipt, createdAt: receipt.createdAt.toISOString(), updatedAt: receipt.updatedAt.toISOString(), returnedQtyMap,
-                truHangTra: (await docTruPhieuNhap(prisma, [receipt.id])).get(receipt.id) || 0,
+                ...boTienPhieuNhap(receipt, { xemTien, xemGia }), createdAt: receipt.createdAt.toISOString(), updatedAt: receipt.updatedAt.toISOString(), returnedQtyMap,
+                ...(xemTien && { truHangTra: (await docTruPhieuNhap(prisma, [receipt.id])).get(receipt.id) || 0 }),
             },
         })
     } catch (err) {

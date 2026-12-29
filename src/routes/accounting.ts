@@ -13,6 +13,7 @@
 import { Router, Response } from 'express'
 import { authMiddleware, AuthRequest, getBranchId } from '../middleware/auth'
 import { requireRole } from '../middleware/roleMiddleware'
+import { requirePermission } from '../middleware/permissionMiddleware'
 import { errMsg } from '../lib/errorResponse'
 import { getCurrentLock } from '../lib/periodLock'
 import { accountName, classifyAccount } from '../lib/chartOfAccounts'
@@ -23,6 +24,9 @@ const router = Router()
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 const pad2 = (n: number) => String(n).padStart(2, '0')
+
+/** Hai bản xem trước dưới đây là sổ cái (giá vốn, lãi, số dư cả cửa hàng) ⇒ cùng quyền với mọi trang sổ khác (29/12/2026). */
+const XEM_SO = requirePermission('tax.view')
 
 // ─── Period Lock ─────────────────────────────────────────────────────────────
 
@@ -131,7 +135,7 @@ router.post('/unlock-period', authMiddleware, requireRole('owner', 'admin', 'sup
 const kyTuYeuCau = (q: any) => kyKetChuyen(Number(q?.year) || new Date().getFullYear(), q?.month ? Number(q.month) : undefined, q?.quarter ? Number(q.quarter) : undefined)
 
 // GET /api/accounting/close-period/preview?year=&month=&quarter= — xem trước, không ghi gì. `chan` = lý do kỳ này không kết chuyển được
-router.get('/close-period/preview', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/close-period/preview', authMiddleware, XEM_SO, async (req: AuthRequest, res: Response) => {
     try {
         const ky = kyTuYeuCau(req.query)
         const { plan, chan } = await duKienKetChuyen(req.storePrisma!, ky, { buVat: true })
@@ -186,7 +190,7 @@ export async function computeOpeningBalances(prisma: any, year: number) {
 }
 
 // GET /api/accounting/carry-forward/preview?year=2025
-router.get('/carry-forward/preview', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/carry-forward/preview', authMiddleware, XEM_SO, async (req: AuthRequest, res: Response) => {
     try {
         const prisma: any = req.storePrisma!
         const fromYear = Number(req.query.year) || (new Date().getFullYear() - 1)
