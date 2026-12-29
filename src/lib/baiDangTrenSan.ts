@@ -12,6 +12,8 @@ export interface BaiDang { ten: string; trangThai: string; moTa: string; thuocTi
 const so = (v: unknown): number | null => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : null }
 const goi = (ten: unknown, gt: unknown[]): string | null => { const g = gt.map(x => String(x ?? '').trim()).filter(Boolean); return String(ten ?? '').trim() && g.length ? `${String(ten).trim()}: ${g.join(', ')}` : null }
 const coChu = (x: string | null): x is string => !!x
+/** «7 Inch (MA7) — 206.000đ»: phân loại nào là mã nào trong kho, khỏi phải đoán */
+const phan = (ten: unknown, sku: unknown, gia: number | null): string | null => { const t = String(ten ?? '').trim(), m = String(sku ?? '').trim(); return t ? `${t}${m ? ` (${m})` : ''}${gia ? ` — ${gia.toLocaleString('vi-VN')}đ` : ''}` : null }
 
 const THUC_THE: Record<string, string> = { nbsp: ' ', lt: '<', gt: '>', quot: '"', '#39': '\'', amp: '&' }
 export const chuTuHtml = (h: unknown): string => String(h ?? '')
@@ -20,25 +22,25 @@ export const chuTuHtml = (h: unknown): string => String(h ?? '')
     .replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim()
 
 /** get_item_base_info. Mô tả «mở rộng» (chữ xen ảnh) nằm ở description_info, khi đó `description` để trống */
-export function baiTuShopee(it: any, phanLoai: { name: string; sku?: string }[] = []): BaiDang {
+export function baiTuShopee(it: any, phanLoai: { name: string; sku?: string; giaHienTai?: number }[] = []): BaiDang {
     const doan: any[] = it?.description_info?.extended_description?.field_list || []
     const p = it?.price_info?.[0]
     return {
         ten: String(it?.item_name || ''), trangThai: String(it?.item_status || ''),
         moTa: String(it?.description || '').trim() || doan.filter(d => d?.field_type === 'text').map(d => String(d.text || '')).join('\n').trim(),
         thuocTinh: (it?.attribute_list || []).map((a: any) => goi(a.original_attribute_name, (a.attribute_value_list || []).map((v: any) => `${v.original_value_name ?? ''}${v.value_unit ? ` ${v.value_unit}` : ''}`))).filter(coChu),
-        phanLoai: phanLoai.map(m => m.name).filter(Boolean), gia: so(p?.current_price) ?? so(p?.original_price),
+        phanLoai: phanLoai.map(m => phan(m.name, m.sku, so(m.giaHienTai))).filter(coChu), gia: so(p?.current_price) ?? so(p?.original_price),
         anh: [...(it?.image?.image_url_list || []), ...doan.filter(d => d?.field_type === 'image').map(d => d.image_info?.image_url)].map(x => String(x || '')).filter(Boolean),
     }
 }
 
 /** product/202309/products/{id} — mô tả là HTML */
 export function baiTuTikTok(d: any): BaiDang {
-    const skus: any[] = d?.skus || [], phan = skus.map(s => (s.sales_attributes || []).map((x: any) => x.value_name).filter(Boolean).join(' / ')).filter(Boolean)
+    const skus: any[] = d?.skus || [], giaCua = (s: any) => so(s?.price?.sale_price) ?? so(s?.price?.tax_exclusive_price)
     return {
         ten: String(d?.title || ''), trangThai: String(d?.status || ''), moTa: chuTuHtml(d?.description),
         thuocTinh: (d?.product_attributes || []).map((a: any) => goi(a.name, (a.values || []).map((v: any) => v.name))).filter(coChu),
-        phanLoai: phan, gia: so(skus[0]?.price?.sale_price) ?? so(skus[0]?.price?.tax_exclusive_price),
+        phanLoai: skus.map(s => phan((s.sales_attributes || []).map((x: any) => x.value_name).filter(Boolean).join(' / '), s.seller_sku, giaCua(s))).filter(coChu), gia: giaCua(skus[0]),
         anh: (d?.main_images || []).map((x: any) => String(x?.urls?.[0] || '')).filter(Boolean),
     }
 }
