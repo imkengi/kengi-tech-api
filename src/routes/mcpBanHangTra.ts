@@ -2,10 +2,10 @@ import type { Tool, ToolCtx } from '../lib/mcpTypes'
 import { NoiDungCoAnh, ToolError } from '../lib/mcpTypes'
 import { goiLay, HAN_CONG_CU_MS } from '../lib/goiNoiBo'
 import { catBot, cauSoCu, chonKenh, dsKenh, gioChu, goTienTo, tenSan, thuNhoAnh } from '../lib/banHangAi'
-import { KET_CUC_VU_TRA } from '../lib/ketCucVuTra'
-import { khachKeuMay, laLoiKyThuat } from '../lib/lyDoTraHang'
+import { KET_CUC_VU_TRA, ketCucVuTra, type KetCucVuTra } from '../lib/ketCucVuTra'
+import { dichLyDoTraHang, khachKeuMay, laLoiKyThuat } from '../lib/lyDoTraHang'
 import { lanNhanCuoi } from '../lib/nhanHangHoan'
-import { ketQuaKhieuNai, maVanDonTra, moTaKhieuNai } from '../lib/viecVuTra'
+import { canGuiHangLai, ketQuaKhieuNai, maVanDonTra, moTaKhieuNai } from '../lib/viecVuTra'
 import { TRAN_KHUNG_MOT_LAN, catKhungHinh, type NguonVideo } from '../lib/khungHinhVideo'
 import { taiAnhVe } from '../lib/khungAnh'
 import { extractTrackingCandidates, videoCuaCuaHang } from './driveVideos'
@@ -24,6 +24,53 @@ const LAM_THAT = { type: 'boolean', description: 'false / bỏ trống = chỉ X
 const SAN_CHUA_MO = 'Sàn CHƯA cho khiếu nại vụ này: chưa đưa ra lý do nào để chọn. Gọi lại get_return sau vài giờ, đừng tự đoán lý do.'
 const sanCuaPhieu = (code: string) => code.startsWith('RTN-TT-') ? 'tiktok' : code.startsWith('RTN-SH-') ? 'shopee' : 'khac'
 const maVuSan = (code: string) => code.replace(/^RTN-(TT|SH)-/, '')
+
+const DA_CHOT: Partial<Record<KetCucVuTra, string>> = {
+    khieu_nai_thang: 'Khiếu nại đã thắng — không phải làm gì thêm.',
+    khieu_nai_thua: 'Khiếu nại đã bị bác, sàn xử hoàn tiền cho khách. Không gửi lại được, đừng gọi lại để chờ: báo chủ shop kết quả.',
+    chap_nhan_hoan: 'Sàn đã chốt hoàn tiền cho khách, không khiếu nại được nữa. Đừng gọi lại để chờ.',
+    khach_huy: 'Vụ đã đóng, shop không phải hoàn tiền — không phải làm gì thêm.',
+}
+/** Vụ sàn đã chốt thì danh sách lý do cũng RỖNG, y như vụ vừa tạo (29/12/2026: vụ vừa bị bác mà công cụ bảo AI «gọi lại sau vài giờ»).
+ *  Tin trạng thái sống của sàn trước vì sổ Kengi về chậm vài phút. Shopee còn đưa lý do, hoặc lý do chưa đọc được, thì không gọi là chốt;
+ *  TikTok lúc nào cũng liệt kê lý do nên chỉ nhìn trạng thái. */
+function vuDaChot(phieu: any, d: any): string | null {
+    if (!d || (sanCuaPhieu(phieu.code) === 'shopee' && (d.lyDo?.length || d.loi?.lyDo))) return null
+    const goc = String(d.chiTiet?.trangThai || ''), hoan = /^(ACCEPTED|REFUND_PAID)$|SUCCESS|COMPLETE/.test(goc)
+    if (goc && !hoan && !/CLOSED|CANCEL/.test(goc)) return null
+    const daCai = !!ketQuaKhieuNai(phieu.notes)
+    return DA_CHOT[!goc ? ketCucVuTra(phieu).ketCuc : hoan ? (daCai ? 'khieu_nai_thua' : 'chap_nhan_hoan') : daCai ? 'khieu_nai_thang' : 'khach_huy'] || null
+}
+
+/** AI không có đồng hồ nên nói luôn còn bao lâu. Quá hạn mà vụ còn mở: Shopee thường gom chốt lúc nửa đêm. */
+function cauHan(han: unknown): string | null {
+    if (!Number(han)) return null
+    const phut = Math.floor((Number(han) - Date.now()) / 60_000)
+    return `${gioChu(Number(han))} — ${phut < 0 ? 'ĐÃ QUÁ HẠN mà sàn chưa chốt, chưa chắc còn nhận khiếu nại' : phut < 60 ? `CÒN ${phut} PHÚT` : phut < 2880 ? `còn ${Math.floor(phut / 60)} giờ` : `còn ${Math.floor(phut / 1440)} ngày`}`
+}
+
+/** Shop từng khiếu nại những vụ giống vụ này thì thắng mấy: cùng lý do khách chọn, và cùng tình trạng hàng lúc về (120 ngày, cùng sàn).
+ *  Dưới 5 vụ đã phân xử thì chưa nói lên gì nên không kê. itThang = chưa tới một phần ba. */
+async function khieuNaiTruocDay(prisma: any, phieu: any): Promise<{ ke: Record<string, string>; itThang: string[] }> {
+    const ds: any[] = await prisma.returnOrder.findMany({
+        where: {
+            code: { startsWith: String(phieu.code).slice(0, 7) }, createdAt: { gte: new Date(Date.now() - 120 * 86400_000) },
+            OR: ['[Khiếu nại]', '[Từ chối TikTok]', 'SELLER_DISPUTE', 'JUDGING'].map(x => ({ notes: { contains: x } })),
+        },
+        select: { reason: true, notes: true }, orderBy: { createdAt: 'desc' }, take: 500,
+    })
+    const xong = ds.map(p => ({ lyDo: p.reason, hang: lanNhanCuoi(p.notes)?.tinhTrang, kq: ketQuaKhieuNai(p.notes)?.loai })).filter(x => x.kq && x.kq !== 'cho')
+    const hang = lanNhanCuoi(phieu.notes)?.tinhTrang, ke: Record<string, string> = {}, itThang: string[] = []
+    const dem = (khoa: string, ten: string, giong: typeof xong) => {
+        if (giong.length < 5) return
+        const thang = giong.filter(x => x.kq === 'thang').length, cau = `${ten}: thắng ${thang} / ${giong.length} vụ`
+        ke[khoa] = cau
+        if (thang * 3 < giong.length) itThang.push(cau)
+    }
+    if (phieu.reason) dem('cungLyDoKhach', `khách chọn «${dichLyDoTraHang(phieu.reason)}»`, xong.filter(x => x.lyDo === phieu.reason))
+    if (hang) dem('hangVeCungTinhTrang', `hàng về «${hang}»`, xong.filter(x => x.hang === hang))
+    return { ke, itThang }
+}
 
 /** Một phiếu trả theo mã phiếu / mã vụ của sàn / mã đơn. Đơn có nhiều vụ thì hỏi lại, không chọn bừa. */
 /** Khách kiện hàng không giống bài đăng — mã của Shopee, chữ của TikTok */
@@ -241,29 +288,29 @@ export const BAN_HANG_TRA_TOOLS: Tool[] = [
             if (sanCuaPhieu(phieu.code) === 'khac') throw new ToolError('Phiếu trả này không phải của Shopee / TikTok — xem trên web, mục Trả hàng')
             const d = await goiLay(ctx, 'GET', `/api/online-orders/returns/${encodeURIComponent(phieu.id)}/bang-chung`, { hanMs: 60_000 })
             const ct = d?.chiTiet || {}
-            const kq = ketQuaKhieuNai(phieu.notes), nhan = lanNhanCuoi(phieu.notes)
-            const videoKhach = linkVideoKhach(ct)
+            const kq = ketQuaKhieuNai(phieu.notes), nhan = lanNhanCuoi(phieu.notes), chot = vuDaChot(phieu, d), cho = kq?.loai === 'cho' && !chot
+            const videoKhach = linkVideoKhach(ct), truocDay = chot || cho ? null : (await khieuNaiTruocDay(ctx.prisma, phieu)).ke
             const keuHong = laLoiKyThuat(phieu.reason) || laLoiKyThuat(ct.khachLyDo) || khachKeuMay(ct.khachGhiChu), keuKhacBai = laKhacBaiDang(phieu.reason) || laKhacBaiDang(ct.khachLyDo)
             const duLieu = {
                 phieu: phieu.code, san: tenSan(sanCuaPhieu(phieu.code)), gian: don?.channelName || null, ...(don?.channelId ? { kenhId: don.channelId } : {}), maDon: don?.orderNumber || phieu.originalInvoice,
                 vanDonDi: don?.trackingNumber || null, vanDonVe: maVanDonTra(phieu.notes), tienDon: don?.total ?? null, soTienTra: phieu.totalRefund || phieu.refundAmount || ct.soTienHoan || null,
-                hang: hangTra(phieu, don), khieuNai: moTaKhieuNai(phieu.notes, phieu.status === 'refunded'), dangChoPhanXu: kq?.loai === 'cho',
-                trangThaiSan: ct.trangThai || null, hanTraLoi: gioChu(ct.hanXuLy),
+                hang: hangTra(phieu, don), khieuNai: moTaKhieuNai(phieu.notes, phieu.status === 'refunded'), dangChoPhanXu: cho,
+                trangThaiSan: ct.trangThai || null, hanTraLoi: chot ? null : cauHan(ct.hanXuLy),
                 khachChonLyDo: ct.khachLyDo || null, sanXacDinhLai: ct.sanDanhGiaLai || null, khachGhiChu: ct.khachGhiChu || null,
                 hangVe: nhan ? `${nhan.luc} — ${nhan.tinhTrang}` : 'trạm quay CHƯA ghi nhận hàng về (có khi đã mở kiện mà chưa chọn tình trạng: xem find_packing_videos)',
-                ...(keuHong ? { thuMay: /video 2 giai đoạn/.test(nhan?.dong || '') ? 'đã quay phần thử máy — xem trong video mở hàng hoàn'
-                    : 'Khách kêu máy hỏng mà CHƯA ghi nhận video thử máy. Nhắc người làm cắm điện thử và quay lại trước hạn: máy chạy thì khiếu nại bằng hình đó, máy hỏng thật thì để yên. Đừng khiếu nại bằng suy đoán.' } : {}),
-                ...(keuKhacBai ? { xemBaiDang: 'Khách kêu khác mô tả / khác mẫu: get_live_listing (kenh = kenhId, sku = maBaiDang hoặc sku của món hàng, xem_anh: true) xem đúng bài khách đã đọc, so với ảnh khách gửi, rồi mới kết luận. Bài đăng nói rõ điều khách kêu thì khiếu nại, kèm ảnh bài đăng ({url} lấy từ linkAnh). Ảnh khách ra một mẫu khác bài đăng thì có thể shop gửi nhầm: để người kiểm, đừng khiếu nại.' } : {}),
+                ...(keuHong && !chot ? { thuMay: /video 2 giai đoạn/.test(nhan?.dong || '') ? 'đã quay phần thử máy — xem trong video mở hàng hoàn'
+                    : 'Khách kêu hỏng mà CHƯA ghi nhận video thử máy. Nhắc người làm thử đúng cách khách dùng (máy thì cắm điện, nồi chảo thì đặt lên bếp) và quay lại trước hạn: chạy tốt thì khiếu nại bằng hình đó, hỏng thật thì để yên. Đừng khiếu nại bằng suy đoán.' } : {}),
+                ...(keuKhacBai && !chot ? { xemBaiDang: 'Khách kêu khác mô tả / khác mẫu: get_live_listing (kenh = kenhId, sku = maBaiDang hoặc sku của món hàng, xem_anh: true) xem đúng bài khách đã đọc, so với ảnh khách gửi, rồi mới kết luận. Bài đăng nói rõ điều khách kêu thì khiếu nại, kèm ảnh bài đăng ({url} lấy từ linkAnh). Ảnh khách ra một mẫu khác bài đăng thì có thể shop gửi nhầm: để người kiểm, đừng khiếu nại.' } : {}),
                 videoKhach: videoKhach.map(u => u || 'sàn báo có video nhưng không đưa link'),
-                ...(videoKhach.length ? { xemVideoKhach: `Khách gửi ${videoKhach.length} video: xem hình TRƯỚC khi kết luận bằng video_frames (phieu, video_khach: 1${videoKhach.length > 1 ? ` … ${videoKhach.length}` : ''}).${keuHong ? ' Khách kêu hỏng thì nhìn xem khách đã cắm điện, lắp khớp, bật đúng nút chưa, rồi nhắc người thử máy thử đúng chỗ đó.' : ''}` } : {}),
+                ...(videoKhach.length && !chot ? { xemVideoKhach: `Khách gửi ${videoKhach.length} video: xem hình TRƯỚC khi kết luận bằng video_frames (phieu, video_khach: 1${videoKhach.length > 1 ? ` … ${videoKhach.length}` : ''}).${keuHong ? ' Khách kêu hỏng thì nhìn xem khách đã cắm điện, lắp khớp, bật đúng nút chưa, rồi nhắc người thử máy thử đúng chỗ đó.' : ''}` } : {}),
                 sanDoiBoSung: ct.sellerProof || null, ...(d?.quyetDinh ? { neuTuChoi: d.quyetDinh.nhan } : {}),
                 lyDoKhieuNai: (d?.lyDo || []).map((l: any) => ({ id: l.id, nhan: tenLyDo(l), yeuCau: l.yeuCau || undefined, oBangChung: (l.o || []).map((o: any) => ({ o: o.moduleIndex, batBuoc: o.batBuoc, yeuCau: o.yeuCau })) })),
-                ...(d?.loi && Object.keys(d.loi).length ? { sanBaoLoi: d.loi } : {}),
-                tiepTheo: kq?.loai === 'cho' ? 'Đã khiếu nại, chờ sàn phân xử — không gửi lại. Sàn đòi bổ sung thì add_return_evidence.'
+                ...(d?.loi && Object.keys(d.loi).length ? { sanBaoLoi: d.loi } : {}), ...(truocDay && Object.keys(truocDay).length ? { khieuNaiTruocDay: truocDay } : {}),
+                tiepTheo: chot || (/PENDING/.test(ct.sellerProof?.trangThai || '') ? 'Sàn ĐANG ĐÒI bổ sung bằng chứng (sanDoiBoSung): lấy khung hình video rồi add_return_evidence trước hạn đó. ' : '') + (cho ? 'Đã khiếu nại, chờ sàn phân xử — không gửi lại. Sàn đòi bổ sung thì add_return_evidence.'
                     : kq?.loai === 'thang' ? 'Khiếu nại đã thắng — không phải làm gì thêm.'
                     : d?.loi?.quyetDinh ? 'Sàn không cho từ chối vụ này (xem sanBaoLoi).'
                     : d && !d.lyDo?.length && !d.loi?.lyDo ? `${SAN_CHUA_MO} Tìm sẵn video (find_packing_videos → video_frames) để khi sàn mở là gửi được.`
-                    : 'Tìm video: find_packing_videos → video_frames → so với lời khách. Đúng là khách sai thì dispute_return; shop sai thì để yên, tới hạn sàn tự hoàn tiền.',
+                    : `${!nhan && canGuiHangLai(phieu.notes) ? 'Khách còn phải gửi hàng về mà trạm quay chưa ghi nhận: chưa có video mở hàng thì chờ kiện về, mở ở trạm quay trước camera, rồi mới khiếu nại được. ' : ''}Tìm video: find_packing_videos → video_frames → so với lời khách. Đúng là khách sai thì dispute_return; shop sai thì để yên, tới hạn sàn tự hoàn tiền.`),
             }
             if (a?.xem_anh === false) return duLieu
             const anh: Awaited<ReturnType<typeof anhChoAi>> = [], hong: string[] = []
@@ -363,6 +410,8 @@ export const BAN_HANG_TRA_TOOLS: Tool[] = [
             const duong = `/api/online-orders/returns/${encodeURIComponent(phieu.id)}`
             const d = await goiLay(ctx, 'GET', `${duong}/bang-chung`, { hanMs: 60_000 })
             if (d?.loi?.lyDo) throw new ToolError(`Sàn không cho danh sách lý do: ${d.loi.lyDo}`)
+            const chot = vuDaChot(phieu, d)
+            if (chot) throw new ToolError(chot)
             if (san === 'tiktok' && !d?.quyetDinh) throw new ToolError(d?.loi?.quyetDinh || 'TikTok không cho từ chối vụ này')
             if (!d?.lyDo?.length) throw new ToolError(SAN_CHUA_MO)
             const lyDo = d.lyDo.find((l: any) => String(l.id) === String(a?.ly_do_id))
@@ -379,10 +428,15 @@ export const BAN_HANG_TRA_TOOLS: Tool[] = [
             if (san === 'shopee' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) soat.loi.push('thiếu email liên hệ (Shopee bắt buộc) — truyền email')
             const tom = {
                 phieu: phieu.code, maDon: don?.orderNumber || phieu.originalInvoice, lyDo: tenLyDo(lyDo), ...(d?.quyetDinh ? { se: d.quyetDinh.nhan } : {}),
-                ghiChuGuiSan: ghiChu, ...(email ? { emailLienHe: email } : {}), hanTraLoi: gioChu(d?.chiTiet?.hanXuLy), ...(soat.bang.length ? { oBangChung: soat.bang } : {}), anh: anh.map((x, i) => `${i + 1}. ${x.nguon}${x.o !== null ? ` → ô ${x.o}` : ''}`),
+                ghiChuGuiSan: ghiChu, ...(email ? { emailLienHe: email } : {}), hanTraLoi: cauHan(d?.chiTiet?.hanXuLy), ...(soat.bang.length ? { oBangChung: soat.bang } : {}), anh: anh.map((x, i) => `${i + 1}. ${x.nguon}${x.o !== null ? ` → ô ${x.o}` : ''}`),
             }
             if (a?.lam_that !== true) {
-                return new NoiDungCoAnh({ cheDo: 'XEM TRƯỚC — chưa gửi gì cho sàn', ...tom, ...(soat.loi.length ? { conThieu: soat.loi } : { duDieuKien: true }), ...(chuaVe ? { canhBao: 'Kengi không thấy dấu hàng đã về, nhưng kiện có thể đang nằm ở shop chưa mở: hỏi người làm chắc chắn rồi mới gửi' } : anh.length ? {} : { canhBao: 'Không có ảnh nào — sàn thường xử thua khi thiếu bằng chứng' }) },
+                const { ke, itThang } = await khieuNaiTruocDay(ctx.prisma, phieu)
+                const canhBao = [
+                    chuaVe ? 'Kengi không thấy dấu hàng đã về, nhưng kiện có thể đang nằm ở shop chưa mở: hỏi người làm chắc chắn rồi mới gửi' : anh.length ? '' : 'Không có ảnh nào — sàn thường xử thua khi thiếu bằng chứng',
+                    itThang.length ? `Loại vụ này shop ít khi thắng (${itThang.join('; ')}): nói rõ cho chủ shop trước khi xin gật` : '',
+                ].filter(Boolean).join('. ')
+                return new NoiDungCoAnh({ cheDo: 'XEM TRƯỚC — chưa gửi gì cho sàn', ...tom, ...(Object.keys(ke).length ? { khieuNaiTruocDay: ke } : {}), ...(soat.loi.length ? { conThieu: soat.loi } : { duDieuKien: true }), ...(canhBao ? { canhBao } : {}) },
                     await anhChoAi(anh.map((x, i) => ({ nhan: `Bằng chứng ${i + 1}${x.o !== null ? ` (ô ${x.o})` : ''}`, buf: x.buf }))))
             }
             if (soat.loi.length) throw new ToolError(`Chưa gửi được: ${soat.loi.join('; ')}`)
@@ -426,11 +480,11 @@ async function hanCuaVu(ctx: ToolCtx, p: any): Promise<string> {
         if (san === 'shopee') {
             const { shopee, channel } = await getShopeeServiceForChannel(ctx.prisma, kenhId)
             const d: any = await withTokenRefresh(ctx.prisma, channel, shopee, () => shopee.getReturnDetailRaw(maVuSan(p.code)))
-            return d?.return_seller_due_date ? `${gioChu(d.return_seller_due_date * 1000)} (${d.status || '?'})` : `sàn không ghi hạn (${d?.status || '?'})`
+            return d?.return_seller_due_date ? `${cauHan(d.return_seller_due_date * 1000)} (${d.status || '?'})` : `sàn không ghi hạn (${d?.status || '?'})`
         }
         const { tiktok } = await getTikTokServiceForChannel(ctx.prisma, kenhId)
         const r: any = await tiktok.layVuTra(maVuSan(p.code))
         const han = (Array.isArray(r?.seller_next_action_response) ? r.seller_next_action_response : []).map((x: any) => Number(x?.deadline) || 0).filter(Boolean)
-        return han.length ? `${gioChu(Math.min(...han) * 1000)} (${r?.return_status || '?'})` : `sàn không đòi shop làm gì (${r?.return_status || '?'})`
+        return han.length ? `${cauHan(Math.min(...han) * 1000)} (${r?.return_status || '?'})` : `sàn không đòi shop làm gì (${r?.return_status || '?'})`
     } catch (e: any) { return `không đọc được từ sàn: ${String(e?.message || e).slice(0, 120)}` }
 }

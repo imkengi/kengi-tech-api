@@ -33,8 +33,9 @@ export interface ReturnsSyncResult {
  * tên cũ (REQUEST_REJECTED… rơi về 'pending') nên so bản quy đổi là lọt kết quả. */
 /* Khiếu nại TRÊN SELLER CENTER cũng là khiếu nại (09/10/2026 — chủ shop: "khi khiếu nại lần 2, lần
  * 3 thì chưa hiện lên"): sàn ghi SELLER_DISPUTE / JUDGING mà app không có dòng "[Khiếu nại]" nào thì
- * bản cũ không ghi chuyển trạng thái gốc, không báo kết quả. Luật từng lượt: lib/viecVuTra.vongKhieuNai. */
-const DA_KHIEU_NAI = /\[(Khiếu nại|Từ chối TikTok)\]|\[(?:Shopee|TikTok)\]\s*(?:Status:\s*)?(?:SELLER_DISPUTE|JUDGING)(?![A-Z_])/
+ * bản cũ không ghi chuyển trạng thái gốc, không báo kết quả. Luật từng lượt: lib/viecVuTra.vongKhieuNai.
+ * JUDGING lúc vụ vừa tạo là Shopee xét yêu cầu của KHÁCH (29/12/2026): vẫn ghi chuyển trạng thái gốc để biết
+ * khi nào vụ mở cho shop, nhưng không báo «khiếu nại thắng / bị từ chối» vì shop chưa khiếu nại. */
 const MA_DANG_KHIEU_NAI = /^(SELLER_DISPUTE|JUDGING)$/
 
 /** Trạng thái GỐC cuối cùng đã ghi trong ghi chú ("[Shopee] Status: X" lúc tạo,
@@ -234,11 +235,11 @@ export async function syncChannelReturns(prisma: any, channel: any, since: Date,
                     notesMoi = `${notesMoi}\n${dongTranhChap(tranhChap, moc)}`
                     notesDoi = true
                 }
-                const daKhieuNai = DA_KHIEU_NAI.test(existingReturn.notes || '')
+                const daKhieuNai = vongKhieuNai(existingReturn.notes).length > 0
                 const gocCu = trangThaiGocCuoi(existingReturn.notes, platformLabel)
                 // Sàn vừa sang SELLER_DISPUTE / JUDGING (khiếu nại trên Seller Center) cũng phải ghi lại
                 // dù trạng thái quy đổi vẫn 'pending' — không thì hệ thống không hề biết vụ đã khiếu nại.
-                const doiGoc = (daKhieuNai || MA_DANG_KHIEU_NAI.test(nativeStatus || '')) && !!nativeStatus && !!gocCu && gocCu !== nativeStatus
+                const doiGoc = (daKhieuNai || MA_DANG_KHIEU_NAI.test(gocCu) || MA_DANG_KHIEU_NAI.test(nativeStatus || '')) && !!nativeStatus && !!gocCu && gocCu !== nativeStatus
                 const doiTrangThai = existingReturn.status !== ret.status
                 if (doiTrangThai || doiGoc) {
                     // Chốt bằng trạng thái + ghi chú CŨ: cron và webhook TikTok có thể chạy

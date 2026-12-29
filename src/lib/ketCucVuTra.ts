@@ -10,12 +10,12 @@
 //  TikTok "Từ chối" là cách shop phản đối vụ trả trên TikTok (màn Khiếu nại của app gửi lệnh từ
 //  chối) ⇒ tính là khiếu nại: từ chối đứng vững = thắng, sàn xử cho khách = thua.
 //
-//  ĐO 22/10/2026 KENGISTORE (698 phiếu sàn, chuỗi trạng thái gốc trong ghi chú):
-//    · Shopee … → [Khiếu nại] → CLOSED 34 · JUDGING → CANCELLED 9 · TikTok shop từ chối mà khách
-//      không kiện lên sàn 5 ⇒ THẮNG 48
-//    · Shopee khiếu nại rồi ACCEPTED 32 · TikTok sàn xử cho khách 2 ⇒ THUA 34
-//    · Shopee CLOSED KHÔNG có khiếu nại 8 (vụ tháng 6–7, sàn tự đóng) ⇒ xếp chung "Khách huỷ"
+//  Luật đo từ chuỗi trạng thái gốc trong ghi chú (22/10/2026, sửa 29/12/2026):
+//    · Shopee … → [Khiếu nại] → CLOSED · TikTok shop từ chối mà khách không kiện lên sàn ⇒ THẮNG
+//    · Shopee khiếu nại rồi ACCEPTED · TikTok sàn xử cho khách ⇒ THUA
+//    · Shopee CLOSED KHÔNG có khiếu nại (sàn tự đóng) ⇒ xếp chung "Khách huỷ"
 //      (không phải hoàn, nhưng không được gọi là khiếu nại thắng)
+//    · Shopee JUDGING ngay lúc tạo là sàn xét yêu cầu của KHÁCH ⇒ chưa phải khiếu nại (laSanXetYeuCau)
 //  Tài liệu Shopee (Data Definition › ReturnStatus) chỉ liệt kê tên, không giải nghĩa — luật
 //  dưới đây dựa trên chuỗi đo được.
 //
@@ -48,14 +48,22 @@ const MA_PHAN_QUYET = /REFUND_PAID|SUCCESS|COMPLETE|^ACCEPTED$|AWAITING_BUYER_SH
 const MA_DANG_XET = /^(SELLER_DISPUTE|JUDGING)$/
 const DONG_SAN = /^\[(?:Shopee|TikTok)\]\s*(?:Status:\s*)?([A-Z_]+)/
 
+/** Shopee tự xét yêu cầu của KHÁCH trước khi mở vụ cho shop: JUDGING là dòng trạng thái ĐẦU TIÊN, shop chưa khiếu nại gì.
+ *  Đo 29/12/2026 trên mọi vụ Shopee đã lưu: JUDGING chưa lần nào đến SAU khiếu nại của shop (lúc đó sàn ghi SELLER_DISPUTE).
+ *  Bản cũ gọi đó là «đang khiếu nại» ⇒ Shopee xét xong, mở vụ (PROCESSING) mà không ai được nhắc, AI thì bị chặn khiếu nại.
+ *  Bản sao web: ChiTietVuTra.tsx. */
+export const laSanXetYeuCau = (ma: string, daCoDongTruoc: boolean): boolean => ma === 'JUDGING' && !daCoDongTruoc
+
 interface DienBien {
     /** mã gốc cuối cùng của sàn */
     goc: string
+    /** mã gốc ngay trước đó */
+    gocTruoc: string
     /** trạng thái tranh chấp TikTok cuối cùng */
     tranhChap: string | null
     /** đang có lượt khiếu nại / tranh chấp chưa có phán quyết */
     dangXet: boolean
-    /** mã gốc cuối đến ĐÚNG LÚC đang xét khiếu nại (vd JUDGING → CANCELLED) */
+    /** mã gốc cuối đến ĐÚNG LÚC đang xét khiếu nại (vd SELLER_DISPUTE → CANCELLED) */
     cuoiKhiDangXet: boolean
     /** từng khiếu nại (app hay Seller Center), từng bị kiện lên sàn, hoặc shop từng từ chối (TikTok) */
     tungKhieuNai: boolean
@@ -67,7 +75,7 @@ interface DienBien {
 
 /** Đọc ghi chú THEO THỨ TỰ dòng: mã gốc, lượt khiếu nại, tranh chấp. */
 function docDienBien(notes?: string | null): DienBien {
-    const kq: DienBien = { goc: '', tranhChap: null, dangXet: false, cuoiKhiDangXet: false, tungKhieuNai: false, tungTuChoi: false, tungChoGuiHang: false }
+    const kq: DienBien = { goc: '', gocTruoc: '', tranhChap: null, dangXet: false, cuoiKhiDangXet: false, tungKhieuNai: false, tungTuChoi: false, tungChoGuiHang: false }
     for (const tho of String(notes || '').split(/\r?\n/)) {
         const d = tho.trim()
         if (d.startsWith('[Khiếu nại]') || d.startsWith(DAU_TU_CHOI_TT)) {
@@ -85,10 +93,10 @@ function docDienBien(notes?: string | null): DienBien {
         }
         const m = DONG_SAN.exec(d)
         if (!m) continue
-        const ma = m[1] || ''
-        if (MA_DANG_XET.test(ma)) {
-            kq.dangXet = true
-            kq.tungKhieuNai = true
+        const ma = m[1] || '', sanXetYeuCau = laSanXetYeuCau(ma, !!kq.goc)
+        kq.gocTruoc = kq.goc
+        if (sanXetYeuCau || MA_DANG_XET.test(ma)) {
+            if (!sanXetYeuCau) kq.dangXet = kq.tungKhieuNai = true
             kq.goc = ma
             continue
         }
@@ -136,6 +144,7 @@ export function ketCucVuTra(p: PhieuTraKetCuc): KetQuaKetCuc {
     if (/CANCEL/.test(goc)) {
         if (db.cuoiKhiDangXet) return { ketCuc: 'khieu_nai_thang', chiTiet: `yêu cầu bị huỷ khi ${san} đang xét` }
         if (tiktok && db.tungTuChoi) return { ketCuc: 'khieu_nai_thang', chiTiet: 'shop từ chối, yêu cầu đã huỷ' }
+        if (db.gocTruoc === 'JUDGING') return { ketCuc: 'khach_huy', chiTiet: `yêu cầu bị huỷ khi ${san} đang xét` }
         if (db.tungChoGuiHang) return { ketCuc: 'khach_huy', chiTiet: 'khách không gửi hàng về' }
         return { ketCuc: 'khach_huy', chiTiet: 'khách huỷ yêu cầu' }
     }
@@ -161,6 +170,7 @@ export function ketCucVuTra(p: PhieuTraKetCuc): KetQuaKetCuc {
     return {
         ketCuc: 'cho_xu_ly',
         chiTiet: /REQUESTED|PENDING/.test(goc) ? 'khách vừa yêu cầu'
+            : goc === 'JUDGING' ? `${san} đang xét yêu cầu của khách`
             : goc === 'PROCESSING' ? `${san} đang xử lý`
                 : goc ? `chờ xử lý (${san}: ${goc})`
                     : 'chờ duyệt',

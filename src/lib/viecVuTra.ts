@@ -13,6 +13,7 @@ import { dichLyDoTraHang } from './lyDoTraHang'
 import { choKhieuNaiThang } from './nhanHangHoan'
 import { canNhacXacNhan, gioVN, conGioChu } from './bangChungTikTok'
 import { cheDoKhoTuBien } from './donHoanTienSan'
+import { laSanXetYeuCau } from './ketCucVuTra'
 
 export interface DongViec {
     /** mã hiển thị: mã phiếu trả / mã đơn / mã vận đơn */
@@ -48,7 +49,8 @@ export function maGocCuoi(notes?: string | null): string {
  * vẫn đứng ở "Bị từ chối" của lần 1 — lần 2 coi như không có. Nay: một LƯỢT bắt đầu khi app ghi
  * "[Khiếu nại]"/"[Từ chối TikTok]" HOẶC sàn sang SELLER_DISPUTE / JUDGING, mà lúc đó không có lượt
  * nào đang chờ; lượt kết thúc ở phán quyết đầu tiên sau nó. Phán quyết tiếp theo khi CHƯA khiếu nại
- * lại (vd ACCEPTED → REFUND_PAID) cập nhật kết quả lượt cuối. Bản sao web: ChiTietVuTra.tsx. */
+ * lại (vd ACCEPTED → REFUND_PAID) cập nhật kết quả lượt cuối. JUDGING là dòng trạng thái ĐẦU TIÊN thì
+ * KHÔNG phải khiếu nại (laSanXetYeuCau). Bản sao web: ChiTietVuTra.tsx. */
 export type LoaiKetQua = 'thua' | 'thang' | 'cho'
 export interface VongKhieuNai {
     lan: number
@@ -71,7 +73,7 @@ function phanQuyet(ma: string): { loai: LoaiKetQua; nhan: string } | null {
 
 export function vongKhieuNai(notes?: string | null): VongKhieuNai[] {
     const vong: VongKhieuNai[] = []
-    let mo: VongKhieuNai | null = null
+    let mo: VongKhieuNai | null = null, daThayMa = false
     for (const tho of String(notes || '').split(/\r?\n/)) {
         const dong = tho.trim()
         const app = /^\[(?:Khiếu nại|Từ chối TikTok)\]\s*(.*)$/.exec(dong)
@@ -84,7 +86,9 @@ export function vongKhieuNai(notes?: string | null): VongKhieuNai[] {
         }
         const m = /^\[(?:Shopee|TikTok)\]\s*(?:Status:\s*)?([A-Z_]+)(?:\s*\(([^)]*)\))?/.exec(dong)
         if (!m) continue
-        const ma = m[1] || '', luc = m[2]
+        const ma = m[1] || '', luc = m[2], sanXetYeuCau = laSanXetYeuCau(ma, daThayMa)
+        daThayMa = true
+        if (sanXetYeuCau) continue
         if (/^(SELLER_DISPUTE|JUDGING)$/.test(ma)) {
             if (!mo) {
                 mo = { lan: vong.length + 1, nguon: 'seller_center', batDau: luc, loai: 'cho', nhan: CHO_PHAN_XU }
@@ -166,7 +170,8 @@ export interface DonHuyDaGiao {
 /** Kiện đang/đã hoàn về: mã vận đơn để dò video mở hàng + dòng hiển thị. */
 export interface KienHoan { maVanDon: string; soTien: number; dong: DongViec }
 
-// Mã gốc cho thấy vụ ĐÃ có quyết định / đang khiếu nại — không còn là "chưa khiếu nại".
+// Mã gốc cho thấy vụ ĐÃ có quyết định / đang khiếu nại — không còn là "chưa khiếu nại". JUDGING (kể cả lúc Shopee
+// mới xét yêu cầu của khách): shop chưa làm gì được nên chưa nhắc; Shopee mở vụ (PROCESSING) thì tự vào danh sách.
 // TikTok tên mới REQUEST_REJECTED quy đổi thành 'pending' nên PHẢI chặn bằng mã gốc.
 const DA_QUYET_HOAC_DANG_KHIEU_NAI = /SELLER_DISPUTE|JUDGING|CANCEL|CLOS|REJECT|SUCCESS|COMPLETE|REFUND_PAID/
 

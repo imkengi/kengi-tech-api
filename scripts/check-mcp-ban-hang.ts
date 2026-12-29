@@ -303,10 +303,11 @@ async function main() {
     // ─── 4. Trả hàng, chat ──────────────────────────────────────────────────────────────
     const MA = ['SPXVN0000001', '250101AAAA0001']
     dung('bằng chứng: chỉ nhận video có đúng mã của vụ (kể cả đuôi A chiều về)', videoThuocVu('DON_SPXVN0000001_An_1.webm', MA) && videoThuocVu('HOAN_SPXVN0000001A_1200.webm', MA) && !videoThuocVu('DON_SPXVN0000002_An_1.webm', MA) && !videoThuocVu('DON_SPXVN00000011_An_1.webm', MA))
+    let vuTruoc: any[] = [], hoiTruoc: any[] = []
     const vuTra = async (notes: string, ten = 'get_return', a: any = {}, them: any = {}, phieuThem: any = {}) => {
         const phieu = { id: 'v1', code: 'RTN-SH-2501010000001', originalInvoice: 'SPE-A1', status: 'pending', notes, items: [], ...phieuThem }
         tra = () => ({ j: { success: true, data: { chiTiet: {}, emailGoiY: 'cskh@thu.test', lyDo: [{ id: 12, nhan: 'Thiếu hàng', o: [] }], ...them } } })
-        const x: any = await cong(ten).run({ phieu: phieu.code, ...a }, { ...ctx, prisma: new Proxy({ returnOrder: { findMany: async () => [phieu] }, ...(phieuThem.don ? { onlineOrder: { findFirst: async () => phieuThem.don } } : {}) } as any, { get: (t, k: string) => t[k] ?? prisma[k] }) })
+        const x: any = await cong(ten).run({ phieu: phieu.code, ...a }, { ...ctx, prisma: new Proxy({ returnOrder: { findMany: async (q: any) => q.where.createdAt ? (hoiTruoc.push(q), vuTruoc) : [phieu] }, ...(phieuThem.don ? { onlineOrder: { findFirst: async () => phieuThem.don } } : {}) } as any, { get: (t, k: string) => t[k] ?? prisma[k] }) })
         return x instanceof NoiDungCoAnh ? x.duLieu as any : x
     }
     dung('vụ trả: việc tiếp theo tuỳ khiếu nại tới đâu — đang chờ sàn hoặc đã thắng thì không giục khiếu nại nữa', /dispute_return/.test((await vuTra('')).tiepTheo) && !/dispute_return/.test((await vuTra('[Khiếu nại] 08:00 01/01/2027 — thiếu hàng')).tiepTheo)
@@ -317,6 +318,54 @@ async function main() {
     dung('vụ mới tạo, sàn chưa đưa lý do nào ⇒ nói sàn chưa mở khiếu nại, không giục khiếu nại, không gửi gì; đọc lý do hỏng thì KHÔNG nói vậy', /CHƯA cho khiếu nại/.test(l0) && !ghi().length && /CHƯA cho khiếu nại/.test((await vuTra('', 'get_return', {}, { lyDo: [] })).tiepTheo)
         && !/CHƯA cho khiếu nại/.test((await vuTra('', 'get_return', {}, { lyDo: [], loi: { lyDo: 'sàn bận' } })).tiepTheo) && /sàn bận/.test(await loiCua(() => vuTra('', 'dispute_return', { ly_do_id: '12', ghi_chu: 'Trong hộp chỉ có thân đèn.' }, { lyDo: [], loi: { lyDo: 'sàn bận' } }))), l0)
     dung('vụ sàn không cho từ chối ⇒ không giục khiếu nại', !/dispute_return/.test((await vuTra('', 'get_return', {}, { loi: { quyetDinh: 'hoàn tiền nhanh' } })).tiepTheo))
+    // Vụ đã chốt: sàn cũng trả danh sách lý do rỗng như vụ vừa tạo ⇒ 29/12/2026 công cụ bảo AI «gọi lại sau vài giờ» cho vụ vừa bị bác
+    const CAI = '[Khiếu nại] 08:00 01/01/2027 — thiếu hàng', HET = (trangThai?: string, them: any = {}) => ({ lyDo: [], chiTiet: { trangThai, khachLyDo: 'DIFFERENT_DESCRIPTION', videoKhach: ['https://cf.shopee.vn/v.mp4'], hanXuLy: Date.now() - 3600_000 }, ...them })
+    const chotSao = async (notes: string, them: any, phieuThem: any = {}) => await vuTra(notes, 'get_return', { xem_anh: false }, them, { reason: 'FUNCTIONAL_DMG', ...phieuThem })
+    let ch = await chotSao(`${CAI}\n[Shopee] Status: ACCEPTED (09:00 02/01/2027)`, HET('ACCEPTED'))
+    dung('khiếu nại bị bác ⇒ nói đã bị bác, không bảo gọi lại chờ, thôi nhắc thử máy / xem bài / xem video', /bị bác/.test(ch.tiepTheo) && !/CHƯA cho khiếu nại|vài giờ/.test(ch.tiepTheo) && !ch.thuMay && !ch.xemBaiDang && !ch.xemVideoKhach && ch.hanTraLoi === null && ch.dangChoPhanXu === false, ch)
+    ch = await chotSao(CAI, HET('ACCEPTED'))
+    dung('sổ Kengi về chậm: sàn đã xử mà ghi chú còn «đang chờ» ⇒ tin sàn', /bị bác/.test(ch.tiepTheo) && ch.dangChoPhanXu === false, ch.tiepTheo)
+    dung('chưa khiếu nại mà sàn đã chốt ⇒ nói đã hoàn tiền, không bịa là bị bác', (await Promise.all(['ACCEPTED', 'REFUND_PAID'].map(async t => (await chotSao('', HET(t))).tiepTheo))).every(x => /chốt hoàn tiền/.test(x) && !/bác/.test(x)))
+    dung('sàn đóng vụ: từng khiếu nại là thắng, chưa khiếu nại là khách huỷ', /đã thắng/.test((await chotSao(CAI, HET('CLOSED'))).tiepTheo) && /Vụ đã đóng/.test((await chotSao('', HET('CANCELLED'))).tiepTheo))
+    ch = await chotSao('', HET('PROCESSING'))
+    dung('vụ còn mở, sàn chưa đưa lý do ⇒ vẫn là «sàn chưa mở», còn nhắc thử máy và xem bài', /CHƯA cho khiếu nại/.test(ch.tiepTheo) && /CHƯA ghi nhận video thử máy/.test(ch.thuMay) && !!ch.xemBaiDang && !!ch.xemVideoKhach, ch.tiepTheo)
+    dung('không đọc được trạng thái sàn ⇒ theo sổ Kengi; sổ còn chờ thì không gọi là chốt', /chốt hoàn tiền/.test((await chotSao('', HET(), { status: 'approved' })).tiepTheo) && /CHƯA cho khiếu nại/.test((await chotSao('', HET())).tiepTheo))
+    dung('sàn còn đưa lý do thì chưa gọi là chốt dù trạng thái nói gì', /dispute_return/.test((await chotSao('', { ...HET('ACCEPTED'), lyDo: [{ id: 12, nhan: 'Thiếu hàng', o: [] }] })).tiepTheo))
+    dung('lý do đọc hỏng ⇒ không kết luận là đã chốt', !/chốt|bác/.test((await chotSao('', HET('ACCEPTED', { loi: { lyDo: 'sàn bận' } }))).tiepTheo))
+    const PHIEU_TT = { code: 'RTN-TT-4030000000000000001' }
+    dung('TikTok: hoàn xong là đã chốt dù màn hình còn nút từ chối; đang chờ khách gửi hàng, hoặc khách vừa yêu cầu thì chưa', /chốt hoàn tiền/.test((await chotSao('', HET('RETURN_OR_REFUND_REQUEST_COMPLETE'), PHIEU_TT)).tiepTheo) && !/chốt/.test((await chotSao('', HET('AWAITING_BUYER_SHIP'), { ...PHIEU_TT, status: 'approved' })).tiepTheo)
+        && /chốt hoàn tiền/.test((await chotSao('', HET('RETURN_OR_REFUND_REQUEST_COMPLETE', { quyetDinh: { nhan: 'Từ chối' }, lyDo: [{ id: 'x', nhan: 'x', o: [] }] }), PHIEU_TT)).tiepTheo)
+        && !/chốt/.test((await chotSao('', HET('RETURN_OR_REFUND_REQUEST_PENDING', { quyetDinh: { nhan: 'Từ chối' }, lyDo: [{ id: 'x', nhan: 'x', o: [] }] }), { ...PHIEU_TT, status: 'refunded' })).tiepTheo))
+    const CAI_LAI = { ly_do_id: '12', ghi_chu: 'Trong hộp chỉ có thân đèn, thiếu bóng.', lam_that: true }
+    goi.length = 0; const lc = [await loiCua(() => vuTra(`${CAI}\n[Shopee] Status: ACCEPTED (09:00 02/01/2027)`, 'dispute_return', CAI_LAI, HET('ACCEPTED'))), await loiCua(() => vuTra('', 'dispute_return', CAI_LAI, HET('RETURN_OR_REFUND_REQUEST_COMPLETE', { quyetDinh: { nhan: 'Từ chối' }, lyDo: [{ id: 12, nhan: 'x', o: [] }] }), PHIEU_TT))]
+    dung('khiếu nại vụ đã chốt ⇒ từ chối đúng lý do, không bảo chờ sàn mở, không gửi gì', /bị bác/.test(lc[0]!) && /chốt hoàn tiền/.test(lc[1]!) && !/vài giờ/.test(lc.join()) && !ghi().length, lc)
+    // 29/12/2026: Shopee xét yêu cầu của khách TRƯỚC (JUDGING) rồi mới mở vụ cho shop; công cụ tưởng shop đã khiếu nại nên bảo AI ngồi chờ và chặn khiếu nại
+    const XET_TRUOC = '[Shopee] Status: JUDGING\nNeed return: Có\nTracking: SPXVN0000009\n[Shopee] PROCESSING (09:00:00 02/01/2027)'
+    ch = await vuTra(XET_TRUOC); goi.length = 0; const xtr = await vuTra(XET_TRUOC, 'dispute_return', { ly_do_id: '12', ghi_chu: 'Trong hộp chỉ có thân đèn, thiếu bóng.' })
+    dung('Shopee xét trước rồi mở vụ ⇒ là vụ CHƯA khiếu nại: không bảo ngồi chờ, xem trước khiếu nại được', ch.khieuNai === 'CHƯA khiếu nại' && ch.dangChoPhanXu === false && /dispute_return/.test(ch.tiepTheo) && /XEM TRƯỚC/.test(xtr.cheDo) && !ghi().length, ch)
+    dung('sàn đang đòi bổ sung bằng chứng ⇒ việc đầu tiên là nộp, kể cả lúc Shopee còn xét yêu cầu của khách; không đòi hoặc vụ đã chốt thì không nhắc', /^Sàn ĐANG ĐÒI bổ sung.*add_return_evidence/.test((await vuTra('[Shopee] Status: JUDGING', 'get_return', {}, { lyDo: [], chiTiet: { trangThai: 'JUDGING', sellerProof: { trangThai: 'PENDING' } } })).tiepTheo)
+        && !/ĐANG ĐÒI/.test((await vuTra('', 'get_return', {}, { chiTiet: { sellerProof: { trangThai: 'NOT_NEEDED' } } })).tiepTheo) && !/ĐANG ĐÒI/.test((await chotSao(CAI, HET('ACCEPTED', { chiTiet: { trangThai: 'ACCEPTED', sellerProof: { trangThai: 'PENDING' } } }))).tiepTheo))
+    dung('khách còn phải gửi hàng về ⇒ dặn chờ kiện, mở trước camera; trạm đã ghi nhận hoặc khách không phải gửi hàng thì thôi dặn', /chờ kiện về, mở ở trạm quay/.test(ch.tiepTheo) && !/chờ kiện về/.test((await vuTra(`${XET_TRUOC}\n[Nhận hàng hoàn] 08:06 02/01/2027 — Hư vỏ hộp — video HOAN_X_1.webm`)).tiepTheo) && !/chờ kiện về/.test((await vuTra(XET_TRUOC.replace('Có', 'Không'))).tiepTheo), ch.tiepTheo)
+    // AI không có đồng hồ ⇒ hạn trả lời phải kèm còn bao lâu
+    const hanSau = async (phut: number) => String((await vuTra('', 'get_return', {}, { chiTiet: { hanXuLy: Date.now() + phut * 60_000 + 5_000 } })).hanTraLoi)
+    dung('hạn trả lời kèm còn bao lâu: phút, giờ, ngày, đã quá', / — CÒN 30 PHÚT$/.test(await hanSau(30)) && / — còn 5 giờ$/.test(await hanSau(330)) && / — còn 47 giờ$/.test(await hanSau(2879)) && / — còn 3 ngày$/.test(await hanSau(5000)) && / — ĐÃ QUÁ HẠN/.test(await hanSau(-10)) && /^\d\d:\d\d \d\d\/\d\d\/\d{4} — /.test(await hanSau(30)), [await hanSau(30), await hanSau(330), await hanSau(-10)])
+    dung('sàn không ghi hạn ⇒ để trống, không bịa', (await vuTra('')).hanTraLoi === null)
+    // Tỉ lệ thắng của chính shop ở những vụ giống vụ này
+    const vuCu = (reason: string, hang: string, ket?: string) => ({ reason, notes: `[Nhận hàng hoàn] 08:00 01/11/2026 — ${hang} — video X — nv@thu.test\n[Khiếu nại] 09:00 01/11/2026 — x${ket ? `\n[Shopee] Status: ${ket} (09:00 03/11/2026)` : ''}` })
+    vuTruoc = [...Array.from({ length: 6 }, () => vuCu('USED', 'Nguyên vẹn', 'ACCEPTED')), ...Array.from({ length: 5 }, (_, i) => vuCu('DIFF_DESC', 'Đã qua sử dụng', i ? 'CLOSED' : 'ACCEPTED')), vuCu('DIFF_DESC', 'Đã qua sử dụng'), ...Array.from({ length: 4 }, () => vuCu('ITEM_MISSING', 'Hư vỏ hộp', 'CLOSED'))]
+    const NV = '[Nhận hàng hoàn] 08:06 02/01/2027 — Nguyên vẹn — video HOAN_X_1.webm — nv@thu.test'
+    hoiTruoc = []; let td = (await vuTra(NV, 'get_return', {}, {}, { reason: 'DIFF_DESC' })).khieuNaiTruocDay
+    dung('kê tỉ lệ thắng theo lý do khách chọn và theo tình trạng hàng về; vụ còn chờ sàn không tính', /«Hàng khác mô tả»: thắng 4 \/ 5 vụ$/.test(td.cungLyDoKhach) && /«Nguyên vẹn»: thắng 0 \/ 6 vụ$/.test(td.hangVeCungTinhTrang), td)
+    dung('tỉ lệ thắng chỉ lấy vụ cùng sàn, 120 ngày gần đây, có khiếu nại', hoiTruoc.length === 1 && hoiTruoc[0].where.code.startsWith === 'RTN-SH-' && Math.abs(Date.now() - 120 * 86400_000 - +hoiTruoc[0].where.createdAt.gte) < 60_000 && hoiTruoc[0].where.OR.length === 4, hoiTruoc[0]?.where)
+    dung('dưới 5 vụ đã phân xử thì không kê tỉ lệ', (await vuTra(NV.replace('Nguyên vẹn', 'Hư vỏ hộp'), 'get_return', {}, {}, { reason: 'ITEM_MISSING' })).khieuNaiTruocDay === undefined)
+    hoiTruoc = []; await vuTra(CAI); await vuTra('', 'get_return', {}, HET('ACCEPTED'))
+    dung('vụ đang chờ sàn xử hoặc đã chốt thì khỏi hỏi tỉ lệ', hoiTruoc.length === 0)
+    const LY = { ly_do_id: '12', ghi_chu: 'Trong hộp chỉ có thân đèn, thiếu bóng.' }
+    goi.length = 0; let xt = await vuTra(NV, 'dispute_return', LY, {}, { reason: 'DIFF_DESC' })
+    dung('xem trước khiếu nại: loại vụ shop ít khi thắng ⇒ dặn nói rõ cho chủ shop; loại hay thắng thì không doạ', /ít khi thắng.*«Nguyên vẹn»: thắng 0 \/ 6/.test(xt.canhBao) && !/Hàng khác mô tả/.test(xt.canhBao) && /Không có ảnh nào/.test(xt.canhBao) && xt.khieuNaiTruocDay.cungLyDoKhach && !ghi().length, xt)
+    xt = await vuTra(NV.replace('Nguyên vẹn', 'Đã qua sử dụng'), 'dispute_return', LY, {}, { reason: 'DIFF_DESC' })
+    dung('xem trước khiếu nại: loại hay thắng ⇒ chỉ kê tỉ lệ', !/ít khi thắng/.test(xt.canhBao) && /thắng 4 \/ 5/.test(xt.khieuNaiTruocDay.hangVeCungTinhTrang), xt)
+    vuTruoc = []
     // Làm thử trên vụ thật 29/12/2026: Shopee đưa một lý do KHÔNG tên, 0 ô ảnh = «chưa nhận được hàng trả về»
     const NHAN = '[Nhận hàng hoàn] 08:06 02/01/2027 — Nguyên vẹn — video HOAN_X_1.webm — nv@thu.test', KHONG_TEN = { lyDo: [{ id: 46, nhan: null, yeuCau: '', o: [] }, { id: 47, nhan: 'Hàng vỡ', yeuCau: '', o: [] }] }
     const chuaVe = { ly_do_id: '46', ghi_chu: 'Shop chưa nhận được kiện hàng trả về.' }
