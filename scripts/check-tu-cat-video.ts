@@ -5,12 +5,14 @@
  * ffmpeg THẬT: tự kiểm + tua tệp giả giống máy dựng (720×1280 30fps, AAC 48k mono), không tiếng, và cắt đuôi. */
 import fs from 'fs'
 import os from 'os'
+import { Readable } from 'stream'
 import path from 'path'
 import {
     cachCat, lenhFfmpeg, docThongTin, kiemDauRa, laQuaTran, laUngVien, nenXepLai, denLuot, giuChoCat, traChoCat, ghiHong, ghiBo,
     chotBanTua, timBanSong, danhDauHetLuot, cauTrung, docTt, tenBanTua, duRam, ramFfmpegMB, THU_TOI_DA, CACH_THU_MS, GIAY_RA_TOI_DA,
     tuKiemFfmpeg, tuaTep, chayLenh, type ThongTinVideo, type KetQuaTua,
 } from '../src/lib/tuCatVideo'
+import { catKhungHinh } from '../src/lib/khungHinhVideo'
 import { docTienTrinh } from '../src/lib/dangVideoShopee'
 
 let loi = 0
@@ -246,6 +248,26 @@ function prismaGia(rows: M[]) {
         dung('… lần hai không ghi nữa', !(await danhDauHetLuot(sp, 'loi1', now)))
     }
 
+    // ── 7b. chayLenh có luồng đổ vào (29/12/2026: video trạm quay đổ thẳng qua ffmpeg, khỏi giữ hai bản trong /tmp) — dùng node làm lệnh
+    {
+        const loiSot: any[] = [], bat = (e: any) => { loiSot.push(e) }
+        process.on('uncaughtException', bat); process.on('unhandledRejection', bat)
+        const khoi = (so: number) => Readable.from((function* () { for (let i = 0; i < so; i++) yield Buffer.alloc(65536, 7) })())
+        const DEM = "let n=0;process.stdin.on('data',b=>n+=b.length).on('end',()=>console.log(n))"
+        dung('lệnh nhận đủ từng byte của luồng', (await chayLenh(process.execPath, ['-e', DEM], 20_000, khoi(200))).ra.trim() === String(200 * 65536))
+        const thu = async (ma: string, luong: Readable, ms = 20_000) => { const t = Date.now(); try { await chayLenh(process.execPath, ['-e', ma], ms, luong); return { loi: '', coKq: false, ms: Date.now() - t, luong } } catch (e: any) { return { loi: String(e?.message), coKq: !!e?.kq, ms: Date.now() - t, luong } } }
+        const dut = khoi(5000); let dem = 0
+        dut.on('data', () => { if (++dem === 20) dut.destroy(new Error('đứt mạng')) })
+        const a = await thu(DEM, dut)
+        dung('luồng đứt ⇒ giết lệnh, ném lỗi của LUỒNG (không kèm mã thoát)', a.loi === 'đứt mạng' && !a.coKq && a.ms < 15_000, JSON.stringify({ loi: a.loi, coKq: a.coKq, ms: a.ms }))
+        const b = await thu('process.exit(3)', khoi(5000))
+        dung('lệnh thoát sớm ⇒ ném mã thoát, dừng luôn việc tải', /thoát mã 3/.test(b.loi) && b.coKq && b.luong.destroyed, b.loi)
+        const c = await thu('process.stdin.on("data",()=>{});setInterval(()=>{},1e3)', new Readable({ read() { /* luồng treo */ } }), 1500)
+        dung('luồng treo ⇒ quá giờ thì giết và dừng tải', / quá \d+ giây/.test(c.loi) && c.coKq && c.luong.destroyed, c.loi)
+        await new Promise(r => setTimeout(r, 50)); process.off('uncaughtException', bat); process.off('unhandledRejection', bat)
+        dung('không để lọt lỗi nào ra ngoài (EPIPE lúc lệnh thoát sớm)', !loiSot.length, String(loiSot[0]?.message || ''))
+    }
+
     // ── 8. ffmpeg THẬT (chỉ khi có FFMPEG_PATH) ─────────────────────────────────────────────────────────────────────
     if (process.env.FFMPEG_PATH) {
         const tk = await tuKiemFfmpeg(true)
@@ -285,6 +307,20 @@ function prismaGia(rows: M[]) {
             let loiCut: any = null
             try { await tuaTep(vCut, path.join(thuMuc, 'rcut.mp4')) } catch (e: any) { loiCut = e }
             dung('tệp cụt (moov 72,9 giây, dữ liệu ~40%) ⇒ từ chối bản tua, lỗi thường', !!loiCut && !loiCut.boVinhVien, String(loiCut?.message || 'KHÔNG lỗi').slice(0, 90))
+            // webm không thời lượng, không mục lục như máy quay trên trình duyệt ghi ra
+            const vWeb = path.join(thuMuc, 'may-quay.webm')
+            await chayLenh(ff, ['-hide_banner', '-nostdin', '-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=640x360:r=30:d=12', '-c:v', 'libvpx', '-deadline', 'realtime', '-cpu-used', '8', '-live', '1', '-f', 'webm', vWeb], 60_000)
+            const bytes = (await fs.promises.stat(vWeb)).size
+            const cat = async (id: string, luong: () => Readable) => { try { const k = await catKhungHinh({ id, ten: 'DON_X_1.webm', bytes, drive: { files: { get: async () => ({ data: luong() }) } } }, { giay: [1, 11] }); return `${k.thoiLuong}|${k.khung.map(x => `${x.giay}:${x.buf.subarray(0, 2).toString('hex')}`)}|${k.loi}` } catch (e: any) { return String(e?.message) } }
+            const tamCu = [process.env.TMPDIR, process.env.TEMP, process.env.TMP]; process.env.TMPDIR = process.env.TEMP = process.env.TMP = thuMuc
+            let banThuHai = false
+            const du = await cat('w1', () => Readable.from((async function* () { for await (const b of fs.createReadStream(vWeb)) yield b; banThuHai = fs.readdirSync(thuMuc).some(x => x.startsWith('khung-') && fs.existsSync(path.join(thuMuc, x, 'vao'))) })()))
+            ;['TMPDIR', 'TEMP', 'TMP'].forEach((k, i) => { if (tamCu[i] === undefined) delete process.env[k]; else process.env[k] = tamCu[i] })
+            dung('… không giữ thêm bản tải về bên cạnh bản có mục lục (/tmp là RAM)', !banThuHai)
+            const thieu = await cat('w2', () => fs.createReadStream(vWeb, { end: Math.floor(bytes / 2) })), rac = await cat('w3', () => Readable.from([Buffer.alloc(bytes, 5)]))
+            dung('webm của máy quay đổ thẳng qua ffmpeg ⇒ đúng độ dài, đủ hình', du === '12|1:ffd8,11:ffd8|', du)
+            dung('… tải thiếu ⇒ nói tải thiếu, không cắt nửa video', /^Tải video về thiếu \(\d+\/\d+ byte\)/.test(thieu), thieu)
+            dung('… không phải video ⇒ nói tệp hỏng', /hỏng hoặc quay dở/.test(rac), rac)
             const v1440 = await taoGia('v1440.mp4', 1, false, '2560x1440')
             let boLon = ''
             try { await tuaTep(v1440, path.join(thuMuc, 'r1440.mp4')) } catch (e: any) { boLon = e?.boVinhVien || '' }

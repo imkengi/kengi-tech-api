@@ -20,7 +20,7 @@ import { chonSoDo, docGoiDaKhai, goiTuShopee } from '../src/lib/goiHangDaKhai'
 import { baiTuShopee, baiTuTikTok, docBaiDang, lanXemAnh, timBaiDang } from '../src/lib/baiDangTrenSan'
 import { HAN_CONG_CU_MS, TIEU_DE_VE, _soVe, duocGoiNoiBo, nhanVe, phatVe } from '../src/lib/goiNoiBo'
 import { dungThuocTinh, moTaTikTok } from '../src/lib/dangNhapTikTok'
-import { mocGiay, ramCatKhung } from '../src/lib/khungHinhVideo'
+import { catKhungHinh, mocGiay, ramCatKhung } from '../src/lib/khungHinhVideo'
 import { gonLoiKhach, khachKeuMay } from '../src/lib/lyDoTraHang'
 import donOnline from '../src/routes/onlineOrders'
 import { dauJpeg, keHoachAnh, themHuong, thuTruocNeuLon } from '../src/lib/anhLon'
@@ -349,6 +349,10 @@ async function main() {
     // AI không có đồng hồ ⇒ hạn trả lời phải kèm còn bao lâu
     const hanSau = async (phut: number) => String((await vuTra('', 'get_return', {}, { chiTiet: { hanXuLy: Date.now() + phut * 60_000 + 5_000 } })).hanTraLoi)
     dung('hạn trả lời kèm còn bao lâu: phút, giờ, ngày, đã quá', / — CÒN 30 PHÚT$/.test(await hanSau(30)) && / — còn 5 giờ$/.test(await hanSau(330)) && / — còn 47 giờ$/.test(await hanSau(2879)) && / — còn 3 ngày$/.test(await hanSau(5000)) && / — ĐÃ QUÁ HẠN/.test(await hanSau(-10)) && /^\d\d:\d\d \d\d\/\d\d\/\d{4} — /.test(await hanSau(30)), [await hanSau(30), await hanSau(330), await hanSau(-10)])
+    dung('đã khiếu nại, đang chờ sàn xử ⇒ thôi nói hạn trả lời: shop trả lời rồi', (await vuTra(CAI, 'get_return', {}, { chiTiet: { trangThai: 'SELLER_DISPUTE', hanXuLy: Date.now() - 3600_000 } })).hanTraLoi === null)
+    const thangKho = async (nhan: string) => (await vuTra(`${CAI}${nhan}\n[Shopee] CLOSED (09:00 02/01/2027)`)).khieuNai
+    dung('khiếu nại thắng ⇒ chỉ nhắc «chưa chuyển được kho» khi hàng về hư mà chưa vào Kho Hư Hỏng', await thangKho('') === 'khiếu nại đã thắng' && await thangKho('\n[Nhận hàng hoàn] 08:06 02/01/2027 — Nguyên vẹn') === 'khiếu nại đã thắng'
+        && /chưa chuyển được kho/.test(await thangKho('\n[Nhận hàng hoàn] 08:06 02/01/2027 — Vỡ, hư hỏng')), [await thangKho(''), await thangKho('\n[Nhận hàng hoàn] 08:06 02/01/2027 — Nguyên vẹn'), await thangKho('\n[Nhận hàng hoàn] 08:06 02/01/2027 — Vỡ, hư hỏng')])
     dung('sàn không ghi hạn ⇒ để trống, không bịa', (await vuTra('')).hanTraLoi === null)
     // Tỉ lệ thắng của chính shop ở những vụ giống vụ này
     const vuCu = (reason: string, hang: string, ket?: string) => ({ reason, notes: `[Nhận hàng hoàn] 08:00 01/11/2026 — ${hang} — video X — nv@thu.test\n[Khiếu nại] 09:00 01/11/2026 — x${ket ? `\n[Shopee] Status: ${ket} (09:00 03/11/2026)` : ''}` })
@@ -462,6 +466,9 @@ async function main() {
     dung('RAM cắt khung: máy quay của shop (720p) như cũ, video khách trên 1080p đòi nhiều hơn; ffmpeg giải mã một luồng', ramCatKhung(1280, 720) === 120 && ramCatKhung(1080, 1920) === 120 && ramCatKhung(2160, 3840) === 320 && /'-threads', '1', '-ss'/.test(nguon('src/lib/khungHinhVideo.ts')) && /if \(ram > RAM_CAT_KHUNG_MB\) soatRam\(0, ram\)/.test(nguon('src/lib/khungHinhVideo.ts')))
     const O = [{ moduleIndex: 1, yeuCau: 'Ảnh kiện', batBuoc: true }, { moduleIndex: 2, yeuCau: 'Ảnh hàng', batBuoc: false }]
     dung('bằng chứng: thiếu ô bắt buộc, ô lạ, quá 3 ảnh, ảnh không ghi ô ⇒ nói ngay ở bước xem trước', soatO(O, [{ o: 2 }]).loi.length === 1 && soatO(O, [{ o: 1 }, { o: 7 }]).loi.length === 1 && soatO(O, [1, 1, 1, 1].map(o => ({ o }))).loi.length === 1 && soatO(O, [{ o: 1 }, { o: null }]).loi.length === 1 && !soatO(O, [{ o: 1 }]).loi.length)
+    const coVideo = async (ten: string, mb: number, url?: string) => { try { await catKhungHinh({ id: `${ten}-${mb}`, ten, bytes: mb * 1048576, url, drive: { files: { get: async () => { throw new Error('ĐÃ XIN DRIVE') } } } }, {}); return '' } catch (e: any) { return String(e?.message) } }
+    dung('video trạm quay (webm) tới 300MB vẫn mở: đơn nhiều món, tiền lớn đóng lâu nên video nặng; loại khác vẫn 150MB, quá trần thì không tải', await coVideo('DON_X_1.webm', 160) === 'ĐÃ XIN DRIVE' && await coVideo('DON_X_1.WEBM', 299) === 'ĐÃ XIN DRIVE'
+        && /^Video 301MB.*tối đa 300MB/.test(await coVideo('DON_X_1.webm', 301)) && /^Video 160MB.*tối đa 150MB/.test(await coVideo('may-dung.mp4', 160)) && await coVideo('may-dung.mp4', 100) === 'ĐÃ XIN DRIVE', [await coVideo('DON_X_1.webm', 160), await coVideo('DON_X_1.WEBM', 299)])
     dung('cắt khung: tối đa 8, luôn trong độ dài video', mocGiay(60, { so: 50 }).length === 8 && mocGiay(10, {}).every(x => x > 0 && x < 10) && mocGiay(10, { giay: [-5, 3, 3] }).join() === '3')
     // Ảnh rất lớn: một vụ có 4 ảnh khách chụp đã làm máy chủ hết RAM (29/12/2026)
     const dauAnh = (rong: number, cao: number, sof = 0xc0) => Buffer.from([0xff, 0xd8, 0xff, sof, 0, 17, 8, cao >> 8, cao & 255, rong >> 8, rong & 255, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1, 0xff, 0xda, 0, 2, 0, 0, 0, 0, 0, 0])

@@ -125,8 +125,8 @@ export function moTaKhieuNai(notes?: string | null, daHoanTien = false): string 
     const lan = kq.soLan > 1 ? ` lần ${kq.lan}` : ''
     if (kq.loai === 'cho') return `đang chờ sàn phân xử${lan}`
     if (kq.loai === 'thua') return `khiếu nại${lan} bị từ chối${daHoanTien ? ' — sàn đã hoàn tiền' : ''}`
-    // Thắng mà vẫn còn ở đây = chuyển kho hỏng (thiếu tồn, không rõ mặt hàng…) — cần người xem
-    return `khiếu nại${lan} đã thắng — chưa chuyển được kho, xem tay`
+    // Thắng mà hàng hư vẫn chưa vào Kho Hư Hỏng = chuyển kho hỏng (thiếu tồn, không rõ mặt hàng…) — cần người xem
+    return `khiếu nại${lan} đã thắng${choKhieuNaiThang(notes) ? ' — chưa chuyển được kho, xem tay' : ''}`
 }
 
 /** Nút "Đưa vào kho hư hỏng" cho một vụ — chủ shop thôi chờ khiếu nại (thua hẳn / đã được đền ngoài hệ thống). */

@@ -5873,7 +5873,8 @@ router.get('/returns/:returnId/bang-chung', authMiddleware, requirePermission('o
             // Chưa nộp lần nào thì Shopee trả LỖI NGHIỆP VỤ, không phải lỗi quyền —
             // đừng hiện nó như hỏng hóc (đo 11/09/2026).
             if (/proof not exist/i.test(m)) chuaNop = true
-            else loi.daNop = m.slice(0, 300)
+            // «no.proof - No proof was required / Overdue» = sàn không đòi bổ sung, hoặc vụ đã xong: vụ thắng cũng trả vậy (29/12/2026)
+            else if (!/no\.proof/i.test(m)) loi.daNop = m.slice(0, 300)
         }
 
         let lyDo: any[] = []

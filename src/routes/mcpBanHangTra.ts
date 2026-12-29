@@ -295,7 +295,7 @@ export const BAN_HANG_TRA_TOOLS: Tool[] = [
                 phieu: phieu.code, san: tenSan(sanCuaPhieu(phieu.code)), gian: don?.channelName || null, ...(don?.channelId ? { kenhId: don.channelId } : {}), maDon: don?.orderNumber || phieu.originalInvoice,
                 vanDonDi: don?.trackingNumber || null, vanDonVe: maVanDonTra(phieu.notes), tienDon: don?.total ?? null, soTienTra: phieu.totalRefund || phieu.refundAmount || ct.soTienHoan || null,
                 hang: hangTra(phieu, don), khieuNai: moTaKhieuNai(phieu.notes, phieu.status === 'refunded'), dangChoPhanXu: cho,
-                trangThaiSan: ct.trangThai || null, hanTraLoi: chot ? null : cauHan(ct.hanXuLy),
+                trangThaiSan: ct.trangThai || null, hanTraLoi: chot || cho ? null : cauHan(ct.hanXuLy),
                 khachChonLyDo: ct.khachLyDo || null, sanXacDinhLai: ct.sanDanhGiaLai || null, khachGhiChu: ct.khachGhiChu || null,
                 hangVe: nhan ? `${nhan.luc} — ${nhan.tinhTrang}` : 'trạm quay CHƯA ghi nhận hàng về (có khi đã mở kiện mà chưa chọn tình trạng: xem find_packing_videos)',
                 ...(keuHong && !chot ? { thuMay: /video 2 giai đoạn/.test(nhan?.dong || '') ? 'đã quay phần thử máy — xem trong video mở hàng hoàn'
@@ -480,6 +480,7 @@ async function hanCuaVu(ctx: ToolCtx, p: any): Promise<string> {
         if (san === 'shopee') {
             const { shopee, channel } = await getShopeeServiceForChannel(ctx.prisma, kenhId)
             const d: any = await withTokenRefresh(ctx.prisma, channel, shopee, () => shopee.getReturnDetailRaw(maVuSan(p.code)))
+            if (d?.status === 'SELLER_DISPUTE') return 'đã khiếu nại, chờ sàn xử (SELLER_DISPUTE)'
             return d?.return_seller_due_date ? `${cauHan(d.return_seller_due_date * 1000)} (${d.status || '?'})` : `sàn không ghi hạn (${d?.status || '?'})`
         }
         const { tiktok } = await getTikTokServiceForChannel(ctx.prisma, kenhId)

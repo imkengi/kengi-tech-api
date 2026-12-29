@@ -2,7 +2,8 @@
  * AI không xem được video, chỉ xem được ảnh ⇒ lấy vài khung hình cho nó nhìn, và chính khung hình đó làm ảnh bằng chứng khi
  * khiếu nại (sàn chỉ nhận ảnh). Trước đây nhân viên mở video rồi tự chụp màn hình từng vụ.
  *
- * Máy chủ 1 vCPU, /tmp nằm trong RAM: mỗi lúc MỘT video, tệp ≤ 150MB, soát RAM trước khi tải, xong là xoá. */
+ * Máy chủ 1 vCPU, /tmp nằm trong RAM: mỗi lúc MỘT video, soát RAM trước khi tải, xong là xoá. Tệp ≤ 150MB; riêng webm (trạm quay) đổ
+ * thẳng qua ffmpeg nên chỉ chiếm một bản ⇒ ≤ 300MB: đơn nhiều món, tiền lớn là đơn đóng lâu nhất, video nặng nhất (29/12/2026). */
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
@@ -15,6 +16,7 @@ import { chayLenh, docFfprobe, duRam } from './tuCatVideo'
 
 export const TRAN_KHUNG_MOT_LAN = 8
 export const TRAN_BYTE_VIDEO = 150 * 1024 * 1024
+export const TRAN_BYTE_WEBM = 300 * 1024 * 1024
 /** Video khách gửi kèm vụ trả thường vài MB */
 export const TRAN_BYTE_KHACH = 60 * 1024 * 1024
 const TAI_TOI_DA_MS = 90_000
@@ -91,6 +93,23 @@ async function dungMucLuc(vao: string, ra: string): Promise<string> {
     }
 }
 
+/** webm của trạm quay: tải tới đâu ffmpeg chép luồng hình tới đó (không giải mã), ra thẳng tệp có mục lục — không bao giờ có hai bản trong /tmp. */
+async function chepThang(tai: Readable, bytes: number, ra: string): Promise<string> {
+    let da = 0, het = false
+    const dem = new Transform({ transform(b, _kieu, tiep) { da += b.length; tiep(null, b) }, flush(tiep) { het = true; tiep() } })
+    tai.on('error', e => dem.destroy(e)); dem.on('close', () => tai.destroy())
+    const thieu = () => new ToolError(`Tải video về thiếu (${da}/${bytes} byte) — thử lại`)
+    try {
+        await chayLenh(process.env.FFMPEG_PATH || 'ffmpeg', ['-v', 'error', '-fflags', '+genpts', '-i', 'pipe:0', '-map', '0:v:0', '-c', 'copy', '-f', 'matroska', '-y', ra], TAI_TOI_DA_MS, tai.pipe(dem))
+    } catch (e: any) {
+        console.warn('[khung hình] không chép được video:', String(e?.message || e).slice(0, 200))
+        if (!e?.kq || (het && da < bytes)) throw thieu()   // luồng tải đứt, không phải ffmpeg chê tệp
+        throw new ToolError(/ quá \d+ giây/.test(e.message) ? `Tải video quá ${TAI_TOI_DA_MS / 1000} giây — thử lại` : 'Tệp video này hỏng hoặc quay dở — không mở được')
+    }
+    if (da !== bytes) throw thieu()
+    return ra
+}
+
 function soatRam(bytes: number, mbFfmpeg = RAM_CAT_KHUNG_MB): void {
     if (!duRam(bytes, chupBoNho(), mbFfmpeg).ok) throw new ToolError('Máy chủ đang thiếu bộ nhớ để mở video — thử lại sau vài phút')
 }
@@ -148,20 +167,25 @@ export async function catKhungHinh(n: NguonVideo, chon: { giay?: number[]; so?: 
     }
     const bytes = Number(n.bytes) || 0
     if (!n.url && !bytes) throw new ToolError('Drive không cho biết dung lượng video')
-    if (bytes > TRAN_BYTE_VIDEO) throw new ToolError(`Video ${Math.round(bytes / 1048576)}MB — lớn quá để cắt trên máy chủ (tối đa ${TRAN_BYTE_VIDEO / 1048576}MB). Mở video trên Drive rồi chụp tay`)
+    const webm = !n.url && /\.webm$/i.test(n.ten), tran = webm ? TRAN_BYTE_WEBM : TRAN_BYTE_VIDEO
+    if (bytes > tran) throw new ToolError(`Video ${Math.round(bytes / 1048576)}MB — lớn quá để cắt trên máy chủ (tối đa ${tran / 1048576}MB). Mở video trên Drive rồi chụp tay`)
     return tungCai(async () => {
-        soatRam(bytes)
+        soatRam(webm ? bytes / 2 : bytes)
         const thuMuc = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'khung-'))
         try {
-            const vao = path.join(thuMuc, 'vao')
+            const vao = path.join(thuMuc, 'vao'), mucLuc = path.join(thuMuc, 'muc-luc.mkv')
+            let nguon = ''
             if (n.url) await taiLink(n.url, vao)
             else {
                 const r = await n.drive.files.get({ fileId: n.id, alt: 'media', supportsAllDrives: true }, { responseType: 'stream', timeout: TAI_TOI_DA_MS })
-                await pipeline(r.data, fs.createWriteStream(vao))
-                const daTai = (await fs.promises.stat(vao)).size
-                if (daTai !== bytes) throw new ToolError(`Tải video về thiếu (${daTai}/${bytes} byte) — thử lại`)
+                if (webm) nguon = await chepThang(r.data, bytes, mucLuc)
+                else {
+                    await pipeline(r.data, fs.createWriteStream(vao))
+                    const daTai = (await fs.promises.stat(vao)).size
+                    if (daTai !== bytes) throw new ToolError(`Tải video về thiếu (${daTai}/${bytes} byte) — thử lại`)
+                }
             }
-            const nguon = await dungMucLuc(vao, path.join(thuMuc, 'muc-luc.mkv'))
+            nguon ||= await dungMucLuc(vao, mucLuc)
             const dai = await doThoiLuong(nguon)
             const khung: KhungHinh[] = [], loi: string[] = []
             for (const [i, g] of mocGiay(dai, chon).entries()) {

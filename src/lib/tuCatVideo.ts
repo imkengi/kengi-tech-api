@@ -31,6 +31,7 @@ import fs from 'fs'
 import os from 'os'
 import path from 'path'
 import { spawn } from 'child_process'
+import type { Readable } from 'stream'
 import { pipeline } from 'stream/promises'
 import { registryPrisma, getStorePrisma, giuClient } from './prisma'
 import { GIAY_TOI_DA_SHOPEE, quaTranShopee, laVideoChetViDai } from './tranVideoSan'
@@ -172,23 +173,31 @@ export function kiemDauRa(vao: ThongTinVideo, ra: ThongTinVideo): string | null 
 
 type KetQuaLenh = { ma: number | null; ra: string; loi: string; ms: number }
 
-/** Chạy một lệnh, quá giờ thì giết. Ưu tiên thấp (os.setPriority 19) — gVisor có thể bỏ qua, nên còn giãn nhịp ở trên. */
-export function chayLenh(bin: string, args: string[], toiDaMs: number): Promise<KetQuaLenh> {
+/** Chạy một lệnh, quá giờ thì giết. Ưu tiên thấp (os.setPriority 19) — gVisor có thể bỏ qua, nên còn giãn nhịp ở trên.
+ *  `vao` = luồng đổ vào stdin (tải tới đâu lệnh đọc tới đó); luồng đứt thì giết lệnh và ném đúng lỗi của luồng. */
+export function chayLenh(bin: string, args: string[], toiDaMs: number, vao?: Readable): Promise<KetQuaLenh> {
     return new Promise((resolve, reject) => {
         const t0 = Date.now()
         let xong = false
         const het = (f: () => void) => { if (!xong) { xong = true; f() } }
         let p: ReturnType<typeof spawn>
-        try { p = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }) } catch (e) { reject(e); return }
+        try { p = spawn(bin, args, { stdio: [vao ? 'pipe' : 'ignore', 'pipe', 'pipe'], windowsHide: true }) } catch (e) { vao?.destroy(); reject(e); return }
         if (p.pid) { try { os.setPriority(p.pid, 19) } catch { /* không hạ được ưu tiên thì thôi */ } }
         const out: Buffer[] = []
-        let outLen = 0, err = '', quaGio = false
+        let outLen = 0, err = '', quaGio = false, loiVao: Error | null = null
         p.stdout?.on('data', (b: Buffer) => { if (outLen < 4 * 1048576) { out.push(b); outLen += b.length } })
         p.stderr?.on('data', (b: Buffer) => { if (err.length < 8000) err += b.toString('utf8') })
-        const hen = setTimeout(() => { quaGio = true; try { p.kill('SIGKILL') } catch { /* đã chết */ } }, toiDaMs)
-        p.on('error', e => { clearTimeout(hen); het(() => reject(e)) })
+        const giet = () => { try { p.kill('SIGKILL') } catch { /* đã chết */ } }
+        const hen = setTimeout(() => { quaGio = true; giet() }, toiDaMs)
+        if (vao && p.stdin) {
+            p.stdin.on('error', () => { /* lệnh thoát trước khi đọc hết — mã thoát ở 'close' nói lý do */ })
+            vao.on('error', e => { loiVao = e; giet() })   // chờ 'close' rồi mới ném: người gọi còn xoá tệp dở
+            vao.pipe(p.stdin)
+        }
+        p.on('error', e => { clearTimeout(hen); vao?.destroy(); het(() => reject(e)) })
         p.on('close', (ma, tin) => {
-            clearTimeout(hen)
+            clearTimeout(hen); vao?.destroy()
+            if (loiVao) { het(() => reject(loiVao)); return }
             const kq: KetQuaLenh = { ma, ra: Buffer.concat(out).toString('utf8'), loi: err, ms: Date.now() - t0 }
             if (ma === 0) { het(() => resolve(kq)); return }
             const duoi = err.trim().split('\n').slice(-3).join(' | ').slice(0, 300)
