@@ -20,6 +20,9 @@ import { chonSoDo, docGoiDaKhai, goiTuShopee } from '../src/lib/goiHangDaKhai'
 import { HAN_CONG_CU_MS, TIEU_DE_VE, _soVe, duocGoiNoiBo, nhanVe, phatVe } from '../src/lib/goiNoiBo'
 import { dungThuocTinh, moTaTikTok } from '../src/lib/dangNhapTikTok'
 import { mocGiay } from '../src/lib/khungHinhVideo'
+import { dauJpeg, keHoachAnh, themHuong, thuTruocNeuLon } from '../src/lib/anhLon'
+import { chupBoNho } from '../src/lib/canhBoNho'
+import { kichThuocAnh } from '../src/lib/zaloKengi'
 import { CAU_XEM_TRUOC, CHINH_SACH_MAC_DINH, cauNangLenSan, khoBoNho, thamSoTinh, vuotBienDong } from '../src/lib/shopeePilot'
 import { TikTokService } from '../src/services/platforms/tiktok'
 import { NoiDungCoAnh, ToolError } from '../src/lib/mcpTypes'
@@ -309,6 +312,21 @@ async function main() {
     const O = [{ moduleIndex: 1, yeuCau: 'Ảnh kiện', batBuoc: true }, { moduleIndex: 2, yeuCau: 'Ảnh hàng', batBuoc: false }]
     dung('bằng chứng: thiếu ô bắt buộc, ô lạ, quá 3 ảnh, ảnh không ghi ô ⇒ nói ngay ở bước xem trước', soatO(O, [{ o: 2 }]).loi.length === 1 && soatO(O, [{ o: 1 }, { o: 7 }]).loi.length === 1 && soatO(O, [1, 1, 1, 1].map(o => ({ o }))).loi.length === 1 && soatO(O, [{ o: 1 }, { o: null }]).loi.length === 1 && !soatO(O, [{ o: 1 }]).loi.length)
     dung('cắt khung: tối đa 8, luôn trong độ dài video', mocGiay(60, { so: 50 }).length === 8 && mocGiay(10, {}).every(x => x > 0 && x < 10) && mocGiay(10, { giay: [-5, 3, 3] }).join() === '3')
+    // Ảnh rất lớn: một vụ có 4 ảnh khách chụp đã làm máy chủ hết RAM (29/12/2026)
+    const dauAnh = (rong: number, cao: number, sof = 0xc0) => Buffer.from([0xff, 0xd8, 0xff, sof, 0, 17, 8, cao >> 8, cao & 255, rong >> 8, rong & 255, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1, 0xff, 0xda, 0, 2, 0, 0, 0, 0, 0, 0])
+    const ke = (b: Buffer, canh = 800) => keHoachAnh(b, kichThuocAnh(b), canh)
+    dung('ảnh thường để nguyên; ảnh 48 triệu điểm giải mã thẳng ở cỡ nhỏ, không nhỏ hơn cỡ cần lấy', ke(dauAnh(1600, 1200)) === null && ke(dauAnh(8000, 6000))!.nho === 3 && ke(dauAnh(8000, 6000), 1600)!.nho === 2 && ke(dauAnh(6000, 8000), 5000)!.nho === 0 && ke(dauAnh(8000, 6000))!.canMB < 60, ke(dauAnh(8000, 6000)))
+    dung('ảnh dựng dần: tính cả phần RAM giữ hệ số của toàn ảnh', ke(dauAnh(8000, 6000, 0xc2))!.canMB > 150 && ke(dauAnh(16320, 12240))!.canMB < 60, ke(dauAnh(8000, 6000, 0xc2)))
+    const quaTo = await loiCua(() => thuTruocNeuLon(dauAnh(16320, 12240, 0xc2), 800)), thieuRam = await loiCua(() => thuTruocNeuLon(dauAnh(8000, 6000), 800, () => ({ ...chupBoNho(), cgroupMB: 950, tranMB: 1024 })))
+    dung('ảnh quá sức hoặc máy chủ sắp hết RAM ⇒ nói ra, không mở', /200 triệu điểm — lớn quá/.test(quaTo) && /thiếu bộ nhớ để mở ảnh 48 triệu điểm/.test(thieuRam), [quaTo, thieuRam])
+    const mm = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe1, 0, 34]), Buffer.from('Exif\0\0MM\0*', 'latin1'), Buffer.from([0, 0, 0, 8, 0, 1, 1, 0x12, 0, 3, 0, 0, 0, 1, 0, 8, 0, 0, 0, 0, 0, 0]), dauAnh(8000, 6000, 0xc2).subarray(2)])
+    dung('ảnh chụp dọc: giữ dấu xoay khi thu nhỏ, đọc được cả hai kiểu ghi; đầu ảnh cụt thì không xoay', dauJpeg(themHuong(dauAnh(8000, 6000), 6)).huong === 6 && ke(mm)!.huong === 8 && dauJpeg(mm).dungDan && dauJpeg(mm.subarray(0, 24)).huong === 1 && kichThuocAnh(themHuong(dauAnh(8000, 6000), 6))?.rong === 8000 && themHuong(dauAnh(8000, 6000), 1).length === dauAnh(8000, 6000).length)
+    const fetchCu = globalThis.fetch, anhTot = await (await import('@napi-rs/canvas') as any).createCanvas(40, 30).encode('jpeg')
+    globalThis.fetch = (async (u: any, o: any) => /^https:\/\/cf\.shopee\.vn\//.test(String(u)) ? new Response(/hong/.test(String(u)) ? 'khong phai anh' : new Uint8Array(anhTot)) : fetchCu(u, o)) as any
+    const vuAnh = await vuTra('', 'get_return', {}, { chiTiet: { anhKhach: ['a', 'hong', 'b'].map(x => `https://cf.shopee.vn/file/${x}`) } }).catch(e => ({ loi: e.message })) as any
+    globalThis.fetch = fetchCu
+    dung('một ảnh khách gửi bị hỏng ⇒ vẫn đọc được vụ và các ảnh còn lại', vuAnh.soAnhKhach === 3 && vuAnh.anhKhongMoDuoc?.length === 1 && /^ảnh 2:/.test(vuAnh.anhKhongMoDuoc[0]), vuAnh)
+    dung('mọi ảnh đưa AI xem đều qua cửa ảnh lớn', /loadImage\(await thuTruocNeuLon\(buf, canh\)\)/.test(nguon('src/lib/banHangAi.ts')) && !/loadImage\(/.test(['Don', 'Tra', 'Chat', 'Hang', 'Km'].map(x => nguon(`src/routes/mcpBanHang${x}.ts`)).join()))
     const kenh = [{ id: 'k2', name: 'Gian TikTok', platform: 'tiktok', shopId: '1', status: 'active', accessToken: 'BÍ-MẬT', tokenExpiresAt: null, lastSyncAt: null }]
     const ctxChat = { ...ctx, prisma: { onlineChannel: { findMany: async () => kenh } } }
     const soan = (cau: string) => cong('draft_chat_reply').run({ kenh: 'k2', hoi_thoai_id: '123', cau }, ctxChat) as Promise<any>

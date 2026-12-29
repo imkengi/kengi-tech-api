@@ -1,5 +1,6 @@
 import crypto from 'crypto'
 import { ToolError } from './mcpTypes'
+import { thuTruocNeuLon } from './anhLon'
 import { moKhoMe } from './khoMe'
 import { hangKhoDangBan } from './dayTonLenSan'
 import { LISTING_DANG_BAN } from './chatbotSanPham'
@@ -208,10 +209,10 @@ export async function soKhoChuaTin(prisma: any, moMe: (sp: any) => Promise<unkno
 let hua: Promise<any> | null = null
 const canvas = () => (hua ||= import('@napi-rs/canvas').then((m: any) => (m?.createCanvas ? m : m?.default)))
 
-/** Thu nhỏ về JPEG, cạnh dài tối đa `canh` px. Ảnh không đọc được thì ném lỗi — không đưa ảnh hỏng cho AI. */
+/** Thu nhỏ về JPEG, cạnh dài tối đa `canh` px. Ảnh không đọc được thì ném lỗi — không đưa ảnh hỏng cho AI. Ảnh rất lớn đi qua thuTruocNeuLon. */
 export async function thuNhoAnh(buf: Buffer, canh = 1000, chatLuong = 78): Promise<{ b64: string; mime: string; rong: number; cao: number; buf: Buffer }> {
     const { createCanvas, loadImage } = await canvas()
-    const img = await loadImage(buf)
+    const img = await loadImage(await thuTruocNeuLon(buf, canh))
     const k = Math.min(1, canh / Math.max(img.width, img.height))
     const w = Math.max(1, Math.round(img.width * k)), h = Math.max(1, Math.round(img.height * k))
     const c = createCanvas(w, h)

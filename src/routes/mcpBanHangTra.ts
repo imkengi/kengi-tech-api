@@ -235,13 +235,14 @@ export const BAN_HANG_TRA_TOOLS: Tool[] = [
                     : 'Tìm video: find_packing_videos → video_frames → so với lời khách. Đúng là khách sai thì dispute_return; shop sai thì để yên, tới hạn sàn tự hoàn tiền.',
             }
             if (a?.xem_anh === false) return duLieu
-            const anh: { nhan: string; buf: Buffer }[] = [], hong: string[] = []
+            const anh: Awaited<ReturnType<typeof anhChoAi>> = [], hong: string[] = []
             const link: string[] = (ct.anhKhach || []).map((x: any) => typeof x === 'string' ? x : x?.url).filter(Boolean)
             for (const [i, u] of link.slice(0, 6).entries()) {
-                try { anh.push({ nhan: `Ảnh khách gửi ${i + 1}`, buf: await taiAnhVe(u) }) } catch (e: any) { hong.push(`ảnh ${i + 1}: ${String(e?.message || e).slice(0, 120)}`) }
+                // Tải tấm nào thu nhỏ luôn tấm đó: không giữ nhiều ảnh gốc trong RAM, một tấm hỏng không mất cả vụ
+                try { anh.push(...await anhChoAi([{ nhan: `Ảnh khách gửi ${i + 1}`, buf: await taiAnhVe(u) }])) } catch (e: any) { hong.push(`ảnh ${i + 1}: ${String(e?.message || e).slice(0, 120)}`) }
             }
             if (!link.length) return { ...duLieu, anhKhach: 'khách không gửi ảnh' }
-            return new NoiDungCoAnh({ ...duLieu, soAnhKhach: link.length, ...(link.length > 6 ? { chiHien: 6 } : {}), ...(hong.length ? { anhKhongMoDuoc: hong } : {}) }, await anhChoAi(anh))
+            return new NoiDungCoAnh({ ...duLieu, soAnhKhach: link.length, ...(link.length > 6 ? { chiHien: 6 } : {}), ...(hong.length ? { anhKhongMoDuoc: hong } : {}) }, anh)
         },
     },
     {
