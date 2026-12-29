@@ -16,7 +16,7 @@ import {
 import { CAU_XEM_TRUOC, docCauHinh as docCauHinhShopee } from '../lib/shopeePilot'
 import { taoNhapDangTikTok, tuyChonDangTikTok } from '../lib/dangNhapTikTok'
 import { chonSoDo, docGoiDaKhai } from '../lib/goiHangDaKhai'
-import { docBaiDang, timBaiDang } from '../lib/baiDangTrenSan'
+import { docBaiDang, timBaiDang, lanXemAnh } from '../lib/baiDangTrenSan'
 
 /* ═══ CÔNG CỤ HÀNG HOÁ CHO AI (29/12/2026) — ảnh / mô tả, đăng sản phẩm, giá TikTok, đẩy tồn ═══════════════════════════════
  * Shopee đăng + đổi giá đã có ở mcpShopeeTools, Lazada đổi giá ở mcpLazadaTools; ở đây là phần còn thiếu của cả ba sàn.
@@ -152,7 +152,8 @@ const NOI_DUNG: Tool[] = [
             type: 'object',
             properties: {
                 kenh: { type: 'string', description: 'Tên hoặc id của gian Shopee / TikTok' }, sku: { type: 'string', description: 'Mã hàng (trên sàn hoặc trong kho), hoặc mã bài đăng' },
-                xem_anh: { type: 'boolean', description: `Kèm ảnh của bài, tối đa ${TRAN_ANH_XEM} ảnh` },
+                xem_anh: { type: 'boolean', description: `Kèm ảnh của bài, ${TRAN_ANH_XEM} ảnh một lần, và link từng ảnh (dùng làm bằng chứng khiếu nại được)` },
+                tu_anh: { type: 'number', description: 'Xem từ ảnh thứ mấy — bài nhiều ảnh hơn một lần xem' },
             },
             required: ['kenh', 'sku'],
         },
@@ -170,11 +171,11 @@ const NOI_DUNG: Tool[] = [
                 luuY: 'Bài đang hiện LÚC NÀY — shop có thể đã sửa sau khi khách mua.',
             }
             if (a?.xem_anh !== true || !b.anh.length) return chu
-            const ra: { nhan: string; mime: string; b64: string }[] = [], hong: string[] = []
-            for (const [i, u] of b.anh.slice(0, TRAN_ANH_XEM).entries()) {
-                try { const x = await thuNhoAnh(await taiAnhVe(u), 800); ra.push({ nhan: `Ảnh ${i + 1} của bài đăng`, mime: x.mime, b64: x.b64 }) } catch (e: any) { hong.push(`ảnh ${i + 1}: ${String(e?.message || e).slice(0, 100)}`) }
+            const lan = lanXemAnh(b.anh, a?.tu_anh, TRAN_ANH_XEM), ra: { nhan: string; mime: string; b64: string }[] = [], hong: string[] = []
+            for (const l of lan) {
+                try { const x = await thuNhoAnh(await taiAnhVe(l.url), 800); ra.push({ nhan: `Ảnh ${l.anh} của bài đăng`, mime: x.mime, b64: x.b64 }) } catch (e: any) { hong.push(`ảnh ${l.anh}: ${String(e?.message || e).slice(0, 100)}`) }
             }
-            return new NoiDungCoAnh({ ...chu, ...(hong.length ? { anhKhongXemDuoc: hong } : {}) }, ra)
+            return new NoiDungCoAnh({ ...chu, linkAnh: [...lan], ...(lan.con ? { conAnh: lan.con } : {}), ...(hong.length ? { anhKhongXemDuoc: hong } : {}) }, ra)
         },
     },
     {

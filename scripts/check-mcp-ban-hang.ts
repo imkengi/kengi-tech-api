@@ -17,7 +17,7 @@ import { khoaViec } from '../src/routes/mcpBanHangHang'
 import { khoaSku, mocVN, soatFlash, ttFlash } from '../src/routes/mcpBanHangKm'
 import { TRAN_TONG_ANH, buocCua, cauDanhMucCu, cauSoCu, gioVnTrong, docMaPhieu, docVePhieu, hangCuaDon, matKetNoi, soKhoChuaTin, taoVePhieu } from '../src/lib/banHangAi'
 import { chonSoDo, docGoiDaKhai, goiTuShopee } from '../src/lib/goiHangDaKhai'
-import { baiTuShopee, baiTuTikTok, docBaiDang, timBaiDang } from '../src/lib/baiDangTrenSan'
+import { baiTuShopee, baiTuTikTok, docBaiDang, lanXemAnh, timBaiDang } from '../src/lib/baiDangTrenSan'
 import { HAN_CONG_CU_MS, TIEU_DE_VE, _soVe, duocGoiNoiBo, nhanVe, phatVe } from '../src/lib/goiNoiBo'
 import { dungThuocTinh, moTaTikTok } from '../src/lib/dangNhapTikTok'
 import { mocGiay } from '../src/lib/khungHinhVideo'
@@ -457,6 +457,8 @@ async function main() {
     const spBai = (tin: any[]): any => ({ product: { findFirst: async () => ({ id: 'p', sku: 'CHAO28' }) }, skuMapping: { findMany: async () => [{ platformSku: 'CHAO-28', productId: 'p' }] }, onlineProduct: { findMany: async (o: any) => { hoiTin = o; return tin } }, onlineChannel: { findUnique: async () => ({ id: 'k1' }) } })
     const tinBai = await timBaiDang(spBai([{ platformProductId: '900002', name: 'Bộ 2 chảo', sku: 'BO2' }, { platformProductId: '900001', name: 'Chảo', sku: 'chao28' }]), 'k1', 'CHAO28')
     dung('tìm bài đăng: chỉ trong gian đang hỏi, theo cả mã nối; bài mang đúng mã đứng trước', tinBai.map(t => t.ma).join() === '900001,900002' && hoiTin.where.channelId === 'k1' && /CHAO-28/.test(JSON.stringify(hoiTin.where)) && /localProductId/.test(JSON.stringify(hoiTin.where)), [tinBai, hoiTin?.where])
+    const tamAnh = Array.from({ length: 8 }, (_, i) => `https://cf.shopee.vn/file/${i + 1}`), l1a = lanXemAnh(tamAnh, undefined, 6), l2a = lanXemAnh(tamAnh, 7, 6)
+    dung('ảnh bài đăng: xem từng lượt, đúng số thứ tự và link; còn ảnh chưa xem thì nói, xem hết thì thôi', l1a.map(x => x.anh).join() === '1,2,3,4,5,6' && /Còn 2 ảnh.*tu_anh: 7/.test(l1a.con || '') && l2a.map(x => x.url.slice(-1)).join() === '7,8' && l2a[0].anh === 7 && !l2a.con && lanXemAnh(tamAnh, 99, 6).map(x => x.anh).join() === '8' && lanXemAnh(tamAnh, 'x', 6)[0].anh === 1 && lanXemAnh([], 3, 6).length === 0, [l1a, l2a])
     // Bài có nhiều phân loại: danh mục không giữ mã phân loại, phải lần theo dòng đơn đã bán ở ĐÚNG gian đó
     const hoiBai: any[] = [], hoiDong: any[] = [], spDon = (dong: any[]): any => ({ ...spBai([]), onlineProduct: { findMany: async (o: any) => { hoiBai.push(o); return hoiBai.length > 1 ? [{ platformProductId: '900009', name: 'Chảo nhiều cỡ', sku: null }] : [] } }, onlineOrderItem: { findMany: async (o: any) => { hoiDong.push(o); return dong } } })
     const qua = await timBaiDang(spDon([{ externalItemId: '900009', productName: 'Chảo nhiều cỡ [28cm]' }, { externalItemId: null, productName: 'Chảo nhiều cỡ [24cm]' }]), 'k1', 'CHAO28')

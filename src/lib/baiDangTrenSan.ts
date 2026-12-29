@@ -43,6 +43,15 @@ export function baiTuTikTok(d: any): BaiDang {
     }
 }
 
+/** Một lần xem ảnh: `tu` = từ ảnh thứ mấy (đếm từ 1). Còn ảnh chưa xem thì nói rõ, để không ai kết luận «bài không có ảnh mẫu này» khi mới xem vài ảnh đầu. */
+export function lanXemAnh(anh: string[], tu: unknown, moiLan: number): { anh: number; url: string }[] & { con?: string } {
+    const dau = Math.min(Math.max(anh.length, 1), Math.max(1, Math.floor(Number(tu)) || 1)) - 1
+    const lan: { anh: number; url: string }[] & { con?: string } = anh.slice(dau, dau + moiLan).map((url, i) => ({ anh: dau + i + 1, url }))
+    const con = anh.length - dau - lan.length
+    if (con > 0) lan.con = `Còn ${con} ảnh chưa xem — gọi lại với tu_anh: ${dau + lan.length + 1}. Đừng kết luận «bài không có ảnh mẫu này» khi chưa xem hết`
+    return lan
+}
+
 export interface TinTim { ma: string; ten: string; sku: string | null }
 
 /** Các bài của một mã trên một gian. `q` = SKU trên sàn, SKU trong kho, hoặc mã bài đăng. Bài mang đúng SKU đó đứng trước.
