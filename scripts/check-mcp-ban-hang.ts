@@ -279,6 +279,33 @@ async function main() {
     dung('vụ mới tạo, sàn chưa đưa lý do nào ⇒ nói sàn chưa mở khiếu nại, không giục khiếu nại, không gửi gì; đọc lý do hỏng thì KHÔNG nói vậy', /CHƯA cho khiếu nại/.test(l0) && !ghi().length && /CHƯA cho khiếu nại/.test((await vuTra('', 'get_return', {}, { lyDo: [] })).tiepTheo)
         && !/CHƯA cho khiếu nại/.test((await vuTra('', 'get_return', {}, { lyDo: [], loi: { lyDo: 'sàn bận' } })).tiepTheo) && /sàn bận/.test(await loiCua(() => vuTra('', 'dispute_return', { ly_do_id: '12', ghi_chu: 'Trong hộp chỉ có thân đèn.' }, { lyDo: [], loi: { lyDo: 'sàn bận' } }))), l0)
     dung('vụ sàn không cho từ chối ⇒ không giục khiếu nại', !/dispute_return/.test((await vuTra('', 'get_return', {}, { loi: { quyetDinh: 'hoàn tiền nhanh' } })).tiepTheo))
+    // Làm thử trên vụ thật 29/12/2026: Shopee đưa một lý do KHÔNG tên, 0 ô ảnh = «chưa nhận được hàng trả về»
+    const NHAN = '[Nhận hàng hoàn] 08:06 02/01/2027 — Nguyên vẹn — video HOAN_X_1.webm — nv@thu.test', KHONG_TEN = { lyDo: [{ id: 46, nhan: null, yeuCau: '', o: [] }, { id: 47, nhan: 'Hàng vỡ', yeuCau: '', o: [] }] }
+    const chuaVe = { ly_do_id: '46', ghi_chu: 'Shop chưa nhận được kiện hàng trả về.' }
+    let vg: any = await vuTra(NHAN, 'get_return', {}, KHONG_TEN)
+    dung('lý do sàn không đặt tên được gọi đúng tên, lý do có tên giữ nguyên', /Chưa nhận được hàng trả về/.test(vg.lyDoKhieuNai[0].nhan) && vg.lyDoKhieuNai[1].nhan === 'Hàng vỡ', vg.lyDoKhieuNai)
+    dung('vụ trả: nói tình trạng trạm quay đã ghi, không kèm người quay; chưa ghi thì nói chưa ghi', vg.hangVe === '08:06 02/01/2027 — Nguyên vẹn' && !JSON.stringify(vg).includes('nv@thu.test') && /CHƯA ghi nhận/.test((await vuTra('')).hangVe), vg.hangVe)
+    goi.length = 0; const l1 = await loiCua(() => vuTra(NHAN, 'dispute_return', { ...chuaVe, lam_that: true }, KHONG_TEN))
+    dung('hàng đã về shop ⇒ không khiếu nại «chưa nhận được hàng» được, không gửi gì cho sàn', /hàng đã về shop.*08:06 02\/01\/2027/.test(l1) && !ghi().length, l1)
+    vg = await vuTra(NHAN, 'dispute_return', { ...chuaVe, ly_do_id: '47' }, KHONG_TEN)
+    dung('hàng đã về mà chọn lý do khác ⇒ vẫn khiếu nại được', vg.duDieuKien === true && vg.lyDo === 'Hàng vỡ' && !/chưa nhận/i.test(vg.canhBao), vg)
+    const vuVideo = async (items: any[], a: any = {}) => {
+        const phieu = { id: 'v1', code: 'RTN-SH-2501010000001', originalInvoice: 'SPE-A1', status: 'pending', notes: 'Tracking: SPXVN0000009', items: [] }
+        tra = g => ({ j: { success: true, data: /drive-videos/.test(g.duong) ? { items } : { chiTiet: {}, emailGoiY: 'cskh@thu.test', ...KHONG_TEN } } })
+        const x: any = await cong('dispute_return').run({ phieu: phieu.code, ...chuaVe, ...a }, { ...ctx, prisma: new Proxy({ returnOrder: { findMany: async () => [phieu] } } as any, { get: (t, k: string) => t[k] ?? prisma[k] }) })
+        return x instanceof NoiDungCoAnh ? x.duLieu as any : x
+    }
+    goi.length = 0; const l2 = await loiCua(() => vuVideo([{ videoType: 'return', videoName: 'HOAN_SPXVN0000009_1.webm' }], { lam_that: true }))
+    dung('trạm quay chưa ghi mà có video mở hàng ⇒ cũng là đã về', /có video mở hàng HOAN_SPXVN0000009_1/.test(l2) && !ghi().length, l2)
+    vg = await vuVideo([{ videoType: 'packing', videoName: 'DON_SPXVN0000009_1.webm' }])
+    dung('không thấy dấu hàng về ⇒ cho xem trước, dặn hỏi người trước khi gửi, không chê thiếu ảnh', vg.duDieuKien === true && /hỏi người làm/.test(vg.canhBao), vg)
+    const keuHong = async (reason: string, notes = '') => { const phieu = { id: 'v1', code: 'RTN-SH-2501010000001', originalInvoice: 'SPE-A1', status: 'pending', notes, reason, items: [] }; tra = () => ({ j: { success: true, data: { chiTiet: {}, lyDo: [] } } })
+        return await cong('get_return').run({ phieu: phieu.code }, { ...ctx, prisma: new Proxy({ returnOrder: { findMany: async () => [phieu] } } as any, { get: (t, k: string) => t[k] ?? prisma[k] }) }) as any }
+    dung('khách kêu máy hỏng: chưa quay thử máy ⇒ nhắc người thử trước, đừng đoán; đã quay hai phần ⇒ nói đã có; lý do khác ⇒ không nhắc', /CHƯA ghi nhận video thử máy/.test((await keuHong('FUNCTIONAL_DMG', NHAN)).thuMay)
+        && /đã quay phần thử máy/.test((await keuHong('FUNCTIONAL_DMG', '[Nhận hàng hoàn] 08:06 02/01/2027 — Đã qua sử dụng — video 2 giai đoạn (mở hộp + test kỹ thuật)')).thuMay) && (await keuHong('USED')).thuMay === undefined)
+    tra = g => ({ j: { success: true, data: /drive-videos/.test(g.duong) ? { items: ['HOAN_M1_1_GD1.webm', 'HOAN_M1_1_GD2.webm', 'HOAN_M1_1.webm'].map(n => ({ videoId: n, videoName: n, videoType: 'return' })).concat([{ videoId: 'd', videoName: 'DON_M1_1.webm', videoType: 'packing' }]) } : {} } })
+    r = await cong('find_packing_videos').run({ ma: 'SPXVN0000009' }, { ...ctx, prisma: new Proxy({ returnOrder: { findMany: async () => [] }, onlineOrder: { findMany: async () => [] } } as any, { get: (t, k: string) => t[k] ?? prisma[k] }) })
+    dung('video hai phần: nói rõ phần nào mở hộp, phần nào thử máy', r.video.map((v: any) => v.loai).join('|') === 'mở hàng hoàn — mới có phần 1 (mở hộp)|mở hàng hoàn — phần 2 (thử máy)|mở hàng hoàn|đóng gói', r.video)
     const O = [{ moduleIndex: 1, yeuCau: 'Ảnh kiện', batBuoc: true }, { moduleIndex: 2, yeuCau: 'Ảnh hàng', batBuoc: false }]
     dung('bằng chứng: thiếu ô bắt buộc, ô lạ, quá 3 ảnh, ảnh không ghi ô ⇒ nói ngay ở bước xem trước', soatO(O, [{ o: 2 }]).loi.length === 1 && soatO(O, [{ o: 1 }, { o: 7 }]).loi.length === 1 && soatO(O, [1, 1, 1, 1].map(o => ({ o }))).loi.length === 1 && soatO(O, [{ o: 1 }, { o: null }]).loi.length === 1 && !soatO(O, [{ o: 1 }]).loi.length)
     dung('cắt khung: tối đa 8, luôn trong độ dài video', mocGiay(60, { so: 50 }).length === 8 && mocGiay(10, {}).every(x => x > 0 && x < 10) && mocGiay(10, { giay: [-5, 3, 3] }).join() === '3')
@@ -496,7 +523,7 @@ async function main() {
     dung('link phiếu dựng từ tên miền công khai, không lặp /api', gocCongKhai('https://api.thu.test/api/') === 'https://api.thu.test' && gocCongKhai('https://api.thu.test') === 'https://api.thu.test')
     dung('không vé nội bộ nào nằm lại sau cả bộ soát', _soVe() === 0, _soVe())
 
-    console.log(hong.length ? `\n❌ HỎNG ${hong.length} — ${dat} đạt` : `✅ Cửa MCP bán hàng: ${TOOLS_BAN_HANG.length} công cụ, ${dat} đạt, 0 hỏng`)
+    console.log(hong.length ? `\n❌ HỎNG ${hong.length} — ${dat} đạt\n  ✗ ${hong.join('\n  ✗ ')}` : `✅ Cửa MCP bán hàng: ${TOOLS_BAN_HANG.length} công cụ, ${dat} đạt, 0 hỏng`)
     process.exit(hong.length ? 1 : 0)
 }
 main().catch(e => { console.error('✗ bộ soát nổ:', e); process.exit(2) })
