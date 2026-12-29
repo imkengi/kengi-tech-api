@@ -21,6 +21,8 @@ import { baiTuShopee, baiTuTikTok, docBaiDang, lanXemAnh, timBaiDang } from '../
 import { HAN_CONG_CU_MS, TIEU_DE_VE, _soVe, duocGoiNoiBo, nhanVe, phatVe } from '../src/lib/goiNoiBo'
 import { dungThuocTinh, moTaTikTok } from '../src/lib/dangNhapTikTok'
 import { mocGiay, ramCatKhung } from '../src/lib/khungHinhVideo'
+import { gonLoiKhach, khachKeuMay } from '../src/lib/lyDoTraHang'
+import donOnline from '../src/routes/onlineOrders'
 import { dauJpeg, keHoachAnh, themHuong, thuTruocNeuLon } from '../src/lib/anhLon'
 import { chupBoNho } from '../src/lib/canhBoNho'
 import { kichThuocAnh } from '../src/lib/zaloKengi'
@@ -303,10 +305,47 @@ async function main() {
     dung('trạm quay chưa ghi mà có video mở hàng ⇒ cũng là đã về', /có video mở hàng HOAN_SPXVN0000009_1/.test(l2) && !ghi().length, l2)
     vg = await vuVideo([{ videoType: 'packing', videoName: 'DON_SPXVN0000009_1.webm' }])
     dung('không thấy dấu hàng về ⇒ cho xem trước, dặn hỏi người trước khi gửi, không chê thiếu ảnh', vg.duDieuKien === true && /hỏi người làm/.test(vg.canhBao), vg)
-    const keuHong = async (reason: string, notes = '') => { const phieu = { id: 'v1', code: 'RTN-SH-2501010000001', originalInvoice: 'SPE-A1', status: 'pending', notes, reason, items: [] }; tra = () => ({ j: { success: true, data: { chiTiet: {}, lyDo: [] } } })
+    const keuHong = async (reason: string, notes = '', khachGhiChu?: string) => { const phieu = { id: 'v1', code: 'RTN-SH-2501010000001', originalInvoice: 'SPE-A1', status: 'pending', notes, reason, items: [] }; tra = () => ({ j: { success: true, data: { chiTiet: { khachGhiChu }, lyDo: [] } } })
         return await cong('get_return').run({ phieu: phieu.code }, { ...ctx, prisma: new Proxy({ returnOrder: { findMany: async () => [phieu] } } as any, { get: (t, k: string) => t[k] ?? prisma[k] }) }) as any }
     dung('khách kêu máy hỏng: chưa quay thử máy ⇒ nhắc người thử trước, đừng đoán; đã quay hai phần ⇒ nói đã có; lý do khác ⇒ không nhắc', /CHƯA ghi nhận video thử máy/.test((await keuHong('FUNCTIONAL_DMG', NHAN)).thuMay)
         && /đã quay phần thử máy/.test((await keuHong('FUNCTIONAL_DMG', '[Nhận hàng hoàn] 08:06 02/01/2027 — Đã qua sử dụng — video 2 giai đoạn (mở hộp + test kỹ thuật)')).thuMay) && (await keuHong('USED')).thuMay === undefined)
+    // Khách bấm nhầm mục («khác mô tả») mà lời ghi kêu máy hỏng ⇒ vẫn phải có hình thử máy
+    const KEU = ['Bật lên kêu rất ồn', 'có mùi khét', 'cam dien ma ko len', 'nấu hoài không sôi', 'Bếp chưa đủ nóng', 'Xay đá không được', 'bật hoài k lên', 'Máy cháy rồi', 'hàng lỗi', 'may hu', 'quạt tự ngắt', 'Rò điện tê tay', 'Đèn không sáng', 'It does not work', 'Bàn ủi không ra hơi']
+    const IM = ['Giao sai màu', 'Nhỏ hơn trong hình', 'Không còn nhu cầu', 'Hộp móp một góc', 'Đặt nhầm, hàng chưa khui', 'Máy chạy êm nhưng mình không thích màu', 'may chay tot, doi mau khac', 'Màu hồng lên hình khác', 'Nắp nhìn không chắc chắn', '', null, undefined]
+    dung('đọc ra lời khách kêu máy hỏng, gõ không dấu cũng ra', KEU.every(khachKeuMay), KEU.filter(x => !khachKeuMay(x)))
+    dung('lời khách không kêu máy hỏng ⇒ không nhắc thử máy', !IM.some(khachKeuMay), IM.filter(khachKeuMay))
+    dung('lời khách in lên video: một dòng, bỏ câu lặp và câu chép lý do, che email + số điện thoại, cắt ngắn', gonLoiKhach(['Khác mô tả', 'Nắp  lỏng\nnắp lỏng\ngọi 0900 000 000 hoặc a@thu.test'], 'khác mô tả') === 'Nắp lỏng. gọi (số điện thoại) hoặc (email)'
+        && gonLoiKhach(['a'.repeat(200)]) === `${'a'.repeat(80)}…` && gonLoiKhach(['Đổi ý', ''], 'đổi ý') === null && gonLoiKhach([]) === null, gonLoiKhach(['Khác mô tả', 'Nắp  lỏng\nnắp lỏng\ngọi 0900 000 000 hoặc a@thu.test'], 'khác mô tả'))
+    dung('AI: khách chọn «khác mô tả» mà ghi máy khét ⇒ vẫn đòi video thử máy', /CHƯA ghi nhận video thử máy/.test((await keuHong('DIFFERENT_DESCRIPTION', NHAN, 'Chạy một lúc thì khét')).thuMay) && (await keuHong('DIFFERENT_DESCRIPTION', NHAN, 'Nhỏ hơn hình')).thuMay === undefined)
+    const quayTram = (donOnline as any).stack.find((l: any) => l.route?.path === '/returns/theo-van-don').route.stack.at(-1).handle
+    /** Quét một kiện ở trạm quay: sàn giả trả lời khách ghi (hoặc hỏng / treo) */
+    const quet = async (code: string, reason: string, san: (u: URL) => any, kenh: any = {}) => {
+        const cu = globalThis.fetch, hoi: string[] = []; let ra: any
+        globalThis.fetch = (async (u: any) => { const url = new URL(String(u)); hoi.push(url.pathname); return new Response(JSON.stringify(await san(url)), { status: 200, headers: { 'content-type': 'application/json' } }) }) as any
+        const phieu = { id: 'v1', code, reason, status: 'pending', channelId: 'k1', originalInvoice: 'D1', notes: 'Tracking: VDTRA0001', totalRefund: 1, items: [] }
+        const p = { returnOrder: { findFirst: async () => phieu }, onlineOrder: { findFirst: async () => null }, onlineChannel: { findUnique: async () => ({ id: 'k1', platform: /-TT-/.test(code) ? 'tiktok' : 'shopee', accessToken: 't', apiKey: '1', apiSecret: 's', shopId: '1', ...kenh }) } }
+        try { await quayTram({ query: { ma: 'VDTRA0001' }, storePrisma: p, user: NGUOI }, { json: (j: any) => { ra = j }, status: () => ({ json: (j: any) => { ra = j } }) }) } finally { globalThis.fetch = cu }
+        return { ...ra?.data?.phieu, hoi }
+    }
+    const sp = (text_reason: string) => () => ({ error: '', message: '', response: { return_sn: '1', text_reason } })
+    let tram = await quet('RTN-SH-2501010000001', 'DIFFERENT_DESCRIPTION', sp('Chạy ồn, có mùi khét'))
+    dung('trạm quay: mã «khác mô tả» mà khách ghi máy khét ⇒ báo quay hai phần và cho người đứng trạm thấy lời khách', tram.loiKyThuat === true && tram.lyDoViet === 'Hàng khác mô tả — khách ghi: Chạy ồn, có mùi khét' && tram.lyDo === 'DIFFERENT_DESCRIPTION', tram)
+    tram = await quet('RTN-SH-2501010000001', 'DIFFERENT_DESCRIPTION', sp('Nhỏ hơn hình'))
+    dung('trạm quay: lời khách không kêu hỏng ⇒ không bắt quay hai phần', tram.loiKyThuat === false && /khách ghi: Nhỏ hơn hình$/.test(tram.lyDoViet), tram)
+    tram = await quet('RTN-TT-4030001', 'Change of mind', () => ({ code: 0, data: { records: [{ role: 'BUYER', note: 'Change of mind' }, { role: 'BUYER', note: 'Bật không lên' }, { role: 'SELLER', note: 'máy cháy' }] } }))
+    dung('trạm quay TikTok: chỉ đọc lời của KHÁCH, bỏ câu chép lại lý do', tram.loiKyThuat === true && / — khách ghi: Bật không lên$/.test(tram.lyDoViet) && !/cháy/.test(tram.lyDoViet), tram)
+    const batDau = Date.now(); tram = await quet('RTN-SH-2501010000001', 'USED', () => new Promise(() => { /* sàn treo */ }))
+    dung('trạm quay: sàn treo ⇒ dưới 5 giây vẫn trả lý do như cũ', Date.now() - batDau < 5_000 && tram.lyDoViet === 'Hàng đã qua sử dụng' && tram.loiKyThuat === false && tram.hoi.length > 0, { ...tram, ms: Date.now() - batDau })
+    tram = await quet('RTN-SH-2501010000001', 'FUNCTIONAL_DMG', () => ({ error: 'error_auth', message: 'hỏng' }))
+    dung('trạm quay: sàn báo lỗi ⇒ vẫn theo mã lý do', tram.loiKyThuat === true && !/khách ghi/.test(tram.lyDoViet), tram)
+    for (const con of [-60 * 60_000, 4 * 60_000]) {
+        tram = await quet('RTN-SH-2501010000001', 'USED', sp('khét'), { tokenExpiresAt: new Date(Date.now() + con), refreshToken: 'r' })
+        dung(`trạm quay: khoá ${con < 0 ? 'đã' : 'sắp'} hết hạn ⇒ không hỏi sàn, không đụng tới khoá`, !tram.hoi.length && tram.lyDoViet === 'Hàng đã qua sử dụng', tram)
+    }
+    tram = await quet('RTN-SH-2501010000001', 'USED', sp('khét'), { tokenExpiresAt: new Date(Date.now() + 60 * 60_000) })
+    dung('trạm quay: khoá còn hạn ⇒ hỏi được', tram.hoi.length === 1 && tram.loiKyThuat === true, tram)
+    tram = await quet('RTN-MII-1', 'USED', sp('khét'))
+    dung('trạm quay: phiếu không của Shopee / TikTok ⇒ không hỏi sàn', !tram.hoi.length && tram.loiKyThuat === false, tram)
     tra = g => ({ j: { success: true, data: /drive-videos/.test(g.duong) ? { items: ['HOAN_M1_1_GD1.webm', 'HOAN_M1_1_GD2.webm', 'HOAN_M1_1.webm'].map(n => ({ videoId: n, videoName: n, videoType: 'return' })).concat([{ videoId: 'd', videoName: 'DON_M1_1.webm', videoType: 'packing' }]) } : {} } })
     r = await cong('find_packing_videos').run({ ma: 'SPXVN0000009' }, { ...ctx, prisma: new Proxy({ returnOrder: { findMany: async () => [] }, onlineOrder: { findMany: async () => [] } } as any, { get: (t, k: string) => t[k] ?? prisma[k] }) })
     dung('video hai phần: nói rõ phần nào mở hộp, phần nào thử máy', r.video.map((v: any) => v.loai).join('|') === 'mở hàng hoàn — mới có phần 1 (mở hộp)|mở hàng hoàn — phần 2 (thử máy)|mở hàng hoàn|đóng gói', r.video)

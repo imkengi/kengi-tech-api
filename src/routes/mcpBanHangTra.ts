@@ -3,7 +3,7 @@ import { NoiDungCoAnh, ToolError } from '../lib/mcpTypes'
 import { goiLay, HAN_CONG_CU_MS } from '../lib/goiNoiBo'
 import { catBot, cauSoCu, chonKenh, dsKenh, gioChu, goTienTo, tenSan, thuNhoAnh } from '../lib/banHangAi'
 import { KET_CUC_VU_TRA } from '../lib/ketCucVuTra'
-import { laLoiKyThuat } from '../lib/lyDoTraHang'
+import { khachKeuMay, laLoiKyThuat } from '../lib/lyDoTraHang'
 import { lanNhanCuoi } from '../lib/nhanHangHoan'
 import { ketQuaKhieuNai, maVanDonTra, moTaKhieuNai } from '../lib/viecVuTra'
 import { TRAN_KHUNG_MOT_LAN, catKhungHinh, type NguonVideo } from '../lib/khungHinhVideo'
@@ -243,7 +243,7 @@ export const BAN_HANG_TRA_TOOLS: Tool[] = [
             const ct = d?.chiTiet || {}
             const kq = ketQuaKhieuNai(phieu.notes), nhan = lanNhanCuoi(phieu.notes)
             const videoKhach = linkVideoKhach(ct)
-            const keuHong = laLoiKyThuat(phieu.reason) || laLoiKyThuat(ct.khachLyDo), keuKhacBai = laKhacBaiDang(phieu.reason) || laKhacBaiDang(ct.khachLyDo)
+            const keuHong = laLoiKyThuat(phieu.reason) || laLoiKyThuat(ct.khachLyDo) || khachKeuMay(ct.khachGhiChu), keuKhacBai = laKhacBaiDang(phieu.reason) || laKhacBaiDang(ct.khachLyDo)
             const duLieu = {
                 phieu: phieu.code, san: tenSan(sanCuaPhieu(phieu.code)), gian: don?.channelName || null, ...(don?.channelId ? { kenhId: don.channelId } : {}), maDon: don?.orderNumber || phieu.originalInvoice,
                 vanDonDi: don?.trackingNumber || null, vanDonVe: maVanDonTra(phieu.notes), tienDon: don?.total ?? null, soTienTra: phieu.totalRefund || phieu.refundAmount || ct.soTienHoan || null,

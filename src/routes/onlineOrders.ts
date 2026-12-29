@@ -21,6 +21,7 @@ import { daDocLaiPhiCuoi, soPhiTuEscrow } from '../lib/phiShopeeHoanTat'
 import { moTaLoi } from '../lib/gomLoi'
 import { gomNhomDVVC, khoaNhomDVVC, tenNhomDVVC } from '../lib/dvvc'
 import { lyDoSanXacDinhLai } from '../lib/lyDoTraHang'
+import { coHan } from '../lib/coHan'
 import { anBiMatKenh, anBiMatKenhCuaDon } from '../lib/kenhAnToan'
 import { ketCucVuTra, demTheoKetCuc, trangTheoKetCuc, laKetCucVuTra } from '../lib/ketCucVuTra'
 import { laLoiTikTokGioiHan } from '../lib/congTaiChinhTikTok'
@@ -5039,7 +5040,7 @@ async function phieuTraMiiChoTram(prisma: any, don: any) {
         const { vuTraMiiCuaDon } = await import('../services/miiShopee')
         const x = await vuTraMiiCuaDon(prisma, don.orderNumber)
         if (!x) return null
-        const { laLoiKyThuat } = await import('../lib/lyDoTraHang')
+        const { khachKeuMay, laLoiKyThuat } = await import('../lib/lyDoTraHang')
         const dong: any[] = await prisma.onlineOrderItem.findMany({ where: { onlineOrderId: don.id }, select: { productName: true, sku: true, quantity: true } }).catch(() => [])
         const v = x.vu
         return {
@@ -5050,7 +5051,7 @@ async function phieuTraMiiChoTram(prisma: any, don: any) {
             lyDo: v.lyDo,
             lyDoViet: [v.lyDo, v.ghiChuKhach && `khách ghi: ${v.ghiChuKhach}`].filter(Boolean).join(' — ') || v.trangThaiGoc || null,
             benLoi: null,
-            loiKyThuat: laLoiKyThuat(v.lyDo) || laLoiKyThuat(v.ghiChuKhach),
+            loiKyThuat: laLoiKyThuat(v.lyDo) || khachKeuMay(v.ghiChuKhach),
             canGuiLai: v.phuongAn !== 'HOAN_TIEN',
             // tiền S-Retail hoàn NGƯỜI MUA theo giá bán lẻ — không phải tiền của mình, trạm quay không hiện
             soTien: 0,
@@ -5061,6 +5062,26 @@ async function phieuTraMiiChoTram(prisma: any, don: any) {
     } catch (e: any) {
         console.error('[Trạm quay] vụ trả Shopee MII:', e?.message || e)
         return null
+    }
+}
+
+/** Lời khách TỰ GHI ở vụ trả, hỏi thẳng sàn để người đứng trạm biết phải thử máy cái gì. Chỉ đọc, không lưu ở đâu. Trạm chỉ chờ
+ *  6 giây rồi quay luôn ⇒ sàn chậm quá 3 giây hoặc hỏng thì thôi, vẫn trả lý do như cũ. Khoá sắp hết hạn cũng thôi: lúc đó hỏi sàn
+ *  là phải làm mới khoá, đứt giữa chừng thì cả gian mất kết nối. */
+async function loiKhachTuSan(prisma: any, phieu: any): Promise<string[]> {
+    try {
+        const tiktok = laPhieuTikTok(phieu)
+        if (!phieu.channelId || !(tiktok || String(phieu.code || '').startsWith('RTN-SH-'))) return []
+        const k = await prisma.onlineChannel.findUnique({ where: { id: phieu.channelId }, select: { tokenExpiresAt: true } })
+        if (!k || (k.tokenExpiresAt && new Date(k.tokenExpiresAt).getTime() < Date.now() + 6 * 60_000)) return []
+        return await coHan('đọc lời khách', 3_000, async () => {
+            if (!tiktok) { const s = await shopeeChoPhieuTra(prisma, phieu); return [String((await s.shopee.getReturnDetailRaw(s.returnSn))?.text_reason || '')] }
+            const t = await tiktokChoPhieuTra(prisma, phieu)
+            return (await t.tiktok.layLichSuVuTra(t.returnId)).filter((x: any) => x?.role === 'BUYER').map((x: any) => String(x.note || ''))
+        }, { anHanMs: 300 })
+    } catch (e: any) {
+        console.warn('[Trạm quay] chưa đọc được lời khách ghi:', String(e?.message || e).slice(0, 200))
+        return []
     }
 }
 
@@ -5077,10 +5098,12 @@ router.get('/returns/theo-van-don', authMiddleware, requirePermission('packing.v
         const ma = String(req.query.ma || '').trim()
         if (ma.length < 5) { res.status(400).json({ success: false, error: 'Mã vận đơn quá ngắn' }); return }
         const { phieu, don } = await timVuTheoVanDon(prisma, ma)
-        const { dichLyDoTraHang, laLoiKyThuat, benLoiTraHang } = await import('../lib/lyDoTraHang')
+        const { dichLyDoTraHang, laLoiKyThuat, benLoiTraHang, gonLoiKhach, khachKeuMay } = await import('../lib/lyDoTraHang')
         const { ketQuaKhieuNai } = await import('../lib/viecVuTra')
         const huy = !!don && /^(CANCELLED|IN_CANCEL|cancelled)$/.test(String(don.status || '')) && !!don.shippedAt
         const phieuMii = phieu ? null : await phieuTraMiiChoTram(prisma, don)
+        const loiKhach = phieu ? await loiKhachTuSan(prisma, phieu) : []
+        const khachGhi = gonLoiKhach(loiKhach, phieu?.reason)
         res.json({
             success: true,
             data: {
@@ -5092,9 +5115,9 @@ router.get('/returns/theo-van-don', authMiddleware, requirePermission('packing.v
                     san: /^RTN-TT-/.test(phieu.code) ? 'TikTok' : /^RTN-SH-/.test(phieu.code) ? 'Shopee' : 'Online',
                     trangThai: phieu.status,
                     lyDo: phieu.reason || null,
-                    lyDoViet: dichLyDoTraHang(phieu.reason) || null,
+                    lyDoViet: [dichLyDoTraHang(phieu.reason), khachGhi && `khách ghi: ${khachGhi}`].filter(Boolean).join(' — ') || null,
                     benLoi: benLoiTraHang(phieu.reason),
-                    loiKyThuat: laLoiKyThuat(phieu.reason),
+                    loiKyThuat: laLoiKyThuat(phieu.reason) || khachKeuMay(loiKhach.join('\n')),
                     canGuiLai: /(?:^|\n)\s*Need return:\s*Có(?=\s|$)/.test(String(phieu.notes || '')),
                     soTien: phieu.totalRefund || 0,
                     sanPham: (phieu.items || []).map((i: any) => ({ ten: i.productName, sku: i.sku || null, sl: i.quantity })),

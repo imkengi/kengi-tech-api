@@ -67,6 +67,36 @@ export function laLoiKyThuat(r?: string | null): boolean {
     return /defective|malfunction|not work|n['’]t work|kh[oô]ng ho[aạ]t [dđ][oộ]ng|l[oỗ]i k[yỹ] thu[aậ]t|h[oỏ]ng ch[uứ]c n[aă]ng|kh[oô]ng l[eê]n ngu[oồ]n/i.test(goc)
 }
 
+const KHONG = '(?:khong|kong|khg|kh|ko|k|hok|chua|chang)'
+const KEU_MAY = [
+    // không lên điện · ko vào · chưa thể nóng · k xay nhuyễn…
+    new RegExp(`\\b${KHONG}(?: (?:the|co|duoc|dc|du|he|thay))? (?:len|vao|chay|quay|nong|lanh|soi|chin|nhuyen|nat|sang|hut|thoi|giu|hoat dong|ra (?:hoi|nuoc|gio|lua))\\b`),
+    // xay đá không được · bật mãi k lên
+    new RegExp(`\\b(?:xay|ep|say|nau|dun|ui|bat|mo|khoan|cat|thoi|hut|dung)(?: [a-z]+){0,2} ${KHONG} (?:duoc|dc|len|di|noi)\\b`),
+    /\b(?:bi|may) (?:loi|hu|hong)\b|\b(?:hang|sp|san pham) loi\b|\bkhet\b|\b(?:giat|ro|chap) dien\b|\bdien giat\b|\bqua (?:nong|nhiet)\b|\bnong qua\b|\btu (?:ngat|tat)\b/,
+]
+
+/**
+ * LỜI KHÁCH TỰ GHI có kêu máy hỏng / chạy sai không (29/12/2026) — chỉ dùng cho lời khách, mã lý do thì laLoiKyThuat.
+ * Khách hay bấm nhầm mục: chọn «khác mô tả» mà ghi «kêu to, có mùi khét». Nhìn mã thôi thì trạm không nhắc quay phần thử máy, tới
+ * lúc khiếu nại không có hình máy chạy. Đoán thừa tốn một lượt cắm điện, đoán thiếu mất bằng chứng ⇒ nghiêng về phía nhắc.
+ * Khách gõ không dấu nhiều nên so bản bỏ dấu; chữ bỏ dấu là ra nghĩa khác (cháy / chạy, ồn / on) thì so nguyên dấu.
+ */
+export function khachKeuMay(loi?: string | null): boolean {
+    const goc = String(loi || '').normalize('NFC').toLowerCase()
+    if (laLoiKyThuat(goc) || /(?<!\p{L})(?:ồn|cháy|chập|khói|kẹt)(?!\p{L})/u.test(goc)) return true
+    const tran = goc.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/g, 'd').replace(/\s+/g, ' ')
+    return KEU_MAY.some(r => r.test(tran))
+}
+
+/** Lời khách gọn trong MỘT dòng cho trạm quay (dòng này in lên video): bỏ câu chỉ chép lại lý do, bỏ câu lặp, che email + số điện thoại. */
+export function gonLoiKhach(loi: string[], lyDo?: string | null, tran = 80): string | null {
+    const daCo = new Set(['', String(lyDo || '').trim().toLowerCase()])
+    const cau = loi.flatMap(x => x.split(/\n+/)).map(x => x.replace(/\s+/g, ' ').trim()).filter(x => !daCo.has(x.toLowerCase()) && daCo.add(x.toLowerCase()))
+    const s = cau.join('. ').replace(/\S+@\S+/g, '(email)').replace(/\+?\d(?:[ .-]?\d){8,}/g, '(số điện thoại)')
+    return s.length > tran ? `${[...s].slice(0, tran).join('').trimEnd()}…` : s || null
+}
+
 /** Bên có lỗi theo lý do trả — cùng bảng với web (ChiTietVuTra.chieuLyDo). null = không rõ. */
 export function benLoiTraHang(r?: string | null): 'shop' | 'khach' | 'van_chuyen' | null {
     const ma = String(r || '').trim().toUpperCase()
