@@ -1,7 +1,7 @@
 import crypto from 'crypto'
 import { NoiDungCoAnh, ToolError, type Tool, type ToolCtx } from '../lib/mcpTypes'
 import { goiLay, goiNoiBo, cauLoi, HAN_CONG_CU_MS } from '../lib/goiNoiBo'
-import { catBot, chonKenh, dsMa, matKetNoi, soKhoChuaTin, tenSan, thuNhoAnh } from '../lib/banHangAi'
+import { catBot, cauDanhMucCu, chonKenh, dsMa, matKetNoi, soKhoChuaTin, tenSan, thuNhoAnh } from '../lib/banHangAi'
 import { timHangKho } from '../lib/shopeeTuQuan'
 import { timUngVien } from '../lib/shopeeThaoTac'
 import { taiAnhVe } from '../lib/khungAnh'
@@ -202,9 +202,10 @@ const NOI_DUNG: Tool[] = [
         },
         run: async (a, ctx) => {
             const k = await chonKenh(ctx.prisma, a?.kenh, { san: ['shopee', 'tiktok', 'lazada'], viec: 'đăng hàng' })
+            const cu = await cauDanhMucCu(ctx.prisma, [k]) // danh mục cũ ⇒ hàng đã đăng hiện thành «chưa có trên gian»
             const r = await timUngVien(ctx.prisma, k.id, { query: a?.tu_khoa, nhomHang: a?.nhom_hang, chiDuDieuKien: a?.chi_du_dieu_kien === true, lim: kepSo(a?.limit, 20, 1, 60) })
             return {
-                gian: `${k.name} (${tenSan(k.platform)})`, soMaDaCoTrenGian: r.soListingDaCo, ...(r.chamTran ? { chuY: `Mới quét ${r.soQuet} mã trong kho — lọc theo tu_khoa / nhom_hang để tìm phần còn lại.` } : {}),
+                gian: `${k.name} (${tenSan(k.platform)})`, ...(cu ? { canhBao: cu } : {}), soMaDaCoTrenGian: r.soListingDaCo, ...(r.chamTran ? { chuY: `Mới quét ${r.soQuet} mã trong kho — lọc theo tu_khoa / nhom_hang để tìm phần còn lại.` } : {}),
                 ungVien: r.ungVien.map((u: any) => ({ sku: u.sku, ten: u.ten, nhom: u.nhomHang || null, giaVon: u.giaVon, giaBanLe: u.giaBanLe, tonBanDuoc: u.tonBanDuoc, soAnh: u.soAnh, moTaDai: u.doDaiMoTa, thieu: u.thieu })),
                 buocTiep: `${{ shopee: 'shopee_suggest_price → shopee_category_suggest → shopee_create_listing', tiktok: 'tiktok_listing_options → tiktok_create_draft_listing', lazada: 'lazada_listing_options → lazada_create_listing' }[k.platform]}. Đăng cần cân nặng gói: get_package_size.`,
             }

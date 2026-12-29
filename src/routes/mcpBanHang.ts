@@ -4,8 +4,9 @@ import { getStorePrisma, registryPrisma } from '../lib/prisma'
 import type { Tool, ToolCtx } from '../lib/mcpTypes'
 import { ToolError } from '../lib/mcpTypes'
 import { cauLoi, goiNoiBo } from '../lib/goiNoiBo'
-import { cauSoCu, docMaPhieu, docVePhieu, dsKenh, gioChu, gioVnTrong, matKetNoi, soKhoChuaTin, tenSan } from '../lib/banHangAi'
+import { cauDanhMucCu, cauSoCu, docMaPhieu, docVePhieu, dsKenh, gioChu, gioVnTrong, matKetNoi, soKhoChuaTin, tenSan } from '../lib/banHangAi'
 import { cauNangLenSan } from '../lib/shopeePilot'
+import { chonKenhShopee } from '../lib/shopeeTuQuan'
 import { docDonSapTre } from '../lib/nhacDonSapTre'
 import { tinhViecCanLam } from '../lib/viecCanLam'
 import { khoChoDuyetSql } from '../lib/choDuyetChat'
@@ -19,7 +20,7 @@ import { TOOLS, mcpAuth, resolveActor, taoXuLyMcp, type LoiMauMcp } from './mcp'
 import { BAN_HANG_DON_TOOLS } from './mcpBanHangDon'
 import { BAN_HANG_TRA_TOOLS } from './mcpBanHangTra'
 import { BAN_HANG_CHAT_TOOLS } from './mcpBanHangChat'
-import { BAN_HANG_HANG_TOOLS } from './mcpBanHangHang'
+import { BAN_HANG_HANG_TOOLS, cuaPilot } from './mcpBanHangHang'
 import { BAN_HANG_KM_TOOLS, tinhTrangPilot } from './mcpBanHangKm'
 
 /* ═══ CỬA MCP BÁN HÀNG TRÊN SÀN — POST /api/mcp/ban-hang (28/12/2026) ═════════════════════════════════════════════════════
@@ -64,7 +65,7 @@ const TONG_QUAN: Tool = {
             ten: k.name, san: tenSan(k.platform), dongBoCuoi: gioChu(k.dongBoCuoi),
             ...(matKetNoi(k) ? { canhBao: k.coToken ? `mất kết nối từ ${gioChu(k.tokenHetHan)}` : 'chưa kết nối' } : {}),
         }))
-        const soCu = kenh && cauSoCu(kenh)
+        const soCu = kenh && cauSoCu(kenh), hangCu = kenh && await phan('danh mục hàng trên gian', () => cauDanhMucCu(ctx.prisma, kenh))
         if (gian?.some(g => 'canhBao' in g)) nenLam.push('Có gian mất kết nối: báo chủ shop kết nối lại ở Đơn Hàng Online → Kênh bán hàng. AI không tự làm được.')
 
         const don = await phan('đơn chờ làm', async () => {
@@ -97,7 +98,7 @@ const TONG_QUAN: Tool = {
             if (t) pilot[tenSan(s)] = { gian: t.gian ?? null, cheDo: t.cheDo ?? t.trangThai, nhapChoDuyet: t.nhapChoDuyet ?? 0, ...(t.ketNoi ? { ketNoi: t.ketNoi } : {}), ...(t.nhapChoDuyet ? { duyetO: t.duyetO } : {}) }
         }
         return {
-            ...(soCu ? { canhBaoSoLieu: soCu } : {}), ...(khongDocDuoc.length ? { khongDocDuoc: `KHÔNG đọc được: ${[...new Set(khongDocDuoc)].join(', ')} — đừng coi là không có việc` } : {}),
+            ...(soCu ? { canhBaoSoLieu: soCu } : {}), ...(hangCu ? { canhBaoDanhMuc: hangCu } : {}), ...(khongDocDuoc.length ? { khongDocDuoc: `KHÔNG đọc được: ${[...new Set(khongDocDuoc)].join(', ')} — đừng coi là không có việc` } : {}),
             // «đơn sàn chờ xử lý» của Việc Cần Làm đếm cả đơn đã xác nhận mà vẫn giục xác nhận — donCanGiao ngay trên đã tách rõ
             ...(so ? { canhBaoSoKho: `SỔ KHO CHƯA TIN ĐƯỢC: ${so.cau}. Đừng kết luận hết hàng, đừng giữ hay huỷ đơn vì tồn; push_channel_stock không chạy cho tới khi chủ shop nhập hàng / kiểm kho (gọi nó để lấy danh sách cần kiểm).` } : {}),
             gian, donCanGiao: don, viecKhac: viec && don ? viec.filter(v => v.ma !== 'don-san-cho') : viec, nhapChatChoDuyet: nhapChat, ...(Object.keys(pilot).length ? { pilot } : {}), nenLam,
@@ -122,6 +123,15 @@ const CAU_DUOI_SAN = ' Riêng mã đang bán DƯỚI giá sàn thì nâng thẳn
 const THEM_CHO_AI: Record<string, (t: Tool) => Partial<Tool>> = {
     shopee_update_price: t => ({ description: t.description + CAU_DUOI_SAN }),
     lazada_update_price: t => ({ description: t.description + CAU_DUOI_SAN }),
+    // Chống đăng trùng chỉ soát danh mục trong Kengi, Shopee không chặn hộ (TikTok, Lazada đọc thẳng sàn lúc đăng) ⇒ danh mục cũ thì chưa đăng
+    shopee_create_listing: t => cuaPilot(TIEN_ICH_SHOPEE_PILOT, [{
+        ...t, run: async (a, ctx) => {
+            const ch = await chonKenhShopee(ctx.prisma, a?.kenh)
+            const cu = await cauDanhMucCu(ctx.prisma, [{ id: ch.id, name: ch.name, platform: 'shopee', coToken: true, tokenHetHan: ch.tokenExpiresAt || null }])
+            if (cu) throw new ToolError(`Chưa đăng vì chưa chắc mã này đã có trên gian hay chưa. ${cu}`)
+            return t.run(a, ctx)
+        },
+    }])[0]!,
     lazada_suggest_price: t => ({
         run: async (a, ctx) => {
             const d: any = await t.run(a, ctx), nang = cauNangLenSan(Number(d?.giaGoc), Number(d?.giaSan))
@@ -161,7 +171,7 @@ const LOI_DAN = [
 const LOI_MAU: LoiMauMcp[] = [
     {
         name: 'buoi_sang', title: 'Việc bán hàng buổi sáng', description: 'Rà đơn, trả hàng, chat, hàng hết rồi báo một bảng ngắn',
-        noiDung: () => 'Làm việc bán hàng buổi sáng cho shop:\n1. selling_overview. Có canhBaoSoLieu thì sync_channel_orders các gian đó trước.\n2. list_orders_to_ship: tách đơn quá hạn, đơn tới hạn hôm nay. Gọi confirm_orders ở chế độ xem trước cho các đơn chờ xác nhận.\n3. list_returns với xem_han: true, xếp theo hạn trả lời.\n4. list_chats (chi_chua_tra_loi: true) từng gian Shopee, TikTok; soạn câu bằng draft_chat_reply cho câu nào chắc chắn.\n5. Báo tôi một bảng ngắn: việc nào đã soạn xong chờ tôi bấm, việc nào cần tôi quyết. Chưa làm thật việc nào khi tôi chưa đồng ý.',
+        noiDung: () => 'Làm việc bán hàng buổi sáng cho shop:\n1. selling_overview. Có canhBaoSoLieu hay canhBaoDanhMuc thì sync_channel_orders các gian đó trước.\n2. list_orders_to_ship: tách đơn quá hạn, đơn tới hạn hôm nay. Gọi confirm_orders ở chế độ xem trước cho các đơn chờ xác nhận.\n3. list_returns với xem_han: true, xếp theo hạn trả lời.\n4. list_chats (chi_chua_tra_loi: true) từng gian Shopee, TikTok; soạn câu bằng draft_chat_reply cho câu nào chắc chắn.\n5. Báo tôi một bảng ngắn: việc nào đã soạn xong chờ tôi bấm, việc nào cần tôi quyết. Chưa làm thật việc nào khi tôi chưa đồng ý.',
     },
     {
         name: 'xu_ly_tra_hang', title: 'Xử lý các vụ trả hàng', description: 'Đọc từng vụ, xem ảnh và video, soạn khiếu nại',

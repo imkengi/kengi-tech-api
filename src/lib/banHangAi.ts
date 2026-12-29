@@ -2,6 +2,7 @@ import crypto from 'crypto'
 import { ToolError } from './mcpTypes'
 import { moKhoMe } from './khoMe'
 import { hangKhoDangBan } from './dayTonLenSan'
+import { LISTING_DANG_BAN } from './chatbotSanPham'
 import type { AuthPayload } from '../middleware/auth'
 
 /* ═══ PHẦN DÙNG CHUNG CỦA CÔNG CỤ BÁN HÀNG CHO AI (28/12/2026) — routes/mcpBanHang*.ts ═══════════════════════════════════
@@ -78,6 +79,24 @@ export function cauSoCu(ds: KenhGon[], congCu = 'sync_channel_orders', bayGio = 
         mat.length ? `${mat.map(k => `«${k.name}»`).join(', ')} mất kết nối nên số mới không về Kengi — xem trên trang của sàn, báo chủ shop kết nối lại` : '',
     ].filter(Boolean)
     return cau.length ? `SỐ CÓ THỂ THIẾU: ${cau.join('. ')}.` : null
+}
+
+const DANH_MUC_CU_MS = 24 * 3600_000
+/** Danh mục hàng của gian (giá, tồn trên sàn, tin nào đang có) hơn một ngày chưa kéo lại ⇒ một câu nói gian nào, làm gì; còn mới ⇒ null.
+ *  Máy chỉ tự kéo ĐƠN; danh mục về theo lượt Đồng bộ trọn gian ⇒ «đồng bộ lần cuối» vẫn mới trong khi danh mục đứng im nhiều ngày.
+ *  Xét theo số đông của gian: đẩy tồn / đổi giá một mã đóng giờ mới cho riêng mã đó, còn tin đã gỡ trên sàn giữ giờ cũ mãi. */
+export async function cauDanhMucCu(prisma: any, ds: Pick<KenhGon, 'id' | 'name' | 'platform' | 'coToken' | 'tokenHetHan'>[], bayGio = Date.now()): Promise<string | null> {
+    const gian = ds.filter(k => k.platform !== 'mii' && !matKetNoi(k, bayGio))
+    if (!gian.length) return null
+    const where = { channelId: { in: gian.map(k => k.id) }, status: { in: LISTING_DANG_BAN } }
+    const tat: any[] = await prisma.onlineProduct.groupBy({ by: ['channelId'], where, _count: { _all: true } })
+    const cu: any[] = await prisma.onlineProduct.groupBy({
+        by: ['channelId'], where: { ...where, OR: [{ syncedAt: null }, { syncedAt: { lt: new Date(bayGio - DANH_MUC_CU_MS) } }] }, _count: { _all: true }, _max: { syncedAt: true },
+    })
+    const cua = (x: any[], id: string) => x.find(y => y.channelId === id)
+    const ten = gian.filter(k => (cua(cu, k.id)?._count._all || 0) * 2 > (cua(tat, k.id)?._count._all || 0))
+        .map(k => `«${k.name}» (${tenSan(k.platform)}) từ ${gioChu(cua(cu, k.id)._max.syncedAt) || 'chưa rõ lúc nào'}`)
+    return ten.length ? `DANH MỤC HÀNG TRÊN GIAN ĐÃ CŨ: ${ten.join('; ')}. Giá, tồn, tin đăng trên sàn có thể đã khác — gọi sync_channel_orders cho gian đó trước khi đăng hàng, đổi giá hay trả lời khách về giá.` : null
 }
 
 const boDau = (s: string) => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/gi, 'd').toLowerCase().trim()

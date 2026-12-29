@@ -15,7 +15,7 @@ import { BAN_HANG_DON_TOOLS, cachGiaoShopee, laiCuaDon, lyDoKhongHuy, lyDoKhongX
 import { soatO, videoThuocVu } from '../src/routes/mcpBanHangTra'
 import { khoaViec } from '../src/routes/mcpBanHangHang'
 import { khoaSku, mocVN, soatFlash, ttFlash } from '../src/routes/mcpBanHangKm'
-import { TRAN_TONG_ANH, buocCua, cauSoCu, gioVnTrong, docMaPhieu, docVePhieu, hangCuaDon, matKetNoi, soKhoChuaTin, taoVePhieu } from '../src/lib/banHangAi'
+import { TRAN_TONG_ANH, buocCua, cauDanhMucCu, cauSoCu, gioVnTrong, docMaPhieu, docVePhieu, hangCuaDon, matKetNoi, soKhoChuaTin, taoVePhieu } from '../src/lib/banHangAi'
 import { chonSoDo, docGoiDaKhai, goiTuShopee } from '../src/lib/goiHangDaKhai'
 import { HAN_CONG_CU_MS, TIEU_DE_VE, _soVe, duocGoiNoiBo, nhanVe, phatVe } from '../src/lib/goiNoiBo'
 import { dungThuocTinh, moTaTikTok } from '../src/lib/dangNhapTikTok'
@@ -198,6 +198,19 @@ async function main() {
     dung('số cũ: 4 giờ chưa kéo, chưa kéo lần nào ⇒ nêu gian và công cụ phải gọi', /«Gian A» đồng bộ lần cuối .*sync_channel_orders/.test(cu3({ dongBoCuoi: new Date(GIO - 4 * 3600_000) }) || '') && /chưa đồng bộ lần nào.*sync_returns/.test(cu3({ dongBoCuoi: null }, 'sync_returns') || ''))
     dung('số cũ: chưa nối, token chết hơn một ngày ⇒ mất kết nối, không bảo đồng bộ', [{ coToken: false }, { tokenHetHan: new Date(GIO - 25 * 3600_000) }].every(o => /mất kết nối/.test(cu3(o) || '') && !/sync_/.test(cu3(o) || '')))
     dung('số cũ: MII đọc từ tệp, không có token ⇒ không phải mất kết nối', cu3({ platform: 'mii', coToken: false, tokenHetHan: null }) === null)
+    // Danh mục hàng: máy chỉ tự kéo ĐƠN nên gian vẫn hiện «vừa đồng bộ» trong khi giá, tồn, tin đăng đứng im
+    const GIO_MOI = new Date(GIO - 3600_000), GIO_CU = new Date(GIO - 5 * 86400_000)
+    const nhomTin = (tin: any[]) => ({ groupBy: async (q: any) => {
+        const moc = q.where.OR?.[1]?.syncedAt.lt, ds = tin.filter(x => q.where.channelId.in.includes(x.k) && q.where.status.in.includes(x.s || 'NORMAL') && (!moc || (q.where.OR[0].syncedAt === null && x.t === null) || (x.t && x.t < moc)))
+        return [...new Set(ds.map(x => x.k))].map(k => { const c = ds.filter(x => x.k === k); return { channelId: k, _count: { _all: c.length }, _max: { syncedAt: c.reduce((m: any, x) => x.t && (!m || x.t > m) ? x.t : m, null) } } })
+    } })
+    const dmCu = (tin: any[], o: any = {}) => cauDanhMucCu({ onlineProduct: nhomTin(tin) }, [gianK(o), gianK({ id: 'k2', name: 'Gian B', platform: 'tiktok' })], GIO)
+    const tinCu = [{ k: 'k', t: GIO_CU }, { k: 'k', t: new Date(+GIO_CU - 86400_000) }, { k: 'k', t: GIO_MOI }]
+    const dm1 = await dmCu([...tinCu, { k: 'k2', t: GIO_MOI }])
+    dung('danh mục cũ: quá nửa số tin đang bán chưa kéo lại ⇒ nêu gian, mốc kéo gần nhất, công cụ phải gọi; gian mới thì không nêu', /«Gian A» \(Shopee\) từ 10:00 31\/12\/2026/.test(dm1 || '') && /sync_channel_orders/.test(dm1 || '') && !/Gian B/.test(dm1 || ''), dm1)
+    dung('danh mục cũ: chỉ một tin cũ (đã gỡ trên sàn), hoặc gian chưa có tin nào ⇒ không kêu', await dmCu([{ k: 'k', t: GIO_CU }, { k: 'k', t: GIO_MOI }, { k: 'k2', t: GIO_MOI }]) === null && await dmCu([]) === null)
+    dung('danh mục cũ: tin đã ẩn / đã xoá không tính; tin chưa từng ghi giờ là cũ', await dmCu([{ k: 'k', t: GIO_CU, s: 'DELETED' }, { k: 'k', t: GIO_CU, s: 'DELETED' }, { k: 'k', t: GIO_MOI }]) === null && /«Gian A» \(Shopee\) từ chưa rõ lúc nào/.test(await dmCu([{ k: 'k', t: null }]) || ''))
+    dung('danh mục cũ: gian mất kết nối, gian MII không bảo đồng bộ', await dmCu(tinCu, { coToken: false }) === null && await dmCu(tinCu, { platform: 'mii' }) === null)
     const hanCua = async (externalStatus: string) => { kho = [don('A1', { externalStatus, shipByDate: new Date(0) })]; return JSON.stringify(await chay('get_order', { don: 'A1' })).includes('"hanGiao":"07:00 01/01/1970"') }
     const chuCua = async (externalStatus: string) => { kho = [don('A1', { externalStatus })]; return JSON.stringify((await chay('get_order', { don: 'A1' })).hang) }
     dung('hàng chưa nối kho: đơn đang làm thì báo; đơn huỷ / xin huỷ Kengi không đi nối nữa nên không báo oan', /chưa nối/.test(await chuCua('READY_TO_SHIP')) && !/chưa nối/.test(await chuCua('IN_CANCEL')) && !/chưa nối/.test(await chuCua('CANCELLED')))
@@ -398,6 +411,23 @@ async function main() {
     const tqSo: any = await cong('selling_overview').run({}, { ...ctx, prisma: new Proxy({ onlineProduct: { findMany: async () => banTren(12, 8) } } as any, { get: (t, k: string) => t[k] ?? demBa(false)[k] }) })
     dung('tổng quan: sổ kho sai cả loạt thì nói ngay, dặn đừng huỷ đơn vì tồn; sổ ổn thì im', /12\/20 .*Đừng kết luận hết hàng, đừng giữ hay huỷ đơn/.test(tqSo.canhBaoSoKho) && !tq1.canhBaoSoKho && !/sổ kho/.test(tq1.khongDocDuoc || ''), [tqSo.canhBaoSoKho, tq1.khongDocDuoc])
 
+    // Danh mục cũ: tổng quan nói ngay, tìm hàng để đăng thì cảnh báo, đăng Shopee thì dừng (Shopee không chặn hộ tin trùng)
+    const gianDm = [{ id: 'k1', name: 'Gian Thử', platform: 'shopee', shopId: '1', status: 'active', accessToken: 'x', tokenExpiresAt: new Date(Date.now() + 3600_000), lastSyncAt: new Date() }]
+    const ctxDm = (t: Date | null, hong = false): any => ({ ...ctx, prisma: new Proxy({
+        onlineChannel: { findMany: async () => gianDm }, onlineProduct: { ...demBa(false).x, groupBy: hong ? async () => { throw new Error('đứt') } : nhomTin([{ k: 'k1', t }]).groupBy },
+        branch: { count: async () => 1, findMany: async () => [{ id: 'b', isMain: true }], findFirst: async () => ({ id: 'b', isMain: true }) },
+    } as any, { get: (x, k: string) => x[k] ?? demBa(false)[k] }) })
+    const NAY = new Date(), XUA = new Date(Date.now() - 3 * 86400_000)
+    datDemTienIch('THU', [])
+    const [dmA, dmB, dmC]: any[] = [await cong('selling_overview').run({}, ctxDm(XUA)), await cong('selling_overview').run({}, ctxDm(NAY)), await cong('selling_overview').run({}, ctxDm(NAY, true))]
+    dung('tổng quan: danh mục cũ thì nói ngay dù đơn vừa đồng bộ; còn mới thì im; đọc hỏng thì báo là không đọc được', /«Gian Thử»/.test(dmA.canhBaoDanhMuc) && !dmA.canhBaoSoLieu && !('canhBaoDanhMuc' in dmB) && /danh mục hàng/.test(dmC.khongDocDuoc) && !('canhBaoDanhMuc' in dmC), [dmA.canhBaoDanhMuc, dmC.khongDocDuoc])
+    const [uvCu, uvMoi]: any[] = [await cong('listing_candidates').run({ kenh: 'k1' }, ctxDm(XUA)), await cong('listing_candidates').run({ kenh: 'k1' }, ctxDm(NAY))]
+    dung('tìm hàng để đăng: danh mục cũ ⇒ cảnh báo, vì hàng đã đăng hiện thành chưa có trên gian', /ĐÃ CŨ/.test(uvCu.canhBao) && !('canhBao' in uvMoi), [uvCu, uvMoi])
+    datDemTienIch('THU', ['shopee_pilot'])
+    const dangThu = (t: Date) => loiCua(() => cong('shopee_create_listing').run({ kenh: 'k1', sku: 'KHONG-CO', category_id: 1, can_nang_gram: 100, chay_thu: true }, ctxDm(t)))
+    const [dangCu, dangMoi] = [await dangThu(XUA), await dangThu(NAY)]
+    dung('đăng Shopee: danh mục cũ ⇒ chưa đăng, bảo đồng bộ; danh mục mới ⇒ đi tiếp vào công cụ chung', /^Chưa đăng .*sync_channel_orders/.test(dangCu) && !!dangMoi && !/ĐÃ CŨ/.test(dangMoi), [dangCu, dangMoi])
+
     // Rút nháp: chỉ nháp AI lập
     const khoP: any = khoBoNho(), nhap = (id: string, khoa: string) => ({ id, kind: 'price', title: 'x', risk: 'low', status: 'draft', idempotencyKey: khoa, createdBy: 'x', createdAt: Date.now(), updatedAt: Date.now(), data: {} })
     for (const [id, k] of [['p1', 'ai:price:1'], ['p2', 'cycle:price:1'], ['p3', 'nguoi:1']]) await khoP.taoKeHoach(nhap(id!, k!))
@@ -454,6 +484,7 @@ async function main() {
     TOOLS_BAN_HANG.forEach(t => gom(t.inputSchema))
     const la = [['lời dặn', dan], ...mau.map((p, i) => [`câu mẫu ${p.name}`, loiMau[i]!]), ...TOOLS_BAN_HANG.map(t => [t.name, `${t.description} ${JSON.stringify(t.inputSchema)}`])]
         .flatMap(([noi, s]) => [...new Set(String(s).match(/\b[a-z]+(?:_[a-z0-9]+)+\b/g) || [])].filter(x => !BIET.has(x)).map(x => `${noi}: ${x}`))
+    dung('câu mẫu buổi sáng: danh mục hàng cũ cũng phải đồng bộ trước', /canhBaoDanhMuc thì sync_channel_orders/.test(loiMau[mau.findIndex(p => p.name === 'buoi_sang')]!))
     dung('7 câu mẫu; không chỗ nào nhắc công cụ mà cửa này không có', mau.length === 7 && loiMau.every(x => x.length > 80) && !la.length, la)
 
     // ─── 7. Câu lỗi ─────────────────────────────────────────────────────────────────────
