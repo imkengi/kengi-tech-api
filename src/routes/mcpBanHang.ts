@@ -4,7 +4,7 @@ import { getStorePrisma, registryPrisma } from '../lib/prisma'
 import type { Tool, ToolCtx } from '../lib/mcpTypes'
 import { ToolError } from '../lib/mcpTypes'
 import { cauLoi, goiNoiBo } from '../lib/goiNoiBo'
-import { cauDanhMucCu, cauSoCu, docMaPhieu, docVePhieu, dsKenh, gioChu, gioVnTrong, matKetNoi, soKhoChuaTin, tenSan } from '../lib/banHangAi'
+import { cauDanhMucCu, cauSoCu, docMaPhieu, docVePhieu, donChoXacNhan, dsKenh, gioChu, gioVnTrong, keDonDeLau, matKetNoi, soKhoChuaTin, tenSan } from '../lib/banHangAi'
 import { cauNangLenSan } from '../lib/shopeePilot'
 import { chonKenhShopee } from '../lib/shopeeTuQuan'
 import { docDonSapTre } from '../lib/nhacDonSapTre'
@@ -69,13 +69,15 @@ const TONG_QUAN: Tool = {
         if (gian?.some(g => 'canhBao' in g)) nenLam.push('Có gian mất kết nối: báo chủ shop kết nối lại ở Đơn Hàng Online → Kênh bán hàng. AI không tự làm được.')
 
         const don = await phan('đơn chờ làm', async () => {
-            const t = (await docDonSapTre(ctx.prisma)).tong
+            const t = (await docDonSapTre(ctx.prisma)).tong, c = await donChoXacNhan(ctx.prisma, kenh || [])
             return {
+                choXacNhan: c.chamTran ? `hơn ${c.tong}` : c.tong, ...(c.deLau.length ? { chuaXacNhanDaLau: keDonDeLau(c.deLau) } : {}),
                 quaHanGiao: t.quaHan, quaHanMaChuaXacNhan: t.quaHanChuaVd, toiHanHomNay: t.sapToi, toiHanHomNayMaChuaXacNhan: t.sapToiChuaVd,
                 tiktokChoGui: t.tiktokChoGui, treoQua3Ngay: t.quaHanCu,
             }
         })
-        if (don && (don.quaHanGiao || don.toiHanHomNay || don.tiktokChoGui)) nenLam.push('Đơn chờ giao: list_orders_to_ship → confirm_orders (xem trước) → get_shipping_labels.')
+        if (don && (don.choXacNhan || don.quaHanGiao || don.toiHanHomNay || don.tiktokChoGui)) nenLam.push('Đơn chờ giao: list_orders_to_ship → confirm_orders (xem trước) → get_shipping_labels.')
+        if (don?.chuaXacNhanDaLau) nenLam.unshift('GẤP — đơn ở chuaXacNhanDaLau quá hạn giao, hoặc đặt hơn 3 ngày, mà CHƯA ai xác nhận: báo chủ shop ngay, hỏi người kho còn hàng không. Còn thì confirm_orders (xem trước), hết thì cancel_order (xem trước). Đơn Lazada: nhờ người làm trên Lazada Seller Center.')
 
         const so = await phan('sổ kho', () => soKhoChuaTin(ctx.prisma))
         const viec = await phan('việc cần làm', async () => {
@@ -102,7 +104,7 @@ const TONG_QUAN: Tool = {
             // «đơn sàn chờ xử lý» của Việc Cần Làm đếm cả đơn đã xác nhận mà vẫn giục xác nhận — donCanGiao ngay trên đã tách rõ
             ...(so ? { canhBaoSoKho: `SỔ KHO CHƯA TIN ĐƯỢC: ${so.cau}. Đừng kết luận hết hàng, đừng giữ hay huỷ đơn vì tồn; push_channel_stock không chạy cho tới khi chủ shop nhập hàng / kiểm kho (gọi nó để lấy danh sách cần kiểm).` } : {}),
             gian, donCanGiao: don, viecKhac: viec && don ? viec.filter(v => v.ma !== 'don-san-cho') : viec, nhapChatChoDuyet: nhapChat, ...(Object.keys(pilot).length ? { pilot } : {}), nenLam,
-            luuY: 'TikTok / Lazada chưa có hạn giao trong Kengi nên chỉ đếm số đơn chờ. treoQua3Ngay thường là đơn đã giao xong mà sàn chưa đổi trạng thái.',
+            luuY: 'TikTok / Lazada chưa có hạn giao trong Kengi: đơn đặt hơn 3 ngày mà chưa xác nhận thì kê ở chuaXacNhanDaLau. treoQua3Ngay, trừ các đơn đó, thường là đơn đã giao xong mà sàn chưa đổi trạng thái.',
         }
     },
 }
@@ -171,7 +173,7 @@ const LOI_DAN = [
 const LOI_MAU: LoiMauMcp[] = [
     {
         name: 'buoi_sang', title: 'Việc bán hàng buổi sáng', description: 'Rà đơn, trả hàng, chat, hàng hết rồi báo một bảng ngắn',
-        noiDung: () => 'Làm việc bán hàng buổi sáng cho shop:\n1. selling_overview. Có canhBaoSoLieu hay canhBaoDanhMuc thì sync_channel_orders các gian đó trước.\n2. list_orders_to_ship: tách đơn quá hạn, đơn tới hạn hôm nay. Gọi confirm_orders ở chế độ xem trước cho các đơn chờ xác nhận.\n3. list_returns với xem_han: true, xếp theo hạn trả lời.\n4. list_chats (chi_chua_tra_loi: true) từng gian Shopee, TikTok; soạn câu bằng draft_chat_reply cho câu nào chắc chắn.\n5. Báo tôi một bảng ngắn: việc nào đã soạn xong chờ tôi bấm, việc nào cần tôi quyết. Chưa làm thật việc nào khi tôi chưa đồng ý.',
+        noiDung: () => 'Làm việc bán hàng buổi sáng cho shop:\n1. selling_overview. Có canhBaoSoLieu hay canhBaoDanhMuc thì sync_channel_orders các gian đó trước.\n2. list_orders_to_ship: tách đơn để lâu chưa ai xác nhận, đơn quá hạn, đơn tới hạn hôm nay. Gọi confirm_orders ở chế độ xem trước cho các đơn chờ xác nhận.\n3. list_returns với xem_han: true, xếp theo hạn trả lời.\n4. list_chats (chi_chua_tra_loi: true) từng gian Shopee, TikTok; soạn câu bằng draft_chat_reply cho câu nào chắc chắn.\n5. Báo tôi một bảng ngắn: việc nào đã soạn xong chờ tôi bấm, việc nào cần tôi quyết. Chưa làm thật việc nào khi tôi chưa đồng ý.',
     },
     {
         name: 'xu_ly_tra_hang', title: 'Xử lý các vụ trả hàng', description: 'Đọc từng vụ, xem ảnh và video, soạn khiếu nại',

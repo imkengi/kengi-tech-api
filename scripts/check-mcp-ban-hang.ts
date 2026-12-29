@@ -15,7 +15,7 @@ import { BAN_HANG_DON_TOOLS, cachGiaoShopee, laiCuaDon, lyDoKhongHuy, lyDoKhongX
 import { soatO, videoKhachCuaVu, videoThuocVu } from '../src/routes/mcpBanHangTra'
 import { khoaViec } from '../src/routes/mcpBanHangHang'
 import { khoaSku, mocVN, soatFlash, ttFlash } from '../src/routes/mcpBanHangKm'
-import { TRAN_TONG_ANH, buocCua, cauDanhMucCu, cauSoCu, gioVnTrong, docMaPhieu, docVePhieu, hangCuaDon, matKetNoi, soKhoChuaTin, taoVePhieu } from '../src/lib/banHangAi'
+import { TRAN_TONG_ANH, buocCua, cauDanhMucCu, cauSoCu, donChoXacNhan, gioVnTrong, docMaPhieu, docVePhieu, hangCuaDon, keDonDeLau, matKetNoi, soKhoChuaTin, taoVePhieu } from '../src/lib/banHangAi'
 import { chonSoDo, docGoiDaKhai, goiTuShopee } from '../src/lib/goiHangDaKhai'
 import { baiTuShopee, baiTuTikTok, docBaiDang, lanXemAnh, timBaiDang } from '../src/lib/baiDangTrenSan'
 import { HAN_CONG_CU_MS, TIEU_DE_VE, _soVe, duocGoiNoiBo, nhanVe, phatVe } from '../src/lib/goiNoiBo'
@@ -121,6 +121,10 @@ async function main() {
     dung('huỷ vì hết hàng: đúng các bước sàn còn cho huỷ', giong(luoi(o => lyDoKhongHuy(o, 'het_hang') === null), ['shopee:UNPAID', 'shopee:READY_TO_SHIP', 'shopee:PROCESSED', 'tiktok:UNPAID', 'tiktok:ON_HOLD', 'tiktok:AWAITING_SHIPMENT', 'tiktok:AWAITING_COLLECTION']))
     dung('huỷ theo yêu cầu khách: TikTok không nhận lý do này', giong(luoi(o => lyDoKhongHuy(o, 'khach_yeu_cau') === null), ['shopee:UNPAID', 'shopee:READY_TO_SHIP', 'shopee:PROCESSED']))
     dung('đơn đã trả hàng (Kengi "returned", sàn vẫn COMPLETED) không bị coi là đã giao', buocCua({ status: 'returned', externalStatus: 'COMPLETED' }) === 'da_huy' && buocCua({ status: 'COMPLETED', externalStatus: 'COMPLETED' }) === 'da_giao')
+    const buocLz = (status: string, externalStatus: string, platform = 'lazada') => buocCua({ platform, status, externalStatus })
+    dung('Lazada: đứng mãi ở "confirmed" cả khi đã giao xong ⇒ theo Kengi, Kengi chưa dò ra thì không gọi là chờ xác nhận; ready_to_ship là chờ lấy', buocLz('delivered', 'confirmed') === 'da_giao' && buocLz('shipping', 'confirmed') === 'dang_giao'
+        && buocLz('confirmed', 'confirmed') === 'khac' && buocLz('confirmed', 'ready_to_ship') === 'cho_lay' && buocLz('confirmed', 'packed') === 'cho_xac_nhan' && buocLz('pending', 'pending') === 'cho_xac_nhan' && buocLz('pending', 'unpaid') === 'chua_tra_tien')
+    dung('sàn khác: ready_to_ship, confirmed vẫn là chờ xác nhận', buocLz('READY_TO_SHIP', 'READY_TO_SHIP', 'shopee') === 'cho_xac_nhan' && buocLz('confirmed', 'confirmed', 'website') === 'cho_xac_nhan')
     const cg = (r: any, c?: string) => quyetCachGiao(cachGiaoShopee(r), c) as any
     dung('cách giao: sàn cho một cách thì lấy cách đó (mảng rỗng vẫn là "được")', cg({ info_needed: { pickup: [] } }).cach === 'pickup' && cg({ info_needed: { dropoff: ['branch_id'] } }).cach === 'dropoff')
     dung('cách giao: sàn cho hai cách thì PHẢI hỏi, chọn cách sàn không cho thì từ chối', /hai cách/.test(cg({ info_needed: { pickup: [], dropoff: [] } }).loi) && !!cg({ info_needed: { pickup: [] } }, 'dropoff').loi && cg({ info_needed: { pickup: [], dropoff: [] } }, 'dropoff').cach === 'dropoff')
@@ -227,12 +231,40 @@ async function main() {
     // Gian mất kết nối: đơn đứng im, hạn cũ nhất nên chiếm hết đầu bảng ⇒ tách ra, vẫn đếm và nói tên gian
     const hoiDon: any[] = [], pMat: any = new Proxy({
         onlineChannel: { findMany: async () => [{ id: 'k1', name: 'Gian Sống', platform: 'shopee', status: 'active', accessToken: 'x', tokenExpiresAt: new Date(Date.now() + 3600_000), lastSyncAt: new Date() }, { id: 'k9', name: 'Gian Chết', platform: 'shopee', status: 'active', accessToken: 'x', tokenExpiresAt: new Date(Date.now() - 9 * 86400_000), lastSyncAt: new Date(0) }] },
-        onlineOrder: { findMany: async (q: any) => { hoiDon.push(q.where); return [don('A1', { channelId: q.where.channelId || 'k1' })] }, groupBy: async (q: any) => [['k1', 'Gian Sống', 2], ['k9', 'Gian Chết', 3]].filter(x => !q.where.channelId || q.where.channelId === x[0]).map(([channelId, channelName, n]) => ({ channelId, channelName, platform: 'shopee', status: 'READY_TO_SHIP', _count: { _all: n } })) },
+        onlineOrder: { findMany: async (q: any) => { if (!q.select.items) return []; hoiDon.push(q.where); return [don('A1', { channelId: q.where.channelId || 'k1' })] }, groupBy: async (q: any) => [['k1', 'Gian Sống', 2], ['k9', 'Gian Chết', 3]].filter(x => !q.where.channelId || q.where.channelId === x[0]).map(([channelId, channelName, n]) => ({ channelId, channelName, platform: 'shopee', status: 'READY_TO_SHIP', _count: { _all: n } })) },
     }, { get: (x: any, k: string) => x[k] ?? prisma[k] })
     r = await cong('list_orders_to_ship').run({}, { ...ctx, prisma: pMat })
     dung('đơn chờ giao: đơn của gian mất kết nối không lẫn vào danh sách, vẫn đếm và nói tên gian', r.tongDon === 2 && /^3 đơn của «Gian Chết»/.test(r.donGianMatKetNoi) && JSON.stringify(hoiDon[0].OR) === JSON.stringify([{ channelId: null }, { channelId: { notIn: ['k9'] } }]) && !r.chuY === false, [r, hoiDon])
     r = await cong('list_orders_to_ship').run({ kenh: 'Gian Chết' }, { ...ctx, prisma: pMat })
     dung('đơn chờ giao: hỏi đích danh gian mất kết nối thì liệt kê, kèm cảnh báo số cũ', hoiDon[1].channelId === 'k9' && !hoiDon[1].OR && r.tongDon === 3 && !r.donGianMatKetNoi && /mất kết nối/.test(r.canhBaoSoLieu), [r, hoiDon])
+    // Đơn để lâu chưa ai xác nhận: số đếm theo hạn giao bỏ qua đơn trễ hơn 72 giờ và bỏ qua Lazada ⇒ kê riêng, gọi tên từng đơn
+    const H = 3600_000, hoiLau: any[] = [], gianLau = [gianK(), gianK({ id: 'mii', platform: 'mii', coToken: false }), gianK({ id: 'chet', name: 'Gian Chết', coToken: false })]
+    const dl = (ma: string, tre: number | null, dat: number, o: any = {}, luc = GIO) => ({ orderNumber: ma, channelId: 'k', channelName: 'Gian A', platform: 'shopee', status: 'READY_TO_SHIP', externalStatus: o.status || 'READY_TO_SHIP', trackingNumber: null, shippedAt: null,
+        shipByDate: tre === null ? null : new Date(luc - tre * H), createdAt: new Date(luc - dat * H), ...o })
+    const khoLau = (ds: any[]): any => ({ onlineOrder: { findMany: async (q: any) => {
+        hoiLau.push(q); const w = q.where
+        return ds.filter(x => w.status.in.includes(x.status) && x.shippedAt === w.shippedAt && x.createdAt >= w.createdAt.gte && (!w.OR || (w.OR[0].channelId === null && x.channelId === null) || (x.channelId !== null && !w.OR[1].channelId.notIn.includes(x.channelId))))
+            .sort((a, b) => (q.orderBy?.createdAt === 'asc' ? 1 : -1) * (a.createdAt - b.createdAt)).slice(0, q.take)
+    } } })
+    const GIAN_LZ = { platform: 'lazada', channelName: 'Gian L' }
+    const cxn = await donChoXacNhan(khoLau([
+        dl('TRE-NHIEU-NGAY', 100, 150), dl('TRE-1-GIO', 1, 30), dl('DAT-TRUOC', -200, 160), dl('CO-VAN-DON', 100, 149, { trackingNumber: 'VD1' }), dl('HEN-LAY-LAI', 90, 148, { status: 'RETRY_SHIP', trackingNumber: 'VD2' }),
+        dl('LZ-30-NGAY', null, 720, { ...GIAN_LZ, status: 'pending' }), dl('LZ-MOI', null, 10, { ...GIAN_LZ, status: 'pending' }), dl('LZ-XONG', null, 500, { ...GIAN_LZ, status: 'confirmed' }), dl('LZ-CHO-LAY', null, 90, { ...GIAN_LZ, status: 'confirmed', externalStatus: 'ready_to_ship' }),
+        dl('TT-4-NGAY', null, 96, { platform: 'tiktok', status: 'AWAITING_SHIPMENT' }), dl('TT-2-NGAY', null, 48, { platform: 'tiktok', status: 'AWAITING_SHIPMENT' }), dl('TAY', null, 120, { channelId: null, channelName: null, platform: 'website', status: 'pending' }),
+        dl('CUA-MII', 100, 140, { channelId: 'mii', platform: 'mii' }), dl('GIAN-CHET', 100, 141, { channelId: 'chet' }), dl('XUA', 2300, 2400), dl('DA-LAY', 100, 142, { shippedAt: new Date(GIO) }), dl('KHACH-HUY', 100, 143, { status: 'IN_CANCEL' }),
+    ]), gianLau, GIO)
+    dung('đơn để lâu: quá hạn giao bao lâu cũng kê; sàn không cho biết hạn thì quá 3 ngày; đơn đặt trước, đã có vận đơn, MII, gian mất kết nối, đã giao xong, đã lấy thì không', cxn.deLau.map(o => o.orderNumber).join() === 'LZ-30-NGAY,TRE-NHIEU-NGAY,HEN-LAY-LAI,TAY,TT-4-NGAY,TRE-1-GIO', cxn.deLau.map(o => o.orderNumber))
+    dung('đơn chờ xác nhận: đếm cả đơn chưa tới hạn; chưa chạm trần', cxn.tong === 9 && !cxn.chamTran, cxn.tong)
+    const lauNhieu = await donChoXacNhan(khoLau(Array.from({ length: 1001 }, (_, i) => dl(`N${i}`, 5, 100 + i / 1000))), gianLau, GIO)
+    dung('đơn chờ xác nhận: chạm trần 1000 thì nói ra', lauNhieu.tong === 1000 && lauNhieu.chamTran)
+    dung('kê đơn để lâu: mã, sàn, gian, hạn giao hoặc lúc đặt; quá 10 đơn thì nói còn bao nhiêu', giong(keDonDeLau(cxn.deLau.slice(0, 2)), ['LZ-30-NGAY — Lazada «Gian L», đặt 10:00 06/12/2026', 'TRE-NHIEU-NGAY — Shopee «Gian A», hạn giao 06:00 01/01/2027'])
+        && keDonDeLau(lauNhieu.deLau).length === 11 && /còn 990 đơn nữa.*cho_xac_nhan/.test(keDonDeLau(lauNhieu.deLau)[10]!) && keDonDeLau(lauNhieu.deLau.slice(0, 10)).length === 10, keDonDeLau(cxn.deLau.slice(0, 2)))
+    const NOW = Date.now(), hoiNhom: any[] = [], lauLz = dl('LZ-LAU', null, 300, { ...GIAN_LZ, channelId: 'k1', status: 'pending' }, NOW)
+    const pLau: any = new Proxy({ onlineChannel: pMat.onlineChannel, onlineOrder: { findMany: async (q: any) => q.select.items ? [don('A1')] : khoLau([lauLz]).onlineOrder.findMany(q), groupBy: async (q: any) => { hoiNhom.push(q.by); return [['confirmed', 'confirmed', 4], ['confirmed', 'packed', 1]].map(([status, externalStatus, n]) => ({ channelId: 'k1', channelName: 'Gian L', platform: 'lazada', status, externalStatus, _count: { _all: n } })) } } } as any, { get: (x, k: string) => x[k] ?? prisma[k] })
+    const xemDs = async (a: any): Promise<any> => cong('list_orders_to_ship').run(a, { ...ctx, prisma: pLau })
+    const [dsHet, dsLay, dsKhac] = [await xemDs({ limit: 1 }), await xemDs({ buoc: 'cho_lay' }), await xemDs({ kenh: 'k9' })]
+    dung('đơn chờ giao: danh sách bị cắt vẫn kê đơn để lâu ở đầu; hỏi bước khác, gian khác thì không', dsHet.chuY && /^LZ-LAU — Lazada/.test(dsHet.chuaXacNhanDaLau?.[0]) && !('chuaXacNhanDaLau' in dsLay) && !('chuaXacNhanDaLau' in dsKhac), [dsHet, dsLay, dsKhac])
+    dung('đơn chờ giao: đếm theo gian cũng dùng trạng thái thật của sàn, khớp với từng dòng', hoiNhom[0].includes('externalStatus') && dsHet.demTheoGian['Gian L (Lazada)']['khác'] === 4 && dsHet.demTheoGian['Gian L (Lazada)']['chờ xác nhận (chuẩn bị hàng)'] === 1, dsHet.demTheoGian)
     const xemDon = async (channelId: string) => { const o = don('A1', { channelId }); return await cong('get_order').run({ don: 'A1' }, { ...ctx, prisma: new Proxy({ onlineChannel: pMat.onlineChannel, onlineOrder: { findMany: async () => [o], findUnique: async () => o } } as any, { get: (x, k: string) => x[k] ?? prisma[k] }) }) as any }
     dung('xem đơn: đơn của gian mất kết nối phải nói trạng thái đứng im từ bao giờ; gian đang nối thì không', /«Gian Chết» mất kết nối.*07:00 01\/01\/1970/.test((await xemDon('k9')).canhBaoSoLieu) && !(await xemDon('k1')).canhBaoSoLieu)
     // Đồng bộ lập phiếu + trừ kho cho đơn nào thì nói tên đơn đó; phiếu của gian khác lập cùng lúc không tính
@@ -556,6 +588,14 @@ async function main() {
     datDemTienIch('THU', [])
     const [tq1, tq2] = [await tq(false), await tq(true)]
     dung('tổng quan: không giục xác nhận bằng con số gộp cả đơn đã xác nhận; đọc hỏng đơn thì vẫn còn chỗ nhắc', !!tq1.donCanGiao && maViec(tq1).includes('het-hang') && !maViec(tq1).includes('don-san-cho') && tq2.donCanGiao === null && maViec(tq2).includes('don-san-cho') && /KHÔNG đọc được/.test(tq2.khongDocDuoc), [tq1, tq2])
+
+    const tqLau = async (ds: any[]): Promise<any> => cong('selling_overview').run({}, { ...ctx, prisma: new Proxy({ onlineChannel: pMat.onlineChannel, onlineOrder: { ...demBa(false).x, findMany: async (q: any) => q?.take === 1001 ? khoLau(ds).onlineOrder.findMany(q) : [], count: async () => 0 } } as any, { get: (t, k: string) => t[k] ?? demBa(false)[k] }) })
+    const [lauNhieuDon, lauChet] = [await tqLau(Array.from({ length: 1001 }, (_, i) => dl(`N${i}`, -5, 1 + i / 1000, {}, NOW))), await tqLau([dl('CHET', 90, 140, { channelId: 'k9' }, NOW)])]
+    dung('tổng quan: quá trần thì ghi «hơn 1000», đơn của gian mất kết nối không tính', lauNhieuDon.donCanGiao?.choXacNhan === 'hơn 1000' && lauChet.donCanGiao?.choXacNhan === 0 && !('chuaXacNhanDaLau' in lauChet.donCanGiao), [lauNhieuDon.donCanGiao, lauChet.donCanGiao])
+    const [lauCo, lauMoi, lauKhong] = [await tqLau([lauLz, dl('SPE-LAU', 90, 140, {}, NOW), dl('SPE-MOI', -5, 3, {}, NOW)]), await tqLau([dl('LZ-MOI', null, 5, { ...GIAN_LZ, status: 'pending' }, NOW)]), await tqLau([])]
+    dung('tổng quan: đơn để lâu chưa ai xác nhận được gọi tên và đứng đầu việc nên làm; Lazada thì bảo nhờ người', lauCo.donCanGiao?.choXacNhan === 3 && lauCo.donCanGiao.chuaXacNhanDaLau.map((x: string) => x.split(' ')[0]).join() === 'LZ-LAU,SPE-LAU' && /^GẤP — đơn ở chuaXacNhanDaLau.*Lazada Seller Center/.test(lauCo.nenLam[0]), [lauCo.donCanGiao, lauCo.nenLam])
+    dung('tổng quan: chỉ có một đơn Lazada mới cũng nhắc có đơn chờ, không báo gấp; hết đơn thì im', lauMoi.donCanGiao?.choXacNhan === 1 && lauMoi.nenLam.some((x: string) => /^Đơn chờ giao/.test(x)) && !lauMoi.nenLam.some((x: string) => /^GẤP/.test(x)) && !('chuaXacNhanDaLau' in lauMoi.donCanGiao)
+        && lauKhong.donCanGiao?.choXacNhan === 0 && !lauKhong.nenLam.some((x: string) => /Đơn chờ giao|^GẤP/.test(x)), [lauMoi.donCanGiao, lauMoi.nenLam, lauKhong.nenLam])
 
     const tqSo: any = await cong('selling_overview').run({}, { ...ctx, prisma: new Proxy({ onlineProduct: { findMany: async () => banTren(12, 8) } } as any, { get: (t, k: string) => t[k] ?? demBa(false)[k] }) })
     dung('tổng quan: sổ kho sai cả loạt thì nói ngay, dặn đừng huỷ đơn vì tồn; sổ ổn thì im', /12\/20 .*Đừng kết luận hết hàng, đừng giữ hay huỷ đơn/.test(tqSo.canhBaoSoKho) && !tq1.canhBaoSoKho && !/sổ kho/.test(tq1.khongDocDuoc || ''), [tqSo.canhBaoSoKho, tq1.khongDocDuoc])

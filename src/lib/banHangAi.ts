@@ -167,12 +167,44 @@ const BUOC: Record<string, BuocDon> = {
 }
 /** Trạng thái THẬT của sàn (externalStatus) đi trước, thiếu mới dùng trạng thái của Kengi — cùng cách với route đổi trạng thái */
 export const trangThaiSan = (o: any) => String(o?.externalStatus || o?.status || '').toUpperCase()
+/** Lazada dùng chữ khác nghĩa. ready_to_ship = đã đóng gói, chờ ĐVVC lấy (Shopee: chưa xác nhận). confirmed = Lazada VN để đơn đứng mãi ở đó cả khi
+ *  đã giao xong (đo 22/08/2026) ⇒ theo trạng thái Kengi dò từ vận đơn; Kengi cũng chưa dò ra thì là "khác", đừng gọi là chờ xác nhận. */
+const buocLazada = (san: string, cuaKengi: string): BuocDon | null =>
+    san.startsWith('READY_TO_SHIP') ? 'cho_lay' : san !== 'CONFIRMED' ? null : cuaKengi === 'CONFIRMED' ? 'khac' : BUOC[cuaKengi] || 'khac'
 export const buocCua = (o: any): BuocDon => {
-    const cuaKengi = String(o?.status || '').toUpperCase()
+    const cuaKengi = String(o?.status || '').toUpperCase(), san = trangThaiSan(o)
     // Đơn đã trả hàng: Kengi ghi 'returned' còn sàn vẫn để COMPLETED ⇒ lần này Kengi biết nhiều hơn
     if (cuaKengi === 'RETURNED') return 'da_huy'
-    return BUOC[trangThaiSan(o)] || BUOC[cuaKengi] || 'khac'
+    return (String(o?.platform || '').toLowerCase() === 'lazada' && buocLazada(san, cuaKengi)) || BUOC[san] || BUOC[cuaKengi] || 'khac'
 }
+
+/** Trạng thái đang chờ shop xác nhận / chuẩn bị hàng. CSDL có cả chữ thường (Lazada, đơn tay) ⇒ hỏi bằng caHoaThuong */
+export const TT_CHO_XAC_NHAN = ['READY_TO_SHIP', 'RETRY_SHIP', 'AWAITING_SHIPMENT', 'CONFIRMED', 'PENDING']
+export const caHoaThuong = (ds: string[]) => [...ds, ...ds.map(s => s.toLowerCase())]
+const DE_LAU_MS = 3 * 86400_000, TRAN_CHO_XAC_NHAN = 1000
+/** Đơn đang chờ shop xác nhận, và riêng đơn bị để lâu: quá hạn giao, hoặc sàn không cho biết hạn (TikTok, Lazada) mà đặt hơn 3 ngày.
+ *  Số đếm theo hạn giao (lib/nhacDonSapTre) coi đơn trễ hơn 72 giờ là trạng thái cũ và không đếm Lazada ⇒ 29/12/2026 có đơn nằm im nhiều ngày mà
+ *  tổng quan không nhắc. Bỏ MII (S-Retail xác nhận) và gian mất kết nối (trạng thái đứng im, có khi đã giao). */
+export async function donChoXacNhan(prisma: any, kenh: KenhGon[], bayGio = Date.now()): Promise<{ tong: number; chamTran: boolean; deLau: any[] }> {
+    const mat = kenh.filter(k => matKetNoi(k, bayGio)).map(k => k.id)
+    const ds: any[] = await prisma.onlineOrder.findMany({
+        where: {
+            status: { in: caHoaThuong(TT_CHO_XAC_NHAN) }, shippedAt: null, createdAt: { gte: new Date(bayGio - 90 * 86400_000) },
+            ...(mat.length ? { OR: [{ channelId: null }, { channelId: { notIn: mat } }] } : {}),
+        },
+        select: { orderNumber: true, channelId: true, channelName: true, platform: true, status: true, externalStatus: true, trackingNumber: true, shipByDate: true, createdAt: true },
+        orderBy: { createdAt: 'asc' }, take: TRAN_CHO_XAC_NHAN + 1,
+    })
+    // Có mã vận đơn = đã xác nhận rồi mà trạng thái chưa kịp đổi; riêng RETRY_SHIP là sàn đòi hẹn lấy lại
+    const cho = ds.slice(0, TRAN_CHO_XAC_NHAN).filter(o => String(o.platform || '').toLowerCase() !== 'mii' && buocCua(o) === 'cho_xac_nhan'
+        && (!o.trackingNumber || trangThaiSan(o) === 'RETRY_SHIP'))
+    const deLau = cho.filter(o => o.shipByDate ? new Date(o.shipByDate).getTime() < bayGio : bayGio - new Date(o.createdAt).getTime() > DE_LAU_MS)
+    return { tong: cho.length, chamTran: ds.length > TRAN_CHO_XAC_NHAN, deLau }
+}
+export const keDonDeLau = (ds: any[], tran = 10): string[] => [
+    ...ds.slice(0, tran).map(o => `${o.orderNumber} — ${tenSan(o.platform)}${o.channelName ? ` «${o.channelName}»` : ''}, ${o.shipByDate ? `hạn giao ${gioChu(o.shipByDate)}` : `đặt ${gioChu(o.createdAt)}`}`),
+    ...(ds.length > tran ? [`… còn ${ds.length - tran} đơn nữa: list_orders_to_ship với buoc "cho_xac_nhan"`] : []),
+]
 
 /** Hàng của một đơn cho AI đọc. Tồn là số SỔ, không phải số đếm: sổ âm / thiếu thì nói ra đúng nghĩa, đừng để AI tưởng hết hàng mà giữ hay huỷ đơn
  *  của khách (29/12/2026: bản đầu ghi «thieuHang» cho cả mã sổ âm). */

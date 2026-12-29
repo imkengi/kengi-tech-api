@@ -2,8 +2,8 @@ import type { Tool, ToolCtx } from '../lib/mcpTypes'
 import { ToolError } from '../lib/mcpTypes'
 import { goiNoiBo, goiLay, cauLoi, tenAiLam, HAN_CONG_CU_MS } from '../lib/goiNoiBo'
 import {
-    CHON_DON, TEN_BUOC, TRAN_PHIEU_MOT_LINK, buocCua, catBot, cauSoCu, chonKenh, dsKenh, dsMa, gioChu, goTienTo, hangCuaDon, matKetNoi, taoVePhieu, tenSan, timDon, trangThaiSan,
-    type BuocDon,
+    CHON_DON, TEN_BUOC, TRAN_PHIEU_MOT_LINK, TT_CHO_XAC_NHAN, buocCua, caHoaThuong, catBot, cauSoCu, chonKenh, donChoXacNhan, dsKenh, dsMa, gioChu, goTienTo, hangCuaDon,
+    keDonDeLau, matKetNoi, taoVePhieu, tenSan, timDon, trangThaiSan, type BuocDon,
 } from '../lib/banHangAi'
 import { getShopeeServiceForChannel, getTikTokServiceForChannel, withTokenRefresh } from './chat'
 
@@ -15,11 +15,9 @@ import { getShopeeServiceForChannel, getTikTokServiceForChannel, withTokenRefres
 const TRAN_XAC_NHAN = 20
 const LAM_THAT = { type: 'boolean', description: 'false / bỏ trống = chỉ XEM TRƯỚC, không đổi gì. true = làm thật trên sàn. Luôn xem trước rồi mới làm thật.' }
 
-const CHO_XAC_NHAN = ['READY_TO_SHIP', 'RETRY_SHIP', 'AWAITING_SHIPMENT', 'CONFIRMED', 'PENDING']
 const CHO_LAY = ['PROCESSED', 'AWAITING_COLLECTION', 'PROCESSING']
-const ca = (ds: string[]) => [...ds, ...ds.map(s => s.toLowerCase())]
 const TT_THEO_BUOC: Partial<Record<BuocDon, string[]>> = {
-    cho_xac_nhan: ca(CHO_XAC_NHAN), cho_lay: ca(CHO_LAY), khach_xin_huy: ca(['IN_CANCEL']), chua_tra_tien: ca(['UNPAID', 'ON_HOLD']),
+    cho_xac_nhan: caHoaThuong(TT_CHO_XAC_NHAN), cho_lay: caHoaThuong(CHO_LAY), khach_xin_huy: caHoaThuong(['IN_CANCEL']), chua_tra_tien: caHoaThuong(['UNPAID', 'ON_HOLD']),
 }
 
 /** Hàng đã rời shop (hoặc đơn đã huỷ) thì hạn giao cho ĐVVC không còn nghĩa — để lại là AI báo "quá hạn" oan */
@@ -148,7 +146,9 @@ export const BAN_HANG_DON_TOOLS: Tool[] = [
             const tt = buoc.flatMap(b => TT_THEO_BUOC[b]!)
             // Ba tháng gần đây: đơn cũ hơn còn "chờ" là trạng thái chết, không ai làm gì được nữa
             const nen = { status: { in: tt }, createdAt: { gte: new Date(Date.now() - 90 * 86400_000) }, ...(kenh ? { channelId: kenh.id } : {}) }
-            const nhom: any[] = await ctx.prisma.onlineOrder.groupBy({ by: ['channelId', 'channelName', 'platform', 'status'], where: nen, _count: { _all: true } })
+            const nhom: any[] = await ctx.prisma.onlineOrder.groupBy({ by: ['channelId', 'channelName', 'platform', 'status', 'externalStatus'], where: nen, _count: { _all: true } })
+            // Đơn không có hạn giao xếp cuối bảng nên dễ bị cắt mất ⇒ đơn để lâu chưa ai xác nhận kê riêng ở đầu kết quả
+            const deLau = buoc.includes('cho_xac_nhan') ? (await donChoXacNhan(ctx.prisma, dsK)).deLau.filter(o => !kenh || o.channelId === kenh.id) : []
             const ds: any[] = await ctx.prisma.onlineOrder.findMany({
                 where: { ...nen, ...(mat.length ? { OR: [{ channelId: null }, { channelId: { notIn: mat.map(k => k.id) } }] } : {}) },
                 select: CHON_DON, orderBy: [{ shipByDate: { sort: 'asc', nulls: 'last' } }, { createdAt: 'asc' }], take: limit,
@@ -166,7 +166,7 @@ export const BAN_HANG_DON_TOOLS: Tool[] = [
             const demDon = (ds: any[]) => ds.reduce((s, n) => s + n._count._all, 0), laMat = (n: any) => mat.some(k => k.id === n.channelId)
             const tong = demDon(nhom.filter(n => !laMat(n))), dungIm = demDon(nhom.filter(laMat))
             return {
-                ...(soCu ? { canhBaoSoLieu: soCu } : {}), ...catBot(tong, ds.length, 'đơn (gấp nhất đứng đầu)'),
+                ...(soCu ? { canhBaoSoLieu: soCu } : {}), ...(deLau.length ? { chuaXacNhanDaLau: keDonDeLau(deLau) } : {}), ...catBot(tong, ds.length, 'đơn (gấp nhất đứng đầu)'),
                 tongDon: tong, ...(dungIm ? { donGianMatKetNoi: `${dungIm} đơn của ${mat.map(k => `«${k.name}»`).join(', ')} không liệt kê: trạng thái đứng im từ lúc mất kết nối, có thể đã giao hoặc đã huỷ — xem trên trang của sàn` } : {}), demTheoGian: dem,
                 don: ds.map(o => {
                     const han = o.shipByDate ? new Date(o.shipByDate).getTime() : null
