@@ -12,7 +12,7 @@ import { TOOLS, mcpAuth, taoXuLyMcp } from '../src/routes/mcp'
 import cua, { MUON_CUA_CHUNG, TOOLS_BAN_HANG, cauLoiHeThong, chanPhien, chanSaiKieu, gocCongKhai, nhanMaKetNoi, themTrangThieu } from '../src/routes/mcpBanHang'
 import { datDemTienIch } from '../src/lib/tienIchCuaHang'
 import { BAN_HANG_DON_TOOLS, cachGiaoShopee, laiCuaDon, lyDoKhongHuy, lyDoKhongXacNhan, quyetCachGiao } from '../src/routes/mcpBanHangDon'
-import { soatO, videoThuocVu } from '../src/routes/mcpBanHangTra'
+import { soatO, videoKhachCuaVu, videoThuocVu } from '../src/routes/mcpBanHangTra'
 import { khoaViec } from '../src/routes/mcpBanHangHang'
 import { khoaSku, mocVN, soatFlash, ttFlash } from '../src/routes/mcpBanHangKm'
 import { TRAN_TONG_ANH, buocCua, cauDanhMucCu, cauSoCu, gioVnTrong, docMaPhieu, docVePhieu, hangCuaDon, matKetNoi, soKhoChuaTin, taoVePhieu } from '../src/lib/banHangAi'
@@ -20,7 +20,7 @@ import { chonSoDo, docGoiDaKhai, goiTuShopee } from '../src/lib/goiHangDaKhai'
 import { baiTuShopee, baiTuTikTok, docBaiDang, lanXemAnh, timBaiDang } from '../src/lib/baiDangTrenSan'
 import { HAN_CONG_CU_MS, TIEU_DE_VE, _soVe, duocGoiNoiBo, nhanVe, phatVe } from '../src/lib/goiNoiBo'
 import { dungThuocTinh, moTaTikTok } from '../src/lib/dangNhapTikTok'
-import { mocGiay } from '../src/lib/khungHinhVideo'
+import { mocGiay, ramCatKhung } from '../src/lib/khungHinhVideo'
 import { dauJpeg, keHoachAnh, themHuong, thuTruocNeuLon } from '../src/lib/anhLon'
 import { chupBoNho } from '../src/lib/canhBoNho'
 import { kichThuocAnh } from '../src/lib/zaloKengi'
@@ -310,6 +310,36 @@ async function main() {
     tra = g => ({ j: { success: true, data: /drive-videos/.test(g.duong) ? { items: ['HOAN_M1_1_GD1.webm', 'HOAN_M1_1_GD2.webm', 'HOAN_M1_1.webm'].map(n => ({ videoId: n, videoName: n, videoType: 'return' })).concat([{ videoId: 'd', videoName: 'DON_M1_1.webm', videoType: 'packing' }]) } : {} } })
     r = await cong('find_packing_videos').run({ ma: 'SPXVN0000009' }, { ...ctx, prisma: new Proxy({ returnOrder: { findMany: async () => [] }, onlineOrder: { findMany: async () => [] } } as any, { get: (t, k: string) => t[k] ?? prisma[k] }) })
     dung('video hai phần: nói rõ phần nào mở hộp, phần nào thử máy', r.video.map((v: any) => v.loai).join('|') === 'mở hàng hoàn — mới có phần 1 (mở hộp)|mở hàng hoàn — phần 2 (thử máy)|mở hàng hoàn|đóng gói', r.video)
+    // Video khách quay: trước 29/12/2026 chỉ đưa đường link, AI không nhìn được khách làm gì với món hàng
+    const HAI_VIDEO = { chiTiet: { videoKhach: [{ video_url: 'https://down.vod.test/a.mp4?sig=1', thumbnail_url: 'x' }, { url: 'http://down.vod.test/b.mp4', anhBia: 'y' }] } }
+    vg = await vuTra('', 'get_return', { xem_anh: false }, HAI_VIDEO, { reason: 'FUNCTIONAL_DMG' })
+    dung('vụ trả có video khách: kê link đúng thứ tự, chỉ cách xem hình, kêu hỏng thì nhắc nhìn phích cắm', vg.videoKhach.join() === 'https://down.vod.test/a.mp4?sig=1,https://down.vod.test/b.mp4' && /video_khach: 1 … 2/.test(vg.xemVideoKhach) && /cắm điện/.test(vg.xemVideoKhach), vg)
+    dung('vụ trả: không có video thì không nhắc xem; lý do khác thì không nhắc phích cắm', (await vuTra('')).xemVideoKhach === undefined && !/cắm điện/.test((await vuTra('', 'get_return', {}, HAI_VIDEO, { reason: 'USED' })).xemVideoKhach))
+    dung('sàn không cho đọc phần khách gửi ⇒ nói chưa đọc được, không nói «khách không gửi»', /CHƯA đọc được/.test((await vuTra('', 'get_return', {}, { loi: { chiTiet: 'sàn bận' } })).anhKhach) && (await vuTra('')).anhKhach === 'khách không gửi ảnh')
+    const fetchGoc = globalThis.fetch, raNgoai: string[] = []
+    const videoKhach = async (a: any, them: any = HAI_VIDEO, tl: () => Response = () => new Response('khong phai video')) => {
+        raNgoai.length = 0
+        globalThis.fetch = (async (u: any, o: any) => /^http:\/\/127\.0\.0\.1/.test(String(u)) ? fetchGoc(u, o) : (raNgoai.push(String(u)), tl())) as any
+        try { return await loiCua(() => vuTra('', 'video_frames', a, them)) } finally { globalThis.fetch = fetchGoc }
+    }
+    dung('xem khung hình: phải chọn đúng một nguồn, video của shop hay video của khách', /Chọn MỘT/.test(await videoKhach({})) && /Chọn MỘT/.test(await videoKhach({ video_id: 'abcdefghij12', video_khach: 1 })) && !raNgoai.length)
+    const saiSo: string[] = []; for (const so of [0, 3, 1.5]) { saiSo.push(await videoKhach({ video_khach: so })); saiSo.push(raNgoai.join()) }
+    dung('video khách: số thứ tự ngoài khoảng ⇒ nói có mấy video, không tải gì', saiSo.every((x, i) => i % 2 ? x === '' : /từ 1 đến 2/.test(x)), saiSo)
+    dung('video khách: vụ không có video khác với sàn chưa cho đọc', /khách không gửi video/.test(await videoKhach({ video_khach: 1 }, { chiTiet: {} })) && /chưa cho đọc phần khách gửi \(sàn bận\)/.test(await videoKhach({ video_khach: 1 }, { chiTiet: {}, loi: { lichSu: 'sàn bận' } })))
+    dung('video khách: tải đúng link sàn đưa cho số đó', /không mở được/.test(await videoKhach({ video_khach: 2 })) && raNgoai.join() === 'https://down.vod.test/b.mp4', raNgoai)
+    dung('video khách: link trỏ vào mạng nội bộ ⇒ không gọi', /không hợp lệ/.test(await videoKhach({ video_khach: 1 }, { chiTiet: { videoKhach: ['https://169.254.169.254/x.mp4'] } })) && !raNgoai.length, raNgoai)
+    const KHONG_LINK = { chiTiet: { videoKhach: [{ url: '', anhBia: 'x' }] } }
+    dung('sàn báo có video mà không đưa link ⇒ nói đúng như vậy, không nói «khách không gửi»', /không đưa link/.test((await vuTra('', 'get_return', { xem_anh: false }, KHONG_LINK)).videoKhach[0]) && /không đưa link/.test(await videoKhach({ video_khach: 1 }, KHONG_LINK)) && !raNgoai.length)
+    const ctxVu: any = { ...ctx, prisma: new Proxy({ returnOrder: { findMany: async () => [{ id: 'v1', code: 'RTN-SH-2501010000001', originalInvoice: 'SPE-A1', status: 'pending', notes: '', items: [] }] } } as any, { get: (t, k: string) => t[k] ?? prisma[k] }) }
+    tra = () => ({ j: { success: true, data: { chiTiet: { videoKhach: [1, 2].map(i => ({ url: `https://v.test/xem?id=${i}` })) } } } })
+    const hai = [await videoKhachCuaVu(ctxVu, 'RTN-SH-2501010000001', 1), await videoKhachCuaVu(ctxVu, 'RTN-SH-2501010000001', 2)]
+    dung('hai video của một vụ không lẫn khung hình đã nhớ của nhau', hai[0]!.id !== hai[1]!.id && hai[1]!.url === 'https://v.test/xem?id=2', hai)
+    const MB = 1048576, luong = (soMB: number) => { let n = 0; return new ReadableStream({ pull(c) { if (n++ < soMB) c.enqueue(new Uint8Array(MB)); else c.close() } }, { highWaterMark: 0 }) }
+    let daDoc = 0; const khaiTo = new ReadableStream({ pull(c) { daDoc++; c.enqueue(new Uint8Array(10)); c.close() } }, { highWaterMark: 0 })
+    dung('video khách quá 60MB ⇒ dừng: khai trước thì không tải, không khai thì dừng giữa chừng', /lớn quá 60MB/.test(await videoKhach({ video_khach: 1 }, HAI_VIDEO, () => new Response(khaiTo, { headers: { 'content-length': String(61 * MB) } }))) && daDoc === 0
+        && /lớn quá 60MB/.test(await videoKhach({ video_khach: 1 }, HAI_VIDEO, () => new Response(luong(62)))) && /không mở được/.test(await videoKhach({ video_khach: 1 }, HAI_VIDEO, () => new Response(luong(3)))), daDoc)
+    dung('video khách: link hết hạn ⇒ nói rõ, không hiểu là video hỏng', /HTTP 403.*hết hạn/.test(await videoKhach({ video_khach: 1 }, HAI_VIDEO, () => new Response('x', { status: 403 }))))
+    dung('RAM cắt khung: máy quay của shop (720p) như cũ, video khách trên 1080p đòi nhiều hơn; ffmpeg giải mã một luồng', ramCatKhung(1280, 720) === 120 && ramCatKhung(1080, 1920) === 120 && ramCatKhung(2160, 3840) === 320 && /'-threads', '1', '-ss'/.test(nguon('src/lib/khungHinhVideo.ts')) && /if \(ram > RAM_CAT_KHUNG_MB\) soatRam\(0, ram\)/.test(nguon('src/lib/khungHinhVideo.ts')))
     const O = [{ moduleIndex: 1, yeuCau: 'Ảnh kiện', batBuoc: true }, { moduleIndex: 2, yeuCau: 'Ảnh hàng', batBuoc: false }]
     dung('bằng chứng: thiếu ô bắt buộc, ô lạ, quá 3 ảnh, ảnh không ghi ô ⇒ nói ngay ở bước xem trước', soatO(O, [{ o: 2 }]).loi.length === 1 && soatO(O, [{ o: 1 }, { o: 7 }]).loi.length === 1 && soatO(O, [1, 1, 1, 1].map(o => ({ o }))).loi.length === 1 && soatO(O, [{ o: 1 }, { o: null }]).loi.length === 1 && !soatO(O, [{ o: 1 }]).loi.length)
     dung('cắt khung: tối đa 8, luôn trong độ dài video', mocGiay(60, { so: 50 }).length === 8 && mocGiay(10, {}).every(x => x > 0 && x < 10) && mocGiay(10, { giay: [-5, 3, 3] }).join() === '3')

@@ -62,7 +62,7 @@ ChatGPT chưa nối được: bên đó chỉ nhận OAuth hoặc không đăng 
 | Khuyến mãi | `channel_promotions` → `shopee_flash_sale_create`* · `shopee_create_discount`, `shopee_create_combo`, `lazada_create_promo`, `lazada_create_combo` (nháp) | Duyệt nháp ở trang Pilot → Nhật ký → Chờ duyệt |
 | Đơn | `sync_channel_orders` → `list_orders_to_ship` → `confirm_orders`* → `get_shipping_labels` (link PDF 30 phút), `packing_list`; `cancel_order`*, `answer_buyer_cancel`* | In phiếu, đóng gói, quay video |
 | Chat | `list_chats` → `read_chat` → `draft_chat_reply` | Bấm Gửi (AI không bao giờ gửi) |
-| Trả hàng | `list_returns` → `get_return` → `find_packing_videos` → `video_frames` → `dispute_return`*, `add_return_evidence`* | Mở hàng hoàn ở trạm, chấp nhận trả |
+| Trả hàng | `list_returns` → `get_return` → `find_packing_videos` → `video_frames` (video của shop, và cả video khách quay: `phieu` + `video_khach`) → `dispute_return`*, `add_return_evidence`* | Mở hàng hoàn ở trạm, chấp nhận trả |
 | Tiền | `sync_channel_fees`, `order_profit`, `online_orders_by_day` | — |
 
 Có 7 câu mẫu (MCP prompts): `buoi_sang`, `xu_ly_tra_hang`, `dang_hang`, `bo_sung_noi_dung`, `tra_loi_khach`, `soat_gia_ton`, `cuoi_ngay`.

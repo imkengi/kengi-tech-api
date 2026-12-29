@@ -6,7 +6,7 @@ import { KET_CUC_VU_TRA } from '../lib/ketCucVuTra'
 import { laLoiKyThuat } from '../lib/lyDoTraHang'
 import { lanNhanCuoi } from '../lib/nhanHangHoan'
 import { ketQuaKhieuNai, maVanDonTra, moTaKhieuNai } from '../lib/viecVuTra'
-import { TRAN_KHUNG_MOT_LAN, catKhungHinh } from '../lib/khungHinhVideo'
+import { TRAN_KHUNG_MOT_LAN, catKhungHinh, type NguonVideo } from '../lib/khungHinhVideo'
 import { taiAnhVe } from '../lib/khungAnh'
 import { extractTrackingCandidates, videoCuaCuaHang } from './driveVideos'
 import { getShopeeServiceForChannel, getTikTokServiceForChannel, withTokenRefresh } from './chat'
@@ -76,6 +76,26 @@ async function dauHangDaVe(ctx: ToolCtx, phieu: any, don: any): Promise<string |
         if (v) return `có video mở hàng ${v.videoName} (${gioChu(v.createdTime)})`
     }
     return null
+}
+
+/** Link video khách gửi khi đòi trả, đúng thứ tự sàn đưa; '' = sàn báo có video mà không kèm link. Shopee: {video_url, thumbnail_url}; TikTok: {url, anhBia} */
+const linkVideoKhach = (ct: any): string[] => (Array.isArray(ct?.videoKhach) ? ct.videoKhach : [])
+    .map((v: any) => String((typeof v === 'string' ? v : v?.url || v?.video_url) || '').trim().replace(/^http:/i, 'https:'))
+
+/** Sàn không đưa chi tiết / lịch sử vụ (loi) thì KHÔNG được nói «khách không gửi» */
+const chuaDocDuocKhachGui = (d: any): string => String(d?.loi?.chiTiet || d?.loi?.lichSu || '').slice(0, 200)
+
+/** Video khách quay của ĐÚNG vụ này: link hỏi lại sàn mỗi lần, không nhận link người gọi tự đưa */
+export async function videoKhachCuaVu(ctx: ToolCtx, ma: unknown, thu: unknown): Promise<NguonVideo> {
+    const { phieu } = await timPhieu(ctx.prisma, ma)
+    if (sanCuaPhieu(phieu.code) === 'khac') throw new ToolError('Phiếu trả này không phải của Shopee / TikTok')
+    const d = await goiLay(ctx, 'GET', `/api/online-orders/returns/${encodeURIComponent(phieu.id)}/bang-chung`, { hanMs: 60_000 })
+    const ds = linkVideoKhach(d?.chiTiet), n = Number(thu)
+    if (!ds.length) throw new ToolError(chuaDocDuocKhachGui(d) ? `Sàn chưa cho đọc phần khách gửi (${chuaDocDuocKhachGui(d)}) — thử lại sau` : `Vụ ${phieu.code}: khách không gửi video`)
+    if (!Number.isInteger(n) || n < 1 || n > ds.length) throw new ToolError(`Vụ ${phieu.code} có ${ds.length} video khách gửi — video_khach là số từ 1 đến ${ds.length}`)
+    const url = ds[n - 1]
+    if (!url) throw new ToolError(`Sàn báo vụ ${phieu.code} có video ${n} nhưng không đưa link — mở vụ trên trang của sàn để xem`)
+    return { id: `khach:${phieu.id}:${n}:${url.split('?')[0]}`, ten: `Video khách gửi ${n}/${ds.length} — ${phieu.code}`, url }
 }
 
 /** Trạm quay hai phần cho hàng kêu hỏng: _GD1 = mở hộp, _GD2 = thử máy; ghép xong thì tên không còn đuôi */
@@ -222,6 +242,7 @@ export const BAN_HANG_TRA_TOOLS: Tool[] = [
             const d = await goiLay(ctx, 'GET', `/api/online-orders/returns/${encodeURIComponent(phieu.id)}/bang-chung`, { hanMs: 60_000 })
             const ct = d?.chiTiet || {}
             const kq = ketQuaKhieuNai(phieu.notes), nhan = lanNhanCuoi(phieu.notes)
+            const videoKhach = linkVideoKhach(ct)
             const keuHong = laLoiKyThuat(phieu.reason) || laLoiKyThuat(ct.khachLyDo), keuKhacBai = laKhacBaiDang(phieu.reason) || laKhacBaiDang(ct.khachLyDo)
             const duLieu = {
                 phieu: phieu.code, san: tenSan(sanCuaPhieu(phieu.code)), gian: don?.channelName || null, ...(don?.channelId ? { kenhId: don.channelId } : {}), maDon: don?.orderNumber || phieu.originalInvoice,
@@ -233,7 +254,8 @@ export const BAN_HANG_TRA_TOOLS: Tool[] = [
                 ...(keuHong ? { thuMay: /video 2 giai đoạn/.test(nhan?.dong || '') ? 'đã quay phần thử máy — xem trong video mở hàng hoàn'
                     : 'Khách kêu máy hỏng mà CHƯA ghi nhận video thử máy. Nhắc người làm cắm điện thử và quay lại trước hạn: máy chạy thì khiếu nại bằng hình đó, máy hỏng thật thì để yên. Đừng khiếu nại bằng suy đoán.' } : {}),
                 ...(keuKhacBai ? { xemBaiDang: 'Khách kêu khác mô tả / khác mẫu: get_live_listing (kenh = kenhId, sku = maBaiDang hoặc sku của món hàng, xem_anh: true) xem đúng bài khách đã đọc, so với ảnh khách gửi, rồi mới kết luận. Bài đăng nói rõ điều khách kêu thì khiếu nại, kèm ảnh bài đăng ({url} lấy từ linkAnh). Ảnh khách ra một mẫu khác bài đăng thì có thể shop gửi nhầm: để người kiểm, đừng khiếu nại.' } : {}),
-                videoKhach: (ct.videoKhach || []).map((v: any) => typeof v === 'string' ? v : v?.url || v?.video_url || v).slice(0, 5),
+                videoKhach: videoKhach.map(u => u || 'sàn báo có video nhưng không đưa link'),
+                ...(videoKhach.length ? { xemVideoKhach: `Khách gửi ${videoKhach.length} video: xem hình TRƯỚC khi kết luận bằng video_frames (phieu, video_khach: 1${videoKhach.length > 1 ? ` … ${videoKhach.length}` : ''}).${keuHong ? ' Khách kêu hỏng thì nhìn xem khách đã cắm điện, lắp khớp, bật đúng nút chưa, rồi nhắc người thử máy thử đúng chỗ đó.' : ''}` } : {}),
                 sanDoiBoSung: ct.sellerProof || null, ...(d?.quyetDinh ? { neuTuChoi: d.quyetDinh.nhan } : {}),
                 lyDoKhieuNai: (d?.lyDo || []).map((l: any) => ({ id: l.id, nhan: tenLyDo(l), yeuCau: l.yeuCau || undefined, oBangChung: (l.o || []).map((o: any) => ({ o: o.moduleIndex, batBuoc: o.batBuoc, yeuCau: o.yeuCau })) })),
                 ...(d?.loi && Object.keys(d.loi).length ? { sanBaoLoi: d.loi } : {}),
@@ -250,7 +272,7 @@ export const BAN_HANG_TRA_TOOLS: Tool[] = [
                 // Tải tấm nào thu nhỏ luôn tấm đó: không giữ nhiều ảnh gốc trong RAM, một tấm hỏng không mất cả vụ
                 try { anh.push(...await anhChoAi([{ nhan: `Ảnh khách gửi ${i + 1}`, buf: await taiAnhVe(u) }])) } catch (e: any) { hong.push(`ảnh ${i + 1}: ${String(e?.message || e).slice(0, 120)}`) }
             }
-            if (!link.length) return { ...duLieu, anhKhach: 'khách không gửi ảnh' }
+            if (!link.length) return { ...duLieu, anhKhach: chuaDocDuocKhachGui(d) ? 'CHƯA đọc được từ sàn (sanBaoLoi) — đừng hiểu là khách không gửi ảnh, gọi lại sau' : 'khách không gửi ảnh' }
             return new NoiDungCoAnh({ ...duLieu, soAnhKhach: link.length, ...(link.length > 6 ? { chiHien: 6 } : {}), ...(hong.length ? { anhKhongMoDuoc: hong } : {}) }, anh)
         },
     },
@@ -290,23 +312,27 @@ export const BAN_HANG_TRA_TOOLS: Tool[] = [
     },
     {
         name: 'video_frames',
-        description: `Xem một video đóng gói / mở hàng hoàn bằng khung hình (trả về ảnh). Gọi lần đầu không có giay để lướt cả video, rồi gọi lại với giay cụ thể để nhìn kỹ. Tối đa ${TRAN_KHUNG_MOT_LAN} khung một lần.`,
+        description: `Xem một video bằng khung hình (trả về ảnh): video đóng gói / mở hàng hoàn của shop (video_id), hoặc video KHÁCH quay khi đòi trả (phieu + video_khach). Gọi lần đầu không có giay để lướt cả video, rồi gọi lại với giay cụ thể để nhìn kỹ. Tối đa ${TRAN_KHUNG_MOT_LAN} khung một lần.`,
         inputSchema: {
             type: 'object',
             properties: {
-                video_id: { type: 'string' }, so_khung: { type: 'number', description: 'Số khung chia đều cả video, mặc định 6' },
+                video_id: { type: 'string', description: 'Video của shop, lấy từ find_packing_videos' },
+                phieu: { type: 'string', description: 'Mã phiếu trả RTN-…, đi cùng video_khach' }, video_khach: { type: 'number', description: 'Video thứ mấy khách gửi trong vụ đó, từ 1 (get_return kê ra)' },
+                so_khung: { type: 'number', description: 'Số khung chia đều cả video, mặc định 6' },
                 giay: { type: 'array', items: { type: 'number' }, description: 'Các giây cụ thể muốn xem' }, ro: { type: 'boolean', description: 'true = ảnh to hơn để đọc chữ trên nhãn; xem 1–3 giây một lần cho rõ' },
             },
-            required: ['video_id'],
         },
         run: async (a, ctx) => {
-            const v = await videoCuaCuaHang(ctx.prisma, String(a?.video_id || ''))
-            if (!v) throw new ToolError('Không thấy video này trong thư mục của cửa hàng — lấy video_id từ find_packing_videos')
+            const cuaKhach = a?.video_khach !== undefined && a?.video_khach !== null
+            if (cuaKhach === !!a?.video_id) throw new ToolError('Chọn MỘT: video_id (video của shop, từ find_packing_videos), hoặc phieu + video_khach (video khách quay)')
+            const cuaShop = cuaKhach ? null : await videoCuaCuaHang(ctx.prisma, String(a?.video_id || ''))
+            if (!cuaKhach && !cuaShop) throw new ToolError('Không thấy video này trong thư mục của cửa hàng — lấy video_id từ find_packing_videos')
+            const v: NguonVideo = cuaShop || await videoKhachCuaVu(ctx, a?.phieu, a?.video_khach)
             const giay = Array.isArray(a?.giay) ? a.giay.map(Number).filter((g: number) => Number.isFinite(g) && g >= 0) : undefined
             const kq = await catKhungHinh(v, giay?.length ? { giay } : { so: Number(a?.so_khung) || 6 })
             if (!kq.khung.length) throw new ToolError(`Không cắt được khung hình nào: ${kq.loi.join('; ').slice(0, 400)}`)
             return new NoiDungCoAnh(
-                { video: v.ten, loai: loaiVideo(v.ten, v.laVideoHoan), quayLuc: gioChu(v.luc), dai: `${kq.thoiLuong} giây`, khung: kq.khung.map(k => k.giay), ...(kq.loi.length ? { loi: kq.loi } : {}) },
+                { video: v.ten, ...(cuaShop ? { loai: loaiVideo(v.ten, cuaShop.laVideoHoan), quayLuc: gioChu(cuaShop.luc) } : { loai: 'video khách quay, gửi sàn khi đòi trả' }), dai: `${kq.thoiLuong} giây`, khung: kq.khung.map(k => k.giay), ...(kq.loi.length ? { loi: kq.loi } : {}) },
                 await anhChoAi(kq.khung.map(k => ({ nhan: `Giây ${k.giay}`, buf: k.buf })), a?.ro === true ? 1280 : 800))
         },
     },

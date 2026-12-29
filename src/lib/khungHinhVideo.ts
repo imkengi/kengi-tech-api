@@ -1,4 +1,4 @@
-/* ═══ CẮT KHUNG HÌNH TỪ VIDEO ĐÓNG GÓI / MỞ HÀNG HOÀN (28/12/2026) ═══════════════════════════════════════════════════════
+/* ═══ CẮT KHUNG HÌNH TỪ VIDEO ĐÓNG GÓI / MỞ HÀNG HOÀN / VIDEO KHÁCH QUAY (28/12/2026) ═══════════════════════════════════════════════════════
  * AI không xem được video, chỉ xem được ảnh ⇒ lấy vài khung hình cho nó nhìn, và chính khung hình đó làm ảnh bằng chứng khi
  * khiếu nại (sàn chỉ nhận ảnh). Trước đây nhân viên mở video rồi tự chụp màn hình từng vụ.
  *
@@ -6,23 +6,30 @@
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
+import { Readable, Transform } from 'stream'
 import { pipeline } from 'stream/promises'
 import { ToolError } from './mcpTypes'
 import { chupBoNho } from './canhBoNho'
+import { laDiaChiNoiBo } from './shopeeTuQuan'
 import { chayLenh, docFfprobe, duRam } from './tuCatVideo'
 
 export const TRAN_KHUNG_MOT_LAN = 8
 export const TRAN_BYTE_VIDEO = 150 * 1024 * 1024
+/** Video khách gửi kèm vụ trả thường vài MB */
+export const TRAN_BYTE_KHACH = 60 * 1024 * 1024
 const TAI_TOI_DA_MS = 90_000
 const CHO_TOI_DA_MS = 60_000
 
-/** ffmpeg lấy MỘT khung 1280×720 (chỉ giải mã) đỉnh 53MB — đo 29/12/2026; chừa gấp đôi. Mức 180–320MB của tuCatVideo là cho dựng lại cả video. */
+/** ffmpeg lấy MỘT khung, giải mã một luồng — đo 29/12/2026: 720p 41MB, 1080p 54MB, 4K 128–148MB; chừa gấp đôi. Mức 180–320MB của tuCatVideo là
+ *  cho dựng lại cả video. Máy quay ở shop luôn 720p; video khách quay bằng điện thoại thì cỡ nào cũng có. */
 const RAM_CAT_KHUNG_MB = 120
+export const ramCatKhung = (w: number, h: number): number => w * h > 1920 * 1088 ? 320 : RAM_CAT_KHUNG_MB
 
 /** Cạnh dài của khung cắt ra: đủ rõ làm ảnh bằng chứng; bản cho AI nhìn thì thu nhỏ lại (thuNhoAnh) */
 const CANH_CAT = 1280
 
-export interface NguonVideo { drive: any; id: string; ten: string; bytes: number }
+/** Tệp Drive của cửa hàng (drive + bytes), hoặc link SÀN trả về cho đúng vụ trả (url) */
+export interface NguonVideo { id: string; ten: string; drive?: any; bytes?: number; url?: string }
 export interface KhungHinh { giay: number; buf: Buffer }
 export interface KetQuaCat { thoiLuong: number; khung: KhungHinh[]; loi: string[] }
 
@@ -84,10 +91,39 @@ async function dungMucLuc(vao: string, ra: string): Promise<string> {
     }
 }
 
+function soatRam(bytes: number, mbFfmpeg = RAM_CAT_KHUNG_MB): void {
+    if (!duRam(bytes, chupBoNho(), mbFfmpeg).ok) throw new ToolError('Máy chủ đang thiếu bộ nhớ để mở video — thử lại sau vài phút')
+}
+
+/** Tải video khách quay theo link sàn đưa. Có máy chủ không khai dung lượng ⇒ trần soát cả lúc khai lẫn lúc tải. */
+async function taiLink(url: string, ra: string): Promise<void> {
+    if (!/^https:\/\//i.test(url) || laDiaChiNoiBo(url)) throw new ToolError('Link video khách gửi không hợp lệ')
+    const quaLon = () => new ToolError(`Video khách gửi lớn quá ${TRAN_BYTE_KHACH / 1048576}MB — mở trên trang của sàn để xem`)
+    const ac = new AbortController(), hen = setTimeout(() => ac.abort(), TAI_TOI_DA_MS)
+    let than: any = null
+    try {
+        const r = await fetch(url, { signal: ac.signal, redirect: 'follow' })
+        than = r.body
+        if (!r.ok || !than) throw new ToolError(`Sàn không đưa video này (HTTP ${r.status}) — link có thể đã hết hạn: thử lại, hoặc mở trên trang của sàn`)
+        const khai = Number(r.headers.get('content-length')) || 0
+        if (khai > TRAN_BYTE_KHACH) throw quaLon()
+        soatRam(khai || TRAN_BYTE_KHACH)
+        let da = 0
+        const dem = new Transform({ transform(b, _kieu, tiep) { da += b.length; if (da > TRAN_BYTE_KHACH) tiep(quaLon()); else tiep(null, b) } })
+        await pipeline(Readable.fromWeb(than), dem, fs.createWriteStream(ra))   // đứt giữa chừng thì fetch tự ném lỗi
+    } catch (e: any) {
+        if (than && !than.locked) await than.cancel().catch(() => { })
+        if (e instanceof ToolError) throw e
+        throw new ToolError(`Không tải được video khách gửi: ${ac.signal.aborted ? `quá ${TAI_TOI_DA_MS / 1000} giây` : String(e?.message || e).slice(0, 160)}`)
+    } finally { clearTimeout(hen) }
+}
+
 /** Không đọc được thời lượng ⇒ lấy mốc của gói hình cuối cùng (chỉ tách luồng, không giải mã) */
 async function doThoiLuong(tep: string): Promise<number> {
     const tt = await docFfprobe(tep)
     if (!tt.video) throw new ToolError('Tệp này không có hình')
+    const ram = ramCatKhung(tt.video.w, tt.video.h)
+    if (ram > RAM_CAT_KHUNG_MB) soatRam(0, ram)
     if (tt.giay > 0) return tt.giay
     const r = await chayLenh(process.env.FFPROBE_PATH || 'ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'packet=pts_time', '-of', 'csv=p=0', tep], 30_000)
     let cuoi = 0
@@ -110,18 +146,21 @@ export async function catKhungHinh(n: NguonVideo, chon: { giay?: number[]; so?: 
         const moc = mocGiay(cu.thoiLuong, chon)
         if (moc.every(g => cu.khung.has(g))) return { thoiLuong: cu.thoiLuong, khung: moc.map(giay => ({ giay, buf: cu.khung.get(giay)! })), loi: [] }
     }
-    if (!n.bytes) throw new ToolError('Drive không cho biết dung lượng video')
-    if (n.bytes > TRAN_BYTE_VIDEO) throw new ToolError(`Video ${Math.round(n.bytes / 1048576)}MB — lớn quá để cắt trên máy chủ (tối đa ${TRAN_BYTE_VIDEO / 1048576}MB). Mở video trên Drive rồi chụp tay`)
+    const bytes = Number(n.bytes) || 0
+    if (!n.url && !bytes) throw new ToolError('Drive không cho biết dung lượng video')
+    if (bytes > TRAN_BYTE_VIDEO) throw new ToolError(`Video ${Math.round(bytes / 1048576)}MB — lớn quá để cắt trên máy chủ (tối đa ${TRAN_BYTE_VIDEO / 1048576}MB). Mở video trên Drive rồi chụp tay`)
     return tungCai(async () => {
-        const ram = duRam(n.bytes, chupBoNho(), RAM_CAT_KHUNG_MB)
-        if (!ram.ok) throw new ToolError('Máy chủ đang thiếu bộ nhớ để mở video — thử lại sau vài phút')
+        soatRam(bytes)
         const thuMuc = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'khung-'))
         try {
             const vao = path.join(thuMuc, 'vao')
-            const r = await n.drive.files.get({ fileId: n.id, alt: 'media', supportsAllDrives: true }, { responseType: 'stream', timeout: TAI_TOI_DA_MS })
-            await pipeline(r.data, fs.createWriteStream(vao))
-            const daTai = (await fs.promises.stat(vao)).size
-            if (daTai !== n.bytes) throw new ToolError(`Tải video về thiếu (${daTai}/${n.bytes} byte) — thử lại`)
+            if (n.url) await taiLink(n.url, vao)
+            else {
+                const r = await n.drive.files.get({ fileId: n.id, alt: 'media', supportsAllDrives: true }, { responseType: 'stream', timeout: TAI_TOI_DA_MS })
+                await pipeline(r.data, fs.createWriteStream(vao))
+                const daTai = (await fs.promises.stat(vao)).size
+                if (daTai !== bytes) throw new ToolError(`Tải video về thiếu (${daTai}/${bytes} byte) — thử lại`)
+            }
             const nguon = await dungMucLuc(vao, path.join(thuMuc, 'muc-luc.mkv'))
             const dai = await doThoiLuong(nguon)
             const khung: KhungHinh[] = [], loi: string[] = []
@@ -130,7 +169,7 @@ export async function catKhungHinh(n: NguonVideo, chon: { giay?: number[]; so?: 
                 const ra = path.join(thuMuc, `k${i}.jpg`)
                 try {
                     await chayLenh(process.env.FFMPEG_PATH || 'ffmpeg', [
-                        '-v', 'error', '-ss', String(g), '-i', nguon, '-frames:v', '1', '-an', '-threads', '1',
+                        '-v', 'error', '-threads', '1', '-ss', String(g), '-i', nguon, '-frames:v', '1', '-an', '-threads', '1',
                         '-vf', `scale='min(${CANH_CAT},iw)':-2`, '-q:v', '3', '-y', ra], 30_000)
                     khung.push({ giay: g, buf: await fs.promises.readFile(ra) })
                 } catch (e: any) { console.warn('[khung hình] cắt hỏng:', String(e?.message || e).slice(0, 200)); loi.push(`giây ${g}: không lấy được hình`) }
