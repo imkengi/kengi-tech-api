@@ -39,6 +39,7 @@
 import { getPlatformService } from '../services/platforms'
 import { LazadaService } from '../services/platforms/lazada'
 import { tonSanPham } from './flashSaleKiemGia'
+import { LISTING_DANG_BAN } from './chatbotSanPham'
 import type { KhoMe } from './khoMe'
 import { TRANG_THAI_CHO_XAC_NHAN } from './donDuocXoa'
 import { tonOChiNhanhPhu, tonChiNhanhChinh } from './daChiNhanh'
@@ -65,6 +66,9 @@ export interface ThamSoDayTon {
     /** Trừ sẵn hàng khách đã đặt mà kho chưa trừ (`hangChuaTruKho`) khỏi số đẩy lên (29/12/2026). Cửa AI bán hàng luôn truyền; nút web và
      *  Pilot chưa truyền ⇒ số như cũ. Cửa hàng mượn kho mẹ vốn đã trừ đơn treo, cờ này không đổi gì. */
     truDonChuaTruKho?: boolean
+    /** Mã mà sổ kho đang ÂM thì để nguyên số trên sàn, không kéo về 0 (29/12/2026): âm là sổ sai — thường thiếu phiếu nhập — chứ không phải hết
+     *  hàng, mà cầu dao chỉ chặn từ 5 mã trở lên nên đẩy từng nhóm nhỏ vẫn lọt. Cửa AI bán hàng luôn truyền; nút web và Pilot chưa ⇒ như cũ. */
+    giuMaAm?: boolean
     /** CHỈ cho bộ kiểm (scripts/check-pilot-tu-dong.ts, mục N) — route và Pilot không bao giờ truyền: dịch vụ
      *  sàn giả thay getPlatformService (không làm mới token, không giãn nhịp 300ms) và kho mẹ giả thay moKhoMe
      *  (bỏ trống = không có kho mẹ) — để bộ kiểm không chạm registry / CSDL thật. */
@@ -311,6 +315,24 @@ async function traHangKho(prisma: any, sku: string | null | undefined, link: any
     return local ? { local, rate } : null
 }
 
+/**
+ * Mặt hàng kho đứng sau mọi listing ĐANG BÁN còn hàng trên sàn, mỗi mặt hàng một lần (29/12/2026). Nối y như `traHangKho` nhưng đọc cả lô: hơn
+ * nửa số listing chỉ nối với kho qua SKU, đếm theo `localProductId` thôi là bỏ sót đúng phần lớn. Đọc hỏng ⇒ ném ra, không trả danh sách thiếu.
+ */
+export async function hangKhoDangBan(prisma: any): Promise<{ id: string; sku: string; name: string; stock: number }[]> {
+    const chon = { id: true, sku: true, name: true, stock: true, mergedIntoId: true }
+    const doc = async (where: any): Promise<any[]> => prisma.product.findMany({ where, select: chon })
+    const ban: any[] = await prisma.onlineProduct.findMany({ where: { stock: { gt: 0 }, status: { in: LISTING_DANG_BAN } }, select: { sku: true, localProduct: { select: chon } } })
+    const chuaLink = [...new Set(ban.filter(x => !x.localProduct && x.sku).map(x => String(x.sku)))]
+    const trungSku = chuaLink.length ? await doc({ sku: { in: chuaLink } }) : [], daThay = new Set(trungSku.map(p => p.sku))
+    const conLai = chuaLink.filter(s => !daThay.has(s))
+    const anhXa: any[] = conLai.length ? await prisma.skuMapping.findMany({ where: { platformSku: { in: conLai, mode: 'insensitive' } }, select: { productId: true } }) : []
+    const hang = [...ban.map(x => x.localProduct).filter(Boolean), ...trungSku, ...(anhXa.length ? await doc({ id: { in: anhXa.map(m => m.productId) } }) : [])]
+    const gop = hang.map(p => p.mergedIntoId).filter(Boolean)
+    const dich = gop.length ? await doc({ id: { in: gop } }) : []
+    return [...new Map([...hang.filter(p => !p.mergedIntoId), ...dich].map(p => [p.id, p])).values()]
+}
+
 /** Đơn cũ hơn chừng này mà vẫn «chờ gửi» thường là đơn đã xong, sàn chưa đổi trạng thái — không giữ hàng cho nó nữa */
 const NGAY_GIU_HANG = 7
 /** Đã đặt mà chưa rời kho: chờ xác nhận (chưa lập phiếu, luật 09/09) hoặc vừa xác nhận, phiếu tới lần đồng bộ sau mới lập */
@@ -486,6 +508,9 @@ export async function dayTonLenSan(prisma: any, channelId: string, ts: ThamSoDay
         return { ton: (hangMe.stock || 0) - treo, treo }
     }
 
+    /** Đang có hàng trên sàn, sổ âm, mà người gọi bảo đừng kéo về 0 */
+    const giuNguyen = (tonSan: any, tonSo: number) => ts.giuMaAm === true && tonSo < 0 && Number(tonSan) > 0
+
     /* LƯỢT 1 — tính tồn cần đẩy cho MỌI listing (mọi phân loại), CHƯA ghi gì lên sàn. Chạy thử và chạy thật dùng CHUNG lượt
      * này (một bản tính ⇒ bảng xem trước đúng bằng thứ sẽ đẩy). `dong` là dòng bảng chạy thử — cầu dao đọc trên đủ mọi dòng,
      * không cắt; mỗi phân loại một dòng nên phân loại sắp về 0 cũng vào cầu dao. */
@@ -520,7 +545,8 @@ export async function dayTonLenSan(prisma: any, channelId: string, ts: ThamSoDay
                 }
                 // Tồn theo ĐƠN VỊ BÁN trên sàn: 26 cái = 2 vỉ (không phải 26 vỉ)
                 const targetStock = Math.max(0, Math.floor(nguon.ton / (tra.rate > 0 ? tra.rate : 1)))
-                const boQua = !force && m.ton === targetStock
+                const tonSo = nguon.ton + nguon.treo, giuLai = giuNguyen(m.ton, tonSo)
+                const boQua = giuLai || (!force && m.ton === targetStock)
                 if (boQua) skipped++
                 keHoach.push({
                     p, local: tra.local, targetStock, phanLoai: m,
@@ -529,9 +555,9 @@ export async function dayTonLenSan(prisma: any, channelId: string, ts: ThamSoDay
                         sku: m.sku || tra.local.sku, tenSan: `${m.ten || m.sku || m.id} · ${p.name || ''}`.slice(0, 40), phanLoai: m.ten || m.sku || m.id,
                         tonDangTrenSan: m.ton, seDay: targetStock,
                         doi: targetStock - m.ton,
-                        ...(khoMe ? { tonKhoMe: nguon.ton + nguon.treo, donTreo: nguon.treo } : nguon.treo ? { tonSo: nguon.ton + nguon.treo, donTreo: nguon.treo } : {}),
+                        ...(khoMe ? { tonKhoMe: tonSo, donTreo: nguon.treo } : nguon.treo ? { tonSo, donTreo: nguon.treo } : {}),
                         ...(tra.rate !== 1 ? { heSo: tra.rate } : {}),
-                        ...(nguon.ton + nguon.treo < 0 ? { tonAm: nguon.ton + nguon.treo } : {}),
+                        ...(tonSo < 0 ? { tonAm: tonSo } : {}), ...(giuLai ? { giuLai } : {}),
                         boQua,
                     },
                 })
@@ -558,7 +584,8 @@ export async function dayTonLenSan(prisma: any, channelId: string, ts: ThamSoDay
         const tonSan = song ? song.ton : p.stock
         // Tồn theo ĐƠN VỊ BÁN trên sàn: 26 cái = 2 vỉ (không phải 26 vỉ)
         const targetStock = Math.max(0, Math.floor(nguon.ton / (rate > 0 ? rate : 1)))
-        const boQua = !force && tonSan === targetStock
+        const tonSo = nguon.ton + nguon.treo, giuLai = giuNguyen(tonSan, tonSo)
+        const boQua = giuLai || (!force && tonSan === targetStock)
         if (boQua) skipped++
         keHoach.push({
             p, local, targetStock, ...(song?.skuId ? { skuId: song.skuId } : {}), ...(song?.sku ? { sellerSku: song.sku } : {}),
@@ -566,10 +593,10 @@ export async function dayTonLenSan(prisma: any, channelId: string, ts: ThamSoDay
                 sku: p.sku || local.sku, tenSan: String(p.name || '').slice(0, 40),
                 tonDangTrenSan: tonSan, seDay: targetStock,
                 doi: targetStock - (tonSan || 0),
-                ...(khoMe ? { tonKhoMe: nguon.ton + nguon.treo, donTreo: nguon.treo } : nguon.treo ? { tonSo: nguon.ton + nguon.treo, donTreo: nguon.treo } : {}),
+                ...(khoMe ? { tonKhoMe: tonSo, donTreo: nguon.treo } : nguon.treo ? { tonSo, donTreo: nguon.treo } : {}),
                 ...(rate !== 1 ? { heSo: rate } : {}),
                 // sổ kho đang ÂM thì "về 0" có thể là do thiếu phiếu nhập, không phải hết hàng thật (29/12/2026)
-                ...(nguon.ton + nguon.treo < 0 ? { tonAm: nguon.ton + nguon.treo } : {}),
+                ...(tonSo < 0 ? { tonAm: tonSo } : {}), ...(giuLai ? { giuLai } : {}),
                 boQua,
             },
         })
@@ -583,6 +610,13 @@ export async function dayTonLenSan(prisma: any, channelId: string, ts: ThamSoDay
         },
     } : {}
     const thongTinDocSan = docSan.ghiChu.length ? { docSan: docSan.ghiChu } : {}
+    // Ba loại dòng không đẩy, nghĩa khác hẳn nhau: đã đúng số, sổ âm nên để nguyên, chưa biết là mặt hàng nào
+    const dsGiu = keHoach.filter(k => k.dong.giuLai).map(k => k.dong)
+    const thongTinKhongDay = {
+        dungTonRoi: keHoach.filter(k => k.dong.boQua).length - dsGiu.length,
+        ...(dsGiu.length ? { giuVeAm: { so: dsGiu.length, viDu: dsGiu.slice(0, 20).map(x => ({ sku: x.sku, tonDangTrenSan: x.tonDangTrenSan, tonAm: x.tonAm })) } } : {}),
+        ...(boQuaChuaNoi.length ? { chuaNoiKho: { so: boQuaChuaNoi.length, viDu: boQuaChuaNoi.slice(0, 10) } } : {}),
+    }
 
     /* CẦU DAO trên TOÀN BỘ lượt 1 (09/11/2026) — trước Pilot chỉ soát `bang` đã cắt 300 dòng: gian 709 listing mà các mã
      * về 0 nằm sau dòng 300 thì cầu dao không thấy. Chạy thử trả kèm chi tiết để giao diện hỏi lại người bấm. */
@@ -601,8 +635,7 @@ export async function dayTonLenSan(prisma: any, channelId: string, ts: ThamSoDay
             http: 200, ok: true,
             data: {
                 chayThu: true,
-                seDay: keHoach.length - keHoach.filter(k => k.dong.boQua).length, seBoQua: skipped, dungTonRoi: keHoach.filter(k => k.dong.boQua).length,
-                ...(boQuaChuaNoi.length ? { chuaNoiKho: { so: boQuaChuaNoi.length, viDu: boQuaChuaNoi.slice(0, 10) } } : {}),
+                seDay: keHoach.length - keHoach.filter(k => k.dong.boQua).length, seBoQua: skipped, ...thongTinKhongDay,
                 ...(khoMe ? { khoMe: khoMe.ma, boQuaViKhongCoOKhoMe: boQuaKhoMe.length, viDuBoQua: boQuaKhoMe.slice(0, 10) } : {}),
                 ...nguonTonCnChinh,
                 ...chiTietCauDao,
@@ -691,6 +724,7 @@ export async function dayTonLenSan(prisma: any, channelId: string, ts: ThamSoDay
                 + (oChiNhanhPhu ? ' | nhiều chi nhánh: tồn chi nhánh chính = tồn tổng − hàng ở chi nhánh phụ' : '')
                 + (soListingPhanLoai ? ` | phân loại: ${phanLoaiDaDay} dòng cần đẩy / ${soListingPhanLoai} listing, bỏ qua ${boQuaPhanLoai.length} phân loại chưa khớp mã kho` : '')
                 + (docSan.ghiChu.length ? ` | đọc sàn: ${docSan.ghiChu.join(' ')}`.slice(0, 400) : '')
+                + (dsGiu.length ? ` | để nguyên ${dsGiu.length} mã sổ âm, không kéo về 0` : '')
                 // vượt cầu dao phải để lại dấu — sau này hỏi "ai cho đẩy về 0" thì sổ đồng bộ trả lời được
                 + (vuotCauDao ? ` | VƯỢT CẦU DAO theo xác nhận của người bấm: ${chiTietCauDao.veKhong}/${chiTietCauDao.coHangTrenSan} mã đang có hàng đẩy về 0` : '')
                 + (errors.length ? '\n' + errors.slice(0, 5).join('\n') : ''),
@@ -703,8 +737,7 @@ export async function dayTonLenSan(prisma: any, channelId: string, ts: ThamSoDay
         data: {
             pushed, skipped, failed, errors,
             // mã nào vừa đổi từ mấy sang mấy, và `skipped` gồm những gì (29/12/2026)
-            daDay: dongDaDay.slice(0, 300), dungTonRoi: bangDu.filter(x => x.boQua).length,
-            ...(boQuaChuaNoi.length ? { chuaNoiKho: { so: boQuaChuaNoi.length, viDu: boQuaChuaNoi.slice(0, 10) } } : {}),
+            daDay: dongDaDay.slice(0, 300), ...thongTinKhongDay,
             ...nguonTonCnChinh,
             // số mã đang có hàng trên sàn được đẩy về 0 — người bấm biết lượt vừa rồi khoá bao nhiêu mã
             veKhong: chiTietCauDao.veKhong,

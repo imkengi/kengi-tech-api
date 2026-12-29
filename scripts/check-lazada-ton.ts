@@ -238,6 +238,14 @@ async function main() {
         const dong = (x: string) => (d.bang || []).find((y: any) => y.sku === x)
         ca('D14 sổ kho âm: vẫn đẩy 0 nhưng bảng nói rõ tồn âm bao nhiêu, cả ở mã có phân loại; mã tồn dương không gắn', dong('AM')?.seDay === 0 && dong('AM')?.tonAm === -42 && dong('PAM')?.tonAm === -7 && !('tonAm' in (dong('MOT') || { tonAm: 1 })), JSON.stringify(d.bang))
         ca('D15 mã chưa nối hàng trong kho: đếm riêng kèm tên mã; mã đúng tồn rồi cũng đếm riêng', d.chuaNoiKho?.so === 1 && d.chuaNoiKho?.viDu?.join() === 'LA' && !dong('LA') && d.dungTonRoi === (d.bang || []).filter((x: any) => x.boQua).length && d.dungTonRoi > 0, JSON.stringify({ c: d.chuaNoiKho, r: d.dungTonRoi }))
+        const giu = (await dayTonLenSan(g.pz, 'chL', { dryRun: true, giuMaAm: true, giaLap: { dichVu: san.dichVu } })).data || {}
+        const dongG = (x: string) => (giu.bang || []).find((y: any) => y.sku === x)
+        ca('D25 xin giữ mã sổ âm ⇒ không đẩy, đếm riêng (không lẫn vào «đúng tồn rồi»), không tính là về 0; mã hết hàng thật (sổ 0) vẫn về 0',
+            giu.giuVeAm?.so === 2 && giu.giuVeAm.viDu.map((x: any) => `${x.sku}:${x.tonDangTrenSan}:${x.tonAm}`).sort().join() === 'AM:5:-42,PAM:6:-7' && dongG('AM')?.boQua === true && dongG('PAM')?.boQua === true && !dongG('PB')?.boQua
+            && giu.dungTonRoi === d.dungTonRoi && giu.seDay === d.seDay - 2 && giu.veKhong === d.veKhong - 2 && !('giuVeAm' in d), JSON.stringify({ g: giu.giuVeAm, r: [giu.dungTonRoi, d.dungTonRoi], s: [giu.seDay, d.seDay], v: [giu.veKhong, d.veKhong] }))
+        san.goi.length = 0
+        const thatG = await dayTonLenSan(g.pz, 'chL', { giuMaAm: true, giaLap: { dichVu: san.dichVu } })
+        ca('D26 chạy thật cũng để nguyên: sàn không nhận lời gọi nào cho mã sổ âm, sổ đồng bộ ghi lại', thatG.ok && san.goi.length > 0 && !san.goi.some(x => /:(AM|PAM)$/.test(x)) && thatG.data?.giuVeAm?.so === 2 && g.ghi.some(x => /để nguyên 2 mã sổ âm/.test(x)), JSON.stringify({ goi: san.goi, ghi: g.ghi.slice(-1) }))
         const sach = (await dayTonLenSan(taoCuaHang().pz, 'chL', { dryRun: true, giaLap: { dichVu: sanGia().dichVu } })).data || {}
         ca('D16 cửa hàng nối đủ kho ⇒ không có mục «chưa nối kho»', !('chuaNoiKho' in sach) && !(sach.bang || []).some((x: any) => 'tonAm' in x), JSON.stringify(sach.chuaNoiKho))
     }

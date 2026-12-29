@@ -6370,7 +6370,8 @@ router.post('/channels/:id/sync-products', authMiddleware, requirePermission('on
 // POST /api/online-orders/channels/:id/push-stock
 // Đẩy tồn kho local LÊN sàn (TikTok inventory/update, Shopee update_stock).
 // Map qua OnlineProduct: ưu tiên localProductId (gán tay), fallback khớp SKU.
-// Body: { onlineProductIds?: string[], force?: boolean, dryRun?: boolean, chapNhanVeKhong?: boolean, veKhongDaXem?: number }
+// Body: { onlineProductIds?: string[], force?: boolean, dryRun?: boolean, chapNhanVeKhong?: boolean, veKhongDaXem?: number,
+//         truDonChuaTruKho?: boolean, giuMaAm?: boolean }
 // — mặc định bỏ qua sản phẩm có tồn sàn đã bằng tồn local (tránh đốt rate limit).
 // Quyền (09/11/2026): cặp của route ghi hàng xóm + quyền lẻ online_products.edit_stock — danh mục quyền ở Cài đặt
 // không có online_orders.manage, chỉ cặp kia thì nhân viên được giao "đẩy tồn" bị khoá oan.
@@ -6389,6 +6390,7 @@ router.post('/channels/:id/push-stock', authMiddleware, requirePermission('onlin
             // số mã về 0 người bấm đã thấy ở chạy thử — đồng ý chỉ có hiệu lực khi con số hiện tại không lớn hơn
             veKhongDaXem: typeof req.body?.veKhongDaXem === 'number' ? req.body.veKhongDaXem : undefined,
             truDonChuaTruKho: req.body?.truDonChuaTruKho === true,
+            giuMaAm: req.body?.giuMaAm === true,
         })
         // 409 cầu dao kèm `data` (veKhong, coHangTrenSan, viDuVeKhong) — giao diện hiện lại chi tiết, không chỉ một câu
         if (!kq.ok) { res.status(kq.http).json({ success: false, error: kq.loi, ...(kq.data ? { data: kq.data } : {}) }); return }

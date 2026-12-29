@@ -1,5 +1,7 @@
 import crypto from 'crypto'
 import { ToolError } from './mcpTypes'
+import { moKhoMe } from './khoMe'
+import { hangKhoDangBan } from './dayTonLenSan'
 import type { AuthPayload } from '../middleware/auth'
 
 /* ═══ PHẦN DÙNG CHUNG CỦA CÔNG CỤ BÁN HÀNG CHO AI (28/12/2026) — routes/mcpBanHang*.ts ═══════════════════════════════════
@@ -152,7 +154,8 @@ export const buocCua = (o: any): BuocDon => {
     return BUOC[trangThaiSan(o)] || BUOC[cuaKengi] || 'khac'
 }
 
-/** Hàng của một đơn cho AI đọc: tồn kho hiện tại và có thiếu hàng không */
+/** Hàng của một đơn cho AI đọc. Tồn là số SỔ, không phải số đếm: sổ âm / thiếu thì nói ra đúng nghĩa, đừng để AI tưởng hết hàng mà giữ hay huỷ đơn
+ *  của khách (29/12/2026: bản đầu ghi «thieuHang» cho cả mã sổ âm). */
 export function hangCuaDon(o: any) {
     return (o.items || []).map((i: any) => {
         const ton = i.product ? Number(i.product.stock) : null
@@ -160,11 +163,25 @@ export function hangCuaDon(o: any) {
             ten: i.product?.name || i.productName, sku: i.product?.sku || i.sku || null, soLuong: i.quantity,
             tonKho: ton,
             // Đơn đã trừ kho rồi thì tồn hiện tại không còn nói gì về đơn này
-            ...(ton !== null && !o.stockDeducted && ton < Number(i.quantity) ? { thieuHang: true } : {}),
+            ...(ton !== null && !o.stockDeducted && ton < Number(i.quantity)
+                ? { ghiChuTon: ton < 0 ? 'sổ kho âm (thường thiếu phiếu nhập) — chưa chắc hết hàng' : 'sổ kho không đủ — hỏi người kho' } : {}),
             // Đơn huỷ / xin huỷ thì Kengi không đi nối hàng nữa — trống không có nghĩa là mã chưa nối
             ...(i.product || ['da_huy', 'khach_xin_huy'].includes(buocCua(o)) ? {} : { ghiChu: 'chưa nối với hàng trong kho' }),
         }
     })
+}
+
+/** Sổ kho có nói đúng hàng thật không? Quá nhiều mặt hàng đang bán trên sàn mà sổ từ 0 trở xuống ⇒ sổ thiếu phiếu nhập, hoặc hàng nằm ở kho khác —
+ *  khi đó mặt hàng còn dương cũng không tin được theo. Cả cửa hàng chung một sổ nên đo trên MỌI gian, bất kể đang đẩy mã nào: cầu dao của lõi đẩy
+ *  tồn chỉ nhìn các mã trong lượt, đẩy từng nhóm nhỏ là lọt. Mượn kho mẹ thì số đẩy lấy bên đó, không đo ở đây. null = tin được. */
+export async function soKhoChuaTin(prisma: any, moMe: (sp: any) => Promise<unknown> = moKhoMe): Promise<{ cau: string; canKiem: { sku: string; ten: string; tonKengi: number }[] } | null> {
+    if (await moMe(prisma)) return null
+    const hang = await hangKhoDangBan(prisma), het = hang.filter(p => !(Number(p.stock) > 0))
+    if (het.length < 10 || het.length < hang.length * 0.3) return null
+    return {
+        cau: `${het.length}/${hang.length} mặt hàng đang bán trên sàn có tồn Kengi từ 0 trở xuống — sổ thiếu phiếu nhập, hoặc hàng nằm ở kho khác`,
+        canKiem: het.sort((a, b) => a.stock - b.stock).map(p => ({ sku: p.sku, ten: String(p.name || '').slice(0, 60), tonKengi: Number(p.stock) || 0 })),
+    }
 }
 
 // ─── Ảnh cho AI nhìn ────────────────────────────────────────────────────────────────────────────────────────────────

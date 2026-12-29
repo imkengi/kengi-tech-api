@@ -106,9 +106,11 @@ export function quyetCachGiao(c: CachGiao, chon: string | undefined): { cach: 'p
 }
 
 /** Lãi của một đơn, CÙNG con số với ô «Lợi nhuận» trên web (OLaiDon.tsx): sàn chưa chốt số thì lấy lãi dự kiến — phí Shopee đọc lúc đơn đang
- *  giao còn thiếu khoản nên estimatedProfit cao hơn thật. Không kết luận được (thiếu phí / giá vốn mà chưa lỗ) thì để trống, không bịa. */
+ *  giao còn thiếu khoản nên estimatedProfit cao hơn thật. Không kết luận được (thiếu phí / giá vốn mà chưa lỗ) thì để trống, không bịa.
+ *  Đơn huỷ / đang hoàn mà sàn chưa trả đồng nào thì không có lãi: số ước tính của nó là của một đơn không còn — AI cộng cả ngày là dư. */
 export function laiCuaDon(o: any): Record<string, unknown> {
     const d = o.laiDuKien
+    if (buocCua(o) === 'da_huy' && !o.netRevenue && !o.donHoanTra) return { giaVon: null, lai: null, daHuy: true }
     if ((o.estimatedProfit == null || o.uuTienDuKien) && d && (d.lo || d.soSkuLo > 0 || (d.phi != null && !d.thieuGiaVon))) {
         return { giaVon: d.giaVon, lai: d.lai, uocTinh: true, ...(d.thieuGiaVon ? { thieuGiaVon: true } : {}), ...(d.phi == null ? { chuaBietPhi: true } : {}), ...(d.soSkuLo > 0 ? { soMaBanLo: d.soSkuLo } : {}) }
     }
@@ -139,14 +141,17 @@ export const BAN_HANG_DON_TOOLS: Tool[] = [
             const buoc: BuocDon[] = a?.buoc ? [a.buoc] : ['cho_xac_nhan', 'cho_lay', 'khach_xin_huy']
             if (buoc.some(b => !TT_THEO_BUOC[b])) throw new ToolError(`buoc phải là một trong: ${Object.keys(TT_THEO_BUOC).join(', ')}`)
             const kenh = a?.kenh ? await chonKenh(ctx.prisma, a.kenh) : null
-            const soCu = cauSoCu(kenh ? [kenh] : await dsKenh(ctx.prisma))
+            const dsK = kenh ? [kenh] : await dsKenh(ctx.prisma), soCu = cauSoCu(dsK)
+            // Gian mất kết nối: trạng thái đứng im từ hôm đó, hạn giao cũ nhất nên chiếm hết đầu bảng — tách riêng, hỏi đích danh gian đó mới liệt kê
+            const mat = kenh ? [] : dsK.filter(k => matKetNoi(k))
             const limit = Math.min(Math.max(1, Number(a?.limit) || 40), 100)
             const tt = buoc.flatMap(b => TT_THEO_BUOC[b]!)
             // Ba tháng gần đây: đơn cũ hơn còn "chờ" là trạng thái chết, không ai làm gì được nữa
             const nen = { status: { in: tt }, createdAt: { gte: new Date(Date.now() - 90 * 86400_000) }, ...(kenh ? { channelId: kenh.id } : {}) }
             const nhom: any[] = await ctx.prisma.onlineOrder.groupBy({ by: ['channelId', 'channelName', 'platform', 'status'], where: nen, _count: { _all: true } })
             const ds: any[] = await ctx.prisma.onlineOrder.findMany({
-                where: nen, select: CHON_DON, orderBy: [{ shipByDate: { sort: 'asc', nulls: 'last' } }, { createdAt: 'asc' }], take: limit,
+                where: { ...nen, ...(mat.length ? { OR: [{ channelId: null }, { channelId: { notIn: mat.map(k => k.id) } }] } : {}) },
+                select: CHON_DON, orderBy: [{ shipByDate: { sort: 'asc', nulls: 'last' } }, { createdAt: 'asc' }], take: limit,
             })
             const vd = ds.map(o => String(o.trackingNumber || '').toUpperCase()).filter(Boolean)
             const goi: any[] = vd.length ? await ctx.prisma.packingLog.findMany({ where: { orderCode: { in: vd } }, select: { orderCode: true, createdAt: true, userName: true } }) : []
@@ -158,10 +163,11 @@ export const BAN_HANG_DON_TOOLS: Tool[] = [
                 const b = TEN_BUOC[buocCua(n)]
                 ;(dem[k] ||= {})[b] = (dem[k]![b] || 0) + n._count._all
             }
-            const tong = nhom.reduce((s, n) => s + n._count._all, 0)
+            const demDon = (ds: any[]) => ds.reduce((s, n) => s + n._count._all, 0), laMat = (n: any) => mat.some(k => k.id === n.channelId)
+            const tong = demDon(nhom.filter(n => !laMat(n))), dungIm = demDon(nhom.filter(laMat))
             return {
                 ...(soCu ? { canhBaoSoLieu: soCu } : {}), ...catBot(tong, ds.length, 'đơn (gấp nhất đứng đầu)'),
-                tongDon: tong, demTheoGian: dem,
+                tongDon: tong, ...(dungIm ? { donGianMatKetNoi: `${dungIm} đơn của ${mat.map(k => `«${k.name}»`).join(', ')} không liệt kê: trạng thái đứng im từ lúc mất kết nối, có thể đã giao hoặc đã huỷ — xem trên trang của sàn` } : {}), demTheoGian: dem,
                 don: ds.map(o => {
                     const han = o.shipByDate ? new Date(o.shipByDate).getTime() : null
                     const g = daGoi.get(String(o.trackingNumber || '').toUpperCase())
@@ -193,7 +199,9 @@ export const BAN_HANG_DON_TOOLS: Tool[] = [
             const goi: any[] = o.trackingNumber ? await ctx.prisma.packingLog.findMany({
                 where: { orderCode: { equals: o.trackingNumber, mode: 'insensitive' } }, select: { createdAt: true, userName: true }, orderBy: { createdAt: 'asc' }, take: 5,
             }) : []
+            const gian = (await dsKenh(ctx.prisma)).find(k => k.id === o.channelId)
             return {
+                ...(gian && matKetNoi(gian) ? { canhBaoSoLieu: `Gian «${gian.name}» mất kết nối: trạng thái đơn này đứng im từ ${gioChu(gian.dongBoCuoi) || 'lúc đó'}, có thể đã giao hoặc đã huỷ — xem trên trang của sàn` } : {}),
                 ...donGon(o),
                 tien: {
                     tienHang: tien?.subtotal ?? null, giamGia: tien?.discount ?? null, phiShip: tien?.shippingFee ?? null,
@@ -422,7 +430,7 @@ export const BAN_HANG_DON_TOOLS: Tool[] = [
                     tienDon: o.total, sanTra: o.netRevenue || (o.donHoanTra ? 0 : null), ...laiCuaDon(o), ...(o.donHoanTra ? { hoanTra: true } : {}),
                 })),
                 luuY: coLai || !items.length
-                    ? 'uocTinh = sàn chưa quyết toán, phí tính theo mức đã đo. thieuGiaVon / chuaBietPhi = lãi đang CAO hơn thật. lai: null = chưa đủ số để tính.'
+                    ? 'uocTinh = sàn chưa quyết toán, phí tính theo mức đã đo. thieuGiaVon / chuaBietPhi = lãi đang CAO hơn thật. lai: null = chưa đủ số để tính; daHuy = đơn huỷ / đang hoàn, không có lãi.'
                     : 'Tài khoản này không được xem lãi / giá vốn.',
             }
         },

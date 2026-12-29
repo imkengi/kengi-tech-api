@@ -58,7 +58,7 @@ ChatGPT chưa nối được: bên đó chỉ nhận OAuth hoặc không đăng 
 | Nội dung hàng | `list_product_content` → `get_product_content` (xem ảnh) → `update_product_description`, `extract_product_features`, `set_cover_photo` | Chụp ảnh thật |
 | Đăng hàng | `listing_candidates` → `get_package_size` (cân nặng, kích thước gói đã khai ở gian khác) → `shopee_create_listing` · `lazada_create_listing` (nháp) · `tiktok_create_draft_listing`* (bản nháp trên Seller Center) | Duyệt nháp Lazada; hoàn tất + bấm Đăng trên TikTok |
 | Giá | `*_suggest_price` → `*_update_price` | Đặt Pilot ở Tự động thì giá mới ghi thật |
-| Tồn | `push_channel_stock`* (bản xem trước nói rõ mã nào về 0 vì sổ kho âm, mã nào chưa nối hàng trong kho) | Kiểm lại mã tồn âm, nối mã chưa nối |
+| Tồn | `push_channel_stock`* (sổ kho chưa tin được thì trả danh sách mặt hàng cần kiểm thay vì đẩy; nói rõ mã nào chưa nối hàng trong kho) | Nhập hàng / kiểm kho cho đúng sổ, nối mã chưa nối |
 | Khuyến mãi | `channel_promotions` → `shopee_flash_sale_create`* · `shopee_create_discount`, `shopee_create_combo`, `lazada_create_promo`, `lazada_create_combo` (nháp) | Duyệt nháp ở trang Pilot → Nhật ký → Chờ duyệt |
 | Đơn | `sync_channel_orders` → `list_orders_to_ship` → `confirm_orders`* → `get_shipping_labels` (link PDF 30 phút), `packing_list`; `cancel_order`*, `answer_buyer_cancel`* | In phiếu, đóng gói, quay video |
 | Chat | `list_chats` → `read_chat` → `draft_chat_reply` | Bấm Gửi (AI không bao giờ gửi) |
@@ -73,11 +73,13 @@ Có 7 câu mẫu (MCP prompts): `buoi_sang`, `xu_ly_tra_hang`, `dang_hang`, `bo_
 - **Pilot Xem trước:** AI chỉ lập nháp, và người bấm duyệt cũng **chưa ghi lên sàn** — phải đổi Pilot sang Tự động. Dừng khẩn cấp ⇒ AI chỉ lập nháp.
 - **Đơn:** lần đầu xác nhận trên một sàn chỉ làm MỘT đơn; mỗi lần gọi tối đa 20 đơn; sàn cho cả hai cách giao thì bắt AI hỏi `cach_giao`. Trạng thái trả về đọc lại từ sàn sau khi làm.
 - **Giờ:** mọi giờ trong kết quả là giờ Việt Nam, dạng `HH:MM DD/MM/YYYY`.
-- **Số cũ:** gian mất kết nối hoặc quá 3 giờ chưa đồng bộ ⇒ kết quả mở đầu bằng `canhBaoSoLieu`, để AI không hiểu «0 đơn» là hết việc.
+- **Số cũ:** gian mất kết nối hoặc quá 3 giờ chưa đồng bộ ⇒ kết quả mở đầu bằng `canhBaoSoLieu`, để AI không hiểu «0 đơn» là hết việc. Đơn của gian mất kết nối đứng im nên `list_orders_to_ship` tách ra (`donGianMatKetNoi`), hỏi đích danh gian đó mới liệt kê.
 - **Link phiếu giao:** không cần đăng nhập, sống 30 phút, ký bằng khoá máy chủ, mỗi link một dòng nhật ký; người tạo bị khoá thì link chết theo.
 - **TikTok:** đăng hàng luôn là `AS_DRAFT`, ép ngay trong `TikTokService.taoBanNhap`.
 - **Đẩy tồn:** số đẩy = tồn sổ − hàng khách đã đặt mà kho chưa trừ (đơn chờ xác nhận / vừa xác nhận, 7 ngày, mọi gian — `hangChuaTruKho`), nên xác nhận đơn xong đẩy ngay cũng không bán dư. Đọc các đơn đó hỏng ⇒ không đẩy. Nút «Đẩy tồn» trên web và Pilot **chưa** trừ phần này (`truDonChuaTruKho` là lời xin riêng của cửa AI). Quá nhiều mã cùng về 0 ⇒ cầu dao chặn, AI không có cách vượt.
-- **Trả hàng:** không có công cụ chấp nhận trả / nhập lại kho.
+- **Sổ kho sai:** tồn trong Kengi là số sổ, thiếu phiếu nhập là âm. Mã sổ âm ⇒ để nguyên số trên sàn (`giuMaAm`, trả ở `deNguyenVeSoAm`). Từ 10 mặt hàng **và** 30% số đang bán có sổ ≤ 0 ⇒ cả cửa hàng coi là chưa tin được (`soKhoChuaTin`): không đẩy gian nào, kể cả nhóm nhỏ vì cầu dao chỉ nhìn các mã trong lượt; mã nào chủ shop vừa kiểm thì gọi với đúng `sku` + `da_kiem_kho: true`. `selling_overview` nói sẵn ở `canhBaoSoKho`. Nút web và Pilot **chưa** có hai luật này.
+- **Lãi:** đơn huỷ / đang hoàn mà sàn chưa trả đồng nào thì `lai: null, daHuy: true`, không đưa số ước tính.
+- **Trả hàng:** không có công cụ chấp nhận trả / nhập lại kho. Vụ vừa tạo, sàn chưa đưa lý do nào ⇒ nói «sàn chưa cho khiếu nại», không để AI đoán lý do.
 - **Lộ thông tin:** không trả số điện thoại, địa chỉ khách; lỗi nội bộ chỉ nằm trong log.
 - Công cụ gọi lại **đúng đường web đang chạy** (`src/lib/goiNoiBo.ts`): vé dùng một lần, 30 giây, chỉ nhận từ loopback, chỉ cho danh sách đường `DUOC_GOI`. Thêm công cụ gọi đường mới thì phải khai vào đó. Nhật ký hoạt động ghi «AI bán hàng — MCP (<tên khoá>)».
 

@@ -18,6 +18,8 @@ import { getShopeeServiceForChannel, getTikTokServiceForChannel, withTokenRefres
 
 const LAM_THAT = { type: 'boolean', description: 'false / bỏ trống = chỉ XEM TRƯỚC, không gửi gì cho sàn. true = gửi thật. Luôn xem trước rồi mới gửi.' }
 
+/** Vụ vừa tạo: sàn trả danh sách lý do RỖNG, không phải lỗi (gặp thật 29/12/2026) */
+const SAN_CHUA_MO = 'Sàn CHƯA cho khiếu nại vụ này: chưa đưa ra lý do nào để chọn. Gọi lại get_return sau vài giờ, đừng tự đoán lý do.'
 const sanCuaPhieu = (code: string) => code.startsWith('RTN-TT-') ? 'tiktok' : code.startsWith('RTN-SH-') ? 'shopee' : 'khac'
 const maVuSan = (code: string) => code.replace(/^RTN-(TT|SH)-/, '')
 
@@ -201,6 +203,8 @@ export const BAN_HANG_TRA_TOOLS: Tool[] = [
                 ...(d?.loi && Object.keys(d.loi).length ? { sanBaoLoi: d.loi } : {}),
                 tiepTheo: kq?.loai === 'cho' ? 'Đã khiếu nại, chờ sàn phân xử — không gửi lại. Sàn đòi bổ sung thì add_return_evidence.'
                     : kq?.loai === 'thang' ? 'Khiếu nại đã thắng — không phải làm gì thêm.'
+                    : d?.loi?.quyetDinh ? 'Sàn không cho từ chối vụ này (xem sanBaoLoi).'
+                    : d && !d.lyDo?.length && !d.loi?.lyDo ? `${SAN_CHUA_MO} Tìm sẵn video (find_packing_videos → video_frames) để khi sàn mở là gửi được.`
                     : 'Tìm video: find_packing_videos → video_frames → so với lời khách. Đúng là khách sai thì dispute_return; shop sai thì để yên, tới hạn sàn tự hoàn tiền.',
             }
             if (a?.xem_anh === false) return duLieu
@@ -297,8 +301,9 @@ export const BAN_HANG_TRA_TOOLS: Tool[] = [
             const d = await goiLay(ctx, 'GET', `${duong}/bang-chung`, { hanMs: 60_000 })
             if (d?.loi?.lyDo) throw new ToolError(`Sàn không cho danh sách lý do: ${d.loi.lyDo}`)
             if (san === 'tiktok' && !d?.quyetDinh) throw new ToolError(d?.loi?.quyetDinh || 'TikTok không cho từ chối vụ này')
-            const lyDo = (d?.lyDo || []).find((l: any) => String(l.id) === String(a?.ly_do_id))
-            if (!lyDo) throw new ToolError(`Không có lý do "${a?.ly_do_id}". Các lý do sàn cho chọn: ${(d?.lyDo || []).map((l: any) => `${l.id} = ${l.nhan || l.yeuCau || 'không tên'}`).join('; ').slice(0, 900) || 'không có'}`)
+            if (!d?.lyDo?.length) throw new ToolError(SAN_CHUA_MO)
+            const lyDo = d.lyDo.find((l: any) => String(l.id) === String(a?.ly_do_id))
+            if (!lyDo) throw new ToolError(`Không có lý do "${a?.ly_do_id}". Các lý do sàn cho chọn: ${d.lyDo.map((l: any) => `${l.id} = ${l.nhan || l.yeuCau || 'không tên'}`).join('; ').slice(0, 900)}`)
             const anh = await layAnh(ctx, a?.anh, maCuaVu(phieu, don))
             if (san === 'tiktok' && anh.length > 6) throw new ToolError('TikTok nhận nhiều nhất 6 ảnh')
             const soat = san === 'shopee' ? soatO(lyDo.o || [], anh) : { bang: [], loi: [] as string[] }

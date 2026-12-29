@@ -15,7 +15,7 @@ import { BAN_HANG_DON_TOOLS, cachGiaoShopee, laiCuaDon, lyDoKhongHuy, lyDoKhongX
 import { soatO, videoThuocVu } from '../src/routes/mcpBanHangTra'
 import { khoaViec } from '../src/routes/mcpBanHangHang'
 import { khoaSku, mocVN, soatFlash, ttFlash } from '../src/routes/mcpBanHangKm'
-import { TRAN_TONG_ANH, buocCua, cauSoCu, gioVnTrong, docMaPhieu, docVePhieu, matKetNoi, taoVePhieu } from '../src/lib/banHangAi'
+import { TRAN_TONG_ANH, buocCua, cauSoCu, gioVnTrong, docMaPhieu, docVePhieu, hangCuaDon, matKetNoi, soKhoChuaTin, taoVePhieu } from '../src/lib/banHangAi'
 import { chonSoDo, docGoiDaKhai, goiTuShopee } from '../src/lib/goiHangDaKhai'
 import { HAN_CONG_CU_MS, TIEU_DE_VE, _soVe, duocGoiNoiBo, nhanVe, phatVe } from '../src/lib/goiNoiBo'
 import { dungThuocTinh, moTaTikTok } from '../src/lib/dangNhapTikTok'
@@ -202,6 +202,20 @@ async function main() {
     const chuCua = async (externalStatus: string) => { kho = [don('A1', { externalStatus })]; return JSON.stringify((await chay('get_order', { don: 'A1' })).hang) }
     dung('hàng chưa nối kho: đơn đang làm thì báo; đơn huỷ / xin huỷ Kengi không đi nối nữa nên không báo oan', /chưa nối/.test(await chuCua('READY_TO_SHIP')) && !/chưa nối/.test(await chuCua('IN_CANCEL')) && !/chưa nối/.test(await chuCua('CANCELLED')))
     dung('đơn đã rời shop / đã huỷ không còn hạn giao (để lại là AI báo quá hạn oan); đơn chưa giao thì có', await hanCua('READY_TO_SHIP') && await hanCua('PROCESSED') && !await hanCua('SHIPPED') && !await hanCua('COMPLETED') && !await hanCua('CANCELLED'))
+    // Tồn là số SỔ: sổ âm không phải hết hàng, nói sai là AI giữ hay huỷ đơn của khách
+    const ghiTon = (stock: number, o: any = {}) => (hangCuaDon(don('A1', { items: [{ productName: 'Đèn', sku: 'DEN', quantity: 2, productId: 'p', product: { sku: 'DEN', name: 'Đèn', stock } }], ...o }))[0] as any).ghiChuTon
+    dung('hàng trong đơn: sổ âm ⇒ nói chưa chắc hết hàng; sổ thiếu ⇒ hỏi người kho; đủ hàng hoặc đơn đã trừ kho ⇒ không nói gì', /chưa chắc hết hàng/.test(ghiTon(-6)) && /hỏi người kho/.test(ghiTon(1)) && /hỏi người kho/.test(ghiTon(0)) && ghiTon(2) === undefined && ghiTon(-6, { stockDeducted: true }) === undefined)
+    // Gian mất kết nối: đơn đứng im, hạn cũ nhất nên chiếm hết đầu bảng ⇒ tách ra, vẫn đếm và nói tên gian
+    const hoiDon: any[] = [], pMat: any = new Proxy({
+        onlineChannel: { findMany: async () => [{ id: 'k1', name: 'Gian Sống', platform: 'shopee', status: 'active', accessToken: 'x', tokenExpiresAt: new Date(Date.now() + 3600_000), lastSyncAt: new Date() }, { id: 'k9', name: 'Gian Chết', platform: 'shopee', status: 'active', accessToken: 'x', tokenExpiresAt: new Date(Date.now() - 9 * 86400_000), lastSyncAt: new Date(0) }] },
+        onlineOrder: { findMany: async (q: any) => { hoiDon.push(q.where); return [don('A1', { channelId: q.where.channelId || 'k1' })] }, groupBy: async (q: any) => [['k1', 'Gian Sống', 2], ['k9', 'Gian Chết', 3]].filter(x => !q.where.channelId || q.where.channelId === x[0]).map(([channelId, channelName, n]) => ({ channelId, channelName, platform: 'shopee', status: 'READY_TO_SHIP', _count: { _all: n } })) },
+    }, { get: (x: any, k: string) => x[k] ?? prisma[k] })
+    r = await cong('list_orders_to_ship').run({}, { ...ctx, prisma: pMat })
+    dung('đơn chờ giao: đơn của gian mất kết nối không lẫn vào danh sách, vẫn đếm và nói tên gian', r.tongDon === 2 && /^3 đơn của «Gian Chết»/.test(r.donGianMatKetNoi) && JSON.stringify(hoiDon[0].OR) === JSON.stringify([{ channelId: null }, { channelId: { notIn: ['k9'] } }]) && !r.chuY === false, [r, hoiDon])
+    r = await cong('list_orders_to_ship').run({ kenh: 'Gian Chết' }, { ...ctx, prisma: pMat })
+    dung('đơn chờ giao: hỏi đích danh gian mất kết nối thì liệt kê, kèm cảnh báo số cũ', hoiDon[1].channelId === 'k9' && !hoiDon[1].OR && r.tongDon === 3 && !r.donGianMatKetNoi && /mất kết nối/.test(r.canhBaoSoLieu), [r, hoiDon])
+    const xemDon = async (channelId: string) => { const o = don('A1', { channelId }); return await cong('get_order').run({ don: 'A1' }, { ...ctx, prisma: new Proxy({ onlineChannel: pMat.onlineChannel, onlineOrder: { findMany: async () => [o], findUnique: async () => o } } as any, { get: (x, k: string) => x[k] ?? prisma[k] }) }) as any }
+    dung('xem đơn: đơn của gian mất kết nối phải nói trạng thái đứng im từ bao giờ; gian đang nối thì không', /«Gian Chết» mất kết nối.*07:00 01\/01\/1970/.test((await xemDon('k9')).canhBaoSoLieu) && !(await xemDon('k1')).canhBaoSoLieu)
     // Đồng bộ lập phiếu + trừ kho cho đơn nào thì nói tên đơn đó; phiếu của gian khác lập cùng lúc không tính
     const hoiPhieu: any[] = [], pDongBo: any = new Proxy({
         onlineChannel: { findMany: async () => [{ id: 'k1', name: 'Gian Thử', platform: 'shopee', status: 'active' }] },
@@ -223,6 +237,9 @@ async function main() {
     dung('lãi đơn: Shopee chưa chốt số ⇒ lấy lãi dự kiến như web, ghi là ước tính', JSON.stringify(laiCuaDon({ estimatedProfit: 35000, estimatedCost: 60000, uuTienDuKien: true, laiDuKien: DK })) === JSON.stringify({ giaVon: 60000, lai: 20000, uocTinh: true }) && laiCuaDon({ estimatedProfit: null, laiDuKien: DK }).lai === 20000)
     dung('lãi đơn: đã chốt số ⇒ số thật; chưa kết luận được ⇒ để trống, không bịa; lỗ chắc thì nói dù thiếu số', laiCuaDon({ estimatedProfit: 35000, estimatedCost: 60000, laiDuKien: DK }).lai === 35000 && laiCuaDon({ estimatedProfit: null, laiDuKien: { ...DK, phi: null } }).lai === null
         && JSON.stringify(laiCuaDon({ estimatedProfit: null, laiDuKien: { ...DK, phi: null, lai: -5000, lo: true } })) === JSON.stringify({ giaVon: 60000, lai: -5000, uocTinh: true, chuaBietPhi: true }))
+    const HUY = { status: 'CANCELLED', externalStatus: 'CANCELLED', estimatedProfit: 35000, estimatedCost: 60000, laiDuKien: DK }
+    dung('lãi đơn: đơn huỷ / đang hoàn mà sàn chưa trả đồng nào ⇒ không có lãi ước tính', [HUY, { ...HUY, uuTienDuKien: true }, { ...HUY, status: 'TO_RETURN', externalStatus: 'TO_RETURN' }].every(o => JSON.stringify(laiCuaDon(o)) === JSON.stringify({ giaVon: null, lai: null, daHuy: true }))
+        && laiCuaDon({ ...HUY, donHoanTra: true, estimatedProfit: -9000 }).lai === -9000 && laiCuaDon({ ...HUY, netRevenue: -4000, estimatedProfit: -4000 }).lai === -4000)
     tra = () => ({ j: { success: true, data: { total: 3, items: [{ orderNumber: 'X1', netRevenue: 0, estimatedProfit: null }, { orderNumber: 'X2', netRevenue: 0, donHoanTra: true, estimatedProfit: -1000 }, { orderNumber: 'X3', netRevenue: -500, estimatedProfit: -500 }] } } })
     r = await chay('order_profit', {})
     dung('tiền sàn trả: 0 khi chưa quyết toán là CHƯA BIẾT, 0 của đơn hoàn là thật, số âm giữ nguyên', JSON.stringify(r.don.map((x: any) => x.sanTra)) === '[null,0,-500]', r.don)
@@ -235,9 +252,9 @@ async function main() {
     // ─── 4. Trả hàng, chat ──────────────────────────────────────────────────────────────
     const MA = ['SPXVN0000001', '250101AAAA0001']
     dung('bằng chứng: chỉ nhận video có đúng mã của vụ (kể cả đuôi A chiều về)', videoThuocVu('DON_SPXVN0000001_An_1.webm', MA) && videoThuocVu('HOAN_SPXVN0000001A_1200.webm', MA) && !videoThuocVu('DON_SPXVN0000002_An_1.webm', MA) && !videoThuocVu('DON_SPXVN00000011_An_1.webm', MA))
-    const vuTra = async (notes: string, ten = 'get_return', a: any = {}) => {
+    const vuTra = async (notes: string, ten = 'get_return', a: any = {}, them: any = {}) => {
         const phieu = { id: 'v1', code: 'RTN-SH-2501010000001', originalInvoice: 'SPE-A1', status: 'pending', notes, items: [] }
-        tra = () => ({ j: { success: true, data: { chiTiet: {}, emailGoiY: 'cskh@thu.test', lyDo: [{ id: 12, nhan: 'Thiếu hàng', o: [] }] } } })
+        tra = () => ({ j: { success: true, data: { chiTiet: {}, emailGoiY: 'cskh@thu.test', lyDo: [{ id: 12, nhan: 'Thiếu hàng', o: [] }], ...them } } })
         const x: any = await cong(ten).run({ phieu: phieu.code, ...a }, { ...ctx, prisma: new Proxy({ returnOrder: { findMany: async () => [phieu] } } as any, { get: (t, k: string) => t[k] ?? prisma[k] }) })
         return x instanceof NoiDungCoAnh ? x.duLieu as any : x
     }
@@ -245,6 +262,10 @@ async function main() {
         && /không phải làm gì/.test((await vuTra('[Khiếu nại] 08:00 01/01/2027 — x\n[Shopee] Status: CLOSED (09:00 02/01/2027)')).tiepTheo) && /dispute_return/.test((await vuTra('[Khiếu nại] 08:00 01/01/2027 — x\n[Shopee] Status: ACCEPTED (09:00 02/01/2027)')).tiepTheo))
     goi.length = 0; r = await vuTra('', 'dispute_return', { ly_do_id: '12', ghi_chu: 'Trong hộp chỉ có thân đèn, thiếu bóng.' })
     dung('khiếu nại: xem trước nói sẵn email sẽ gửi cho sàn, chưa gửi gì', r.emailLienHe === 'cskh@thu.test' && /XEM TRƯỚC/.test(r.cheDo) && !ghi().length, r)
+    goi.length = 0; const l0 = await loiCua(() => vuTra('', 'dispute_return', { ly_do_id: '12', ghi_chu: 'Trong hộp chỉ có thân đèn, thiếu bóng.', lam_that: true }, { lyDo: [] }))
+    dung('vụ mới tạo, sàn chưa đưa lý do nào ⇒ nói sàn chưa mở khiếu nại, không giục khiếu nại, không gửi gì; đọc lý do hỏng thì KHÔNG nói vậy', /CHƯA cho khiếu nại/.test(l0) && !ghi().length && /CHƯA cho khiếu nại/.test((await vuTra('', 'get_return', {}, { lyDo: [] })).tiepTheo)
+        && !/CHƯA cho khiếu nại/.test((await vuTra('', 'get_return', {}, { lyDo: [], loi: { lyDo: 'sàn bận' } })).tiepTheo) && /sàn bận/.test(await loiCua(() => vuTra('', 'dispute_return', { ly_do_id: '12', ghi_chu: 'Trong hộp chỉ có thân đèn.' }, { lyDo: [], loi: { lyDo: 'sàn bận' } }))), l0)
+    dung('vụ sàn không cho từ chối ⇒ không giục khiếu nại', !/dispute_return/.test((await vuTra('', 'get_return', {}, { loi: { quyetDinh: 'hoàn tiền nhanh' } })).tiepTheo))
     const O = [{ moduleIndex: 1, yeuCau: 'Ảnh kiện', batBuoc: true }, { moduleIndex: 2, yeuCau: 'Ảnh hàng', batBuoc: false }]
     dung('bằng chứng: thiếu ô bắt buộc, ô lạ, quá 3 ảnh, ảnh không ghi ô ⇒ nói ngay ở bước xem trước', soatO(O, [{ o: 2 }]).loi.length === 1 && soatO(O, [{ o: 1 }, { o: 7 }]).loi.length === 1 && soatO(O, [1, 1, 1, 1].map(o => ({ o }))).loi.length === 1 && soatO(O, [{ o: 1 }, { o: null }]).loi.length === 1 && !soatO(O, [{ o: 1 }]).loi.length)
     dung('cắt khung: tối đa 8, luôn trong độ dài video', mocGiay(60, { so: 50 }).length === 8 && mocGiay(10, {}).every(x => x > 0 && x < 10) && mocGiay(10, { giay: [-5, 3, 3] }).join() === '3')
@@ -291,24 +312,53 @@ async function main() {
     const LZ = [{ key: 'a', itemId: '5', sellerSku: 'DEN-DO', skuId: '51' }, { key: 'b', itemId: '5', sellerSku: 'DEN-XANH', skuId: '52' }, { key: 'c', itemId: '6', sellerSku: 'QUAT', skuId: '61' }]
     dung('Lazada: mã nhiều phân loại thì đòi SellerSku, không chọn bừa', khoaSku(LZ, ['den-do', '61', '6']).join() === 'a,c' && /phân loại/.test(await loiCua(() => khoaSku(LZ, ['5']))) && /không có/.test(await loiCua(() => khoaSku(LZ, ['X']))))
     const kenhS = [{ id: 'k1', name: 'Gian Thử', platform: 'shopee', shopId: '1', status: 'active' }]
-    const ctxTon = { ...ctx, prisma: { onlineChannel: { findMany: async () => kenhS }, onlineProduct: { findMany: async () => [{ id: 'op1', sku: 'DEN' }] } } }
+    const ctxTon = { ...ctx, prisma: { onlineChannel: { findMany: async () => kenhS }, onlineProduct: { findMany: async () => [{ id: 'op1', sku: 'DEN' }] }, product: { findMany: async () => [] }, skuMapping: { findMany: async () => [] } } }
     tra = () => ({ j: { success: true, data: { bang: [{ sku: 'DEN', tenSan: 'Đèn', tonDangTrenSan: 5, seDay: 3 }], seDay: 1 } } })
     goi.length = 0; r = await cong('push_channel_stock').run({ kenh: 'k1', sku: ['DEN'], lam_that: 'true' }, ctxTon)
-    dung('đẩy tồn: xem trước cũng xin trừ hàng khách đặt mà kho chưa trừ, đường web chuyển đúng lời xin đó', goi[0]?.body.truDonChuaTruKho === true && /truDonChuaTruKho: req\.body\?\.truDonChuaTruKho === true/.test(nguon('src/routes/onlineOrders.ts')))
+    dung('đẩy tồn: xem trước cũng xin trừ hàng khách đặt mà kho chưa trừ và xin để nguyên mã sổ âm, đường web chuyển đúng hai lời xin đó', ['truDonChuaTruKho', 'giuMaAm'].every(x => goi[0]?.body[x] === true && nguon('src/routes/onlineOrders.ts').includes(`${x}: req.body?.${x} === true`)))
     dung('đẩy tồn: mặc định chỉ xem trước', goi[0]?.body.dryRun === true && r.doi[0].seThanh === 3 && goi[0]?.body.onlineProductIds.join() === 'op1', goi)
-    tra = () => ({ j: { success: true, data: { seDay: 2, dungTonRoi: 4, veKhong: 1, chuaNoiKho: { so: 2, viDu: ['LẠ-1', 'LẠ-2'] }, bang: [{ sku: 'DEN', tonDangTrenSan: 5, seDay: 0, tonAm: -3 }, { sku: 'QUAT', tonDangTrenSan: 0, seDay: 0, tonAm: -1 }, { sku: 'ỔN', tonDangTrenSan: 2, seDay: 2, boQua: true }] } } })
+    const GIU = { giuVeAm: { so: 1, viDu: [{ sku: 'DEN', tonDangTrenSan: 5, tonAm: -3 }] } }
+    tra = () => ({ j: { success: true, data: { ...GIU, seDay: 1, dungTonRoi: 4, veKhong: 0, chuaNoiKho: { so: 2, viDu: ['LẠ-1', 'LẠ-2'] }, bang: [{ sku: 'DEN', tonDangTrenSan: 5, seDay: 0, tonAm: -3, giuLai: true, boQua: true }, { sku: 'QUAT', tonDangTrenSan: 1, seDay: 2 }, { sku: 'ỔN', tonDangTrenSan: 2, seDay: 2, boQua: true }] } } })
     r = await cong('push_channel_stock').run({ kenh: 'k1' }, ctxTon) as any
-    dung('đẩy tồn: mã đang bán mà tồn Kengi ÂM ⇒ cảnh báo thiếu phiếu nhập, nhờ người đếm hàng trước', /1 mã đang bán.*DEN: -3/.test(r.canhBaoTonAm) && !/QUAT/.test(r.canhBaoTonAm) && r.doi.find((x: any) => x.sku === 'DEN').tonKengi === -3, r)
+    dung('đẩy tồn: mã đang bán mà tồn Kengi ÂM ⇒ nói đã để nguyên, nhờ người đếm; không nằm trong bảng sẽ đổi', r.deNguyenVeSoAm.so === 1 && r.deNguyenVeSoAm.viDu[0].tonAm === -3 && /kiểm kho/.test(r.deNguyenVeSoAm.ghiChu) && r.doi.map((x: any) => x.sku).join() === 'QUAT' && !r.biChan, r)
     dung('đẩy tồn: nói rõ mã nào đã đúng tồn, mã nào chưa nối với hàng trong kho', r.soMaDungTonRoi === 4 && r.chuaNoiHangTrongKho.so === 2 && r.chuaNoiHangTrongKho.viDu.length === 2 && r.doi.every((x: any) => x.sku !== 'ỔN'), r)
-    tra = () => ({ j: { success: true, data: { pushed: 2, skipped: 5, dungTonRoi: 4, failed: 0, veKhong: 0, chuaNoiKho: { so: 1, viDu: ['LẠ'] }, daDay: [{ sku: 'DEN', tu: 35, thanh: 34 }, { sku: 'QUAT', tu: 0, thanh: 2 }] } } })
+    tra = () => ({ j: { success: true, data: { ...GIU, pushed: 2, skipped: 5, dungTonRoi: 4, failed: 0, veKhong: 0, chuaNoiKho: { so: 1, viDu: ['LẠ'] }, daDay: [{ sku: 'DEN', tu: 35, thanh: 34 }, { sku: 'QUAT', tu: 0, thanh: 2 }] } } })
     goi.length = 0; r = await cong('push_channel_stock').run({ kenh: 'k1', lam_that: true }, ctxTon) as any
-    dung('đẩy tồn thật: xin trừ y như lúc xem trước, trả về từng mã từ mấy sang mấy và vì sao bỏ qua', goi[0]?.body.dryRun === false && goi[0]?.body.truDonChuaTruKho === true && r.daDay[0].tu === 35 && r.daDay[0].thanh === 34 && r.soMaDaDay === 2 && r.soMaDungTonRoi === 4 && r.soMaBoQua === 1 && r.chuaNoiHangTrongKho.so === 1 && !r.chuY, r)
+    dung('đẩy tồn thật: xin trừ y như lúc xem trước, trả về từng mã từ mấy sang mấy và vì sao bỏ qua', goi[0]?.body.dryRun === false && goi[0]?.body.truDonChuaTruKho === true && r.daDay[0].tu === 35 && r.daDay[0].thanh === 34 && r.soMaDaDay === 2 && r.soMaDungTonRoi === 4 && r.soMaBoQua === 1 && r.chuaNoiHangTrongKho.so === 1 && r.deNguyenVeSoAm.so === 1 && !r.chuY, r)
     tra = () => ({ j: { success: true, data: { seDay: 1, bang: [{ sku: 'DEN', tonDangTrenSan: 35, seDay: 34, tonSo: 39, donTreo: 5 }] } } })
     r = await cong('push_channel_stock').run({ kenh: 'k1' }, ctxTon) as any
-    dung('đẩy tồn: bảng xem trước nói tồn sổ và phần khách đặt chưa trừ', r.doi[0].tonKengi === 39 && r.doi[0].khachDatChuaTruKho === 5 && r.doi[0].seThanh === 34 && !r.canhBaoTonAm, r.doi)
+    dung('đẩy tồn: bảng xem trước nói tồn sổ và phần khách đặt chưa trừ', r.doi[0].tonKengi === 39 && r.doi[0].khachDatChuaTruKho === 5 && r.doi[0].seThanh === 34 && !r.deNguyenVeSoAm, r.doi)
     tra = () => ({ ma: 409, j: { success: false, error: 'Nhiều mã cùng về 0', data: { viDuVeKhong: [{ sku: 'DEN', tonDangTrenSan: 5 }] } } })
     goi.length = 0; const l409 = await loiCua(() => cong('push_channel_stock').run({ kenh: 'k1', lam_that: true }, ctxTon))
     dung('đẩy tồn: cầu dao chặn ⇒ dừng, nêu ví dụ, không tự gửi lại kèm chấp nhận', /DEN 5→0/.test(l409) && goi.length === 1 && !/chapNhan/i.test(JSON.stringify(goi)), l409)
+
+    // Sổ kho sai cả loạt (thiếu phiếu nhập, hàng nằm kho khác): cầu dao chỉ nhìn mã trong lượt nên AI đẩy từng nhóm nhỏ là hàng đang bán về 0
+    const banTren = (het: number, con: number, soGian = 1) => Array.from({ length: soGian }, () => [...Array(het + con).keys()].map(i => ({ localProduct: i < het ? { id: `h${i}`, sku: `HET-${i}`, name: 'Hết', stock: -i } : { id: `c${i}`, sku: `CON-${i}`, name: 'Còn', stock: 5 } }))).flat()
+    const doSo = (het: number, con: number, soGian = 1, me: any = null) => soKhoChuaTin({ onlineProduct: { findMany: async () => banTren(het, con, soGian) } }, async () => me)
+    const s1 = await doSo(10, 20), s3 = await doSo(10, 20, 3)
+    dung('sổ kho: từ 10 mặt hàng và 30% đang bán mà sổ ≤ 0 ⇒ chưa tin được, âm nhiều nhất đứng đầu; một mặt hàng ở ba gian chỉ đếm một lần', /^10\/30 /.test(s1?.cau || '') && s1?.canKiem.length === 10 && s1.canKiem[0]!.tonKengi === -9 && s3?.cau === s1.cau, [s1, s3])
+    dung('sổ kho: ít mặt hàng, tỉ lệ thấp, hoặc đang mượn kho mẹ ⇒ tin được', await doSo(9, 3) === null && await doSo(10, 30) === null && await doSo(0, 0) === null && await doSo(10, 20, 1, { ma: 'ME' }) === null)
+    // Hơn nửa listing chỉ nối với kho qua SKU / bảng ánh xạ: nối thiếu là đếm thiếu, sổ sai mà tưởng ổn
+    const khoSku = [...Array(20).keys()].map(i => ({ id: `p${i}`, sku: `MA-${i}`, name: 'x', stock: i < 11 ? -i : 7, mergedIntoId: null as string | null })), hoiBan: any[] = []
+    khoSku[12]!.mergedIntoId = 'p19' // mã đích không có listing nào khác
+    const khoNoi: any = {
+        onlineProduct: { findMany: async (q: any) => { hoiBan.push(q.where); return [{ sku: 'x', localProduct: khoSku[0] }, ...[...Array(8).keys()].map(i => ({ sku: `MA-${i + 1}`, localProduct: null })), { sku: 'san-9', localProduct: null }, { sku: 'SAN-10', localProduct: null }, { sku: 'MA-12', localProduct: null }, { sku: 'MA-13', localProduct: null }, { sku: 'LẠ', localProduct: null }, { sku: null, localProduct: null }] } },
+        product: { findMany: async (q: any) => khoSku.filter(p => q.where.sku ? q.where.sku.in.includes(p.sku) : q.where.id.in.includes(p.id)) },
+        skuMapping: { findMany: async (q: any) => [{ platformSku: 'SAN-9', productId: 'p9' }, { platformSku: 'san-10', productId: 'p10' }].filter(m => q.where.platformSku.mode === 'insensitive' && q.where.platformSku.in.some((s: string) => s.toLowerCase() === m.platformSku.toLowerCase())) },
+    }
+    const sNoi = await soKhoChuaTin(khoNoi, async () => null)
+    dung('sổ kho: đếm cả mã chỉ nối qua SKU, qua bảng ánh xạ (không phân hoa thường), mã đã gộp tính về mã đích; mã không biết là hàng gì thì bỏ', /^11\/13 /.test(sNoi?.cau || '') && sNoi?.canKiem[0]?.sku === 'MA-10' && !sNoi.canKiem.some(x => x.sku === 'MA-12') && hoiBan[0].stock.gt === 0 && hoiBan[0].status.in.includes('ACTIVATE') && !hoiBan[0].status.in.includes('DELETED'), [sNoi?.cau, hoiBan])
+    dung('sổ kho: đọc hỏng ⇒ báo hỏng, không coi là sổ ổn', !!await loiCua(() => soKhoChuaTin({ ...khoNoi, skuMapping: { findMany: async () => { throw new ToolError('đứt') } } }, async () => null)) && !!await loiCua(() => soKhoChuaTin({ ...khoNoi, product: { findMany: async () => { throw new ToolError('đứt') } } }, async () => null)))
+    const ctxSai = { ...ctxTon, prisma: { ...ctxTon.prisma, onlineChannel: { findMany: async () => kenhS.map((k: any) => ({ ...k, accessToken: 'x' })) }, onlineProduct: { findMany: async (q: any) => q.where.channelId ? [{ id: 'op1', sku: 'DEN' }] : banTren(12, 8) } } }
+    tra = () => ({ j: { success: true, data: { seDay: 1, pushed: 1, bang: [{ sku: 'DEN', tonDangTrenSan: 5, seDay: 3 }] } } })
+    const dayTon = async (a: any) => { goi.length = 0; let x: any = null; const loi = await loiCua(async () => { x = await cong('push_channel_stock').run({ kenh: 'k1', ...a }, ctxSai) }); return { loi, x, goi: goi.length, that: goi[0]?.body.dryRun === false } }
+    let dt = await dayTon({})
+    dung('sổ sai, cả gian: không đọc sàn, trả ngay danh sách cần kiểm', !dt.goi && /CHƯA ĐẨY ĐƯỢC/.test(dt.x.cheDo) && /SỔ KHO CHƯA TIN/.test(dt.x.biChan) && dt.x.canKiem.length === 12 && dt.x.canKiem[0].tonKengi === -11 && !dt.x.canhBao, dt)
+    dung('sổ sai mà gian còn mất kết nối ⇒ nói luôn cả hai, khỏi sửa sổ xong mới biết', /mất kết nối/.test((await cong('push_channel_stock').run({ kenh: 'k1' }, { ...ctxSai, prisma: { ...ctxSai.prisma, onlineChannel: ctxTon.prisma.onlineChannel } }) as any).canhBao))
+    dt = await dayTon({ sku: ['DEN'] }); dung('sổ sai, vài mã: cho xem số nhưng nói đang bị chặn', dt.goi === 1 && !dt.that && /ĐANG BỊ CHẶN/.test(dt.x.cheDo) && /SỔ KHO CHƯA TIN/.test(dt.x.biChan) && dt.x.doi.length === 1, dt)
+    for (const a of [{}, { sku: ['DEN'] }, { sku: ['DEN'], da_kiem_kho: 'true' }]) { dt = await dayTon({ ...a, lam_that: true }); dung(`sổ sai, làm thật với ${JSON.stringify(a)} ⇒ từ chối, không gọi sàn`, /SỔ KHO CHƯA TIN.*da_kiem_kho/.test(dt.loi) && !dt.goi, dt) }
+    dt = await dayTon({ sku: ['DEN'], da_kiem_kho: true, lam_that: true }); dung('sổ sai nhưng chủ shop vừa kiểm đúng mã đó ⇒ đẩy được', !dt.loi && dt.that && dt.x.soMaDaDay === 1, dt)
+    dt = await dayTon({ da_kiem_kho: true, lam_that: true }); dung('nói đã kiểm mà không nói mã nào ⇒ từ chối', /phải đi kèm sku/.test(dt.loi) && !dt.goi, dt)
 
     // Cân nặng + kích thước gói: đọc đúng số shop đã khai trên gian khác, không bao giờ ước lượng
     dung('số đo gói Shopee: kg dạng chữ ⇒ gram; 0 = chưa khai', JSON.stringify(goiTuShopee({ weight: '0.45', dimension: { package_length: 20, package_width: 12, package_height: 8 } })) === JSON.stringify({ can_nang_gram: 450, dai_cm: 20, rong_cm: 12, cao_cm: 8 })
@@ -344,6 +394,9 @@ async function main() {
     datDemTienIch('THU', [])
     const [tq1, tq2] = [await tq(false), await tq(true)]
     dung('tổng quan: không giục xác nhận bằng con số gộp cả đơn đã xác nhận; đọc hỏng đơn thì vẫn còn chỗ nhắc', !!tq1.donCanGiao && maViec(tq1).includes('het-hang') && !maViec(tq1).includes('don-san-cho') && tq2.donCanGiao === null && maViec(tq2).includes('don-san-cho') && /KHÔNG đọc được/.test(tq2.khongDocDuoc), [tq1, tq2])
+
+    const tqSo: any = await cong('selling_overview').run({}, { ...ctx, prisma: new Proxy({ onlineProduct: { findMany: async () => banTren(12, 8) } } as any, { get: (t, k: string) => t[k] ?? demBa(false)[k] }) })
+    dung('tổng quan: sổ kho sai cả loạt thì nói ngay, dặn đừng huỷ đơn vì tồn; sổ ổn thì im', /12\/20 .*Đừng kết luận hết hàng, đừng giữ hay huỷ đơn/.test(tqSo.canhBaoSoKho) && !tq1.canhBaoSoKho && !/sổ kho/.test(tq1.khongDocDuoc || ''), [tqSo.canhBaoSoKho, tq1.khongDocDuoc])
 
     // Rút nháp: chỉ nháp AI lập
     const khoP: any = khoBoNho(), nhap = (id: string, khoa: string) => ({ id, kind: 'price', title: 'x', risk: 'low', status: 'draft', idempotencyKey: khoa, createdBy: 'x', createdAt: Date.now(), updatedAt: Date.now(), data: {} })

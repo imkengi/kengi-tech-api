@@ -1,7 +1,7 @@
 import crypto from 'crypto'
 import { NoiDungCoAnh, ToolError, type Tool, type ToolCtx } from '../lib/mcpTypes'
 import { goiLay, goiNoiBo, cauLoi, HAN_CONG_CU_MS } from '../lib/goiNoiBo'
-import { catBot, chonKenh, dsMa, tenSan, thuNhoAnh } from '../lib/banHangAi'
+import { catBot, chonKenh, dsMa, matKetNoi, soKhoChuaTin, tenSan, thuNhoAnh } from '../lib/banHangAi'
 import { timHangKho } from '../lib/shopeeTuQuan'
 import { timUngVien } from '../lib/shopeeThaoTac'
 import { taiAnhVe } from '../lib/khungAnh'
@@ -382,16 +382,17 @@ const TRAN_SKU_TON = 200, TRAN_BANG_TON = 60
 
 const TON: Tool[] = [{
     name: 'push_channel_stock',
-    description: 'Đẩy tồn kho Kengi lên một gian Shopee / TikTok / Lazada (cả gian, hoặc chỉ các SKU truyền vào). Mặc định chỉ xem trước: mã nào sẽ đổi từ mấy sang mấy. Số đẩy đã trừ sẵn hàng khách đặt mà kho chưa trừ (đơn chờ xác nhận, đơn vừa xác nhận). Nhiều mã cùng về 0 thì máy chặn — chỉ người mới xác nhận được, trên web.',
+    description: 'Đẩy tồn kho Kengi lên một gian Shopee / TikTok / Lazada (cả gian, hoặc chỉ các SKU truyền vào). Mặc định chỉ xem trước: mã nào sẽ đổi từ mấy sang mấy. Số đẩy đã trừ sẵn hàng khách đặt mà kho chưa trừ (đơn chờ xác nhận, đơn vừa xác nhận). Mã sổ âm thì để nguyên số trên sàn. Sổ kho sai nhiều thì máy không đẩy, trả về mặt hàng cần kiểm. Nhiều mã cùng về 0 thì máy chặn — chỉ người mới xác nhận được, trên web.',
     write: true,
     nguyHiem: true,
     inputSchema: {
         type: 'object',
-        properties: { kenh: { type: 'string', description: 'Tên / id gian' }, sku: { type: 'array', items: { type: 'string' }, description: `Chỉ các SKU này, tối đa ${TRAN_SKU_TON}. Bỏ trống = cả gian.` }, lam_that: LAM_THAT },
+        properties: { kenh: { type: 'string', description: 'Tên / id gian' }, sku: { type: 'array', items: { type: 'string' }, description: `Chỉ các SKU này, tối đa ${TRAN_SKU_TON}. Bỏ trống = cả gian.` },
+            da_kiem_kho: { type: 'boolean', description: 'true = chủ shop vừa nói tồn trong Kengi của đúng các sku này đã kiểm, đã đúng. Chỉ cần khi máy báo sổ kho chưa tin được. Đừng tự đặt.' }, lam_that: LAM_THAT },
     },
     run: async (a, ctx) => {
         const k = await chonKenh(ctx.prisma, a?.kenh, { san: ['shopee', 'tiktok', 'lazada'], viec: 'đẩy tồn' })
-        const body: Record<string, unknown> = { dryRun: a?.lam_that !== true, truDonChuaTruKho: true }
+        const that = a?.lam_that === true, body: Record<string, unknown> = { dryRun: !that, truDonChuaTruKho: true, giuMaAm: true }
         let khongCo: string[] = []
         if (a?.sku !== undefined && a?.sku !== null && String(a.sku).length) {
             const ma = dsMa(a.sku, TRAN_SKU_TON, 'sku')
@@ -400,6 +401,13 @@ const TON: Tool[] = [{
             khongCo = ma.filter(m => !co.has(m.toLowerCase()))
             if (!ds.length) throw new ToolError(`Không SKU nào trong danh sách có trên gian «${k.name}» — nếu vừa đăng ngoài Kengi thì gọi sync_channel_orders trước`)
             body.onlineProductIds = ds.map(x => x.id)
+        } else if (a?.da_kiem_kho === true) throw new ToolError('da_kiem_kho phải đi kèm sku: đúng các mã chủ shop vừa kiểm')
+        const so = a?.da_kiem_kho === true ? null : await soKhoChuaTin(ctx.prisma)
+        const chanSo = so && `SỔ KHO CHƯA TIN ĐƯỢC: ${so.cau}. Đẩy lúc này thì hàng đang bán tụt về 0 hoặc còn vài cái. Nhờ chủ shop nhập hàng / kiểm kho trong Kengi trước; mã nào vừa kiểm xong thì gọi lại với đúng sku đó và da_kiem_kho: true.`
+        if (chanSo && that) throw new ToolError(chanSo)
+        // Cả gian mà sổ sai thì khỏi đọc sàn (nửa phút, vô ích): trả ngay thứ dùng được là danh sách cần kiểm
+        if (so && !body.onlineProductIds) {
+            return { cheDo: 'CHƯA ĐẨY ĐƯỢC — chưa đổi gì.', gian: `${k.name} (${tenSan(k.platform)})`, ...(matKetNoi(k) ? { canhBao: 'Gian này còn đang mất kết nối với sàn — chủ shop phải kết nối lại ở Đơn hàng online → Kênh bán hàng thì mới đẩy được.' } : {}), biChan: chanSo, ...catBot(so.canKiem.length, Math.min(so.canKiem.length, TRAN_BANG_TON), 'mặt hàng cần kiểm (âm nhiều nhất đứng đầu)'), canKiem: so.canKiem.slice(0, TRAN_BANG_TON) }
         }
         const kq = await goiNoiBo(ctx, 'POST', `/api/online-orders/channels/${encodeURIComponent(k.id)}/push-stock`, { body, hanMs: HAN_CONG_CU_MS })
         const gian = `${k.name} (${tenSan(k.platform)})`, thieu = khongCo.length ? { skuKhongCoTrenGian: khongCo } : {}
@@ -408,14 +416,14 @@ const TON: Tool[] = [{
             throw new ToolError(`${cauLoi(kq)}${Array.isArray(vd) && vd.length ? ` — ví dụ: ${vd.slice(0, 8).map((x: any) => `${x.sku} ${x.tonDangTrenSan}→0`).join(', ')}` : ''}${kq.status === 409 ? '. Báo người kiểm tồn rồi tự xác nhận ở Kênh bán hàng → Đẩy tồn; AI không vượt chặn này được.' : ''}`)
         }
         const d = kq.body?.data || {}
-        if (a?.lam_that !== true) {
+        const giuAm = d.giuVeAm ? { deNguyenVeSoAm: { ...d.giuVeAm, ghiChu: 'Đang bán mà sổ kho Kengi âm: máy để nguyên số trên sàn, không kéo về 0. Nhờ người đếm rồi kiểm kho trong Kengi (hết thật thì ghi 0), xong gọi lại.' } } : {}
+        if (!that) {
             // `bang` của lõi cắt 300 dòng; soMaSeDay đếm đủ
             const seDoi: any[] = (Array.isArray(d.bang) ? d.bang : []).filter((x: any) => !x?.boQua), doi = seDoi.slice(0, TRAN_BANG_TON)
-            const am = seDoi.filter(x => x.tonAm < 0 && Number(x.tonDangTrenSan) > 0)
+            const biChan = [chanSo, d.cauDao].filter(Boolean).join(' | ')
             return {
-                cheDo: d.cauDao ? 'XEM TRƯỚC — chưa đẩy gì, và lượt này ĐANG BỊ CHẶN (xem biChan).' : 'XEM TRƯỚC — chưa đẩy gì. Đúng rồi thì gọi lại với lam_that: true.',
-                ...(am.length ? { canhBaoTonAm: `${am.length} mã đang bán sẽ về 0 vì tồn Kengi ÂM (${am.slice(0, 8).map(x => `${x.sku}: ${x.tonAm}`).join(', ')}) — thường là thiếu phiếu nhập chứ chưa chắc hết hàng. Nhờ người đếm hàng; còn hàng thì đẩy các mã khác trước bằng tham số sku.` } : {}),
-                gian, soMaSeDay: d.seDay, soMaDungTonRoi: d.dungTonRoi, soMaVeKhong: d.veKhong, ...(d.cauDao ? { biChan: d.cauDao } : {}), ...thieu,
+                cheDo: biChan ? 'XEM TRƯỚC — chưa đẩy gì, và lượt này ĐANG BỊ CHẶN (xem biChan).' : 'XEM TRƯỚC — chưa đẩy gì. Đúng rồi thì gọi lại với lam_that: true.',
+                gian, soMaSeDay: d.seDay, soMaDungTonRoi: d.dungTonRoi, soMaVeKhong: d.veKhong, ...(biChan ? { biChan } : {}), ...giuAm, ...thieu,
                 ...(d.chuaNoiKho ? { chuaNoiHangTrongKho: { ...d.chuaNoiKho, ghiChu: 'Không biết là mặt hàng nào trong kho nên không đẩy — chủ shop nối ở Sản Phẩm Trên Sàn → Liên kết kho hàng' } } : {}),
                 ...(d.boQuaViKhongCoOKhoMe ? { khongCoOKhoMe: { so: d.boQuaViKhongCoOKhoMe, viDu: d.viDuBoQua } } : {}),
                 ...catBot(Number(d.seDay) || 0, doi.length, 'mã sẽ đổi'),
@@ -428,7 +436,7 @@ const TON: Tool[] = [{
         }
         const daDay: any[] = Array.isArray(d.daDay) ? d.daDay : []
         return {
-            gian, soMaDaDay: d.pushed, soMaDungTonRoi: d.dungTonRoi, soMaBoQua: Math.max(0, (Number(d.skipped) || 0) - (Number(d.dungTonRoi) || 0)), hong: d.failed, veKhong: d.veKhong, ...thieu,
+            gian, soMaDaDay: d.pushed, soMaDungTonRoi: d.dungTonRoi, soMaBoQua: Math.max(0, (Number(d.skipped) || 0) - (Number(d.dungTonRoi) || 0)), hong: d.failed, veKhong: d.veKhong, ...giuAm, ...thieu,
             ...(d.errors?.length ? { loi: d.errors.slice(0, 20) } : {}), ...(d.chuaNoiKho ? { chuaNoiHangTrongKho: d.chuaNoiKho } : {}),
             ...(d.phanLoai?.boQua ? { phanLoaiBoQua: { so: d.phanLoai.boQua, viDu: d.phanLoai.viDuBoQua } } : {}),
             ...catBot(Number(d.pushed) || 0, Math.min(daDay.length, TRAN_BANG_TON), 'mã vừa đẩy'), daDay: daDay.slice(0, TRAN_BANG_TON),
