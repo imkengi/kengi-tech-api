@@ -144,9 +144,19 @@ export async function mergeProduct(
         const dichNay = khoa.find((r: any) => r.id === dst.id) || dst
         const slDoi = Math.round((Number(nguonNay.stock) || 0) * rate)
 
+        /* Bảng MỖI MÃ MỘT DÒNG (khoá duy nhất chỉ gồm productId: DacDiemSanPham, AnhKhongNen, SanMediaNoiDung…) mà mã đích
+         * đã có dòng: để dòng của mã nguồn Ở YÊN. Chuyển sang là 23505 và cả lượt gộp bị huỷ (30/12/2026: hai mã đều có
+         * đặc điểm sản phẩm ⇒ không gộp được); mã nguồn không bị xoá nên dòng đó vẫn hợp lệ, khỏi mất nội dung người đã duyệt. */
+        const deYen = new Set<string>()
+        for (const [t, keysets] of Object.entries(uniqByTable)) {
+            if (!tables.includes(t) || !keysets.some(k => k.length === 0)) continue
+            const co: any[] = await tx.$queryRawUnsafe(`SELECT 1 AS co FROM "${t}" WHERE "productId" = $1 LIMIT 1`, dst.id)
+            if (co.length > 0) deYen.add(t)
+        }
+
         // Gộp dòng đụng khoá trùng TRƯỚC khi chuyển hàng loạt
         for (const [t, keysets] of Object.entries(uniqByTable)) {
-            if (!tables.includes(t)) continue
+            if (!tables.includes(t) || deYen.has(t)) continue
             const cs = byTable[t]!
             for (const others of keysets) {
                 if (others.length === 0) continue
@@ -166,6 +176,7 @@ export async function mergeProduct(
             }
         }
         for (const t of tables) {
+            if (deYen.has(t)) continue
             const cs = byTable[t]!
             const sets: string[] = [`"productId" = $1`]
             // Ánh xạ SKU trỏ vào mã nguồn: hệ số phải NHÂN THÊM rate, nếu không
