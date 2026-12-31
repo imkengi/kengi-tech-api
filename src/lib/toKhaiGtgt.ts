@@ -5,6 +5,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { laBuTruGtgt } from './baoCaoTaiChinh'
+import { thueHangTra } from './hangTraVaHoaDon'
 
 export const pad2 = (n: number) => String(n).padStart(2, '0')
 
@@ -66,7 +67,10 @@ export async function tinhToKhaiGtgt(prisma: any, q: any) {
     })).filter((e: Entry) => !laBuTruGtgt(e))
 
     // VAT output = Có 3331 (net of any reversals on the debit side).
-    const outputVat = sideSum(entries, '3331', 'credit') - sideSum(entries, '3331', 'debit')
+    const thueTrenSo = sideSum(entries, '3331', 'credit') - sideSum(entries, '3331', 'debit')
+    // Sổ giảm thuế ngay ngày khách trả. Đơn đã xuất hoá đơn thì tờ khai chỉ được giảm theo hoá đơn điều chỉnh, ở kỳ của tờ đó (Thông tư 91/2026 Điều 10).
+    const tra = await thueHangTra(prisma, p)
+    const outputVat = thueTrenSo + tra.congLai + tra.to.reduce((s, h) => s + h.thue, 0)
     // VAT input = Nợ 133 (net of any reversals on the credit side).
     const inputVat = sideSum(entries, '133', 'debit') - sideSum(entries, '133', 'credit')
     const vatPayable = outputVat - inputVat
@@ -78,6 +82,8 @@ export async function tinhToKhaiGtgt(prisma: any, q: any) {
         periodType: p.periodType,
         year: p.year, month: p.month ?? null, quarter: p.quarter ?? null,
         outputVat: Math.round(outputVat),
+        /** Thuế đầu ra trên sổ (Có 3331): khác [35] khi hàng trả và hoá đơn điều chỉnh nằm ở hai kỳ, hoặc chưa có tờ điều chỉnh */
+        outputVatTheoSo: Math.round(thueTrenSo),
         inputVat: Math.round(inputVat),
         vatPayable: Math.round(Math.max(vatPayable, 0)),
         vatCarryForward: Math.round(Math.max(-vatPayable, 0)), // [43] thuế GTGT còn được khấu trừ

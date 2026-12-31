@@ -12,6 +12,7 @@ import { hangTraKhiKhai, hoaDonDieuChinhCua, lechKyHangTra, tienLechKy, xepTheoH
 import { hangTraTrongKy } from '../src/lib/hangTraTrongKy'
 import { boTraHetKhongPhieu } from '../src/lib/traHangPhieu'
 import { tienHoanKhach } from '../src/lib/tienHoanKhach'
+import { tinhToKhaiGtgt } from '../src/lib/toKhaiGtgt'
 import { mocNgayLoc } from '../src/lib/vnTime'
 import { csdlGia } from './gia-csdl'
 import { phieuTraGia, sqlHangTra } from './gia-hang-tra'
@@ -197,6 +198,70 @@ async function main() {
         dung('phiếu trả hết có phiếu trả ⇒ vẫn phải có bút toán bán; trả hết đời cũ không có phiếu trả ⇒ không đòi', (await boTraHetKhongPhieu(db.prisma, [co, cu, thuong] as any)).map((t: any) => t.id).join() === 'co,t')
         const mii = ban('m', '11-05', 100 * k, { receiptNumber: 'ONLINE-MII-TEST1' }), c = await docChenhMii(moKho({ ban: [mii] }).prisma, [{ transactionId: 'm', invoiceType: 'ADJUSTMENT', totalAmount: -150 * k }])
         dung('tờ điều chỉnh của đơn MII (số âm, tờ bán ở kỳ khác) ⇒ cũng bỏ phần chênh giá, giữ dấu âm', Math.round(c.cua({ transactionId: 'm', invoiceType: 'ADJUSTMENT', totalAmount: -150 * k }, -150 * k)) === -50 * k, c.cua({ transactionId: 'm', invoiceType: 'ADJUSTMENT', totalAmount: -150 * k }, -150 * k))
+    }
+    // ═══ 9. Tờ khai 01/GTGT và bảng kê bán ra: sổ giảm thuế ngay ngày khách trả, tờ khai chỉ giảm theo hoá đơn điều chỉnh khi đơn đã xuất hoá đơn ═══
+    {
+        const but = (reference: string, ngay: string, thue: number) => ({
+            id: reference, reference, date: ngay.length > 5 ? ngay : `2026-${ngay}`, amount: Math.abs(thue), debitAccount: thue > 0 ? '131' : '3331', creditAccount: thue > 0 ? '3331' : '131',
+        })
+        const so = [
+            but('VAT-HD-1', '12-05', 100 * k), but('VAT-HD-2', '12-06', 50 * k), but('VAT-HD-3', '11-20', 30 * k), but('VAT-HD-4', '12-07', 40 * k), but('VAT-HD-6', '12-08', 20 * k), but('VOID-VAT-HD-6', '12-15', -20 * k),
+            but('VAT-HD-7', '11-10', 70 * k), but('VAT-HD-8', '11-12', 80 * k), but('RETVAT-RT-1', '12-10', -10 * k), but('RETVAT-RT-2', '12-11', -5 * k), but('RETVAT-RT-3', '12-12', -3 * k), but('RETVAT-RT-4', '12-13', -4 * k),
+            but('RETVAT-RT-5', '12-14', -2 * k), but('RETVAT-RT-7A', '11-15', -7 * k), but('RETVAT-RT-7B', '11-16', -7 * k), but('RETVAT-RT-8', '11-17', -8 * k), { ...but('RET-RT-2', '12-11', -50 * k), debitAccount: '5212' },
+        ]
+        const xem = async (db: ReturnType<typeof csdlGia>, month: number, year = 2026) => {
+            const tk = await tinhToKhaiGtgt(db.prisma, { year, month }), bk = await bangKeBanRa(db.prisma, { year, month })
+            return { to: tk.outputVat, so: tk.outputVatTheoSo, bk: bk.totals.vatAmount, cho: bk.totals.waitingReturnInvoice.vatAmount, dong: bk.rows.filter(r => r.kind !== 'sale').map(r => [r.giamGia ? 'giảm giá' : r.kind, r.documentNo, r.invoiceNo, r.date, r.goodsValue, r.vatAmount].join('|')) }
+        }
+        const mo = (them: { so?: O[]; ban?: O[]; tra?: O[]; hoaDon?: O[]; ghiTay?: O[] } = {}, coBang = true) => {
+            const db = congTy(coBang), dat = (t: string, ds: O[] = []) => db.bang(t).push(...ds)
+            dat('journalEntry', [...so, ...(them.so || [])]); dat('transaction', them.ban); dat('returnOrder', them.tra); dat('eInvoice', them.hoaDon); dat('adjustmentInvoice', them.ghiTay)
+            return db
+        }
+        const cu = await xem(mo(), 12), t11 = await xem(mo(), 11)
+        dung('tờ khai T12: bán 190.000đ thuế, trừ 3 tờ điều chỉnh trong tháng (32.000đ) và 3 phiếu trả của đơn không hoá đơn (10.000đ); phiếu chưa có tờ thì chưa trừ', cu.to === 148 * k && cu.so === 166 * k, cu)
+        dung('… tháng 11: khách trả trong tháng nhưng tờ điều chỉnh lập tháng 12 ⇒ tháng 11 chưa giảm', t11.to === 180 * k && t11.so === 158 * k && !t11.dong.length, t11)
+        dung('… thuế trên bảng kê bán ra bằng đúng chỉ tiêu [35] ở cả hai tháng', cu.bk === cu.to && t11.bk === t11.to, [cu, t11])
+        dung('… dòng trên bảng kê: tờ điều chỉnh vào ngày của tờ đó, kèm số hoá đơn và các mã phiếu trả; đơn chưa có hoá đơn thì theo phiếu trả', JSON.stringify(cu.dong) === JSON.stringify([
+            'return|RT-7A, RT-7B|H7D|2026-12-03|-140000|-14000', 'return|HD-8|H8T|2026-12-04|-80000|-8000', 'return|RT-2||2026-12-11|-50000|-5000', 'return|RT-3||2026-12-12|0|-3000',
+            'return|RT-1|H1D|2026-12-12|-100000|-10000', 'return|RT-5||2026-12-14|0|-2000',
+        ]), cu.dong)
+        dung('… phần chưa giảm được nêu riêng, gồm đúng phiếu RT-4', cu.cho === 24 * k, cu.cho)   // 4.000đ của RT-4 + 20.000đ của HD-6 trả hết đời cũ
+
+        const b1 = { id: '1' }, b2 = { id: '2' }, traHuy = (id: string, idBan: string) => ({ id, code: id, transactionId: idBan, status: 'cancelled', customerName: 'Khách lẻ', createdAt: luc('12-20') })
+        const huy = mo({ tra: [traHuy('RT-H1', b1.id), traHuy('RT-H2', b2.id)], so: [but('RETVAT-RT-H1', '12-20', -6 * k), but('VOID-RETVAT-RT-H1', '2027-01-05', 6 * k), but('RETVAT-RT-H2', '12-20', -1 * k), but('VOID-RETVAT-RT-H2', '2027-01-05', 1 * k)] })
+        const huy12 = await xem(huy, 12), huy1 = await xem(huy, 1, 2027)
+        dung('huỷ phiếu trả ở tháng sau: đơn có hoá đơn thì hai tháng không đổi, đơn không hoá đơn thì cộng lại ở tháng huỷ', huy12.to === 147 * k && huy1.to === 1 * k && huy1.so === 7 * k && huy1.bk === 1 * k && huy12.bk === 147 * k, [huy12, huy1])
+
+        const v = ban('v', '12-01', 330 * k, { tax: 30 * k, status: 'voided', vatStatus: 'issued' })
+        const phieuHuy = await xem(mo({ ban: [v], so: [but('VAT-HD-v', '12-01', 30 * k), but('VOID-VAT-HD-v', '12-20', -30 * k)], hoaDon: [to('hv', v, '12-01', 330 * k), to('hvd', v, '12-20', -330 * k, { invoiceType: 'ADJUSTMENT' })] }), 12)
+        dung('tờ điều chỉnh vì huỷ cả phiếu bán: sổ đã đảo thuế lúc huỷ ⇒ không trừ thêm lần nữa', phieuHuy.to === 148 * k && phieuHuy.bk === 148 * k, phieuHuy)
+        const lap = await xem(mo({ hoaDon: [to('h1d-lap', b1, '12-12', -110 * k, { invoiceType: 'ADJUSTMENT', adjustReturnCode: 'RT-1', invoiceNumber: 'H1D', createdAt: luc('12-13') }), to('nhap', b1, '12-14', -220 * k, { invoiceType: 'ADJUSTMENT', status: 'DRAFT' })] }), 12)
+        dung('hai bản ghi cùng số của một tờ chỉ trừ một lần, tờ nháp không trừ', lap.to === 148 * k && lap.bk === 148 * k, lap)
+        const goc = ban('g', '12-02', 0), matGoc = await xem(mo({ ban: [goc], tra: [phieuTraGia('RT-G', goc, luc('12-21'), 55 * k)], so: [but('RETVAT-RT-G', '12-21', -5 * k)], hoaDon: [to('hg', goc, '12-02', 550 * k, { status: 'CANCELLED' }), to('hgd', goc, '12-21', -55 * k, { invoiceType: 'ADJUSTMENT', adjustReturnCode: 'RT-G' })] }), 12)
+        dung('hoá đơn bán không còn hiệu lực ⇒ theo phiếu trả, không trừ cả phiếu trả lẫn tờ điều chỉnh', matGoc.to === 143 * k && matGoc.bk === 143 * k && matGoc.dong.includes('return|RT-G||2026-12-21|0|-5000'), matGoc)
+        const gg = await xem(mo({
+            tra: [phieuTraGia('GG-0001', { id: '4', receiptNumber: 'HD-4' }, luc('12-20'), 11 * k)], so: [but('RETVAT-GG-0001', '12-20', -1 * k)],
+            hoaDon: [to('h4g', { id: '4' }, '12-29', -11 * k, { invoiceType: 'ADJUSTMENT', adjustReturnCode: 'GG-0001', status: 'issued' })],
+        }), 12)
+        dung('giảm giá sau bán của đơn đã xuất hoá đơn: cũng chỉ giảm theo tờ điều chỉnh (kể cả tờ mang trạng thái đời cũ), dòng ghi rõ là giảm giá', gg.to === 147 * k && gg.bk === 147 * k && gg.dong.at(-1) === 'giảm giá|GG-0001|H4G|2026-12-29|-10000|-1000', gg)
+
+        const saiGia = to('h4d', { id: '4' }, '12-28', -22 * k, { invoiceType: 'ADJUSTMENT', notes: 'Điều chỉnh giảm: ghi sai đơn giá' }), khac = await xem(mo({ hoaDon: [saiGia] }), 12)
+        dung('tờ điều chỉnh vì việc khác (sai đơn giá) cũng khai ở kỳ của nó, ghi theo số phiếu bán', khac.to === 146 * k && khac.bk === 146 * k && khac.dong.at(-1) === 'adjustment|HD-4|H4D|2026-12-28|-20000|-2000', khac)
+        const ghiTay = { id: 'dc', code: 'HDDC-1', type: 'decrease', status: 'approved', adjustmentDate: '2026-12-28', originalInvoiceNumber: '00H4', subtotal: -20 * k, vatAmount: -2 * k }
+        const tay = await xem(mo({ hoaDon: [saiGia], ghiTay: [ghiTay], so: [but('HDDC-1-VAT', '12-28', -2 * k)] }), 12)
+        dung('… kế toán đã tự ghi sổ tờ đó (Thuế → Hoá đơn điều chỉnh) ⇒ chỉ trừ một lần', tay.to === 146 * k && tay.bk === 146 * k && tay.dong.at(-1)?.startsWith('adjustment|HDDC-1|'), tay)
+        const nhap = await xem(mo({ hoaDon: [saiGia], ghiTay: [{ ...ghiTay, status: 'draft' }] }), 12)
+        dung('… mới lập nháp, chưa vào sổ ⇒ vẫn trừ theo tờ điều chỉnh', nhap.to === 146 * k && nhap.bk === 146 * k, nhap)
+
+        const chuaCoBang = await xem(mo({}, false), 12)
+        dung('cửa hàng chưa dùng hoá đơn điện tử ⇒ tờ khai theo đúng sổ, giảm ở ngày khách trả', chuaCoBang.to === 166 * k && chuaCoBang.so === 166 * k && chuaCoBang.bk === 166 * k, chuaCoBang)
+        const hong = await Promise.all(['eInvoice.findMany', 'returnOrder.findMany', 'journalEntry.findMany', 'transaction.findMany'].map(async viec => {
+            const db = mo()
+            db.chen(viec, () => { throw new Error('mất kết nối') })
+            return tinhToKhaiGtgt(db.prisma, { year: 2026, month: 12 }).then(r => `${viec} ra ${r.outputVat}`, () => '')
+        }))
+        dung('không đọc được hoá đơn, phiếu trả, sổ hay phiếu bán ⇒ báo lỗi, không ra số sai', hong.every(x => !x), hong)
     }
 
     console.log(`\n${tong - loi}/${tong} ca đạt${loi ? ` — ${loi} HỎNG` : ''}`)

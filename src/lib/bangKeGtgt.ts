@@ -15,7 +15,7 @@ import { docHoaDonTraNcc, docPhieuTraChoHoaDon } from './traHangNcc'
 import { boTraHetKhongPhieu, laPhieuGiamGia } from './traHangPhieu'
 import { PHIEU_CO_DOANH_THU } from './doanhThuThue'
 import { hangTraTrongKy } from './hangTraTrongKy'
-import { hoaDonDieuChinhCua, xepTheoHoaDon } from './hangTraVaHoaDon'
+import { thueHangTra, xepTheoHoaDon } from './hangTraVaHoaDon'
 
 const r0 = (v: unknown) => Math.round(Number(v) || 0)
 const chu = (v: unknown) => String(v ?? '').trim()
@@ -156,7 +156,8 @@ export async function bangKeMuaVao(prisma: any, q: any) {
 // ─── BÁN RA ──────────────────────────────────────────────────────────────────
 
 export interface DongBanRa {
-    /** sale = phiếu bán · return = khách trả hàng có hoàn thuế (ghi âm, kèm số hoá đơn điều chỉnh nếu đã lập) · adjustment = hoá đơn điều chỉnh đã duyệt */
+    /** sale = phiếu bán · return = khách trả hàng, ghi âm: đơn đã xuất hoá đơn thì theo tờ điều chỉnh, vào ngày của tờ đó; đơn chưa xuất thì theo phiếu trả
+     *  · adjustment = điều chỉnh khác (không phải vì trả hàng) */
     kind: 'sale' | 'return' | 'adjustment'
     /** Dòng 'return' này là giảm giá sau bán (phiếu GG-), khách không trả hàng */
     giamGia?: boolean
@@ -217,30 +218,23 @@ export async function bangKeBanRa(prisma: any, q: any) {
         }
     })
 
-    // Khách trả hàng: lấy từ sổ vì thuế được giảm chỉ ghi ở bút RETVAT- (bút đảo khi huỷ phiếu trả thì cộng lại).
-    const traHang: any[] = await prisma.journalEntry.findMany({
-        where: { date: { gte: p.gte, lte: p.lte }, OR: ['RETVAT-', 'VOID-RETVAT-', 'REV-RETVAT-'].map(d => ({ reference: { startsWith: d } })) },
-        select: { date: true, reference: true, debitAccount: true, amount: true },
-    })
-    if (traHang.length) {
-        const maTra = (ref: string) => ref.replace(/^.*?RETVAT-/, '')
-        const tienHang = new Map<string, number>((await prisma.journalEntry.findMany({
-            where: { reference: { in: traHang.map(e => `RET-${maTra(e.reference)}`) } }, select: { reference: true, amount: true },
-        })).map((e: any) => [e.reference, r0(e.amount)]))
-        const phieuTra = new Map<string, any>((await prisma.returnOrder.findMany({
-            where: { code: { in: traHang.map(e => maTra(e.reference)) } }, select: { code: true, customerName: true, transactionId: true },
-        })).map((r: any) => [r.code, r]))
-        const toDieuChinh = await hoaDonDieuChinhCua(prisma, [...phieuTra.values()].map(r => ({ ma: r.code, idBan: r.transactionId })))
-        for (const e of traHang) {
-            const ma = maTra(e.reference), dau = String(e.debitAccount).startsWith('3331') ? -1 : 1
-            const giaTri = dau * (tienHang.get(`RET-${ma}`) ?? 0), thue = dau * r0(e.amount), to = dau < 0 ? toDieuChinh.get(ma) : undefined
-            rows.push({
-                kind: 'return', ...(laPhieuGiamGia(ma) && { giamGia: true }), documentNo: ma, invoiceNo: chu(to?.so) || null, invoiceSymbol: chu(to?.kyHieu) || null, date: e.date,
-                customerName: phieuTra.get(ma)?.customerName || '', customerTaxCode: '',
-                goodsValue: giaTri, vatRate: suyThueSuat(giaTri, thue), vatAmount: thue,
-            })
-        }
+    // Khách trả hàng. Theo phiếu trả thì lấy từ bút thuế trên sổ (huỷ phiếu trả có bút đảo cộng lại), theo hoá đơn thì kê đúng số trên tờ điều chỉnh.
+    const tra = await thueHangTra(prisma, p)
+    const tienHang = new Map<string, number>((tra.theoPhieu.length ? await prisma.journalEntry.findMany({
+        where: { reference: { in: tra.theoPhieu.map(x => `RET-${x.ma}`) } }, select: { reference: true, amount: true },
+    }) : []).map((e: any) => [e.reference, r0(e.amount)]))
+    for (const x of tra.theoPhieu) {
+        const giaTri = Math.sign(x.thue) * (tienHang.get(`RET-${x.ma}`) ?? 0), thue = r0(x.thue)
+        rows.push({
+            kind: 'return', ...(laPhieuGiamGia(x.ma) && { giamGia: true }), documentNo: x.ma, invoiceNo: null, invoiceSymbol: null, date: x.ngay,
+            customerName: x.khach, customerTaxCode: '', goodsValue: giaTri, vatRate: suyThueSuat(giaTri, thue), vatAmount: thue,
+        })
     }
+    for (const to of tra.to) rows.push({
+        kind: to.ma.length || to.laTraLai ? 'return' : 'adjustment', ...(to.ma.length && to.ma.every(laPhieuGiamGia) && { giamGia: true }), documentNo: to.ma.join(', ') || to.soBan,
+        invoiceNo: chu(to.so) || null, invoiceSymbol: chu(to.kyHieu) || null, date: to.ngay, customerName: to.khach, customerTaxCode: to.mst,
+        goodsValue: r0(to.tien), vatRate: suyThueSuat(r0(to.tien), r0(to.thue)), vatAmount: r0(to.thue),
+    })
 
     const dieuChinh: any[] = await prisma.adjustmentInvoice.findMany({
         where: { status: 'approved', type: { in: ['increase', 'decrease'] }, adjustmentDate: { gte: p.gte, lte: p.lte } },

@@ -96,7 +96,7 @@ async function main() {
                     return [{ formType: '01_GTGT', period: 'T09/2025', status: 'submitted', ct38: 500_000, cnkdTotalTax: 0, filedAt: new Date('2025-10-15'), createdAt: new Date('2025-10-10') }]
                 },
             },
-            journalEntry: { findMany: async (a: any) => { kyDoc = a?.where?.date; return but } },
+            journalEntry: { findMany: async (a: any) => { kyDoc = a?.where?.date; return a?.where?.OR ? [] : but } },   // mẫu không có bút thuế hàng trả RETVAT-
         } as Record<string, any>, tra))
         const kq: any = await tool('tax_vat_return').run({ year: 2025, month: 9 }, ctx(p()))
         ok('2a. tháng 9/2025: đầu ra 900k (đã trừ đảo), đầu vào 300k, phải nộp 600k',

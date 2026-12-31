@@ -5,8 +5,10 @@
  *  khách trả. Đơn chưa xuất hoá đơn được khai theo phiếu bán nên trừ theo phiếu trả, vào kỳ khách trả.
  * ═══════════════════════════════════════════════════════════════════════════════ */
 import { hoaDonCanDieuChinh } from '../routes/einvoice'
+import { PHIEU_CO_DOANH_THU } from './doanhThuThue'
 import { hangTraTrongKy, type PhieuHangTra } from './hangTraTrongKy'
 import { theoNgayChungTu } from './soHoKinhDoanh'
+import { boTraHetKhongPhieu } from './traHangPhieu'
 import { ngayVN } from './vnTime'
 
 const HIEU_LUC = ['SIGNED', 'SENT', 'issued']
@@ -28,21 +30,50 @@ export async function coBangHoaDon(prisma: any): Promise<boolean> {
     return !!r?.[0]?.co
 }
 
+const soTran = (so: unknown) => String(so ?? '').trim().replace(/^0+/, '')
+
+/** Trong các phiếu bán này, phiếu nào có hoá đơn bán còn hiệu lực (kèm số hoá đơn, bỏ số 0 đứng đầu). Gọi sau khi biết bảng hoá đơn đã có. */
+async function phieuCoHoaDon(prisma: any, ids: Array<string | null>): Promise<Map<string, string>> {
+    const can = [...new Set(ids.filter((x): x is string => !!x))]
+    const to: any[] = can.length ? await prisma.eInvoice.findMany({
+        where: { transactionId: { in: can }, status: { in: HIEU_LUC }, invoiceType: { notIn: ['ADJUSTMENT', 'RETURN'] } }, select: { transactionId: true, invoiceNumber: true },
+    }) : []
+    return new Map(to.map(h => [h.transactionId, soTran(h.invoiceNumber)]))
+}
+
+/** Hoá đơn điều chỉnh, trả lại còn hiệu lực có ngày trong kỳ. Hai bản ghi cùng số của một phiếu bán là MỘT tờ (như LA_BAN_GHI_LAP ở routes/einvoice).
+ *  Gọi sau khi biết bảng hoá đơn đã có. */
+async function toGiamTrongKy(prisma: any, tuNgay: string, denNgay: string): Promise<any[]> {
+    const to: any[] = await prisma.eInvoice.findMany({
+        where: { invoiceType: { in: ['ADJUSTMENT', 'RETURN'] }, status: { in: HIEU_LUC }, invoiceDate: { gte: tuNgay, lte: denNgay } },
+        select: {
+            transactionId: true, invoiceNumber: true, invoiceSymbol: true, invoiceDate: true, invoiceType: true, adjustReturnCode: true, notes: true,
+            buyerName: true, buyerTaxCode: true, totalBeforeVat: true, vatAmount: true,
+        },
+        orderBy: { createdAt: 'asc' },
+    })
+    const daCo = new Set<string>()
+    return to.filter(h => {
+        if (!h.transactionId || !h.invoiceNumber) return true
+        const khoa = `${h.transactionId}|${h.invoiceNumber}`
+        return !daCo.has(khoa) && !!daCo.add(khoa)
+    })
+}
+
+/** Tờ điều chỉnh `h` có lập cho phiếu trả `ma` không (một tờ gộp nhiều phiếu trả thì các mã nằm trong ghi chú). */
+const toCuaPhieuTra = (h: any, ma: string) => h.adjustReturnCode ? h.adjustReturnCode === ma : String(h.notes || '').split(/[\s,;:()"]+/).includes(ma)
+
 /** Xếp phiếu trả theo tình trạng hoá đơn. Luật «đã có tờ điều chỉnh riêng chưa» là của hoaDonCanDieuChinh, để khớp trang Cần điều chỉnh. */
 export async function xepTheoHoaDon(prisma: any, phieu: PhieuHangTra[]): Promise<XepHangTra> {
     const kq: XepHangTra = { khongHoaDon: [], daDieuChinh: [], choDieuChinh: [], khongPhieuBan: phieu.filter(p => !p.idBan) }
     const coGoc = phieu.filter(p => p.idBan)
     if (!coGoc.length) return kq
     if (!await coBangHoaDon(prisma)) return { ...kq, khongHoaDon: coGoc }
-    const to: any[] = await prisma.eInvoice.findMany({
-        where: { transactionId: { in: [...new Set(coGoc.map(p => p.idBan!))] }, status: { in: HIEU_LUC }, invoiceType: { notIn: ['ADJUSTMENT', 'RETURN'] } },
-        select: { transactionId: true },
-    })
-    const coHoaDon = new Set(to.map(h => h.transactionId))
-    const canXet = coGoc.filter(p => coHoaDon.has(p.idBan))
+    const coHoaDon = await phieuCoHoaDon(prisma, coGoc.map(p => p.idBan))
+    const canXet = coGoc.filter(p => coHoaDon.has(p.idBan!))
     const cho = new Set<string>(canXet.length ? (await hoaDonCanDieuChinh(prisma, canXet.map(p => p.ma))).items.map((x: any) => x.returnCode) : [])
     for (const p of coGoc) {
-        if (!coHoaDon.has(p.idBan)) kq.khongHoaDon.push(p)
+        if (!coHoaDon.has(p.idBan!)) kq.khongHoaDon.push(p)
         else (p.khongLapPhieu || cho.has(p.ma) ? kq.choDieuChinh : kq.daDieuChinh).push(p)
     }
     return kq
@@ -101,10 +132,63 @@ export async function hoaDonDieuChinhCua(prisma: any, phieu: Array<{ ma: string;
         orderBy: { createdAt: 'asc' },
     })
     for (const p of phieu) {
-        const h = to.find(x => x.transactionId === p.idBan && (x.adjustReturnCode === p.ma || (!x.adjustReturnCode && String(x.notes || '').split(/[\s,;:()"]+/).includes(p.ma))))
+        const h = to.find(x => x.transactionId === p.idBan && toCuaPhieuTra(x, p.ma))
         if (h) kq.set(p.ma, { so: h.invoiceNumber ?? null, kyHieu: h.invoiceSymbol ?? null, ngay: h.invoiceDate })
     }
     return kq
+}
+
+export interface ThueHangTra {
+    /** Bút thuế RETVAT- (và bút đảo khi huỷ phiếu trả) của đơn không có hoá đơn trong máy ⇒ tờ khai giảm vào kỳ khách trả, như sổ. `thue` âm = giảm. */
+    theoPhieu: Array<{ ma: string; ngay: any; khach: string; thue: number }>
+    /** Sổ đã giảm ở kỳ khách trả mà tờ khai chưa được giảm theo ngày đó, vì đơn đã xuất hoá đơn ⇒ cộng lại vào số trên sổ */
+    congLai: number
+    /** Tờ điều chỉnh, trả lại có ngày trong kỳ, của phiếu bán còn tính doanh thu. `ma` = các phiếu trả nó lập cho (trống = điều chỉnh vì việc khác); tiền âm = giảm. */
+    to: Array<{ ma: string[]; laTraLai: boolean; soBan: string; so: string | null; kyHieu: string | null; ngay: string; khach: string; mst: string; tien: number; thue: number }>
+}
+
+/** Thuế đầu ra của hàng khách trả trên TỜ KHAI một kỳ, để từ số trên sổ (giảm ngay ngày trả) ra số được khai. Bảng kê bán ra và chỉ tiêu [35] dùng chung. */
+export async function thueHangTra(prisma: any, ky: { gte: string; lte: string }): Promise<ThueHangTra> {
+    const but: any[] = await prisma.journalEntry.findMany({
+        where: { date: { gte: ky.gte, lte: ky.lte }, OR: ['RETVAT-', 'VOID-RETVAT-', 'REV-RETVAT-'].map(d => ({ reference: { startsWith: d } })) },
+        select: { date: true, reference: true, debitAccount: true, amount: true },
+    })
+    const maTra = (ref: string) => ref.replace(/^.*?RETVAT-/, '')
+    const phieuTra = new Map<string, any>((but.length ? await prisma.returnOrder.findMany({
+        where: { code: { in: [...new Set(but.map(e => maTra(e.reference)))] } }, select: { code: true, customerName: true, transactionId: true },
+    }) : []).map((r: any) => [r.code, r]))
+    const so = but.map(e => {
+        const ma = maTra(e.reference), r = phieuTra.get(ma)
+        return { ma, ngay: e.date, khach: r?.customerName || '', idBan: r?.transactionId ?? null, thue: (String(e.debitAccount).startsWith('3331') ? -1 : 1) * (Number(e.amount) || 0) }
+    })
+    if (!await coBangHoaDon(prisma)) return { theoPhieu: so, congLai: 0, to: [] }
+    const to = await toGiamTrongKy(prisma, ky.gte, ky.lte)
+    const coHoaDon = await phieuCoHoaDon(prisma, [...so.map(x => x.idBan), ...to.map(h => h.transactionId)])
+    const theoHoaDon = (x: { idBan: string | null }) => !!x.idBan && coHoaDon.has(x.idBan)
+
+    // Phiếu bán đã huỷ không nằm trên bảng kê, và sổ có bút đảo riêng lúc huỷ ⇒ tờ điều chỉnh vì huỷ phiếu không trừ thêm lần nữa
+    const ids = [...new Set(to.map(h => h.transactionId).filter(id => coHoaDon.has(id)))]
+    const ban = new Map((ids.length ? await boTraHetKhongPhieu<any>(prisma, await prisma.transaction.findMany({
+        where: { id: { in: ids }, status: { in: PHIEU_CO_DOANH_THU } }, select: { id: true, receiptNumber: true, status: true },
+    })) : []).map(t => [t.id, t.receiptNumber]))
+    const cua: any[] = ban.size ? await prisma.returnOrder.findMany({ where: { transactionId: { in: [...ban.keys()] } }, select: { code: true, transactionId: true } }) : []
+    const cacTo = to.filter(h => ban.has(h.transactionId)).map(h => {
+        const dau = h.invoiceType === 'RETURN' ? -1 : 1   // tờ điều chỉnh lưu số ÂM, tờ trả lại lưu số dương
+        return {
+            ma: cua.filter(r => r.transactionId === h.transactionId && toCuaPhieuTra(h, r.code)).map(r => r.code), laTraLai: dau < 0, soBan: ban.get(h.transactionId)!,
+            so: h.invoiceNumber || null, kyHieu: h.invoiceSymbol || null, ngay: h.invoiceDate, khach: h.buyerName || '', mst: h.buyerTaxCode || '',
+            tien: dau * (Number(h.totalBeforeVat) || 0), thue: dau * (Number(h.vatAmount) || 0), soGoc: coHoaDon.get(h.transactionId)!,
+        }
+    })
+    // Tờ không vì phiếu trả nào thì sổ chỉ có khi kế toán tự ghi ở Thuế → Hoá đơn điều chỉnh (bút HDDC-): phần đó đã nằm trong số trên sổ, không trừ lần nữa
+    const daGhiSo = new Set<string>((cacTo.some(h => !h.ma.length) ? await prisma.adjustmentInvoice.findMany({
+        where: { status: 'approved', type: { in: ['increase', 'decrease'] } }, select: { originalInvoiceNumber: true },
+    }) : []).map((a: any) => soTran(a.originalInvoiceNumber)))
+    return {
+        theoPhieu: so.filter(x => !theoHoaDon(x)),
+        congLai: so.reduce((s, x) => s - (theoHoaDon(x) ? x.thue : 0), 0),
+        to: cacTo.filter(h => h.ma.length || !daGhiSo.has(h.soGoc)).map(({ soGoc, ...h }) => h),
+    }
 }
 
 export interface KhoanTruKhiKhai {
@@ -137,11 +221,7 @@ export async function hangTraKhiKhai(prisma: any, congTy: boolean, ky: { startDa
     let chuaTru: PhieuHangTra[] = []
     if (congTy) {
         const xep = await xepTheoHoaDon(prisma, phieu)
-        const to: any[] = !await coBangHoaDon(prisma) ? [] : await prisma.eInvoice.findMany({
-            where: { invoiceType: { in: ['ADJUSTMENT', 'RETURN'] }, status: { in: ['SIGNED', 'SENT'] }, invoiceDate: { gte: ky.tuNgay, lte: ky.denNgay } },
-            select: { transactionId: true, invoiceNumber: true, invoiceDate: true, invoiceType: true, adjustReturnCode: true, buyerName: true, totalBeforeVat: true, vatAmount: true },
-        })
-        for (const h of to) {
+        for (const h of await coBangHoaDon(prisma) ? await toGiamTrongKy(prisma, ky.tuNgay, ky.denNgay) : []) {
             const dau = h.invoiceType === 'RETURN' ? 1 : -1   // tờ điều chỉnh lưu số ÂM, tờ trả lại lưu số dương
             const vat = dau * (Number(h.vatAmount) || 0)
             tru.push({

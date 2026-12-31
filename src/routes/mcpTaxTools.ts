@@ -167,12 +167,13 @@ export const TAX_TOOLS: Tool[] = [
                 // Đặt ĐẦU object — phần AI đọc kỹ nhất
                 ...canhBaoSoKhong,
                 ...(lechHoaDon ? {
-                    canhBaoLechHoaDon: `Thuế đầu ra trên sổ (${tk.outputVat.toLocaleString('vi-VN')}đ) lệch thuế trên hoá đơn điện tử đã gửi CQT (${hoaDonDaGui!.thueGtgt.toLocaleString('vi-VN')}đ) — cơ quan thuế đối chiếu theo hoá đơn. Xem tax_reconcile_3way.`,
+                    canhBaoLechHoaDon: `Thuế đầu ra trên tờ khai (${tk.outputVat.toLocaleString('vi-VN')}đ) lệch thuế trên hoá đơn điện tử đã gửi CQT (${hoaDonDaGui!.thueGtgt.toLocaleString('vi-VN')}đ) — cơ quan thuế đối chiếu theo hoá đơn. Xem tax_reconcile_3way.`,
                 } : {}),
                 ky: tk.periodType === 'month' ? `tháng ${tk.month}/${year}` : tk.periodType === 'quarter' ? `quý ${tk.quarter}/${year}` : `năm ${year}`,
                 cuaHangKeKhaiTheo: hoSo.kyKeKhai === 'quarter' ? 'quý' : 'tháng',
                 loaiHinh: hoSo.loaiHinh === 'household' ? 'hộ kinh doanh' : 'doanh nghiệp',
                 thueDauRa: tk.outputVat,
+                ...(tk.outputVatTheoSo !== tk.outputVat ? { thueDauRaTrenSoCai: tk.outputVatTheoSo } : {}),
                 thueDauVaoDuocKhauTru: tk.inputVat,
                 phaiNop: tk.vatPayable,
                 conDuocKhauTruChuyenKySau: tk.vatCarryForward,
@@ -186,7 +187,7 @@ export const TAX_TOOLS: Tool[] = [
                 ...(hoSo.loaiHinh === 'household'
                     ? { luuYHoKinhDoanh: 'Hộ kinh doanh khai thuế trên doanh thu (01/CNKD), không khấu trừ đầu vào — số ở đây chỉ để tham khảo; xem tax_deadlines cho số phải nộp theo tờ khai.' }
                     : {}),
-                cachTinh: 'Tự tính từ sổ cái trong kỳ: đầu ra = Có TK 3331, đầu vào = Nợ TK 133 (đã trừ bút toán đảo). CHƯA cộng số thuế còn được khấu trừ của kỳ trước chuyển sang — nếu có thì số phải nộp thực tế còn thấp hơn.',
+                cachTinh: 'Tự tính từ sổ cái trong kỳ: đầu ra = Có TK 3331, đầu vào = Nợ TK 133 (đã trừ bút toán đảo). Riêng hàng khách trả của đơn đã xuất hoá đơn: sổ giảm thuế ngay ngày trả, tờ khai chỉ giảm theo hoá đơn điều chỉnh, ở kỳ của tờ đó. CHƯA cộng số thuế còn được khấu trừ của kỳ trước chuyển sang — nếu có thì số phải nộp thực tế còn thấp hơn.',
             }
         },
     },
