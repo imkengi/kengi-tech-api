@@ -12,6 +12,10 @@ import { mocNgayLoc } from './vnTime'
 import { docTheoLo, theoNgayChungTu } from './soHoKinhDoanh'
 import { TRANG_THAI_BAN } from './sucKhoeTaiChinhKhach'
 import { docHoaDonTraNcc, docPhieuTraChoHoaDon } from './traHangNcc'
+import { boTraHetKhongPhieu } from './traHangPhieu'
+import { PHIEU_CO_DOANH_THU } from './doanhThuThue'
+import { hangTraTrongKy } from './hangTraTrongKy'
+import { hoaDonDieuChinhCua, xepTheoHoaDon } from './hangTraVaHoaDon'
 
 const r0 = (v: unknown) => Math.round(Number(v) || 0)
 const chu = (v: unknown) => String(v ?? '').trim()
@@ -152,7 +156,7 @@ export async function bangKeMuaVao(prisma: any, q: any) {
 // ─── BÁN RA ──────────────────────────────────────────────────────────────────
 
 export interface DongBanRa {
-    /** sale = phiếu bán · return = khách trả hàng có hoàn thuế (ghi âm) · adjustment = hoá đơn điều chỉnh đã duyệt */
+    /** sale = phiếu bán · return = khách trả hàng có hoàn thuế (ghi âm, kèm số hoá đơn điều chỉnh nếu đã lập) · adjustment = hoá đơn điều chỉnh đã duyệt */
     kind: 'sale' | 'return' | 'adjustment'
     documentNo: string
     invoiceNo: string | null
@@ -189,9 +193,13 @@ export async function bangKeBanRa(prisma: any, q: any) {
     const { p, khoang } = ky(q)
     const trongKy = { status: { in: [...TRANG_THAI_BAN] }, AND: [theoNgayChungTu(khoang)] }
 
-    const phieu = await docTheoLo(prisma.transaction, { ...trongKy, OR: [{ tax: { gt: 0 } }, { vatStatus: 'issued' }] }, {
-        receiptNumber: true, vatInvoiceNumber: true, customerName: true, tax: true, total: true, transactionDate: true, createdAt: true,
-    })
+    // Phiếu khách trả hết ('returned') vẫn kê ở ngày bán, hàng trả là dòng âm ở ngày trả (31/12/2026). Phiếu trả hết đời cũ không có phiếu trả thì sổ
+    // không ghi bút giảm nào ⇒ bỏ cả hai vế.
+    const phieu = await boTraHetKhongPhieu<any>(prisma, await docTheoLo(prisma.transaction, {
+        ...trongKy, status: { in: PHIEU_CO_DOANH_THU }, OR: [{ tax: { gt: 0 } }, { vatStatus: 'issued' }],
+    }, {
+        receiptNumber: true, status: true, vatInvoiceNumber: true, customerName: true, tax: true, total: true, transactionDate: true, createdAt: true,
+    }))
     const hoaDon = await hoaDonTheoPhieu(prisma, phieu.map(t => t.id))
     const rows: DongBanRa[] = phieu.map(t => {
         // Có tờ hoá đơn thì kê đúng số trên tờ đó (đơn MII: giá người mua trả, không phải tiền sàn mua trả cửa hàng).
@@ -218,13 +226,14 @@ export async function bangKeBanRa(prisma: any, q: any) {
             where: { reference: { in: traHang.map(e => `RET-${maTra(e.reference)}`) } }, select: { reference: true, amount: true },
         })).map((e: any) => [e.reference, r0(e.amount)]))
         const phieuTra = new Map<string, any>((await prisma.returnOrder.findMany({
-            where: { code: { in: traHang.map(e => maTra(e.reference)) } }, select: { code: true, customerName: true },
+            where: { code: { in: traHang.map(e => maTra(e.reference)) } }, select: { code: true, customerName: true, transactionId: true },
         })).map((r: any) => [r.code, r]))
+        const toDieuChinh = await hoaDonDieuChinhCua(prisma, [...phieuTra.values()].map(r => ({ ma: r.code, idBan: r.transactionId })))
         for (const e of traHang) {
             const ma = maTra(e.reference), dau = String(e.debitAccount).startsWith('3331') ? -1 : 1
-            const giaTri = dau * (tienHang.get(`RET-${ma}`) ?? 0), thue = dau * r0(e.amount)
+            const giaTri = dau * (tienHang.get(`RET-${ma}`) ?? 0), thue = dau * r0(e.amount), to = dau < 0 ? toDieuChinh.get(ma) : undefined
             rows.push({
-                kind: 'return', documentNo: ma, invoiceNo: null, invoiceSymbol: null, date: e.date,
+                kind: 'return', documentNo: ma, invoiceNo: chu(to?.so) || null, invoiceSymbol: chu(to?.kyHieu) || null, date: e.date,
                 customerName: phieuTra.get(ma)?.customerName || '', customerTaxCode: '',
                 goodsValue: giaTri, vatRate: suyThueSuat(giaTri, thue), vatAmount: thue,
             })
@@ -242,10 +251,12 @@ export async function bangKeBanRa(prisma: any, q: any) {
     })
 
     // Phiếu bán không có thuế mà cũng chưa xuất hoá đơn: không vào bảng kê, nhưng phải nói ra kẻo [34] bằng 0 trông như không bán gì.
-    const chua = await prisma.transaction.aggregate({
-        where: { ...trongKy, tax: { lte: 0 }, vatStatus: { not: 'issued' }, total: { gt: 0 } },
-        _sum: { total: true }, _count: { _all: true },
-    })
+    const dkChua = { ...trongKy, tax: { lte: 0 }, vatStatus: { not: 'issued' }, total: { gt: 0 } }
+    const chua = await prisma.transaction.aggregate({ where: dkChua, _sum: { total: true }, _count: { _all: true } })
+    const hangTra = await xepTheoHoaDon(prisma, (await hangTraTrongKy(prisma, khoang.gte, khoang.lte)).phieu)
+    const idTra = [...new Set(hangTra.khongHoaDon.map(x => x.idBan!))]
+    const chuaCoTra = new Set<string>((idTra.length ? await prisma.transaction.findMany({ where: { ...dkChua, id: { in: idTra } }, select: { id: true } }) : []).map((t: any) => t.id))
+    const daTraCuaChua = hangTra.khongHoaDon.reduce((s, x) => s + (chuaCoTra.has(x.idBan!) ? x.tien : 0), 0)
 
     rows.sort(theoNgay)
     return {
@@ -253,6 +264,11 @@ export async function bangKeBanRa(prisma: any, q: any) {
         title: 'Bảng kê hóa đơn, chứng từ hàng hóa, dịch vụ bán ra',
         period: p.period,
         rows,
-        totals: { ...tong(rows), missingInvoice: { count: chua._count._all, goodsValue: r0(chua._sum.total) } },
+        totals: {
+            ...tong(rows),
+            missingInvoice: { count: chua._count._all, goodsValue: r0((chua._sum.total || 0) - daTraCuaChua) },
+            /** Khách trả trong kỳ mà hoá đơn bán chưa được điều chỉnh ⇒ chưa đủ chứng từ để giảm thuế đầu ra phần này */
+            waitingReturnInvoice: tong(hangTra.choDieuChinh.map(x => ({ goodsValue: r0(x.tien - x.vat), vatAmount: r0(x.vat) }))),
+        },
     }
 }

@@ -1,5 +1,5 @@
 /* ═══════════════════════════════════════════════════════════════════════════════
- *  HÀNG KHÁCH TRẢ TRONG KỲ — 29/12/2026, cho Báo Cáo Tài Chính (routes/financialReports)
+ *  HÀNG KHÁCH TRẢ TRONG KỲ — 29/12/2026, cho Báo Cáo Tài Chính (routes/financialReports); từ 31/12/2026 cả phần thuế (lib/doanhThuThue)
  *
  *  Báo cáo đó cộng mọi PHIẾU BÁN khác 'voided' vào ngày bán, trước nay không trừ hàng khách trả. Nay trừ vào NGÀY TRẢ (chủ shop chọn 29/12/2026,
  *  cùng nếp sổ kế toán): tháng đã bán giữ nguyên số, tháng khách trả mới giảm. Ngày chỉ có hàng trả thì doanh thu âm.
@@ -14,12 +14,22 @@ import { maDonTuPhieuTra } from './donHoanTienSan'
 import { CA_CUA_HANG, PhamViBaoCao, whereChiNhanh } from './phamViBaoCao'
 import { TRANG_THAI_TRA_VAO_SO, nguonPhieuTra, nguonThatCuaCacPhieuTra, traHangTheoPhieu } from './traHangPhieu'
 
-export interface HangTraTrongKy {
-    /** Trừ vào doanh thu; `tien` đã gồm phần thuế `vat`. */
-    phieu: Array<{ luc: Date; tien: number; vat: number }>
-    /** Theo mặt hàng. `tien` cùng thước với thành tiền của dòng bán (chưa VAT, chưa trừ giảm giá cả phiếu); `soLuong` theo đơn vị gốc. */
-    mon: Array<{ luc: Date; productId: string; tien: number; soLuong: number; giaVon: number }>
+/** Chứng từ mà một khoản hàng trả thuộc về */
+export interface ChungTuTra {
+    /** Mã phiếu trả. Phiếu bán đời cũ trả cả phiếu mà không lập phiếu trả nào: số của chính phiếu bán, `khongLapPhieu` = true. */
+    ma: string
+    khongLapPhieu?: boolean
+    /** Phiếu bán gốc; null = trong máy không có phiếu bán đó */
+    idBan: string | null
+    soBan: string
+    khach: string | null
 }
+/** Trừ vào doanh thu; `tien` đã gồm phần thuế `vat`. */
+export interface PhieuHangTra extends ChungTuTra { luc: Date; tien: number; vat: number }
+/** Theo mặt hàng. `tien` cùng thước với thành tiền của dòng bán (chưa VAT, chưa trừ giảm giá cả phiếu); `soLuong` = khách trả, `nhapLai` = đã vào
+ *  lại kho bán, cả hai theo đơn vị gốc; `giaVon` là giá vốn của phần nhập lại. */
+export interface MonHangTra extends ChungTuTra { luc: Date; productId: string; tien: number; soLuong: number; nhapLai: number; giaVon: number }
+export interface HangTraTrongKy { phieu: PhieuHangTra[]; mon: MonHangTra[] }
 
 /** Phiếu trả của đơn online (sàn, web). Phiếu nhập từ tệp Excel cũng mang đầu mã RTN- nhưng không thuộc đơn online nào. */
 const cuaDonOnline = (r: any): boolean => nguonPhieuTra(r) === 'san' && !String(r.code).startsWith('RTN-IMP-')
@@ -33,16 +43,16 @@ const soPhieuBan = (r: any): string => cuaDonOnline(r) ? `ONLINE-${maDonTuPhieuT
 export async function hangTraTrongKy(prisma: any, tu: Date, den: Date, pv: PhamViBaoCao = CA_CUA_HANG): Promise<HangTraTrongKy> {
     const trongKy = { gte: tu, lte: den }
     const phieu: HangTraTrongKy['phieu'] = []
-    const mon: Array<{ luc: Date; productId: string; tien: number; soLuong: number; nhapLai: number }> = []
-    const ghi = (luc: Date, productId: string | null | undefined, so: { tien?: number; soLuong?: number; nhapLai?: number }) => {
-        if (productId) mon.push({ luc, productId, tien: 0, soLuong: 0, nhapLai: 0, ...so })
+    const mon: Array<Omit<MonHangTra, 'giaVon'>> = []
+    const ghi = (ct: ChungTuTra, luc: Date, productId: string | null | undefined, so: { tien?: number; soLuong?: number; nhapLai?: number }) => {
+        if (productId) mon.push({ ...ct, luc, productId, tien: 0, soLuong: 0, nhapLai: 0, ...so })
     }
 
     // ── Phiếu trả lập trong kỳ, thêm phiếu lập trước đó mà trong kỳ hàng mới nhập lại kho ──
     const vaoSo = { status: { in: TRANG_THAI_TRA_VAO_SO } }
     const chon = {
         id: true, code: true, originalInvoice: true, transactionId: true, status: true, reason: true, channelId: true, refundMethod: true,
-        totalRefund: true, refundAmount: true, createdAt: true, branchId: true,
+        totalRefund: true, refundAmount: true, createdAt: true, branchId: true, customerName: true,
         items: { select: { productId: true, sku: true, quantity: true, unitPrice: true, restocked: true } },
     }
     const lapTrongKy: any[] = await prisma.returnOrder.findMany({ where: { ...vaoSo, createdAt: trongKy }, select: chon })
@@ -96,7 +106,8 @@ export async function hangTraTrongKy(prisma: any, tu: Date, den: Date, pv: PhamV
         const hoanIt = loai === 'nhap_tay' && r.status === 'refunded' && r.refundAmount > 0 && r.refundAmount < r.totalRefund
         const tien = Number(hoanIt ? r.refundAmount : r.totalRefund) || 0
         const vat = t?.total > 0 && t.tax > 0 ? Math.round(tien * (t.tax / t.total)) : 0
-        if (!daTruTien.has(ghiChuPhieuAm(r))) phieu.push({ luc: r.createdAt, tien, vat })
+        const ct: ChungTuTra = { ma: r.code, idBan: t?.id ?? null, soBan: t?.receiptNumber ?? soPhieuBan(r), khach: r.customerName ?? null }
+        if (!daTruTien.has(ghiChuPhieuAm(r))) phieu.push({ ...ct, luc: r.createdAt, tien, vat })
 
         // Món thiếu mã hàng (phiếu đơn online): tra SKU trên phiếu bán; phiếu bán chỉ có một mã hàng thì là mã đó
         const maTrenPhieu = new Set<string>((t?.items ?? []).map((d: any) => d.productId))
@@ -110,19 +121,19 @@ export async function hangTraTrongKy(prisma: any, tu: Date, den: Date, pv: PhamV
         const coGia = cacMon.some((i: any) => i.quantity * i.unitPrice > 0)
         const phan = (i: any): number => coGia ? i.quantity * i.unitPrice : i.quantity
         const tongPhan = cacMon.reduce((s: number, i: any) => s + phan(i), 0)
-        if (tongPhan > 0) for (const i of cacMon) ghi(r.createdAt, i.productId, { tien: Math.round((tien - vat) * (phan(i) / tongPhan) * quyVe) })
+        if (tongPhan > 0) for (const i of cacMon) ghi(ct, r.createdAt, i.productId, { tien: Math.round((tien - vat) * (phan(i) / tongPhan) * quyVe) })
 
         const theCuaPhieu = theCua.get(r.code) ?? []
         const theNhap = theCuaPhieu.filter(x => x.type === 'return')
         // Phiếu trả ở quầy ghi số theo đơn vị ĐÃ BÁN (1 Thùng = 1) ⇒ số theo đơn vị gốc lấy ở thẻ kho
-        for (const x of loai === 'quay' && theNhap.length ? theNhap : cacMon) ghi(r.createdAt, x.productId, { soLuong: x.quantity })
+        for (const x of loai === 'quay' && theNhap.length ? theNhap : cacMon) ghi(ct, r.createdAt, x.productId, { soLuong: x.quantity })
 
-        for (const x of theNhap) ghi(x.createdAt, x.productId, { nhapLai: x.quantity })
+        for (const x of theNhap) ghi(ct, x.createdAt, x.productId, { nhapLai: x.quantity })
         const daCoThe = new Set(theNhap.map(x => x.productId))
         for (const i of cacMon) {
             // KiotViet: tồn kéo về đã gồm hàng trả dù phiếu không đánh dấu nhập kho
             if (daCoThe.has(i.productId) || !(i.restocked || loai === 'kiotviet')) continue
-            ghi(theCuaPhieu.find(x => x.productId === i.productId)?.createdAt ?? r.createdAt, i.productId, { nhapLai: i.quantity })
+            ghi(ct, theCuaPhieu.find(x => x.productId === i.productId)?.createdAt ?? r.createdAt, i.productId, { nhapLai: i.quantity })
         }
     }
 
@@ -130,7 +141,7 @@ export async function hangTraTrongKy(prisma: any, tu: Date, den: Date, pv: PhamV
     const traHet: any[] = await prisma.transaction.findMany({
         where: { status: 'returned', AND: [whereChiNhanh(pv), { OR: [{ returnedAt: trongKy }, { returnedAt: null, createdAt: trongKy }] }] },
         select: {
-            id: true, receiptNumber: true, total: true, tax: true, returnedAt: true, createdAt: true,
+            id: true, receiptNumber: true, total: true, tax: true, returnedAt: true, createdAt: true, customerName: true,
             items: { select: { productId: true, quantity: true, baseQuantity: true, lineTotal: true } },
         },
     })
@@ -138,8 +149,9 @@ export async function hangTraTrongKy(prisma: any, tu: Date, den: Date, pv: PhamV
     for (const t of traHet) {
         if (coPhieuTra.has(t.id)) continue
         const luc = t.returnedAt ?? t.createdAt
-        phieu.push({ luc, tien: t.total, vat: t.tax })
-        for (const d of t.items) ghi(luc, d.productId, { tien: d.lineTotal, soLuong: d.baseQuantity || d.quantity, nhapLai: d.baseQuantity || d.quantity })
+        const ct: ChungTuTra = { ma: t.receiptNumber, khongLapPhieu: true, idBan: t.id, soBan: t.receiptNumber, khach: t.customerName ?? null }
+        phieu.push({ ...ct, luc, tien: t.total, vat: t.tax })
+        for (const d of t.items) ghi(ct, luc, d.productId, { tien: d.lineTotal, soLuong: d.baseQuantity || d.quantity, nhapLai: d.baseQuantity || d.quantity })
     }
 
     // ── Giá vốn hiện tại của một đơn vị gốc, y như báo cáo tính cho hàng bán ──
@@ -148,5 +160,5 @@ export async function hangTraTrongKy(prisma: any, tu: Date, den: Date, pv: PhamV
     const canGia = [...new Set(monTrongKy.filter(m => m.nhapLai).map(m => m.productId))]
     const hang: any[] = canGia.length ? await prisma.product.findMany({ where: { id: { in: canGia } }, select: { id: true, costPrice: true } }) : []
     const gia = new Map<string, number>(hang.map(p => [p.id, Number(p.costPrice) || 0]))
-    return { phieu: phieu.filter(nam), mon: monTrongKy.map(({ nhapLai, ...m }) => ({ ...m, giaVon: nhapLai * (gia.get(m.productId) ?? 0) })) }
+    return { phieu: phieu.filter(nam), mon: monTrongKy.map(m => ({ ...m, giaVon: m.nhapLai * (gia.get(m.productId) ?? 0) })) }
 }

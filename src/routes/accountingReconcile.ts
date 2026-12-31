@@ -23,7 +23,7 @@ import { createJournalEntriesForTransaction, type LoiBut } from '../lib/autoJour
 import { postImportReceiptJournal, postExpenseJournal, traNccDaCoTrenSo, postReturnJournal, postReturnCashOut, postStockAdjustJournal, postSupplierReturnJournal } from '../lib/autoJournalPurchase'
 import { docPhieuTraThieuSo, docTruPhieuNhap } from '../lib/traHangNcc'
 import { soatSoSach, LOAI_KHO_DA_CO_BUT_TOAN } from '../lib/reconcile'
-import { TRANG_THAI_TRA_VAO_SO, boPhieuTraDonSanDaHuy, canButToanChiTien, cachChiTienCuaPhieuTra, giaVonHangTraLai } from '../lib/traHangPhieu'
+import { TRANG_THAI_TRA_VAO_SO, boPhieuTraDonSanDaHuy, boTraHetKhongPhieu, canButToanChiTien, cachChiTienCuaPhieuTra, giaVonHangTraLai } from '../lib/traHangPhieu'
 import { requirePermission } from '../middleware/permissionMiddleware'
 import { ROLE_PERMISSIONS } from '../lib/rolePermissions'
 import { ngayVN, mocNgayLoc } from '../lib/vnTime'
@@ -132,10 +132,10 @@ router.post('/reconcile/fix', authMiddleware, GHI_BU, async (req: AuthRequest, r
         const vatKhauTru = !(_bt === 'household' || _bt === 'individual')
 
         // Hóa đơn bán — lọc theo NGÀY CHỨNG TỪ, cùng thước với ngày bút toán (autoJournal → ngayChungTuVN)
-        const txs = await prisma.transaction.findMany({
-            where: { status: { in: ['completed', 'partial'] }, AND: [theoNgayChungTu({ gte: start, lte: end })] },
+        const txs = await boTraHetKhongPhieu<any>(prisma, await prisma.transaction.findMany({
+            where: { status: { in: ['completed', 'partial', 'returned'] }, AND: [theoNgayChungTu({ gte: start, lte: end })] },
             include: { payments: true, items: { include: { product: { select: { costPrice: true } } } } },
-        })
+        }))
         const txsLo = conNguyen(txs, (t: any) => daGhi(`SALE-${t.receiptNumber}`), quota)
         quota -= txsLo.length
         /* Phiếu mà hàm ghi sổ TỪ CHỐI ghi (không đọc được sổ, sổ đang ghi nhiều hơn phiếu…) vẫn là phiếu chưa vào sổ: tính vào

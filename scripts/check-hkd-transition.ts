@@ -17,6 +17,8 @@ import {
     laChiPhiHieuLuc, conThuMonBai,
 } from '../src/lib/luatThueHKD'
 
+import { phieuTraGia, themHangTra } from './gia-hang-tra'
+
 let dat = 0, hong = 0
 function ok(ten: string, dk: boolean, thucTe?: any) {
     if (dk) { dat++; console.log(`  ✓ ${ten}`) }
@@ -42,16 +44,28 @@ interface Gia {
     /** Phần shop giảm giá cho khách trên đơn sàn đã quyết toán */
     giamGiaSan?: number
     donChuaCoPhi?: number
-    loi?: { tx?: boolean; san?: boolean; chiPhi?: boolean; phiSan?: boolean }
+    /** Phiếu trả trong kỳ (phieuTraGia) */
+    phieuTra?: any[]
+    loi?: { tx?: boolean; san?: boolean; chiPhi?: boolean; phiSan?: boolean; tra?: boolean }
 }
 
-/** Câu SQL và `where` doanh thu đã gọi — để soát kỳ cắt theo NGÀY BÁN (lib/soHoKinhDoanh.theoNgayChungTu). */
-const NHAT_KY: { sql: string[]; whereDoanhThu: any[] } = { sql: [], whereDoanhThu: [] }
+/** Câu SQL đã gọi — để soát kỳ cắt theo NGÀY BÁN (lib/soHoKinhDoanh.sqlNgayChungTuTrongKy). */
+const NHAT_KY: { sql: string[]; thamSo: any[][] } = { sql: [], thamSo: [] }
+/** Hai phiếu bán giả gánh doanh thu của ca: phiếu quầy và phiếu đơn sàn, bán ngày 05/01 của năm. */
+const phieuBan = (g: Gia, nam: number) => [
+    { id: 'quay', receiptNumber: 'HD1', total: g.doanhThu - (g.doanhThuSan ?? 0), status: 'completed', createdAt: new Date(`${nam}-01-05T03:00:00Z`) },
+    { id: 'san', receiptNumber: 'ONLINE-SPE-1', total: g.doanhThuSan ?? 0, status: 'completed', createdAt: new Date(`${nam}-01-05T03:00:00Z`) },
+]
 
 function fake(g: Gia) {
+    const kho = khoCu(g)
+    const p = themHangTra(kho, { phieuBan: [2025, 2026].flatMap(n => phieuBan(g, n).map(t => ({ ...t, id: `${t.id}-${n}` }))), phieuTra: g.phieuTra, hang: [{ id: 'sp1', costPrice: 1 }], hong: g.loi?.tra, hongBan: g.loi?.tx }) as any
+    return { ...p, $queryRawUnsafe: (sql: string, ...ts: any[]) => { NHAT_KY.sql.push(sql); NHAT_KY.thamSo.push(ts); return p.$queryRawUnsafe(sql, ...ts) } }
+}
+
+function khoCu(g: Gia) {
     return {
         $queryRawUnsafe: async (sql: string) => {
-            NHAT_KY.sql.push(sql)
             if (sql.includes('to_regclass')) return [{ co: true }]
             /* Phí sàn (lib/soHoKinhDoanh.phiSanKy) — đứng TRƯỚC nhánh "OnlineOrder" vì câu này cũng JOIN bảng đó. */
             if (sql.includes('"platformFee"')) {
@@ -70,15 +84,7 @@ function fake(g: Gia) {
                 if (g.loi?.chiPhi) throw new Error('canceling statement due to statement timeout')
                 return [{ gv: g.giaVon ?? 0, thieu: g.dtThieuGiaVon ?? 0 }]
             }
-            if (sql.includes("LIKE 'ONLINE-%'")) return [{ dt: g.doanhThuSan ?? 0 }]
             throw new Error('câu SQL lạ trong bộ kiểm: ' + sql.slice(0, 80))
-        },
-        transaction: {
-            aggregate: async (args: any) => {
-                NHAT_KY.whereDoanhThu.push(args?.where)
-                if (g.loi?.tx) throw new Error('The table `Transaction` does not exist')
-                return { _sum: { total: g.doanhThu } }
-            },
         },
         expense: {
             aggregate: async (args: any) => {
@@ -289,16 +295,29 @@ async function main() {
 
     console.log('\n▶ Cắt kỳ theo NGÀY BÁN — cùng mốc sổ S2c, không theo ngày nhập phiếu vào máy\n')
 
+    /* HÀNG KHÁCH TRẢ (31/12/2026): trừ ở ngày trả — doanh thu, giá vốn, và phần đơn sàn đã bị sàn khấu trừ. */
+    const banGoc = phieuBan({ doanhThu: 5 * TY, doanhThuSan: 2 * TY }, 2026).map(t => ({ ...t, id: `${t.id}-2026` }))
+    const tra = [
+        phieuTraGia('RT-1', banGoc[0], new Date('2026-03-02T03:00:00Z'), 300 * TR, { items: [{ productId: 'sp1', sku: 'SP1', quantity: 100 * TR, unitPrice: 3, restocked: true }] }),
+        phieuTraGia('RTN-SH-1', { id: null, receiptNumber: 'SPE-1' }, new Date('2026-04-02T03:00:00Z'), 200 * TR, { channelId: 'k1', status: 'refunded', refundMethod: 'platform_refund', items: [] }),
+        phieuTraGia('RT-HUY', banGoc[0], new Date('2026-05-02T03:00:00Z'), 900 * TR, { status: 'cancelled' }),
+    ]
+    const boSo = { doanhThu: 5 * TY, doanhThuSan: 2 * TY, giaVon: 3 * TY, chiPhi: 200 * TR }
+    const khongTra = await tinhChuyenDoiHKD(fake(boSo), KY_NAM, { nam: 2026 }), coTra = await tinhChuyenDoiHKD(fake({ ...boSo, phieuTra: tra }), KY_NAM, { nam: 2026 })
+    ok('khách trả 500tr ⇒ doanh thu năm 4,5 tỷ (phiếu trả đã huỷ thì không trừ)', khongTra.doanhThu.trongKy === 5 * TY && coTra.doanhThu.trongKy === 4.5 * TY, coTra.doanhThu)
+    ok('… phần đơn sàn đã khấu trừ còn 1,8 tỷ', khongTra.sanKhauTru?.doanhThuSan === 2 * TY && coTra.sanKhauTru?.doanhThuSan === 1.8 * TY, coTra.sanKhauTru)
+    ok('… thu nhập tính TNCN giảm 500tr doanh thu, bớt 100tr giá vốn của hàng nhập lại kho', Math.round(khongTra.phaiNop.tncn! - coTra.phaiNop.tncn!) === Math.round(400 * TR * 0.17), [khongTra.phaiNop.tncn, coTra.phaiNop.tncn])
+    const phiCuaTra = NHAT_KY.sql.map((s, i) => s.includes('"platformFee"') && !s.includes('to_regclass') ? NHAT_KY.thamSo[i] : null).filter(Boolean).at(-1)!
+    ok('… và phí sàn được báo đơn nào đã hoàn bao nhiêu', JSON.stringify(phiCuaTra.slice(2)) === JSON.stringify([['ONLINE-SPE-1'], [200 * TR]]), phiCuaTra.slice(2))
+    const hongTra = await tinhChuyenDoiHKD(fake({ ...boSo, loi: { tra: true } }), KY_NAM, { nam: 2026 })
+    ok('không đọc được hàng trả ⇒ ghi vào mục thiếu, KHÔNG kết luận bằng số chưa trừ', hongTra.thieu.length > 0 && /Không đọc được doanh thu/.test(hongTra.chiuThue.lyDo), hongTra.chiuThue.lyDo)
+
     NHAT_KY.sql.length = 0
-    NHAT_KY.whereDoanhThu.length = 0
     await tinhChuyenDoiHKD(fake({ doanhThu: 5 * TY, giaVon: 3 * TY, chiPhi: 200 * TR, doanhThuSan: 2 * TY, phiSan: 100 * TR, soNgayCoBan: 360 }), KY_NAM, { nam: 2026 })
-    const wDt = NHAT_KY.whereDoanhThu[0]
-    ok('doanh thu kỳ: lọc ngày bán HOẶC (không có ngày bán ⇒ ngày tạo), KHÔNG lọc thẳng createdAt',
-        !!wDt && Array.isArray(wDt.OR) && wDt.createdAt === undefined && JSON.stringify(wDt.OR).includes('transactionDate'), wDt)
-    /* Mọi câu đọc phiếu bán THEO KỲ (giá vốn, phí sàn, đơn sàn sàn đã khấu trừ). Câu đơn sàn CHƯA có phiếu đọc bảng
+    /* Mọi câu đọc phiếu bán THEO KỲ (doanh thu, giá vốn, phí sàn). Câu đơn sàn CHƯA có phiếu đọc bảng
      * OnlineOrder (theo ngày tạo đơn), câu đếm ngày bán đã dùng COALESCE — hai câu đó không thuộc diện này. */
     const cauPhieu = NHAT_KY.sql.filter(s => /(FROM|JOIN) "Transaction" t\b/.test(s) && !s.includes('FROM "OnlineOrder"') && !s.includes('COUNT(DISTINCT'))
-    ok('giá vốn, phí sàn, đơn sàn khấu trừ: cả 3 câu cắt kỳ theo t."transactionDate"',
+    ok('doanh thu, giá vốn, phí sàn: cả 3 câu cắt kỳ theo t."transactionDate"',
         cauPhieu.length === 3 && cauPhieu.every(s => s.includes('t."transactionDate" >= $1') && s.includes('t."transactionDate" IS NULL')),
         cauPhieu.map(s => s.replace(/\s+/g, ' ').slice(0, 100)))
 

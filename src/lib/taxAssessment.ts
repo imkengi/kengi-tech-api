@@ -18,6 +18,9 @@
 
 import { laHoKinhDoanh } from './luatThueHKD'
 import { docThueSuatTndn, THUE_SUAT_TNDN } from './thueSuatTndn'
+import { PHIEU_CO_DOANH_THU } from './doanhThuThue'
+import { hangTraTrongKy } from './hangTraTrongKy'
+import { lechKyHangTra, tienLechKy } from './hangTraVaHoaDon'
 
 export type MucCanCu = 'ro-rang' | 'co-dau-hieu'
 
@@ -111,9 +114,11 @@ export async function moPhongAnDinh(
         select: { status: true, invoiceType: true, totalBeforeVat: true, transactionId: true },
     }), [])
     const giaoDich: any[] = await an(() => prisma.transaction.findMany({
-        where: { status: { in: ['completed', 'partial'] }, createdAt: { gte: start, lte: end } },
-        select: { id: true, total: true },
+        where: { status: { in: PHIEU_CO_DOANH_THU }, createdAt: { gte: start, lte: end } },
+        select: { id: true, total: true, status: true },
     }), [])
+    // Hàng khách trả trừ ở ngày trả (lib/doanhThuThue). Không đọc được thì để nguyên số bán: phần này lấy mức bất lợi nhất.
+    const hangTra = await an(async () => (await hangTraTrongKy(prisma, start, end)).phieu, [])
     /* "Chưa lập tờ khai" và "không đọc được bảng tờ khai" phải tách bạch: dựng
      * căn cứ ấn định "rõ ràng" từ một truy vấn hỏng là buộc tội oan, mà đây lại
      * là căn cứ nặng nhất — nó nói cơ quan thuế có quyền bỏ qua toàn bộ sổ sách. */
@@ -152,7 +157,7 @@ export async function moPhongAnDinh(
     const doanhThuHoaDon = r0(hoaDon
         .filter(h => ['SIGNED', 'SENT'].includes(String(h.status)) && h.invoiceType !== 'RETURN')
         .reduce((s, h) => s + (h.totalBeforeVat || 0), 0))
-    const doanhThuPhieuBan = r0(giaoDich.reduce((s, g) => s + (g.total || 0), 0))
+    const doanhThuPhieuBan = r0(giaoDich.reduce((s, g) => s + (g.total || 0), 0) - hangTra.reduce((s, x) => s + x.tien, 0))
 
     /* Gốc ấn định lấy MỨC CAO NHẤT trong các nguồn — cơ quan thuế luôn chọn số
      * bất lợi nhất cho người nộp thuế khi các nguồn lệch nhau, và họ có quyền
@@ -202,7 +207,11 @@ export async function moPhongAnDinh(
         })
     }
 
-    const lechToKhai = toKhai ? Math.abs(doanhThuSo - r0(toKhai.ct29)) : 0
+    // Hàng khách trả và tờ điều chỉnh khác kỳ thì sổ lệch tờ khai là đúng luật (lib/hangTraVaHoaDon): lệch theo cách nào nhỏ hơn thì lấy cách đó
+    const phieuBanKy = new Set(giaoDich.map(g => g.id))
+    const khacKy = tienLechKy(await an(() => lechKyHangTra(prisma, hangTra, hoaDon.filter(h => ['SIGNED', 'SENT', 'issued'].includes(String(h.status))), id => phieuBanKy.has(id)), null)).toKhai
+    const lechSo = toKhai ? doanhThuSo - r0(toKhai.ct29) : 0
+    const lechToKhai = Math.min(Math.abs(lechSo), Math.abs(lechSo + khacKy))
     if (toKhai && !soChuaGhiDoanhThu && lechToKhai > Math.max(1000, doanhThuSo * 0.02)) {
         canCu.push({
             ma: 'so-lieu-khong-trung-thuc',
@@ -259,8 +268,8 @@ export async function moPhongAnDinh(
     }
 
     const idHd = new Set(hoaDon.map(h => h.transactionId).filter(Boolean))
-    const banKhongHd = giaoDich.filter(g => !idHd.has(g.id))
-    const tienBanKhongHd = r0(banKhongHd.reduce((s, g) => s + (g.total || 0), 0))
+    const banKhongHd = giaoDich.filter(g => g.status !== 'returned' && !idHd.has(g.id))
+    const tienBanKhongHd = r0(banKhongHd.reduce((s, g) => s + (g.total || 0) - hangTra.filter(x => x.idBan === g.id).reduce((t, x) => t + x.tien, 0), 0))
     if (doanhThuPhieuBan > 0 && tienBanKhongHd > doanhThuPhieuBan * 0.2) {
         canCu.push({
             ma: 'ban-khong-xuat-hoa-don',

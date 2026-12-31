@@ -14,6 +14,7 @@ import path from 'path'
 import { TOOLS } from '../src/routes/mcp'
 import { TAX_TOOLS, TEN_TOOL_THUE } from '../src/routes/mcpTaxTools'
 import { ToolError } from '../src/lib/mcpTypes'
+import { phieuTraGia, themHangTra, type HangTraGia } from './gia-hang-tra'
 
 let dat = 0, hong = 0
 function ok(ten: string, dk: boolean, thucTe?: any) {
@@ -80,7 +81,7 @@ async function main() {
         ]
         let thamSoSql: any[] = []
         const p = (businessType = 'company', kieu: 'month' | 'quarter' = 'month', but = butToan,
-            ban: any = { n: 12, dt: 9_900_000, thue: 900_000 }, hd: any = { n: 12, truoc: 9_000_000, thue: 900_000 }) => gia({
+            ban: any = { n: 12, dt: 9_900_000, thue: 900_000 }, hd: any = { n: 12, truoc: 9_000_000, thue: 900_000 }, tra: HangTraGia = {}) => gia(themHangTra({
             ...hoSo(businessType, kieu),
             $queryRawUnsafe: async (sql: string, ...ps: any[]) => {
                 thamSoSql = ps
@@ -96,7 +97,7 @@ async function main() {
                 },
             },
             journalEntry: { findMany: async (a: any) => { kyDoc = a?.where?.date; return but } },
-        })
+        } as Record<string, any>, tra))
         const kq: any = await tool('tax_vat_return').run({ year: 2025, month: 9 }, ctx(p()))
         ok('2a. tháng 9/2025: đầu ra 900k (đã trừ đảo), đầu vào 300k, phải nộp 600k',
             kq.ky === 'tháng 9/2025' && kq.thueDauRa === 900_000 && kq.thueDauVaoDuocKhauTru === 300_000 && kq.phaiNop === 600_000 && kq.conDuocKhauTruChuyenKySau === 0, kq)
@@ -137,6 +138,13 @@ async function main() {
         ok('2q. thuế trên sổ (900k) lệch hoá đơn đã gửi CQT (2tr) ⇒ canhBaoLechHoaDon', typeof kqLech.canhBaoLechHoaDon === 'string', Object.keys(kqLech))
         const kqKhongHd: any = await tool('tax_vat_return').run({ year: 2025, month: 9 }, ctx(p('company', 'month', butToan, undefined, Object.assign(new Error('relation "EInvoice" does not exist'), { code: 'P2010' }))))
         ok('2r. cửa hàng chưa dùng HĐĐT ⇒ hoaDon null, không báo lỗi', kqKhongHd.doiChieu?.hoaDonDienTuDaGuiCqt === null && !kqKhongHd.doiChieu?.loi, kqKhongHd.doiChieu)
+        const banTra = { id: 't1', receiptNumber: 'HD-THU-1', status: 'completed', total: 3_300_000, tax: 300_000, createdAt: new Date('2025-08-20T03:00:00Z') }
+        const coTra: any = await tool('tax_vat_return').run({ year: 2025, month: 9 }, ctx(p('company', 'month', butToan, undefined, undefined,
+            { phieuBan: [banTra], phieuTra: [phieuTraGia('RT-THU-1', banTra, new Date('2025-09-10T03:00:00Z'), 1_100_000), phieuTraGia('RT-THU-2', banTra, new Date('2025-10-02T03:00:00Z'), 550_000)] })))
+        ok('2r1. khách trả 1.100.000đ trong tháng ⇒ doanh thu phiếu bán đã trừ và nói rõ số trừ; phiếu trả tháng sau không trừ',
+            coTra.doiChieu?.phieuBanTrongKy?.doanhThu === 8_800_000 && coTra.doiChieu.phieuBanTrongKy.thueGhiTrenPhieu === 800_000 && coTra.doiChieu.phieuBanTrongKy.hangKhachTra === 1_100_000, coTra.doiChieu)
+        const traHong: any = await tool('tax_vat_return').run({ year: 2025, month: 9 }, ctx(p('company', 'month', butToan, undefined, undefined, { hong: true })))
+        ok('2r2. không đọc được phiếu trả ⇒ nói là chưa đối chiếu được, không đưa số chưa trừ', traHong.doiChieu?.phieuBanTrongKy === null && /không đọc được phiếu bán/.test(traHong.doiChieu?.loi || ''), traHong.doiChieu)
         const kqLoiBan: any = await tool('tax_vat_return').run({ year: 2025, month: 9 }, ctx(p('company', 'month', butToan, Object.assign(new Error('P1001: mất kết nối'), { code: 'P1001' }))))
         ok('2s. đọc phiếu bán hỏng ⇒ vẫn trả tờ khai + nói rõ lỗi đối chiếu (không lặng lẽ coi là 0)', kqLoiBan.phaiNop === 600_000 && /không đọc được phiếu bán/.test(kqLoiBan.doiChieu?.loi || ''), kqLoiBan.doiChieu)
         const kqHdBan: any = await tool('tax_vat_return').run({ year: 2025, month: 9 }, ctx(p('company', 'month', [],

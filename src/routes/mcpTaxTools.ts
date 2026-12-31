@@ -15,6 +15,9 @@ import { Tool, ToolCtx, ToolError, canhBaoCat, canhBaoMau } from '../lib/mcpType
 import { tinhToKhaiGtgt, resolvePeriod, pad2 } from '../lib/toKhaiGtgt'
 import { docLichNghiaVu, soDuThuePhaiNop } from '../lib/lichNghiaVuThue'
 import { suyHoSoThue } from '../lib/taxCalendarStore'
+import { SQL_PHIEU_CO_DOANH_THU } from '../lib/doanhThuThue'
+import { hangTraTrongKy } from '../lib/hangTraTrongKy'
+import { mocNgayLoc } from '../lib/vnTime'
 import { mocTuXuatMii } from '../lib/hoaDonMii'
 import { docQuyetToanTncn } from '../lib/quyetToanTncn'
 import { tonKhoThue, hoaDonCanDieuChinh, demXuatHoaDon, invoiceQueueStats, getActiveConfig, parseConfigExtra } from './einvoice'
@@ -72,17 +75,23 @@ export const TAX_TOOLS: Tool[] = [
              * vài trăm triệu/tháng — sổ cái chưa ghi bút toán thuế). Số 0 vì SỔ CHƯA GHI ≠ không phải nộp:
              * so với phiếu bán (cắt theo NGÀY BÁN như revenue_by_day) và hoá đơn điện tử đã gửi CQT trong kỳ. */
             const KHOANG = `>= $1::date AND (%s + interval '7 hours') < ($2::date + interval '1 day')`
-            let phieuBan: { soPhieu: number; doanhThu: number; thueGhiTrenPhieu: number } | null = null
+            let phieuBan: { soPhieu: number; doanhThu: number; thueGhiTrenPhieu: number; hangKhachTra?: number } | null = null
             let hoaDonDaGui: { soHoaDon: number; tienTruocThue: number; thueGtgt: number } | null = null
             let loiDoiChieu: string | null = null
             try {
                 const r: any[] = await prisma.$queryRawUnsafe(
                     `SELECT COUNT(*)::int AS n, COALESCE(SUM(total),0)::float8 AS dt, COALESCE(SUM(tax),0)::float8 AS thue
                      FROM "Transaction"
-                     WHERE status IN ('completed','partial')
+                     WHERE status IN ${SQL_PHIEU_CO_DOANH_THU}
                        AND (COALESCE("transactionDate","createdAt") + interval '7 hours') ${KHOANG.replace('%s', 'COALESCE("transactionDate","createdAt")')}`,
                     ky.gte, ky.lte)
-                phieuBan = { soPhieu: Number(r[0]?.n) || 0, doanhThu: tien(r[0]?.dt), thueGhiTrenPhieu: tien(r[0]?.thue) }
+                // Hàng khách trả trong kỳ trừ khỏi doanh thu, như bút toán trên sổ
+                const tra = (await hangTraTrongKy(prisma, mocNgayLoc(ky.gte, 'dau'), mocNgayLoc(ky.lte, 'cuoi'))).phieu
+                const tienTra = tra.reduce((s, x) => s + x.tien, 0), thueTra = tra.reduce((s, x) => s + x.vat, 0)
+                phieuBan = {
+                    soPhieu: Number(r[0]?.n) || 0, doanhThu: tien((Number(r[0]?.dt) || 0) - tienTra), thueGhiTrenPhieu: tien((Number(r[0]?.thue) || 0) - thueTra),
+                    ...(tienTra ? { hangKhachTra: tien(tienTra) } : {}),
+                }
             } catch (e: any) {
                 loiDoiChieu = `không đọc được phiếu bán để đối chiếu: ${e?.message || e}`
             }

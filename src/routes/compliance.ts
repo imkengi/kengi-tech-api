@@ -20,6 +20,9 @@ import { authMiddleware, AuthRequest } from '../middleware/auth'
 import { errMsg } from '../lib/errorResponse'
 import { TRANG_THAI_MOC_CHUA_XONG } from '../lib/taxCalendar'
 import { requirePermission } from '../middleware/permissionMiddleware'
+import { doanhThuSauTra } from '../lib/doanhThuThue'
+import { theoNgayChungTu } from '../lib/soHoKinhDoanh'
+import { mocNgayLoc } from '../lib/vnTime'
 
 const router = Router()
 
@@ -82,18 +85,15 @@ router.get('/snapshot', authMiddleware, XEM_TUAN_THU, async (req: AuthRequest, r
     try {
         const prisma: any = req.storePrisma!
         const year = Number(req.query.year) || new Date().getFullYear()
-        const dau = new Date(`${year}-01-01T00:00:00.000Z`)
-        const cuoi = new Date(`${year}-12-31T23:59:59.999Z`)
+        const dau = mocNgayLoc(`${year}-01-01`, 'dau')
+        const cuoi = mocNgayLoc(`${year}-12-31`, 'cuoi')
         const dauStr = `${year}-01-01`, cuoiStr = `${year}-12-31`
 
         /* Chạy TUẦN TỰ: pool Prisma mỗi cửa hàng rất nhỏ, gom 10 truy vấn vào
          * Promise.all là đủ để cạn kết nối khi cron hoặc POS đang chạy. */
-        const dsTx = await prisma.transaction.findMany({
-            where: { status: { in: ['completed', 'partial'] }, createdAt: { gte: dau, lte: cuoi } },
-            select: { total: true, tax: true },
-        }).catch(() => [])
-        const revenueYTD = Math.round((dsTx as any[]).reduce((s, t) => s + (t.total || 0), 0))
-        const invoiceCount = (dsTx as any[]).length
+        // Cùng con số với ngưỡng doanh thu năm ở phần Thuế: theo ngày bán, đã trừ hàng khách trả. Đọc hỏng thì để lỗi nổi lên, đừng ra 0đ.
+        const revenueYTD = Math.round((await doanhThuSauTra(prisma, dau, cuoi)).thuan)
+        const invoiceCount = await prisma.transaction.count({ where: { status: { in: ['completed', 'partial'] }, ...theoNgayChungTu({ gte: dau, lte: cuoi }) } })
 
         let vatIssuedCount = 0
         try {

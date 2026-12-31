@@ -11,7 +11,7 @@
 import { conLaiPhieu } from './congNoNcc'
 import { traNccDaCoTrenSo } from './autoJournalPurchase'
 import { dieuChinhDoanhThuConSong, khoaDieuChinhDoanhThu } from './autoJournal'
-import { TRANG_THAI_TRA_VAO_SO, boPhieuTraDonSanDaHuy, canButToanChiTien } from './traHangPhieu'
+import { TRANG_THAI_TRA_VAO_SO, boPhieuTraDonSanDaHuy, boTraHetKhongPhieu, canButToanChiTien } from './traHangPhieu'
 import { laHoKinhDoanh as laHoKinhDoanhLoaiHinh } from './luatThueHKD'
 import { theoNgayChungTu } from './soHoKinhDoanh'
 import { docPhieuTraThieuSo, tongTruNoChungNcc } from './traHangNcc'
@@ -128,12 +128,12 @@ export async function soatSoSach(
     // ─── 1. Hóa đơn bán chưa vào sổ ─────────────────────────────────────────
     const banChuaGhi: Array<{ receiptNumber: string; total: number }> = []
     {
-        const txs = await prisma.transaction.findMany({
+        const txs = await boTraHetKhongPhieu<any>(prisma, await prisma.transaction.findMany({
             /* NGÀY CHỨNG TỪ (04/12/2026): bút toán bán mang ngày bán thật (ngayChungTuVN) — lọc phiếu theo createdAt thì
              * phiếu kéo bù / nhập lịch sử (createdAt = lúc nhập) rơi khỏi kỳ của bút toán, bị báo "chưa vào sổ" oan. */
-            where: { status: { in: ['completed', 'partial'] }, AND: [theoNgayChungTu({ gte: start, lte: end })] },
-            select: { receiptNumber: true, total: true },
-        })
+            where: { status: { in: ['completed', 'partial', 'returned'] }, AND: [theoNgayChungTu({ gte: start, lte: end })] },
+            select: { id: true, receiptNumber: true, status: true, total: true },
+        }))
         for (const t of txs) if (!daGhi(`SALE-${t.receiptNumber}`)) banChuaGhi.push(t)
         /* Phiếu chưa có SALE- nhưng một phần doanh thu ĐÃ nằm trên sổ dưới ADJ-SALE- (27/12/2026, autoJournal.dieuChinhDoanhThuConSong):
          * chỉ phần còn lại là thiếu, báo nguyên tổng phiếu là báo thừa. Đọc theo TIỀN TỐ chứ không theo danh sách phiếu (thiếu hàng chục

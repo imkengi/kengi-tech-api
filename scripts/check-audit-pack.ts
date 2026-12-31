@@ -12,6 +12,7 @@ import {
     boHoSoThanhTra, sangCsv, truyVetChungTu,
     type BoHoSoThanhTra, type TaiLieuThanhTra,
 } from '../src/lib/auditPack'
+import { phieuTraGia, themHangTra } from './gia-hang-tra'
 
 const KY = { from: '2026-08-01', to: '2026-08-31' }
 
@@ -35,6 +36,9 @@ interface Kho {
     payrollEntries: any[]
     fixedAssets: any[]
     declarations: any[]
+    phieuTra?: any[]
+    theKho?: any[]
+    traHong?: boolean
 }
 
 function fakePrisma(k: Kho) {
@@ -60,7 +64,7 @@ function fakePrisma(k: Kho) {
         }
         return v === w
     }
-    return {
+    const goc = {
         journalEntry: {
             findMany: async ({ where }: any = {}) => k.journal.filter(e =>
                 chuoi(e.date, where?.date) && trong(e.reference, where?.reference)),
@@ -130,6 +134,8 @@ function fakePrisma(k: Kho) {
             findFirst: async ({ where }: any = {}) => k.declarations.find(d => d.period === where?.period) ?? null,
         },
     }
+    const phieuBan = k.transactions.map(t => ({ ...t, items: k.transactionItems.filter(i => i.transactionId === t.id) }))
+    return { ...themHangTra(goc, { phieuTra: k.phieuTra, theKho: k.theKho, phieuBan, hang: k.products, hong: k.traHong }), transactionItem: goc.transactionItem }
 }
 
 /** Cửa hàng đủ dữ liệu: 1 phiếu bán có hóa đơn + ghi sổ đủ, 1 phiếu nhập có hóa đơn */
@@ -267,6 +273,21 @@ async function main() {
     ok('số lượng nhập/xuất đúng', nxt.dong[0].slNhap === 100 && nxt.dong[0].slXuat === 50, nxt.dong[0])
     ok('giá trị tồn = tồn × giá vốn', nxt.dong[0].giaTriTon === 4_000_000, nxt.dong[0])
     ok('nói rõ tồn là tồn tại thời điểm xuất bảng', /THỜI ĐIỂM XUẤT/.test(nxt.ghiChu || ''))
+    ok('không ai trả hàng thì không có cột khách trả', !nxt.cot.some(c => c.khoa === 'slKhachTra'), nxt.cot.map(c => c.khoa))
+    {
+        /* Khách trả 5 cây (1.100.000đ gồm VAT) trong kỳ: số xuất giữ nguyên, phần trả nằm ở cột riêng, chưa VAT như thành tiền dòng bán. */
+        const k = khoDayDu(), luc = new Date('2026-08-15T03:00:00Z')
+        k.phieuTra = [phieuTraGia('RT-1', k.transactions[0], luc, 1_100_000, { items: [{ productId: 'p1', sku: 'BUT01', quantity: 5, unitPrice: 200_000, restocked: true }] })]
+        k.theKho = [{ type: 'return', referenceType: 'return', referenceId: 'RT-1', productId: 'p1', quantity: 5, createdAt: luc }]
+        const t = layTl(await boHoSoThanhTra(fakePrisma(k), KY), '09-nhap-xuat-ton')
+        ok('khách trả 5 cây: cột riêng ghi 5 và 1.000.000đ, số xuất vẫn 50', t?.dong.length === 1 && t.dong[0].slKhachTra === 5 && t.dong[0].tienKhachTra === 1_000_000
+            && t.dong[0].slXuat === 50 && t.cot.some(c => c.khoa === 'slKhachTra'), t?.dong)
+        k.phieuTra[0].createdAt = k.theKho[0].createdAt = new Date('2026-09-02T03:00:00Z')
+        const sau = layTl(await boHoSoThanhTra(fakePrisma(k), KY), '09-nhap-xuat-ton')
+        ok('khách trả sang tháng sau thì bảng tháng này không có', sau?.dong[0].slKhachTra === 0 && !sau.cot.some(c => c.khoa === 'slKhachTra'), sau?.dong)
+        const hong = await boHoSoThanhTra(fakePrisma({ ...khoDayDu(), traHong: true }), KY)
+        ok('không đọc được phiếu trả: bảng nhập xuất tồn vào danh sách thiếu, không in số chưa trừ', !layTl(hong, '09-nhap-xuat-ton') && hong.thieu.some(x => x.ma === '09-nhap-xuat-ton'))
+    }
 
     console.log('\n▸ Lương & khấu hao')
     const luong = layTl(bo, '10-bang-luong')!

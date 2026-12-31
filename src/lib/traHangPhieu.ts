@@ -91,6 +91,17 @@ export function phanTruNoCuaPhieuTra(r: { refundMethod?: string | null; totalRef
 }
 
 /**
+ * Phiếu bán PHẢI có bút toán doanh thu ở ngày bán (đối chiếu sổ, ghi bù): cả phiếu khách đã trả hết, vì RET- của phiếu trả sẽ trừ lại ở ngày trả.
+ * Phiếu 'returned' đời cũ không có phiếu trả nào thì không bút nào trừ lại, ghi SALE- cho nó là thừa doanh thu ⇒ bỏ.
+ */
+export async function boTraHetKhongPhieu<T extends { id: string; receiptNumber: string; status: string }>(prisma: any, phieuBan: T[]): Promise<T[]> {
+    const traHet = phieuBan.filter(t => t.status === 'returned')
+    if (!traHet.length) return phieuBan
+    const co = await traHangTheoPhieu(prisma, traHet)
+    return phieuBan.filter(t => t.status !== 'returned' || co.has(t.id))
+}
+
+/**
  * Trả hàng theo từng phiếu bán (khoá = id phiếu bán). Phiếu trả nối bằng transactionId hoặc originalInvoice = số phiếu.
  * Đọc hỏng ⇒ NÉM LỖI: nơi gọi quyết (danh sách thì bỏ cột, thu nợ thì dừng) — không được lặng lẽ coi như chưa trả.
  */

@@ -26,9 +26,11 @@ function ok(ten: string, dk: boolean, thucTe?: any) {
     else { hong++; console.log(`  ✗ ${ten}${thucTe !== undefined ? ` — thực tế: ${JSON.stringify(thucTe)}` : ''}`) }
 }
 
+import { phieuTraGia, themHangTra } from './gia-hang-tra'
+
 interface Kho {
     journal: any[]; invoices: any[]; transactions: any[]; imports: any[]
-    products: any[]; declaration: any; settings: any
+    products: any[]; declaration: any; settings: any; phieuTra?: any[]
 }
 
 function fakePrisma(k: Kho) {
@@ -46,7 +48,7 @@ function fakePrisma(k: Kho) {
         if (w.lte !== undefined && t > new Date(w.lte).getTime()) return false
         return true
     }
-    return {
+    return themHangTra({
         journalEntry: { findMany: async ({ where }: any = {}) => k.journal.filter(e => chuoi(e.date, where?.date)) },
         eInvoice: { findMany: async ({ where }: any = {}) => k.invoices.filter(i => chuoi(i.invoiceDate, where?.invoiceDate)) },
         transaction: { findMany: async ({ where }: any = {}) => k.transactions.filter(t => ngay(t.createdAt, where?.createdAt)) },
@@ -57,7 +59,7 @@ function fakePrisma(k: Kho) {
         },
         taxDeclaration: { findFirst: async () => k.declaration },
         storeSettings: { findFirst: async () => k.settings },
-    }
+    }, { phieuTra: k.phieuTra, phieuBan: k.transactions.map(t => ({ receiptNumber: t.id, status: 'completed', ...t })), hoaDon: k.invoices.map(h => ({ id: `e-${h.transactionId}`, ...h })) })
 }
 
 /** Doanh nghiệp sổ sạch: ba nguồn khớp, nhập có hóa đơn, quỹ dương, tồn dương */
@@ -85,6 +87,26 @@ function khoSach(): Kho {
 
 async function main() {
     console.log('\n═══ MÔ PHỎNG BỊ ẤN ĐỊNH THUẾ ═══\n')
+
+    console.log('▸ Khách trả hàng (31/12/2026)')
+    {
+        const k = khoSach()
+        k.journal = k.journal.filter(e => e.creditAccount !== '511')      // chỉ còn phiếu bán để suy ra doanh thu
+        k.invoices = []
+        k.declaration = null
+        const goc = await moPhongAnDinh(fakePrisma(k), KY)
+        const tra = await moPhongAnDinh(fakePrisma({ ...k, phieuTra: [phieuTraGia('RT-1', { id: 't1', receiptNumber: 't1' }, new Date('2026-08-15T03:00:00Z'), 44_000_000), phieuTraGia('RT-2', { id: 't1', receiptNumber: 't1' }, new Date('2026-09-15T03:00:00Z'), 11_000_000)] }), KY)
+        ok('doanh thu ấn định trừ hàng khách trả trong kỳ (44tr), không trừ phiếu trả kỳ sau', goc.doanhThuGocAnDinh === 220_000_000 && tra.doanhThuGocAnDinh === 176_000_000, [goc.doanhThuGocAnDinh, tra.doanhThuGocAnDinh])
+
+        // Sổ giảm ở tháng khách trả, tờ khai chờ tờ điều chỉnh: không được gọi là «số liệu không trung thực»
+        const lech = khoSach(), t1 = { id: 't1', receiptNumber: 't1' }
+        lech.transactions = [{ id: 't1', total: 220_000_000, tax: 20_000_000, createdAt: new Date('2026-08-05') }]
+        lech.journal.push({ date: '2026-08-20', debitAccount: '5212', creditAccount: '112', amount: 40_000_000 })
+        lech.phieuTra = [phieuTraGia('RT-1', t1, new Date('2026-08-20T03:00:00Z'), 44_000_000)]
+        const co = (h: any) => h.canCu.some((c: any) => c.ma === 'so-lieu-khong-trung-thuc')
+        ok('khách trả 40tr chưa có tờ điều chỉnh, tờ khai giữ đủ 200tr ⇒ không dựng căn cứ ấn định', !co(await moPhongAnDinh(fakePrisma(lech), KY)))
+        ok('… tờ khai thiếu thật 100tr ⇒ vẫn dựng', co(await moPhongAnDinh(fakePrisma({ ...lech, declaration: { ...lech.declaration, ct29: 100_000_000 } }), KY)))
+    }
 
     console.log('▸ Doanh nghiệp sổ sạch')
     const sach = await moPhongAnDinh(fakePrisma(khoSach()), KY)

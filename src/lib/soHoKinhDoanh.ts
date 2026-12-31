@@ -107,6 +107,13 @@ export const CHON_PHIEU_S2C = {
     items: { select: { quantity: true, baseQuantity: true, product: { select: { costPrice: true } } } },
 }
 
+/** Sổ doanh thu S1 (S2b). */
+export const CHON_PHIEU_S1 = {
+    receiptNumber: true, customerName: true, transactionDate: true, createdAt: true, vatInvoiceNumber: true,
+    subtotal: true, discount: true, discountType: true, tax: true, total: true,
+    payments: { select: { type: true } },
+}
+
 /** Sổ S2d dạng nhật ký (từng dòng nhập/xuất). */
 export const CHON_PHIEU_S2D = {
     receiptNumber: true, customerName: true, transactionDate: true, createdAt: true, vatInvoiceNumber: true,
@@ -287,8 +294,11 @@ export interface PhiSanCuaKy {
  * TỔNG phí sàn và phần shop giảm giá của các phiếu ONLINE- BÁN trong [tu, den] (ngày chứng từ — sqlNgayChungTuTrongKy,
  * cùng mốc doanh thu và giá vốn của tờ khai) — cùng luật với sổ S2c (đơn đã quyết toán, `tachTienSanGiu`), trong MỘT
  * câu SQL: cho tờ khai 01/CNKD và bảng chuyển đổi HKD. Nơi gọi PHẢI cộng cả `phiRong` lẫn `giamGia` vào chi phí.
+ *
+ * `daTra` = số phiếu bán → tiền khách đã trả lại (lib/doanhThuThue.hangTraDonSan), tính tới nay chứ không chỉ trong kỳ. Đơn sàn hoàn một phần: thực
+ * nhận đã trừ phần hoàn, doanh thu cũng trừ ở ngày trả ⇒ không bớt nó ra ở đây thì phần hoàn lại thành «shop giảm giá», trừ hai lần.
  */
-export async function phiSanKy(p: any, tu: Date, den: Date): Promise<PhiSanCuaKy> {
+export async function phiSanKy(p: any, tu: Date, den: Date, daTra: Map<string, number> = new Map()): Promise<PhiSanCuaKy> {
     const r0: any[] = await p.$queryRawUnsafe(DO_BANG_GIU)
     const coBangGiu = !!r0?.[0]?.co
     const dq = daQuyetToanSql('o')
@@ -296,12 +306,13 @@ export async function phiSanKy(p: any, tu: Date, den: Date): Promise<PhiSanCuaKy
     const lay = (cot: string) => coBangGiu ? `COALESCE(CASE WHEN ${dq} THEN o."${cot}" ELSE f."${cot}" END, 0)` : `COALESCE(o."${cot}", 0)`
     const r: any[] = await p.$queryRawUnsafe(
         `WITH d AS (
-             SELECT ${coSo} AS co, GREATEST(COALESCE(t.total, 0), 0)::float8 AS tien,
+             SELECT ${coSo} AS co, GREATEST(COALESCE(t.total, 0) - COALESCE(tr.tien, 0), 0)::float8 AS tien,
                     GREATEST(${lay('platformFee')}, 0)::float8 AS phi, ${lay('netRevenue')}::float8 AS nhan
              FROM "Transaction" t
              LEFT JOIN "OnlineOrder" o ON o."orderNumber" = substring(t."receiptNumber" from 8)
              ${coBangGiu ? `LEFT JOIN "PhiSanDon" f ON f."orderNumber" = substring(t."receiptNumber" from 8)` : ''}
-             WHERE t.status IN ('completed','partial')
+             LEFT JOIN unnest($3::text[], $4::float8[]) AS tr(so, tien) ON tr.so = t."receiptNumber"
+             WHERE t.status IN ('completed','partial','returned')
                AND t."receiptNumber" LIKE 'ONLINE-%' AND t."receiptNumber" NOT LIKE 'ONLINE-MII-%'
                AND ${sqlNgayChungTuTrongKy('t')}
          ), g AS (
@@ -316,7 +327,7 @@ export async function phiSanKy(p: any, tu: Date, den: Date): Promise<PhiSanCuaKy
                          - LEAST(CASE WHEN phi > 0 THEN phi ELSE GREATEST(tien - nhan, 0) END, tien * ${TY_LE_THUE_SAN_TRONG_PHI})
                     ELSE LEAST(tien, GREATEST(phi - tien * ${TY_LE_THUE_SAN_TRONG_PHI}, 0)) END) FILTER (WHERE co), 0)::float8 AS rong
          FROM g`,
-        tu, den,
+        tu, den, [...daTra.keys()], [...daTra.values()],
     )
     return {
         phiRong: Number(r?.[0]?.rong) || 0,
@@ -335,8 +346,12 @@ export async function phiSanKy(p: any, tu: Date, den: Date): Promise<PhiSanCuaKy
  * nào, summary.phiSan = null để giao diện nói chi phí đang thiếu phần đó; không truyền (undefined) ⇒ không có khoá
  * phiSan (dùng ở bộ kiểm khớp bản cũ).
  * `fmtDate` truyền từ route để ngày in ra y hệt các sổ khác.
+ *
+ * `hangTra` (31/12/2026): `dong` = hàng khách trả trong kỳ, mỗi phiếu trả một dòng ghi GIẢM doanh thu ở ngày trả và một dòng ghi GIẢM giá vốn ở ngày
+ * hàng vào lại kho (hàng hỏng không vào kho thì vốn đã mất ⇒ không có dòng này); `daTra` như ở phiSanKy.
  */
-export function tinhSoS2c(txs: any[], expenses: any[], fmtDate: (d: any) => string, phiSan?: Map<string, QuyetToanDon> | null): { rows: any[]; summary: any } {
+export function tinhSoS2c(txs: any[], expenses: any[], fmtDate: (d: any) => string, phiSan?: Map<string, QuyetToanDon> | null,
+    hangTra?: { dong: Array<{ luc: Date; ma: string; khach?: string | null; doanhThu: number; giaVon: number }>; daTra: Map<string, number> }): { rows: any[]; summary: any } {
     const rows: any[] = []
     let soDonSan = 0, soDonChuaCoPhi = 0, phiGop = 0, phiRong = 0, thueTrongPhi = 0, giamGia = 0, soDonGiamGia = 0, sanBu = 0
     const sanTheoNgay = new Map<string, { phi: number; soDonPhi: number; bu: number; giam: number; soDonGiam: number }>()
@@ -356,7 +371,7 @@ export function tinhSoS2c(txs: any[], expenses: any[], fmtDate: (d: any) => stri
             soDonSan++
             const qt = phiSan!.get(maDon)
             if (!qt) { soDonChuaCoPhi++; continue }   // chưa quyết toán: KHÔNG ước tính (chốt 06/09/2026)
-            const tach = tachTienSanGiu(Number(t.total ?? dtBan) || 0, qt)
+            const tach = tachTienSanGiu((Number(t.total ?? dtBan) || 0) - (hangTra?.daTra.get(t.receiptNumber) || 0), qt)
             phiGop += Math.max(0, qt.phi)
             phiRong += tach.phi
             thueTrongPhi += tach.thue
@@ -368,6 +383,11 @@ export function tinhSoS2c(txs: any[], expenses: any[], fmtDate: (d: any) => stri
             if (tach.giam > 0) { giamGia += tach.giam; soDonGiamGia++; b.giam += tach.giam; b.soDonGiam++ }
             sanTheoNgay.set(ngay, b)
         }
+    }
+    for (const x of hangTra?.dong ?? []) {
+        const ngay = fmtDate(x.luc), tenKH = x.khach ? ' - ' + x.khach : ''
+        if (x.doanhThu) rows.push({ ngay, soChungTu: x.ma, dienGiai: `Khách trả hàng${tenKH}`, doanhThu: -x.doanhThu, chiPhi: 0, loiNhuan: -x.doanhThu, nhom: '', loaiChiPhi: 'Doanh thu' })
+        if (x.giaVon) rows.push({ ngay, soChungTu: x.ma, dienGiai: `Giảm giá vốn do hàng trả vào lại kho${tenKH}`, doanhThu: 0, chiPhi: -x.giaVon, loiNhuan: x.giaVon, nhom: 'a', loaiChiPhi: '(a) Nguyên liệu, vật liệu, hàng hóa (COGS)' })
     }
     for (const [ngay, b] of sanTheoNgay) {
         /* Ngày sàn bù giá nhiều hơn phí thì dòng này ÂM (ghi giảm chi phí) — bỏ nó đi là chi phí cả kỳ khai thừa. */

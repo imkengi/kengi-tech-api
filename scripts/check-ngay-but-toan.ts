@@ -19,6 +19,7 @@ import { ngayVN, ngayVNCuaMoc, ngayButToan, ngayChungTuVN } from '../src/lib/vnT
 import { createJournalEntriesForTransaction, ngayButToanPhieuBan, reverseJournalEntriesForTransaction } from '../src/lib/autoJournal'
 import { postImportReceiptJournal, postExpenseJournal, postReturnJournal } from '../src/lib/autoJournalPurchase'
 import { toDateString, khoaSoChan } from '../src/lib/periodLock'
+import { phieuTraGia, themHangTra, type HangTraGia } from './gia-hang-tra'
 
 type But = {
     date: string; description: string
@@ -449,25 +450,26 @@ async function kiemKyThue() {
         hd('T-06', '2026-12-15', 'CANCELLED', 10, 9_000_000), // đã huỷ — không bao giờ tính
     ]
     const ban = (id: string, subtotal: number, createdAt: string, transactionDate: string | null) => ({
-        id, status: 'completed', subtotal, tax: subtotal / 10, total: subtotal + subtotal / 10, discount: 0, discountType: null,
+        id, receiptNumber: `HD-${id}`, status: 'completed', subtotal, tax: subtotal / 10, total: subtotal + subtotal / 10, discount: 0, discountType: null,
         createdAt: new Date(createdAt), transactionDate: transactionDate ? new Date(transactionDate) : null,
     })
-    const cuaHang = (loaiHinh: string) => ({
-        transaction: bangGia([
+    const phieuCuaHang = () => [
             ban('b1', 500_000, '2026-09-30T10:00:00Z', '2026-09-30T10:00:00Z'),    // 17:00 chiều 30/09 giờ VN
             ban('b2', 1_000_000, '2026-12-02T02:00:00Z', '2026-11-30T16:30:00Z'),  // bán 23:30 tối 30/11 giờ VN (nhập bù 02/12)
             ban('b3', 2_000_000, '2026-11-30T20:00:00Z', null),                    // POS 03:00 sáng 01/12 giờ VN
             ban('b4', 3_000_000, '2026-12-31T16:30:00Z', '2026-12-31T16:30:00Z'),  // 23:30 tối 31/12 giờ VN
             ban('b5', 4_000_000, '2026-12-31T17:30:00Z', null),                    // POS 00:30 sáng 01/01/2027 giờ VN
-        ]),
+    ]
+    const cuaHang = (loaiHinh: string, phieu = phieuCuaHang(), tra: HangTraGia = {}) => themHangTra({
+        transaction: bangGia(phieu),
         importReceipt: bangGia(), expense: bangGia(), journalEntry: bangGia(), taxDeclaration: bangGia(),
         taxConfig: bangGia([{ id: 'tc1', isDefault: true, rate: 10, status: 'active' }]),
         storeSettings: bangGia([{ id: 'ss1', businessType: loaiHinh }]),
         eInvoiceItem: { findMany: async ({ where }: any) => dongHd.filter(d => khopDong(d.eInvoice, where?.eInvoice)) },
         $queryRawUnsafe: async () => [],
-    })
-    const lap = async (ky: Record<string, any>, loaiHinh = 'company') => {
-        const r = await goi('post', '/declarations', cuaHang(loaiHinh), {
+    } as Record<string, any>, { phieuBan: phieu, ...tra })
+    const lap = async (ky: Record<string, any>, loaiHinh = 'company', kho = cuaHang(loaiHinh)) => {
+        const r = await goi('post', '/declarations', kho, {
             body: { taxCode: '0000000000', companyName: 'Cửa hàng thử', businessType: loaiHinh, ...ky },
         })
         return { ma: r.ma, d: r.than?.data || {}, loi: r.than?.error }
@@ -523,6 +525,35 @@ async function kiemKyThue() {
         const r2 = await goi('post', '/declarations', hong, than)
         console.error = im
         ca('… không đọc được phiếu MII ⇒ báo lỗi, KHÔNG lưu tờ khai thiếu doanh thu', r2.ma === 500 && hong.taxDeclaration.rows.length === 0, `${r2.ma} ${hong.taxDeclaration.rows.length}`)
+    }
+    {
+        /* HÀNG KHÁCH TRẢ trên 01/GTGT của công ty (31/12/2026). Đơn c1 (5 triệu) đã xuất hoá đơn, đơn c2 (2 triệu) chưa; mỗi đơn khách trả lại một phần. Đơn
+         * chưa có hoá đơn thì trừ theo phiếu trả; đơn đã có hoá đơn chỉ giảm bằng tờ điều chỉnh, ở kỳ của tờ đó. */
+        const c1 = { ...ban('c1', 5_000_000, '2026-12-05T03:00:00Z', null) }, c2 = { ...ban('c2', 2_000_000, '2026-12-06T03:00:00Z', null) }
+        const toBan = { id: 'h-c1', transactionId: 'c1', invoiceType: 'SALE', status: 'SENT', invoiceNumber: 'T-20', invoiceDate: '2026-12-05', totalAmount: 5_500_000 }
+        const toGiam = (ngay: string) => ({ id: 'h-dc', transactionId: 'c1', invoiceType: 'ADJUSTMENT', status: 'SENT', invoiceNumber: 'T-21', invoiceDate: ngay, totalAmount: -1_100_000, adjustReturnCode: 'RT-A' })
+        const khoTra = (to: any[], them: HangTraGia = {}) => ({
+            ...cuaHang('company', [c1, c2], {
+                phieuTra: [phieuTraGia('RT-A', c1, new Date('2026-12-10T03:00:00Z'), 1_100_000), phieuTraGia('RT-B', c2, new Date('2026-12-11T03:00:00Z'), 550_000)], hoaDon: to, ...them,
+            }),
+            eInvoiceItem: { findMany: async ({ where }: any) => to.map(h => ({ vatRate: 10, amount: h.totalAmount / 1.1, vatAmount: h.totalAmount / 11, eInvoice: h })).filter(x => khopDong(x.eInvoice, where?.eInvoice)) },
+        })
+        const T12 = { periodType: 'month', year: 2026, month: 12 }, tron = (n: any) => Math.round(Number(n))
+        const cho = (await lap(T12, 'company', khoTra([toBan]))).d
+        ca('01/GTGT hàng khách trả: đơn chưa hoá đơn trừ 500.000đ; đơn có hoá đơn chưa có tờ điều chỉnh thì KHÔNG trừ mà nói rõ còn 1.000.000đ',
+            tron(cho.ct27) === 6_500_000 && tron(cho.ct28) === 650_000 && /Đã trừ 500\.000đ/.test(cho.nguonDoanhThu) && /Còn 1\.000\.000đ hàng khách trả chưa trừ/.test(cho.nguonDoanhThu), tt(cho))
+        const cung = (await lap(T12, 'company', khoTra([toBan, toGiam('2026-12-12')]))).d
+        ca('… tờ điều chỉnh lập trong tháng: [27] giảm thêm 1.000.000đ đúng một lần, không hiện lại như «chưa xuất hoá đơn»',
+            tron(cung.ct27) === 5_500_000 && tron(cung.ct28) === 550_000 && !/chưa trừ/.test(cung.nguonDoanhThu), tt(cung))
+        const sau = khoTra([toBan, toGiam('2027-01-05')])
+        const t12 = (await lap(T12, 'company', sau)).d, t1 = (await lap({ periodType: 'month', year: 2027, month: 1 }, 'company', sau)).d
+        ca('… tờ điều chỉnh lập tháng sau: tháng khách trả giữ nguyên, tháng của tờ điều chỉnh mới giảm 1.000.000đ',
+            tron(t12.ct27) === 6_500_000 && !/chưa trừ/.test(t12.nguonDoanhThu) && tron(t1.ct27) === -1_000_000 && tron(t1.ct28) === -100_000, `T12 ${tt(t12)} · T1 ${tt(t1)}`)
+        const im = console.error, khoHong: any = khoTra([toBan], { hong: true })
+        console.error = () => {}
+        const hongTra = await lap(T12, 'company', khoHong)
+        console.error = im
+        ca('… không đọc được phiếu trả ⇒ báo lỗi, KHÔNG lưu tờ khai chưa trừ hàng trả', hongTra.ma === 500 && khoHong.taxDeclaration.rows.length === 0, `${hongTra.ma} ${khoHong.taxDeclaration.rows.length}`)
     }
     {
         const { ma, d, loi } = await lap({ periodType: 'month', year: 2026, month: 12 }, 'household')

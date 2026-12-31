@@ -45,8 +45,9 @@ export async function docChenhMii(prisma: any, hoaDon: ToHoaDonMii[]): Promise<C
     }
     return {
         cua: (to, tien) => {
-            const id = String(to.transactionId || ''), tong = Number(to.totalAmount) || 0
-            if (!trenSo.has(id) || !tien || tong <= 0) return 0
+            // tờ điều chỉnh lưu số ÂM ⇒ so bằng độ lớn, dấu lấy theo `tien`
+            const id = String(to.transactionId || ''), tong = Math.abs(Number(to.totalAmount) || 0)
+            if (!trenSo.has(id) || !tien || !tong) return 0
             // tờ trả lại / điều chỉnh đi theo giá của tờ bán; tờ bán nằm ở kỳ khác thì tính trên chính nó (trả cả đơn thì hai tờ bằng tiền)
             return tien * (1 - (theoToBan.get(id) ?? phanTrenSo(id, tong)))
         },

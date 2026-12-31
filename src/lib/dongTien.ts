@@ -33,12 +33,15 @@
  *     phiếu huỷ bị bỏ — services/kiotvietSync.ts), 'pending' ở Kengi chỉ là "chưa duyệt vào sổ kế toán". Xếp nhóm
  *     theo nhóm thu chi KiotViet (phần trước " — " của mô tả); «Chuyển/Rút…» = chuyển quỹ hoặc chủ rút, KHÔNG tính.
  *   - Phiếu chờ duyệt khác (hoá đơn đầu vào từ hộp thư…) KHÔNG tính: chưa ai xác nhận đã trả.
- *   - Phiếu bán RF-/tổng âm (trả hàng hoàn tiền ở POS) ⇒ Hoàn tiền khách.
+ *   - Phiếu trả hàng ở quầy / nhập tay có hoàn tiền ⇒ Hoàn tiền khách, theo ngày hoàn (lib/tienHoanKhach — 31/12/2026: trước đó tiền
+ *     hoàn chỉ có trong sổ cái, trang này không thấy). Phiếu bán RF-/tổng âm là cách ghi đời cũ của cùng việc đó, không đếm hai lần.
  * KHÔNG có trong dòng tiền (chỉ báo số): đơn sàn — tiền về qua quyết toán của sàn, Kengi chưa có bảng quyết toán;
  * bán chịu còn nợ — tiền vào khi khách trả (dòng «Thu nợ»).
  */
 import { laChungTuMisa } from './cuaHangGuong'
 import { docNgayThuPhieuRiengKV, docPhieuThuRiengKV, laPhieuThuRiengKV, type PhieuThuRiengKV } from './phieuThuKiotViet'
+import { tienHoanKhach, type TienHoanKhach } from './tienHoanKhach'
+import { traHangTheoPhieu } from './traHangPhieu'
 
 export type Chieu = 'thu' | 'chi'
 export type NhomTien = 'ban-hang' | 'thu-no' | 'thu-khac' | 'tra-ncc' | 'nhap-hang' | 'luong' | 'chi-phi' | 'hoan-tien' | 'chuyen-rut'
@@ -64,7 +67,7 @@ export const CHIEU_NHOM: Record<NhomTien, Chieu> = {
 }
 
 export interface DongTien {
-    /** Khoá duy nhất: hd:<giao dịch> | kv:<mã phiếu> | tn:<payment> | pt:<phiếu thu> | pc:<phiếu chi> | rf:<giao dịch> */
+    /** Khoá duy nhất: hd:<giao dịch> | kv:<mã phiếu> | tn:<payment> | pt:<phiếu thu> | pc:<phiếu chi> | rf:<giao dịch> | rt:<phiếu trả> */
     id: string
     chieu: Chieu
     nhom: NhomTien
@@ -84,7 +87,7 @@ export interface DongTien {
     trangThai: TrangThaiDong
     /** false = hiện cho đủ nhưng KHÔNG cộng vào tổng (chuyển/rút, chờ duyệt, đã huỷ) */
     tinhTong: boolean
-    /** id gốc để thao tác (giao dịch / phiếu thu / phiếu chi) */
+    /** id gốc để thao tác (giao dịch / phiếu thu / phiếu chi / phiếu trả của dòng rt:) */
     refId: string | null
     khachId: string | null
     taiKhoanId: string | null
@@ -133,6 +136,8 @@ export interface HoaDonVao {
     /** COALESCE(transactionDate, createdAt) */
     ngayBan: Date
     payments: ThanhToanVao[]
+    /** Phiếu còn nợ: phần nợ đã trừ vì khách trả hàng */
+    truNo?: number
 }
 /** Một lần khách trả nợ ở Kengi (pay-debt) — `luc` = giờ bút toán COLLECT-<HĐ>-<payment>. */
 export interface TraNoVao {
@@ -174,6 +179,8 @@ export interface DauVaoDongTien {
     /** Tên NCC trong danh mục (đã qua chuanTen) — phiếu sổ quỹ KiotViet KHÔNG nhóm mà người nhận là NCC ⇒ Trả NCC.
      *  null/thiếu = không đọc được ⇒ phiếu không nhóm ở lại «Chi phí» (kèm ghi chú). */
     tenNCC?: Set<string> | null
+    /** Tiền đã trả lại khách khi nhận hàng trả. null/thiếu = không đọc được (KHÔNG phải "không có"). */
+    hoanKhach?: TienHoanKhach[] | null
 }
 
 /* ─────────────────────────────────── ngày ─────────────────────────────────── */
@@ -292,6 +299,7 @@ export function tinhDongTien(v: DauVaoDongTien): KetQuaDongTien {
     if (v.phieuThuKVCat) canhBao.push('Kỳ có quá nhiều phiếu thu KiotViet — chỉ lấy 5.000 phiếu mới nhất; chọn kỳ ngắn hơn để đủ.')
     if (v.traNoDoc === false) canhBao.push('Chưa đọc được giờ khách trả nợ ở Kengi — các lần trả nợ đang tính ở ngày hoá đơn.')
     if (v.donSan === null) canhBao.push('Chưa đọc được số đơn sàn trong kỳ.')
+    if (!v.hoanKhach) canhBao.push('Chưa đọc được hàng khách trả — tổng chi có thể thiếu tiền hoàn khách, số bán chịu có thể chưa trừ hàng trả.')
     const maPhieuKV = new Set((v.phieuThuKV || []).filter(p => trongKy(ngayVNCua(p.ngay))).map(p => p.ma))
     const traNoTheoId = new Map(v.traNo.map(t => [t.paymentId, t]))
     const banChiu = { soDon: 0, tien: 0 }
@@ -351,7 +359,7 @@ export function tinhDongTien(v: DauVaoDongTien): KetQuaDongTien {
             const daTra = coThanhToan
                 ? hd.payments.filter(p => p.type !== 'credit').reduce((s, p) => s + Math.max(0, Number(p.amount) || 0), 0)
                 : Math.max(0, (Number(hd.amountReceived) || 0) - (Number(hd.change) || 0))
-            const con = Math.max(0, total - daTra)
+            const con = Math.max(0, total - daTra - (hd.truNo || 0))
             if (con > 0.5) { banChiu.soDon++; banChiu.tien += con }
         }
         if (tien <= 0) continue
@@ -453,6 +461,20 @@ export function tinhDongTien(v: DauVaoDongTien): KetQuaDongTien {
         })
     }
 
+    // ── 6. Hoàn tiền khách trả hàng
+    for (const h of v.hoanKhach || []) {
+        const ngay = ngayVNCua(h.luc)
+        if (!trongKy(ngay) || !(h.tien > 0)) continue
+        const pt = phuongThucThanhToan(h.cach)
+        dong.push({
+            id: `rt:${h.id}`, chieu: 'chi', nhom: 'hoan-tien', ngay, luc: h.luc.toISOString(), tien: h.tien,
+            moTa: `Hoàn tiền trả hàng${h.khach ? ` — ${h.khach}` : ''}`, doiTac: h.khach, ma: h.ma,
+            phuongThuc: pt, theoPhuongThuc: motPT(pt, h.tien), nguon: 'tra-hang', trangThai: 'hieu-luc',
+            tinhTong: true, refId: h.id, khachId: h.khachId, taiKhoanId: null,
+            ...(h.soBan ? { ghiChu: `Trả hàng của phiếu bán ${h.soBan}.` } : {}),
+        })
+    }
+
     dong.sort((a, b) => (a.luc < b.luc ? 1 : a.luc > b.luc ? -1 : a.id < b.id ? 1 : -1))
 
     // ── Tổng
@@ -502,6 +524,9 @@ export interface DbDongTien {
     expense: { findMany(a: any): Promise<any[]> }
     /** Chỉ cần khi có phiếu sổ quỹ KiotViet không nhóm (thiếu ⇒ coi như không đọc được danh mục NCC) */
     supplier?: { findMany(a: any): Promise<any[]> }
+    /** Hai bảng của phép đọc tiền hoàn khách (lib/tienHoanKhach) */
+    returnOrder?: { findMany(a: any): Promise<any[]> }
+    kiotVietMap?: { findMany(a: any): Promise<any[]> }
     $queryRawUnsafe(q: string, ...a: any[]): Promise<any>
     $executeRawUnsafe(q: string, ...a: any[]): Promise<any>
 }
@@ -638,7 +663,14 @@ export async function docDongTien(db: DbDongTien, o: { tu: string; den: string; 
         } catch (e: any) { console.error('[DongTien] danh mục NCC:', e?.message || e) }
     }
 
+    let hoanKhach: TienHoanKhach[] | null = null
+    try {
+        const traHang = await traHangTheoPhieu(db, hoaDon.filter(h => h.status === 'partial'))
+        for (const h of hoaDon) if (traHang.has(h.id)) h.truNo = traHang.get(h.id)!.truNo
+        hoanKhach = await tienHoanKhach(db, { gte: batDau, lt: ketThuc }, o.branchId)
+    } catch (e: any) { console.error('[DongTien] hàng khách trả:', e?.message || e) }
+
     return tinhDongTien({
-        tu: o.tu, den: o.den, hoaDon, phieuThuKV, phieuThuKVCat, ngayThuKV, traNo, traNoDoc, phieuThu, phieuChi, donSan, tenNCC,
+        tu: o.tu, den: o.den, hoaDon, phieuThuKV, phieuThuKVCat, ngayThuKV, traNo, traNoDoc, phieuThu, phieuChi, donSan, tenNCC, hoanKhach,
     })
 }

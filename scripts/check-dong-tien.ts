@@ -16,6 +16,7 @@ import {
 } from '../src/lib/dongTien'
 import { mocNgayLoc } from '../src/lib/vnTime'
 import type { PhieuThuRiengKV } from '../src/lib/phieuThuKiotViet'
+import { phieuTraGia, themHangTra } from './gia-hang-tra'
 
 let dat = 0, hong = 0
 function ok(ten: string, dk: boolean, thucTe?: any) {
@@ -104,7 +105,7 @@ const PHIEU_CHI: PhieuChiVao[] = [
 ]
 const dauVao = (o: Partial<DauVaoDongTien> = {}): DauVaoDongTien => ({
     tu: TU, den: DEN, hoaDon: HOA_DON, phieuThuKV: PHIEU_KV, ngayThuKV: NGAY_KV, traNo: TRA_NO,
-    phieuThu: PHIEU_THU, phieuChi: PHIEU_CHI, donSan: { soDon: 12, tien: 3_456_000 }, ...o,
+    phieuThu: PHIEU_THU, phieuChi: PHIEU_CHI, donSan: { soDon: 12, tien: 3_456_000 }, hoanKhach: [], ...o,
 })
 
 async function main() {
@@ -239,7 +240,19 @@ async function main() {
         th.khongTinh.banChiu.soDon === 2 && th.khongTinh.banChiu.tien === 900_000 && th.khongTinh.donSan?.soDon === 12, th.khongTinh)
     ok('6j. Đủ dữ liệu ⇒ không cảnh báo', th.canhBao.length === 0, th.canhBao)
 
+    {
+        const hoan = (id: string, ngay: string, tien: number, cach: 'cash' | 'bank_transfer') => ({ id, ma: `RT-${id}`, luc: D(ngay), tien, cach, khach: 'Khách H', khachId: null, soBan: 'HD777' })
+        const h = tinhDongTien(dauVao({ hoanKhach: [hoan('r1', '2026-11-09T03:00:00Z', 90_000, 'cash'), hoan('r2', '2026-11-10T03:00:00Z', 60_000, 'bank_transfer'), hoan('r3', '2026-11-30T17:30:00Z', 11_000, 'cash')] })).tongHop
+        ok('6k. Hoàn tiền khách trả hàng là tiền RA, đúng cách trả, đúng ngày hoàn (phiếu 00:30 ngày 01/12 giờ VN nằm ngoài)', h.tongChi === th.tongChi + 150_000 && h.tongThu === th.tongThu
+            && h.phuongThuc.chi['tien-mat'] === th.phuongThuc.chi['tien-mat'] + 90_000 && h.phuongThuc.chi['chuyen-khoan'] === th.phuongThuc.chi['chuyen-khoan'] + 60_000
+            && h.chi.find(x => x.nhom === 'hoan-tien')?.tien === 300_000 && h.theoNgay[8]!.chi === th.theoNgay[8]!.chi + 90_000, h.chi)
+        const no = HOA_DON.find(x => x.status === 'partial')!
+        const b = tinhDongTien(dauVao({ hoaDon: HOA_DON.map(x => x === no ? { ...x, truNo: 100_000 } : x) })).tongHop.khongTinh.banChiu
+        ok('6l. Hàng trả đã trừ vào nợ ⇒ phiếu đó còn nợ ít đi đúng bấy nhiêu', b.soDon === 2 && b.tien === 800_000, b)
+    }
+
     console.log('\n7. Đọc hỏng ≠ không phát sinh')
+    ok('7d. Không đọc được hàng khách trả ⇒ nói ra, các dòng khác giữ nguyên', (r => r.canhBao.some(c => /hàng khách trả/.test(c)) && r.tongChi === th.tongChi)(tinhDongTien(dauVao({ hoanKhach: null })).tongHop))
     const kq2 = tinhDongTien(dauVao({ phieuThuKV: null }))
     ok('7a. Không đọc được phiếu thu KiotViet: KHÔNG tách mẩu nào (tiền ở lại ngày hoá đơn) + cảnh báo',
         tim(kq2, 'hd:hd3')?.tien === 800_000 && tim(kq2, 'hd:hd4')?.tien === 400_000 && !tim(kq2, 'kv:TT000222')
@@ -272,7 +285,7 @@ async function main() {
 }
 
 /* ───────────── Prisma giả cho docDongTien: trả đúng phần đã chọn, dò câu SQL theo chữ ───────────── */
-function taoDbGia(o: { hongKV?: boolean; hongDem?: boolean; hongButToan?: boolean; coBangKV?: boolean; khongCoNCC?: boolean } = {}) {
+function taoDbGia(o: { hongTra?: boolean; phieuTra?: any[]; hongKV?: boolean; hongDem?: boolean; hongButToan?: boolean; coBangKV?: boolean; khongCoNCC?: boolean } = {}) {
     const sqlDaChay: string[] = []
     const giaoDich = [
         { id: 'g1', receiptNumber: 'HD100', status: 'completed', total: 300_000, amountReceived: 300_000, change: 0, customerId: null, customerName: null,
@@ -327,7 +340,7 @@ function taoDbGia(o: { hongKV?: boolean; hongDem?: boolean; hongButToan?: boolea
             throw new Error('SQL lạ trong bộ kiểm: ' + sql.slice(0, 80))
         },
     }
-    return { db, sqlDaChay }
+    return { db: themHangTra(db, { phieuBan: giaoDich, phieuTra: o.phieuTra, hong: o.hongTra }), sqlDaChay }
 }
 
 async function kiemBuocDoc() {
@@ -357,6 +370,22 @@ async function kiemBuocDoc() {
         tim(hong2, 'hd:g2')?.tien === 500_000 && !tim(hong2, 'tn:q2b') && hong2.tongHop.canhBao.some(c => /trả nợ/.test(c)), [tim(hong2, 'hd:g2'), hong2.tongHop.canhBao])
     const khongBang = await docDongTien(taoDbGia({ coBangKV: false }).db, { tu: TU, den: DEN })
     ok('8j. Cửa hàng không có bảng PhieuThuKV (không dùng KiotViet) ⇒ không cảnh báo oan', !khongBang.tongHop.canhBao.some(c => /KiotViet/.test(c)), khongBang.tongHop.canhBao)
+    {
+        const g1 = { id: 'g1', receiptNumber: 'HD100' }, g2 = { id: 'g2', receiptNumber: 'HD101' }, luc = D('2026-11-25T03:00:00Z')
+        const phieuTra = [
+            phieuTraGia('RT-A', g1, luc, 100_000),                                                                                    // tiền mặt
+            phieuTraGia('RT-B', g2, luc, 250_000, { refundMethod: 'mixed_bank', refundAmount: 50_000 }),                              // trừ nợ 200.000, chuyển khoản 50.000
+            phieuTraGia('RT-C', g2, luc, 70_000, { refundMethod: 'debt', refundAmount: 0, refundedAt: null }),                        // trừ nợ cả
+            phieuTraGia('RT-D', g1, luc, 80_000, { status: 'cancelled' }),                                                            // đã huỷ
+            phieuTraGia('RTN-SH-9', { id: null, receiptNumber: 'SPE-9' }, luc, 90_000, { channelId: 'k', status: 'refunded', refundMethod: 'platform_refund' }), // sàn giữ tiền
+        ]
+        const kq3 = await docDongTien(taoDbGia({ phieuTra }).db, { tu: TU, den: DEN })
+        ok('8n. Phiếu trả ở quầy: phần chi tiền thành dòng Hoàn tiền; trừ nợ, đã huỷ, đơn sàn thì không', kq3.tongHop.tongChi === 5_120_000 + 150_000
+            && JSON.stringify(kq3.dong.filter(d => d.id.startsWith('rt:')).map(d => [d.ma, d.tien, d.phuongThuc]).sort()) === JSON.stringify([['RT-A', 100_000, 'tien-mat'], ['RT-B', 50_000, 'chuyen-khoan']]), kq3.dong.filter(d => d.nguon === 'tra-hang'))
+        ok('8o. … và phiếu bán chịu còn nợ sau khi trừ 270.000 hàng trả', kq.tongHop.khongTinh.banChiu.tien - kq3.tongHop.khongTinh.banChiu.tien === 270_000, [kq.tongHop.khongTinh.banChiu, kq3.tongHop.khongTinh.banChiu])
+        const hongTra = await docDongTien(taoDbGia({ hongTra: true }).db, { tu: TU, den: DEN })
+        ok('8p. Đọc phiếu trả hỏng ⇒ vẫn trả kết quả + cảnh báo', hongTra.tongHop.tongThu === 1_250_000 && hongTra.tongHop.canhBao.some(c => /hàng khách trả/.test(c)))
+    }
     let loiKy: any = null
     try { await docDongTien(taoDbGia().db, { tu: '2026-11-30', den: '2026-11-01' }) } catch (e) { loiKy = e }
     ok('8k. Kỳ ngược ⇒ LoiKy trước khi đọc gì', loiKy instanceof LoiKy)

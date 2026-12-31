@@ -26,6 +26,9 @@
  */
 
 import { cauChenhMii, docChenhMii, KHONG_CHENH_MII } from './chenhHoaDonMii'
+import { PHIEU_CO_DOANH_THU } from './doanhThuThue'
+import { hangTraTrongKy } from './hangTraTrongKy'
+import { lechKyHangTra } from './hangTraVaHoaDon'
 
 /** Kỳ đối chiếu. `from`/`to` là YYYY-MM-DD (bao gồm cả ngày `to`). */
 export interface KyDoiChieu {
@@ -78,6 +81,8 @@ export interface ChieuSoSach {
     /** Tách riêng để người dùng biết phần nào tại quầy, phần nào từ sàn. */
     taiQuay: number
     donSan: number
+    /** Hàng khách trả trong kỳ, đã trừ khỏi `tong` và `taiQuay` */
+    hangTra: number
 }
 
 export interface ChieuHoaDon {
@@ -187,7 +192,8 @@ export async function doiChieuBaChieu(
      * không phải "thiếu số" mà là VU OAN: hoá đơn của đơn ghi nợ trở thành "hoá
      * đơn vượt sổ" — chiều lệch nặng nhất. Đã gặp thật ngày 14/08/2026 ở một cửa
      * hàng: lệch ảo 677 triệu. Mọi module thuế khác trong repo đều dùng
-     * ['completed','partial']. */
+     * ['completed','partial'].
+     * Phiếu khách trả hết ('returned') vẫn là đã bán ở ngày bán; hàng trả trừ ở ngày trả, cùng luật với sổ (lib/doanhThuThue, 31/12/2026). */
     /* CẮT KỲ THEO NGÀY BÁN, ĐỂ SO CÙNG MỘT THƯỚC ĐO.
      *
      * Vế hoá đơn bên dưới cắt theo `invoiceDate` — ngày nghiệp vụ thật. Vế sổ
@@ -202,14 +208,17 @@ export async function doiChieuBaChieu(
      * tương đương COALESCE nhưng viết được bằng Prisma. */
     const giaoDich = await thu('transaction', thieu, () => prisma.transaction.findMany({
         where: {
-            status: { in: ['completed', 'partial'] },
+            status: { in: PHIEU_CO_DOANH_THU },
             OR: [
                 { transactionDate: { gte: ky.start, lt: ky.end } },
                 { transactionDate: null, createdAt: { gte: ky.start, lt: ky.end } },
             ],
         },
-        select: { id: true, receiptNumber: true, total: true, createdAt: true, transactionDate: true, vatInvoiceNumber: true, vatStatus: true, channel: true },
+        select: { id: true, receiptNumber: true, status: true, total: true, createdAt: true, transactionDate: true, vatInvoiceNumber: true, vatStatus: true, channel: true },
     }), [] as any[])
+    const hangTra = (await thu('returnOrder', thieu, () => hangTraTrongKy(prisma, ky.start, new Date(ky.end.getTime() - 1)), null))?.phieu ?? []
+    const congTra = (ds: Array<{ tien: number }>) => ds.reduce((s, x) => s + x.tien, 0)
+    const tienTra = congTra(hangTra)
 
     const donSan = await thu('onlineOrder', thieu, () => prisma.onlineOrder.findMany({
         where: { createdAt: { gte: ky.start, lt: ky.end }, status: { in: ['delivered', 'completed'] } },
@@ -287,10 +296,11 @@ export async function doiChieuBaChieu(
         lyDo: (giaoDich.length === 0 && donSan.length === 0)
             ? 'Kỳ này chưa có giao dịch bán nào trong phần mềm — không có gì để đối chiếu.'
             : undefined,
-        tong: lam(tienQuay + tienSanThem),
+        tong: lam(tienQuay + tienSanThem - tienTra),
         soChungTu: giaoDich.length + sanChuaCoPhieu.length,
-        taiQuay: lam(tienQuay),
+        taiQuay: lam(tienQuay - tienTra),
         donSan: lam(tienSanThem),
+        hangTra: lam(tienTra),
     }
 
     // ---- Chiều 2: hoá đơn điện tử --------------------------------------
@@ -321,10 +331,8 @@ export async function doiChieuBaChieu(
     /* Hoá đơn trả hàng / điều chỉnh giảm ghi ÂM vào doanh thu kỳ: nếu cộng dồn
      * như hoá đơn bán, doanh thu trên hoá đơn sẽ cao hơn thực tế và phần mềm sẽ
      * đi tố cửa hàng "xuất hoá đơn vượt sổ" trong khi họ làm đúng. */
-    const dauCua = (h: any) => {
-        const lo = String(h.invoiceType || '').toUpperCase()
-        return (lo === 'RETURN' || lo === 'ADJUSTMENT') ? -1 : 1
-    }
+    // Tờ RETURN lưu số dương, tờ ADJUSTMENT (POST /einvoice/:id/adjust) lưu sẵn số âm: đảo dấu cả hai là hoá đơn điều chỉnh giảm lại thành TĂNG.
+    const dauCua = (h: any) => String(h.invoiceType || '').toUpperCase() === 'RETURN' ? -1 : 1
     const tongChuaThue = conHieuLuc.reduce((s: number, h: any) => s + dauCua(h) * (Number(h.totalBeforeVat) || 0), 0)
     const tongCoThue = conHieuLuc.reduce((s: number, h: any) => s + dauCua(h) * (Number(h.totalAmount) || 0), 0)
     const tongThue = conHieuLuc.reduce((s: number, h: any) => s + dauCua(h) * (Number(h.vatAmount) || 0), 0)
@@ -402,12 +410,20 @@ export async function doiChieuBaChieu(
     }
 
     // ---- Lệch sổ ↔ hoá đơn ---------------------------------------------
-    const chuaXuat = lam(soSach.tong - hoaDonTheoSo)
+    // Hàng trả và tờ điều chỉnh không cùng kỳ: để riêng khỏi phép so, xem lechKyHangTra
+    const banTrongKy = new Set(giaoDich.map((t: any) => t.id))
+    const lechTra = await thu('hoá đơn của phiếu trả', thieu, () => lechKyHangTra(prisma, hangTra, conHieuLuc, id => banTrongKy.has(id)), null)
+    const chiBenSo = lechTra ? congTra([...lechTra.chuaCoTo, ...lechTra.banKyTruoc]) : 0
+    const chiBenHoaDon = (lechTra?.toKyKhac ?? []).reduce((s: number, h: any) => s + tienTheoSo(h), 0)
+    const soDeSo = soSach.tong + chiBenSo, hoaDonDeSo = hoaDonTheoSo - chiBenHoaDon
+    const chuaXuat = lam(soDeSo - hoaDonDeSo)
     const lech = {
         chuaXuatHoaDon: Math.max(0, chuaXuat),
         hoaDonVuotSo: Math.max(0, -chuaXuat),
-        tyLeXuatHoaDon: soSach.tong > 0 ? Math.round((hoaDonTheoSo / soSach.tong) * 1000) / 10 : null,
+        tyLeXuatHoaDon: soDeSo > 0 ? Math.round((hoaDonDeSo / soDeSo) * 1000) / 10 : null,
     }
+    if (lam(chiBenSo)) ghiChu.push(`Sổ đã trừ ${lam(chiBenSo).toLocaleString('vi-VN')}đ hàng khách trả mà kỳ này không có hoá đơn điều chỉnh tương ứng — để riêng, không tính vào phần lệch.`)
+    if (lam(chiBenHoaDon)) ghiChu.push(`Kỳ này có ${lam(Math.abs(chiBenHoaDon)).toLocaleString('vi-VN')}đ hoá đơn điều chỉnh cho hàng khách đã trả từ kỳ trước — để riêng, không tính vào phần lệch.`)
 
     // ---- Lệch theo từng ngày -------------------------------------------
     const bangNgay = new Map<string, { so: number; hd: number }>()
@@ -422,6 +438,7 @@ export async function doiChieuBaChieu(
      * người dùng không biết tin con số nào. */
     for (const t of giaoDich) cong(ngayVN(t.transactionDate || t.createdAt), 'so', Number(t.total) || 0)
     for (const o of sanChuaCoPhieu) cong(ngayVN(o.createdAt), 'so', Number(o.total) || 0)
+    for (const x of hangTra) cong(ngayVN(x.luc), 'so', -x.tien)
     for (const h of conHieuLuc) cong(String(h.invoiceDate || ''), 'hd', tienTheoSo(h))
 
     const theoNgay: NgayLech[] = Array.from(bangNgay.entries())
@@ -430,9 +447,10 @@ export async function doiChieuBaChieu(
 
     // ---- Chứng từ chưa có hoá đơn --------------------------------------
     const idDaGanHoaDon = new Set(conHieuLuc.map((h: any) => String(h.transactionId || '')).filter(Boolean))
+    const daTraCua = (id: string) => congTra(hangTra.filter(x => x.idBan === id))
     const chungTuChuaCoHoaDon: ChungTuLech[] = giaoDich
-        .filter((t: any) => !idDaGanHoaDon.has(String(t.id)) && !t.vatInvoiceNumber)
-        .map((t: any) => ({ ma: String(t.receiptNumber || t.id), ngay: ngayVN(t.transactionDate || t.createdAt), tien: lam(t.total) }))
+        .filter((t: any) => t.status !== 'returned' && !idDaGanHoaDon.has(String(t.id)) && !t.vatInvoiceNumber)
+        .map((t: any) => ({ ma: String(t.receiptNumber || t.id), ngay: ngayVN(t.transactionDate || t.createdAt), tien: lam(t.total - daTraCua(t.id)) }))
         .sort((a, b) => b.tien - a.tien)
         .slice(0, 100)
 
@@ -517,6 +535,19 @@ export async function doiChieuBaChieu(
                 soTien: lech.hoaDonVuotSo,
             })
         }
+    }
+
+    const choDieuChinh = lam(congTra(lechTra?.choDieuChinh ?? []))
+    if (choDieuChinh > 0) {
+        ruiRo.push({
+            ma: 'tra-hang-chua-dieu-chinh-hoa-don',
+            muc: 'vua',
+            tieuDe: `${lechTra!.choDieuChinh.length} lần khách trả hàng chưa có hoá đơn điều chỉnh (${choDieuChinh.toLocaleString('vi-VN')}đ)`,
+            vaSao: 'Hàng đã nhận lại, sổ đã giảm doanh thu, nhưng hoá đơn bán vẫn giữ nguyên số cũ. Cơ quan thuế nhìn theo hoá đơn, nên phần này vẫn bị tính là đã bán cho tới khi có hoá đơn điều chỉnh.',
+            canCu: 'Điều 10 Thông tư 91/2026/TT-BTC: khách trả lại hàng thì người bán lập hoá đơn điều chỉnh, khai vào kỳ của chính tờ điều chỉnh.',
+            canLam: 'Vào Hoá Đơn Điện Tử → Cần điều chỉnh, lập hoá đơn điều chỉnh cho từng phiếu trả.',
+            soTien: choDieuChinh,
+        })
     }
 
     if (dongTien.duocKetLuan && dongTien.chuaGiaiThich > 0) {

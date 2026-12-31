@@ -2640,9 +2640,11 @@ function nguyenNhanPhieuHuy(notes: string | null | undefined, soPhieu: string) {
  *  ĐỀ XUẤT luôn là ĐIỀU CHỈNH GIẢM (03/12/2026): "Thay thế" của hệ thống phát hành lại Y NGUYÊN dòng hàng cũ (làm ra để
  *  sửa thông tin người mua — POST /:id/replace chép dòng gốc khi không gửi items) ⇒ không làm giảm doanh thu đã kê khai.
  *  Trả toàn bộ / phiếu đã huỷ ⇒ điều chỉnh giảm TOÀN BỘ (traToanBo); phiếu huỷ không có phiếu trả ⇒ dựng dòng từ chính
- *  HĐ gốc (GET /:id/adjust-preview?toanBo=1). Quy định không cho huỷ HĐ đã phát hành (xem POST /:id/adjust). */
-export async function hoaDonCanDieuChinh(prisma: any) {
-    const TRAN = 300
+ *  HĐ gốc (GET /:id/adjust-preview?toanBo=1). Quy định không cho huỷ HĐ đã phát hành (xem POST /:id/adjust).
+ *
+ *  `chiMa` (31/12/2026, tờ khai GTGT và bảng kê bán ra — lib/hangTraVaHoaDon): chỉ xét các phiếu trả này, không kèm phiếu huỷ. */
+export async function hoaDonCanDieuChinh(prisma: any, chiMa?: string[]) {
+    const TRAN = Math.max(300, chiMa?.length ?? 0)
     const COT_HD = `e.id, e."invoiceNumber", e."invoiceSymbol", e."invoiceDate", e.status,
                e."totalAmount", e."buyerName", e."transactionId", e."replacedByInvoiceId",
                e.notes, e."createdAt" AS "issuedAt",
@@ -2680,7 +2682,7 @@ export async function hoaDonCanDieuChinh(prisma: any) {
         JOIN "ReturnOrder" ro ON ${noi}
         WHERE ${CON_HIEU_LUC}
           AND LOWER(ro.status) IN (${TRANG_THAI_PHIEU_TRA_DA_TRA})
-          AND ${CHUA_CO_TO}
+          AND ${CHUA_CO_TO}${chiMa ? '\n          AND ro.code = ANY($1::text[])' : ''}
         ORDER BY ro."createdAt" DESC
         LIMIT ${TRAN})`
     const huy = `(
@@ -2701,8 +2703,8 @@ export async function hoaDonCanDieuChinh(prisma: any) {
         tra(`('ONLINE-' || ro."originalInvoice") = t."receiptNumber"`),   // đơn gốc đã bị cron dọn (o NULL)
         tra(`ro."transactionId" = t.id`),                                // trả ở quầy / KiotViet
         tra(`ro."originalInvoice" = t."receiptNumber"`),                 // nhập tay theo số phiếu
-        huy,
-    ].join('\n        UNION ALL\n'))
+        ...(chiMa ? [] : [huy]),
+    ].join('\n        UNION ALL\n'), ...(chiMa ? [chiMa] : []))
 
     // Phiếu đã huỷ ⇒ CẢ hoá đơn phải thay thế / huỷ: một dòng là đủ, bỏ các dòng trả hàng của cùng hoá đơn.
     const hdPhieuHuy = new Set(rows.filter(r => r.nguonDong === 'huy').map(r => String(r.id)))

@@ -25,7 +25,9 @@
 
 import { TY_LE_TT40 } from './taxAssessment'
 import { monBaiHoKinhDoanh } from './taxCalendar'
-import { phiSanKy, theoNgayChungTu, sqlNgayChungTuTrongKy } from './soHoKinhDoanh'
+import { phiSanKy, sqlNgayChungTuTrongKy } from './soHoKinhDoanh'
+import { congHangTra, hangTraDonSan, SQL_PHIEU_CO_DOANH_THU, tongPhieuBan } from './doanhThuThue'
+import { hangTraTrongKy, type HangTraTrongKy } from './hangTraTrongKy'
 import {
     nguongChiuThueHKD, canCuNguongHKD, cachTinhTncnHKD, tncnTheoTyLeNam, conThuMonBai,
     CAN_CU_BO_MON_BAI, DIEU_KIEN_CHI_PHI_HIEU_LUC, SAN_KHAU_TRU, type BacTncnHKD,
@@ -107,9 +109,6 @@ const tien = (n: number) => lam(n).toLocaleString('vi-VN') + 'đ'
 const VN_OFFSET_MS = 7 * 3600 * 1000
 const ngayVN = (d: any) => new Date(new Date(d).getTime() + VN_OFFSET_MS).toISOString().slice(0, 10)
 
-/** Lọc phiếu bán đơn sàn — cùng tiền tố với Dòng Tiền (lib/dongTien.TIEN_TO_DON_SAN). */
-const SQL_LA_DON_SAN = `(t."receiptNumber" LIKE 'ONLINE-%' OR t."receiptNumber" LIKE 'SPE-%' OR t."receiptNumber" LIKE 'TIK-%' OR t."receiptNumber" LIKE 'LZD-%')`
-
 export async function tinhChuyenDoiHKD(
     prisma: any,
     ky: { tu: Date; den: Date },
@@ -124,15 +123,18 @@ export async function tinhChuyenDoiHKD(
 
     // ── Doanh thu thật trong kỳ ──────────────────────────────────────────
     let doanhThuKy = 0
+    let doanhThuSanKy = 0
+    let hangTra: HangTraTrongKy = { phieu: [], mon: [] }
     let docDuocDoanhThu = true
     try {
-        const r = await prisma.transaction.aggregate({
-            /* Đơn ghi nợ ('partial') vẫn là doanh thu chịu thuế — bỏ ra là khai
-             * thiếu, và khai thiếu thì bị truy thu cộng phạt. Kỳ theo NGÀY BÁN (theoNgayChungTu), cùng mốc sổ S2c. */
-            where: { ...theoNgayChungTu({ gte: ky.tu, lte: ky.den }), status: { in: ['completed', 'partial'] } },
-            _sum: { total: true },
-        })
-        doanhThuKy = so(r?._sum?.total)
+        /* Đơn ghi nợ ('partial') vẫn là doanh thu chịu thuế — bỏ ra là khai
+         * thiếu, và khai thiếu thì bị truy thu cộng phạt. Kỳ theo NGÀY BÁN, cùng mốc sổ S2c; hàng khách trả trừ ở ngày trả (lib/doanhThuThue).
+         * Hàng trả đọc tới hôm nay: đơn sàn bán trong kỳ có thể được hoàn ở kỳ sau, phần hoàn đó không phải phí sàn. */
+        const ban = await tongPhieuBan(prisma, ky.tu, ky.den)
+        hangTra = await hangTraTrongKy(prisma, ky.tu, new Date(Math.max(ky.den.getTime(), Date.now())))
+        const tra = congHangTra(hangTra, ky.tu, ky.den)
+        doanhThuKy = ban.tien - tra.tien
+        doanhThuSanKy = ban.san - tra.san
     } catch (e: any) {
         docDuocDoanhThu = false
         thieu.push(`Không đọc được doanh thu: ${String(e?.message || e).slice(0, 140)}`)
@@ -172,7 +174,7 @@ export async function tinhChuyenDoiHKD(
         const r: any[] = await prisma.$queryRawUnsafe(
             `SELECT COUNT(DISTINCT (COALESCE(t."transactionDate", t."createdAt") + interval '7 hours')::date)::int AS n
              FROM "Transaction" t
-             WHERE t.status IN ('completed','partial')
+             WHERE t.status IN ${SQL_PHIEU_CO_DOANH_THU}
                AND COALESCE(t."transactionDate", t."createdAt") >= $1
                AND COALESCE(t."transactionDate", t."createdAt") <= $2`,
             ky.tu, ky.den,
@@ -215,7 +217,7 @@ export async function tinhChuyenDoiHKD(
                  FROM "TransactionItem" ti
                  JOIN "Transaction" t ON t.id = ti."transactionId"
                  LEFT JOIN "Product" p ON p.id = ti."productId"
-                 WHERE t.status IN ('completed','partial') AND ${sqlNgayChungTuTrongKy('t')}`,
+                 WHERE t.status IN ${SQL_PHIEU_CO_DOANH_THU} AND ${sqlNgayChungTuTrongKy('t')}`,
                 ky.tu, ky.den,
             )
             const cp = await prisma.expense.aggregate({
@@ -224,8 +226,8 @@ export async function tinhChuyenDoiHKD(
             })
             /* Phí sàn TMĐT (đã trừ thuế sàn khấu trừ) và phần shop giảm giá của đơn đã quyết toán (lib/soHoKinhDoanh.
              * phiSanKy): sàn trừ thẳng vào tiền trả nên không có phiếu chi; thiếu thì thu nhập phình đúng bằng hai khoản đó. */
-            const ps = await phiSanKy(prisma, ky.tu, ky.den)
-            chiPhiQuyNam = (so(gv?.[0]?.gv) + so(cp?._sum?.amount) + ps.phiRong + ps.giamGia) * heSoNam
+            const ps = await phiSanKy(prisma, ky.tu, ky.den, hangTraDonSan(hangTra))
+            chiPhiQuyNam = (so(gv?.[0]?.gv) - congHangTra(hangTra, ky.tu, ky.den).giaVon + so(cp?._sum?.amount) + ps.phiRong + ps.giamGia) * heSoNam
             thuNhapQuyNam = Math.max(0, quyNam - chiPhiQuyNam)
             tncn = thuNhapQuyNam * (cach.thueSuatThuNhap || 0)
             const dtThieuGiaVon = so(gv?.[0]?.thieu)
@@ -253,28 +255,20 @@ export async function tinhChuyenDoiHKD(
 
     // ── Sàn đã khấu trừ, nộp thay ────────────────────────────────────────
     let sanKhauTru: KetQuaChuyenDoi['sanKhauTru'] = null
-    try {
-        const r: any[] = await prisma.$queryRawUnsafe(
-            `SELECT COALESCE(SUM(t.total), 0)::float8 AS dt FROM "Transaction" t
-             WHERE t.status IN ('completed','partial') AND ${sqlNgayChungTuTrongKy('t')}
-               AND ${SQL_LA_DON_SAN}`,
-            ky.tu, ky.den,
-        )
-        const dtSan = Math.min(so(r?.[0]?.dt) * heSoNam, quyNam)
-        if (dtSan > 0) {
-            const gtgtSan = dtSan * SAN_KHAU_TRU.gtgt
-            const tncnSan = dtSan * SAN_KHAU_TRU.tncn
-            sanKhauTru = {
-                doanhThuSan: lam(dtSan),
-                gtgt: lam(gtgtSan),
-                tncn: lam(tncnSan),
-                conPhaiTuNop: vuot && tncn !== null ? lam(Math.max(0, gtgt - gtgtSan) + Math.max(0, tncn - tncnSan)) : null,
-                ghiChu: 'Sàn TMĐT có chức năng thanh toán khấu trừ, nộp thay 1% GTGT + 0,5% TNCN trên đơn sàn (NĐ 117/2025). '
-                    + 'Số ở đây ước tính theo doanh thu đơn sàn trong phần mềm; số thật lấy theo chứng từ khấu trừ thuế sàn cấp. '
-                    + 'TNCN sàn đã khấu trừ được trừ khi quyết toán năm.',
-            }
+    const dtSan = Math.min(doanhThuSanKy * heSoNam, quyNam)
+    if (dtSan > 0) {
+        const gtgtSan = dtSan * SAN_KHAU_TRU.gtgt
+        const tncnSan = dtSan * SAN_KHAU_TRU.tncn
+        sanKhauTru = {
+            doanhThuSan: lam(dtSan),
+            gtgt: lam(gtgtSan),
+            tncn: lam(tncnSan),
+            conPhaiTuNop: vuot && tncn !== null ? lam(Math.max(0, gtgt - gtgtSan) + Math.max(0, tncn - tncnSan)) : null,
+            ghiChu: 'Sàn TMĐT có chức năng thanh toán khấu trừ, nộp thay 1% GTGT + 0,5% TNCN trên đơn sàn (NĐ 117/2025). '
+                + 'Số ở đây ước tính theo doanh thu đơn sàn trong phần mềm; số thật lấy theo chứng từ khấu trừ thuế sàn cấp. '
+                + 'TNCN sàn đã khấu trừ được trừ khi quyết toán năm.',
         }
-    } catch { /* không đọc được thì không nói — đây là phần đã nộp, im lặng không làm ai nộp thiếu */ }
+    }
 
     // ── So với mức khoán đang đóng ───────────────────────────────────────
     const khoanThang = tuyChon?.khoanMoiThang

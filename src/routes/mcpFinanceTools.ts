@@ -14,6 +14,8 @@ import { moPhongThanhTra } from '../lib/auditDrill'
 import { moPhongAnDinh } from '../lib/taxAssessment'
 import { doiChieuBaChieu } from '../lib/revenueReconcile'
 import { tinhChuyenDoiHKD } from '../lib/hkdTransition'
+import { congHangTra, PHIEU_CO_DOANH_THU, SQL_PHIEU_CO_DOANH_THU } from '../lib/doanhThuThue'
+import { hangTraTrongKy } from '../lib/hangTraTrongKy'
 import { lapKeHoachKhacPhuc } from '../lib/remediationPlan'
 import { quyetToanTndn, layLaiLoTheoNam, layThueDaTamNop } from '../lib/citAdjustment'
 import { docThueSuatTndn } from '../lib/thueSuatTndn'
@@ -119,9 +121,11 @@ export const FINANCE_TOOLS: Tool[] = [
              * doanh thu đã phát sinh — chỉ chưa thu đủ tiền. Bỏ nó ra là báo lãi
              * hụt mà không hề có lỗi nào hiện lên. */
             const donHang = await prisma.transaction.aggregate({
-                where: { status: { in: ['completed', 'partial'] }, createdAt: { gte: tu, lte: den } },
+                where: { status: { in: PHIEU_CO_DOANH_THU }, createdAt: { gte: tu, lte: den } },
                 _count: true, _sum: { total: true, discount: true },
             })
+            // Hàng khách trả trừ ở ngày trả, giá vốn trừ ở ngày hàng vào lại kho (lib/hangTraTrongKy) — như Báo Cáo Tài Chính
+            const khachTra = congHangTra(await hangTraTrongKy(prisma, tu, den), tu, den)
 
             // Giá vốn phải tính THEO TỪNG DÒNG, không gộp trước rồi mới nhân:
             // baseQuantity mặc định 0 ở bản ghi cũ, nên SUM(baseQuantity) của một
@@ -138,10 +142,10 @@ export const FINANCE_TOOLS: Tool[] = [
                  FROM "TransactionItem" ti
                  JOIN "Transaction" t ON t.id = ti."transactionId"
                  JOIN "Product" p ON p.id = ti."productId"
-                 WHERE t.status IN ('completed','partial') AND t."createdAt" >= $1 AND t."createdAt" <= $2`,
+                 WHERE t.status IN ${SQL_PHIEU_CO_DOANH_THU} AND t."createdAt" >= $1 AND t."createdAt" <= $2`,
                 tu, den,
             )
-            const giaVon = Number(cogsRows?.[0]?.cogs) || 0
+            const giaVon = (Number(cogsRows?.[0]?.cogs) || 0) - khachTra.giaVon
             const soMatHangThieuGiaVon = Number(cogsRows?.[0]?.so_mathang_thieu_gv) || 0
             const doanhThuThieuGiaVon = Number(cogsRows?.[0]?.doanhthu_thieu_gv) || 0
 
@@ -164,7 +168,7 @@ export const FINANCE_TOOLS: Tool[] = [
                 _sum: { amount: true }, _count: true,
             })
 
-            const doanhThu = Number(donHang._sum.total) || 0
+            const doanhThu = (Number(donHang._sum.total) || 0) - khachTra.tien
             const tongChiPhi = Number(chiPhi._sum.amount) || 0
             const laiGop = doanhThu - giaVon
             const laiRong = laiGop - tongChiPhi
@@ -172,6 +176,7 @@ export const FINANCE_TOOLS: Tool[] = [
             return {
                 khoang: moTa,
                 doanhThu,
+                ...(khachTra.tien ? { hangKhachTra: Math.round(khachTra.tien) } : {}),
                 soDonHang: donHang._count,
                 giaVonUocTinh: Math.round(giaVon),
                 laiGop: Math.round(laiGop),

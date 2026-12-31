@@ -32,6 +32,7 @@ import { FINANCE_TOOLS } from '../src/routes/mcpFinanceTools'
 import { authMiddleware } from '../src/middleware/auth'
 import { laKetChuyen, tinhB01 } from '../src/lib/baoCaoTaiChinh'
 import { layLaiLoTheoNam } from '../src/lib/citAdjustment'
+import { phieuTraGia, themHangTra } from './gia-hang-tra'
 
 let loi = 0, tong = 0
 const dung = (ten: string, ok: boolean, chiTiet?: unknown) => {
@@ -226,9 +227,11 @@ function taoPrisma(so: BT[], docSoHong = false) {
 
             if (sql.includes('AS so_thieu')) {
                 const gom = new Map<string, Dong>()
+                const coPhieuTra = (t: Dong) => sql.includes(`t.status = 'returned' AND EXISTS`) && (cacBang.returnOrder?.rows || []).some((r: Dong) =>
+                    (r.transactionId === t.id || r.originalInvoice === t.receiptNumber) && !['rejected', 'cancelled'].includes(r.status))
                 for (const t of phieu) {
                     const ngay: Date = t.transactionDate ?? t.createdAt
-                    if (!['completed', 'partial'].includes(t.status) || ngay < thamSo[0] || ngay > thamSo[1]) continue
+                    if (!(['completed', 'partial'].includes(t.status) || (t.status === 'returned' && coPhieuTra(t))) || ngay < thamSo[0] || ngay > thamSo[1]) continue
                     const thang = new Date(ngay.getTime() + 7 * 3600_000).toISOString().slice(0, 7), tien = t.total - (t.tax || 0)
                     const r = gop(gom, thang, { thang, so: 0, tien: 0, thue: 0, so_thieu: 0, tien_thieu: 0 })
                     r.so++; r.tien += tien; r.thue += t.tax || 0
@@ -729,6 +732,29 @@ async function main() {
 
     const im = async <T>(viec: () => Promise<T>) => { const giu = console.error; console.error = () => { }; try { return await viec() } finally { console.error = giu } }
     const luc = (iso: string) => new Date(`${NAM}-${iso}`)
+
+    {   // Khách trả hàng (31/12/2026): doanh thu theo phiếu giữ nguyên ở tháng bán, trừ ở tháng khách trả — đúng như bút RET- trên sổ
+        const phieu = (id: string, ngay: string, total: number, tax: number, status = 'completed') => ({ id, receiptNumber: id, transactionDate: luc(`${ngay}T03:00:00Z`), createdAt: luc('12-30T03:00:00Z'),
+            total, tax, subtotal: total - tax, discount: 0, discountType: 'fixed', status, returnedAt: null, customerName: null, items: [] })
+        const phieuBan = [phieu('R1', '03-10', 11_000_000, 1_000_000, 'returned'), phieu('R2', '04-12', 5_500_000, 500_000), phieu('R3', '05-02', 7_000_000, 0, 'returned'), phieu('R4', '05-03', 2_200_000, 200_000)]
+        const phieuTra = [
+            phieuTraGia('RT-1', phieuBan[0], luc('08-20T03:00:00Z'), 11_000_000),                          // trả hết, tháng 8
+            phieuTraGia('RT-2', phieuBan[1], luc('10-31T18:00:00Z'), 1_100_000),                           // trả một phần, 01:00 ngày 01/11 giờ VN
+            phieuTraGia('RT-4', phieuBan[3], luc('09-01T03:00:00Z'), 2_200_000, { status: 'cancelled' }),  // đã huỷ
+        ]   // R3: trả hết đời cũ, không có phiếu trả nào ⇒ sổ cũng không ghi gì
+        const tra = taoPrisma([...taoSo(), bt('03-10', '131', '511', 10_000_000, 'SALE-R1'), bt('05-03', '131', '511', 2_000_000, 'SALE-R4')])
+        tra.cacBang.transaction = bang('phieu', phieuBan)
+        tra.cacBang.returnOrder = bang('tra', phieuTra)
+        hienTai = tra.prisma
+        const p = (await goi(`/api/tax/ledger-coverage?year=${NAM}`)).data
+        khopSo('hàng khách trả: doanh thu theo phiếu 17.000.000 bán − 11.000.000 trả, chỉ phiếu R2 thiếu bút toán', p, { soPhieu: 3, doanhThuPhieu: 6_000_000, thieu: { soPhieu: 1, tien: 5_000_000 } })
+        dung('…trừ ở quý khách trả (quý 3 âm), quý đã bán giữ nguyên số', JSON.stringify(p?.quarters?.map((q: any) => q.doanhThuPhieu)) === JSON.stringify([10_000_000, 7_000_000, -10_000_000, -1_000_000]), p?.quarters)
+        const thang = (await goi(`/api/tax/revenue-analysis?year=${NAM}`)).data
+        dung('…Phân Tích DT: tháng 11 trừ 1.000.000 (01:00 ngày 01/11 giờ VN), tháng 10 không', thang?.monthly?.[10]?.doanhThuPhieu === -1_000_000 && thang.monthly[9].doanhThuPhieu === 0 && thang.kpis.taxDue === 600_000, thang?.monthly?.map((m: any) => m.doanhThuPhieu))
+        tra.cacBang.returnOrder.findMany = async () => { throw new Error(LOI_KET_NOI) }
+        const hong = await im(() => goi(`/api/tax/ledger-coverage?year=${NAM}`))
+        dung('…không đọc được phiếu trả ⇒ 500, không ra số chưa trừ', hong.status === 500 && hong.data === undefined, hong)
+    }
 
     nhom('J. Bảng kê mua vào, bán ra')
     {

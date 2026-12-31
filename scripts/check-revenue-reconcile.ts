@@ -16,6 +16,8 @@
 
 import { doiChieuBaChieu, NGUONG_TIEN_MAT } from '../src/lib/revenueReconcile'
 
+import { phieuTraGia, themHangTra } from './gia-hang-tra'
+
 let dat = 0, hong = 0
 function ok(ten: string, dk: boolean, thucTe?: any) {
     if (dk) { dat++; console.log(`  ✓ ${ten}`) }
@@ -38,6 +40,7 @@ interface Kho {
     payments?: any[]
     journal?: any[]
     expenses?: any[]
+    phieuTra?: any[]
 }
 
 /** Khớp `status` cho cả hai dạng: chuỗi trần và { in: [...] }.
@@ -74,7 +77,7 @@ function fakePrisma(k: Kho, loi?: Record<string, boolean>) {
     }
     const no = (ten: string) => { if (loi?.[ten]) throw new Error(`The table \`${ten}\` does not exist`) }
 
-    return {
+    return themHangTra({
         transaction: {
             findMany: async ({ where, select }: any) => {
                 no('transaction')
@@ -152,7 +155,7 @@ function fakePrisma(k: Kho, loi?: Record<string, boolean>) {
                     (where?.bankAccountId !== null || e.bankAccountId == null))
             },
         },
-    }
+    }, { phieuTra: k.phieuTra, phieuBan: k.transactions, hoaDon: k.invoices, hong: loi?.returnOrder })
 }
 
 const gd = (n: number, tien: number, ngay = '2026-07-10', them: any = {}) => ({
@@ -233,6 +236,37 @@ async function main() {
     ok('hoá đơn trả hàng ghi âm, đếm riêng', traHang.hoaDon.soDieuChinh === 1)
     ok('KHÔNG kết luận "hoá đơn vượt sổ" dù có hoá đơn 5 triệu bị huỷ',
         !traHang.ruiRo.some(r => r.ma === 'hoa-don-vuot-so'), traHang.ruiRo.map(r => r.ma))
+
+    console.log('\n▶ Khách trả hàng, hoá đơn điều chỉnh cùng kỳ và khác kỳ (31/12/2026)\n')
+    {
+        const luc = (ngay: string) => new Date(`${ngay}T10:00:00+07:00`)
+        const im = (r: any) => !r.ruiRo.some((x: any) => ['hoa-don-vuot-so', 'chua-xuat-hoa-don'].includes(x.ma)) && r.lech.chuaXuatHoaDon === 0 && r.lech.hoaDonVuotSo === 0
+        const nhac = (r: any) => r.ruiRo.find((x: any) => x.ma === 'tra-hang-chua-dieu-chinh-hoa-don')
+        const t1 = gd(1, 1_080_000, '2026-07-10', { tax: 80_000 }), t2 = gd(2, 500_000), t0 = gd(0, 1_080_000, '2026-06-20', { tax: 80_000 })
+        const tra = (ma: string, t: any, ngay: string, tien = 324_000) => phieuTraGia(ma, t, luc(ngay), tien)
+        const to = (so: string, ngay: string, t: any, ma: string | null) => hd(so, 324_000, { invoiceType: 'ADJUSTMENT', invoiceDate: ngay, transactionId: t.id, adjustReturnCode: ma, totalBeforeVat: -300_000, vatAmount: -24_000, totalAmount: -324_000 })
+        const hdBan = [hd('001', 1_080_000, { transactionId: 'T1' }), hd('002', 500_000, { transactionId: 'T2' })]
+        const xem = (k: any, loi?: any) => doiChieuBaChieu(fakePrisma(k, loi), KY)
+
+        const cungKy = await xem({ transactions: [t1, t2], invoices: [...hdBan, to('003', '2026-07-25', t1, 'RT-1')], phieuTra: [tra('RT-1', t1, '2026-07-20')] })
+        ok('trả và điều chỉnh trong tháng ⇒ sổ và hoá đơn cùng giảm 324.000, không báo gì', im(cungKy) && !nhac(cungKy) && cungKy.soSach.tong === 1_256_000 && cungKy.soSach.hangTra === 324_000 && cungKy.hoaDon.tongCoThue === 1_256_000, [cungKy.soSach, cungKy.lech])
+        const thangTra = await xem({ transactions: [t1, t2], invoices: [...hdBan, to('003', '2026-08-03', t1, 'RT-1')], phieuTra: [tra('RT-1', t1, '2026-07-20')] })
+        ok('tờ điều chỉnh lập tháng sau ⇒ tháng khách trả KHÔNG bị nói hoá đơn vượt sổ', im(thangTra) && !nhac(thangTra), [thangTra.lech, thangTra.ruiRo.map((x: any) => x.ma)])
+        const thangLapTo = await xem({ transactions: [t0, t1, t2], invoices: [hd('000', 1_080_000, { transactionId: 'T0', invoiceDate: '2026-06-20' }), ...hdBan, to('003', '2026-07-02', t0, 'RT-0')], phieuTra: [tra('RT-0', t0, '2026-06-28')] })
+        ok('… và tháng lập tờ KHÔNG bị nói còn bán chưa xuất hoá đơn', im(thangLapTo) && !nhac(thangLapTo), [thangLapTo.lech, thangLapTo.ruiRo.map((x: any) => x.ma)])
+        const cho = await xem({ transactions: [t1, t2], invoices: hdBan, phieuTra: [tra('RT-1', t1, '2026-07-20')] })
+        ok('chưa lập tờ điều chỉnh ⇒ nhắc đúng 324.000, vẫn không nói hoá đơn vượt sổ', im(cho) && nhac(cho)?.soTien === 324_000 && nhac(cho)?.muc === 'vua', [cho.lech, cho.ruiRo.map((x: any) => x.ma)])
+        const banTruoc = await xem({ transactions: [t0, t1, t2], invoices: hdBan, phieuTra: [tra('RT-0', t0, '2026-07-05')] })
+        ok('khách trả hàng của đơn tháng trước không có hoá đơn ⇒ im', im(banTruoc) && !nhac(banTruoc) && banTruoc.soSach.tong === 1_256_000, [banTruoc.soSach, banTruoc.lech])
+        const khongHd = await xem({ transactions: [t1, t2], invoices: [hdBan[1]], phieuTra: [tra('RT-1', t1, '2026-07-20')] })
+        ok('đơn không có hoá đơn, khách trả một phần ⇒ còn thiếu hoá đơn cho đúng phần khách giữ (756.000)', khongHd.lech.chuaXuatHoaDon === 756_000 && khongHd.chungTuChuaCoHoaDon.length === 1 && khongHd.chungTuChuaCoHoaDon[0]?.tien === 756_000, [khongHd.lech, khongHd.chungTuChuaCoHoaDon])
+        const traHet = await xem({ transactions: [{ ...t1, status: 'returned' }, t2], invoices: [hdBan[1]], phieuTra: [tra('RT-1', t1, '2026-07-20', 1_080_000)] })
+        ok('đơn không hoá đơn, khách trả hết trong tháng ⇒ không đòi hoá đơn', im(traHet) && traHet.chungTuChuaCoHoaDon.length === 0 && traHet.soSach.tong === 500_000, [traHet.soSach, traHet.lech])
+        const vanLech = await xem({ transactions: [t1, t2, gd(3, 900_000)], invoices: [...hdBan, to('003', '2026-08-03', t1, 'RT-1')], phieuTra: [tra('RT-1', t1, '2026-07-20')] })
+        ok('có hàng trả mà vẫn bán 900.000 không hoá đơn ⇒ vẫn báo đúng 900.000', vanLech.lech.chuaXuatHoaDon === 900_000, vanLech.lech)
+        const hongTra = await xem({ transactions: [t1, t2], invoices: hdBan }, { returnOrder: true })
+        ok('không đọc được phiếu trả ⇒ ghi vào mục thiếu, vẫn ra kết quả', hongTra.thieu.length > 0 && hongTra.soSach.tong === 1_580_000, hongTra.thieu)
+    }
 
     console.log('\n▶ Hoá đơn nhiều hơn sổ — PHẢI báo, và đây là chiều nặng hơn\n')
 

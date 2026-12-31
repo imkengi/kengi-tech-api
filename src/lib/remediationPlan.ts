@@ -98,6 +98,7 @@ const PHAN_CONG: Record<string, { aiLam: NguoiLam; congSuc: CongSuc }> = {
     'nhap-khong-hoa-don': { aiLam: 'chu-cua-hang', congSuc: 'lau' },
     'nhap-tra-tien-mat': { aiLam: 'chu-cua-hang', congSuc: 'nhanh' },
     'tra-ncc-chua-hoa-don': { aiLam: 'ke-toan', congSuc: 'nhanh' },
+    'tra-hang-chua-dieu-chinh-hoa-don': { aiLam: 'ke-toan', congSuc: 'nhanh' },
     'tien-mat-vuot-nguong': { aiLam: 'chu-cua-hang', congSuc: 'nhanh' },
     'tien-mat-ty-trong-cao': { aiLam: 'chu-cua-hang', congSuc: 'trung-binh' },
     'ton-kho-am': { aiLam: 'thu-kho', congSuc: 'trung-binh' },

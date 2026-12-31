@@ -22,6 +22,9 @@ import {
     theoNgayChungTu, sqlNgayChungTuTrongKy,
 } from '../src/lib/soHoKinhDoanh'
 
+import { congHangTra, dongGiamSoS2c, hangTraDonSan } from '../src/lib/doanhThuThue'
+import type { HangTraTrongKy } from '../src/lib/hangTraTrongKy'
+
 const GOC = path.resolve(__dirname, '..')
 let dat = 0, hong = 0
 function ca(ten: string, dung: boolean, them = '') { if (dung) dat++; else { hong++; console.log(`  ✗ ${ten}${them ? ` — ${them}` : ''}`) } }
@@ -367,6 +370,43 @@ async function soatGiamGia() {
     ca('… giảm giá chỉ khi thực nhận dương VÀ sàn có báo phí', /WHEN nhan > 0 AND phi > 0 THEN GREATEST\(tien - nhan - phi, 0\) ELSE 0 END AS giam/.test(sql))
 }
 
+/* ── 3d. Khách trả hàng trên sổ S2c và phí sàn — 31/12/2026 ─────────────────────────────────
+ * Ghi giảm ở ngày trả, giá vốn giảm ở ngày hàng vào lại kho; đơn sàn hoàn một phần thì phần hoàn KHÔNG được thành «shop giảm giá». */
+async function soatHangTra() {
+    const luc = (ngay: string) => new Date(`2026-${ngay}T03:00:00Z`), [tu, den] = [new Date('2026-05-01T00:00:00+07:00'), new Date('2026-05-31T23:59:59.999+07:00')]
+    const ct = (ma: string, soBan: string) => ({ ma, idBan: `id-${soBan}`, soBan, khach: soBan === 'HD1' ? 'Cô B' : null })
+    const mon = (ma: string, soBan: string, ngay: string, giaVon: number) => ({ ...ct(ma, soBan), luc: luc(ngay), productId: 'sp', tien: 0, soLuong: 0, nhapLai: giaVon ? 1 : 0, giaVon })
+    const tra: HangTraTrongKy = {
+        phieu: [
+            { ...ct('RT-1', 'HD1'), luc: luc('05-10'), tien: 110_000, vat: 10_000 },
+            { ...ct('RTN-SH-1', 'ONLINE-SPE-1'), luc: luc('06-05'), tien: 80_000, vat: 0 },    // bán tháng 5, hoàn tháng 6
+        ],
+        mon: [mon('RT-1', 'HD1', '05-12', 40_000), mon('RT-1', 'HD1', '05-12', 5_000), mon('RT-0', 'HD0', '05-02', 7_000), mon('RT-2', 'HD2', '05-20', 0), mon('RTN-SH-1', 'ONLINE-SPE-1', '06-05', 30_000)],
+    }
+    const dong = dongGiamSoS2c(tra, tu, den, fmtDate)
+    ca('hàng trả tháng 5: 1 dòng doanh thu chưa thuế, giá vốn gộp theo phiếu trả, kể cả hàng của phiếu trả lập tháng trước; hàng hỏng không giảm giá vốn', JSON.stringify(dong.map(d => [d.ma, d.doanhThu, d.giaVon])) === JSON.stringify([['RT-1', 100_000, 0], ['RT-1', 0, 45_000], ['RT-0', 0, 7_000]]), JSON.stringify(dong))
+    const san = congHangTra(tra, tu, new Date('2026-06-30T23:59:59+07:00'))
+    ca('cộng hàng trả: tiền, thuế, phần đơn sàn, giá vốn', san.tien === 190_000 && san.vat === 10_000 && san.san === 80_000 && san.giaVon === 82_000 && congHangTra(tra, tu, den).tien === 110_000, JSON.stringify(san))
+
+    const p = (so: string, total: number, ngay: string, giaVon: number) => ({ id: so, receiptNumber: so, transactionDate: luc(ngay), subtotal: total, discount: 0, total, items: [{ quantity: 1, product: { costPrice: giaVon } }] })
+    const txs = [p('HD1', 500_000, '05-03', 200_000), p('ONLINE-SPE-1', 200_000, '05-04', 60_000)]
+    const phi = new Map<string, QuyetToanDon>([['SPE-1', { phi: 20_000, nhan: 100_000 }]])       // 200.000 − hoàn 80.000 − phí 20.000 = thực nhận 100.000
+    const co = tinhSoS2c(txs, [], fmtDate, phi, { dong, daTra: hangTraDonSan(tra) }), khong = tinhSoS2c(txs, [], fmtDate, phi)
+    ca('sổ S2c: doanh thu giảm đúng phần khách trả trong kỳ, số phiếu bán giữ nguyên', khong.summary.tongDoanhThu - co.summary.tongDoanhThu === 100_000 && co.rows.filter((r: any) => r.doanhThu > 0).length === 2, String(co.summary.tongDoanhThu))
+    ca('… mỗi dòng ghi giảm mang mã phiếu trả và tên khách, giá vốn ở nhóm (a)', co.rows.some((r: any) => r.soChungTu === 'RT-1' && r.doanhThu === -100_000 && /Cô B/.test(r.dienGiai)) && co.rows.some((r: any) => r.soChungTu === 'RT-1' && r.chiPhi === -45_000 && r.nhom === 'a'))
+    ca('… đơn sàn hoàn 80.000 ở tháng sau: không thành shop giảm giá', khong.summary.phiSan?.giamGia === 80_000 && co.summary.phiSan?.giamGia === 0, JSON.stringify(co.summary.phiSan))
+    const chiPhi = 200_000 + 60_000 - 45_000 - 7_000 + co.summary.phiSan!.chiPhi
+    ca('… tổng chi phí và chênh lệch theo đúng các dòng', Math.abs(co.summary.tongChiPhi - chiPhi) < 1e-6 && Math.abs(co.summary.chenhLech - (600_000 - chiPhi)) < 1e-6, JSON.stringify(co.summary))
+
+    let sql = '', thamSo: any[] = []
+    const kho = { $queryRawUnsafe: async (s: string, ...ts: any[]) => { if (s.includes('to_regclass')) return [{ co: true }]; sql = s; thamSo = ts; return [{}] } }
+    await phiSanKy(kho, tu, den, hangTraDonSan(tra))
+    ca('phiSanKy: trừ tiền đã hoàn của từng phiếu trước khi chia phí và giảm giá, tính cả phiếu khách trả hết', JSON.stringify(thamSo.slice(2)) === JSON.stringify([['ONLINE-SPE-1'], [80_000]])
+        && /COALESCE\(t\.total, 0\) - COALESCE\(tr\.tien, 0\)/.test(sql) && /unnest\(\$3::text\[\], \$4::float8\[\]\) AS tr\(so, tien\) ON tr\.so = t\."receiptNumber"/.test(sql) && /IN \('completed','partial','returned'\)/.test(sql), JSON.stringify(thamSo))
+    await phiSanKy(kho, tu, den)
+    ca('… không có hàng trả ⇒ hai mảng rỗng', JSON.stringify(thamSo.slice(2)) === '[[],[]]', JSON.stringify(thamSo))
+}
+
 /* ── 4. Cột trong CHON_* có thật trong schema-store.prisma, không quan hệ nào xin nguyên hàng ── */
 function docSchema(): Record<string, Record<string, string>> {
     const src = fs.readFileSync(path.join(GOC, 'prisma/schema-store.prisma'), 'utf8')
@@ -433,8 +473,7 @@ function soatRoute() {
     ca('tờ khai 01/CNKD: chi phí cộng CẢ phí sàn lẫn phần shop giảm giá, và nói ra trong lời giải thích',
         /chiPhiKy: cp \? cp\.giaVon \+ cp\.chiPhi \+ cp\.phiSan\.phiRong \+ cp\.phiSan\.giamGia : 0/.test(src) && /shop giảm giá trên đơn sàn \$\{vnd\(cp\.phiSan\.giamGia/.test(src))
     ca('/hkd/s3: dùng tinhSoS2c', /tinhSoS2c\(/.test(than('/hkd/s3')))
-    ca('/hkd/s3: đọc phí sàn và truyền vào tinhSoS2c', /docPhiSanTheoMaDon\(/.test(than('/hkd/s3')) && /tinhSoS2c\([^)]*phiSan\)/.test(than('/hkd/s3')))
-    ca('chiPhiHkdKy: giá vốn theo đơn vị gốc + phí sàn', /baseQuantity/.test(src.slice(src.indexOf('async function chiPhiHkdKy'), src.indexOf('async function doanhThuSanKy'))) && /phiSanKy\(/.test(src.slice(src.indexOf('async function chiPhiHkdKy'), src.indexOf('async function doanhThuSanKy'))))
+    ca('/hkd/s3: đọc phí sàn và truyền vào tinhSoS2c, kèm hàng khách trả', /docPhiSanTheoMaDon\(/.test(than('/hkd/s3')) && /tinhSoS2c\([^)]*phiSan, \{ dong: dongGiamSoS2c\([^)]*\), daTra: hangTraDonSan\(/.test(than('/hkd/s3')))
 
     /* Tờ khai, xét ngưỡng, danh sách hoá đơn chọn để khai, sổ quỹ, sổ kho: KHÔNG cắt kỳ chứng từ theo NGÀY TẠO
      * (lịch sử nhập một lần có createdAt = lúc nhập ⇒ quý nhập dữ liệu phình, quý bán thật teo). */
@@ -447,11 +486,16 @@ function soatRoute() {
     }
     /** Lọc thẳng theo ngày tạo — trừ nhánh «không có ngày bán ⇒ ngày tạo» của chính mẫu ngày chứng từ. */
     const locTheoNgayTao = (t: string) => /(?<!transactionDate\s*:\s*null\s*,\s*)createdAt\s*:\s*\{\s*(gte|lte|lt)\b/.test(t) || /t\."createdAt" >= \$1/.test(t)
-    for (const ten of ['doanhThuLuyKeNam', 'chiPhiHkdKy', 'doanhThuSanKy', 'calculate01CNKD', 'calculate01GTGT']) {
+    // tongPhieuBan (lib/doanhThuThue) là câu tổng phiếu bán chung của mọi phần thuế: ngày bán, gồm phiếu khách trả hết
+    const dt = boChuThich(fs.readFileSync(path.join(GOC, 'src/lib/doanhThuThue.ts'), 'utf8'))
+    ca('tongPhieuBan: cắt kỳ theo ngày chứng từ, gồm phiếu khách trả hết', /WHERE t\.status IN \$\{SQL_PHIEU_CO_DOANH_THU\} AND \$\{sqlNgayChungTuTrongKy\('t'\)\}/.test(dt) && /SQL_PHIEU_CO_DOANH_THU = `\('completed','partial','returned'\)`/.test(dt))
+    for (const ten of ['doanhThuLuyKeNam', 'chiPhiHkdKy', 'thueCnkdCuaKy', 'calculate01GTGT']) {
         const t = thanHam(ten)
         ca(`${ten}: tìm thấy`, t.length > 50)
-        ca(`${ten}: cắt kỳ theo ngày chứng từ, không theo ngày tạo`, !locTheoNgayTao(t) && /theoNgayChungTu\(|sqlNgayChungTuTrongKy\(/.test(t))
+        ca(`${ten}: cắt kỳ theo ngày chứng từ, không theo ngày tạo`, !locTheoNgayTao(t) && /theoNgayChungTu\(|sqlNgayChungTuTrongKy\(|tongPhieuBan\(/.test(t))
+        ca(`${ten}: trừ hàng khách trả`, /congHangTra\(|xepTheoHoaDon\(/.test(t))
     }
+    ca('chiPhiHkdKy: giá vốn theo đơn vị gốc + phí sàn', /baseQuantity/.test(thanHam('chiPhiHkdKy')) && /phiSanKy\(/.test(thanHam('chiPhiHkdKy')))
     for (const duong of ['/revenue-check', '/invoices', '/summary', '/hkd/s2', '/hkd/s2-summary', '/hkd/s6']) {
         const t = than(duong)
         ca(`${duong}: tìm thấy route`, t.length > 100)
@@ -512,6 +556,7 @@ async function main() {
     soatS2c()
     await soatPhiSan()
     await soatGiamGia()
+    await soatHangTra()
     soatCot()
     soatRoute()
     soatNgayChungTu()

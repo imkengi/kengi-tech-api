@@ -21,6 +21,10 @@ import { lechVoiToKhai, tongChenhMii } from './chenhHoaDonMii'
 import { nguongChiuThueHKD, canCuNguongHKD, cachTinhTncnHKD, laHoKinhDoanh as laHoKinhDoanhLoaiHinh } from './luatThueHKD'
 import { docThueSuatTndn, THUE_SUAT_TNDN } from './thueSuatTndn'
 import { docPhieuTraChoHoaDon, docTruPhieuNhap } from './traHangNcc'
+import { doanhThuSauTra, PHIEU_CO_DOANH_THU, SQL_PHIEU_CO_DOANH_THU } from './doanhThuThue'
+import { hangTraTrongKy, type PhieuHangTra } from './hangTraTrongKy'
+import { lechKyHangTra, tienLechKy } from './hangTraVaHoaDon'
+import { mocNgayLoc } from './vnTime'
 
 export type MucRuiRo = 'cao' | 'vua' | 'thap'
 
@@ -293,12 +297,13 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
         },
     }))
     const layGiaoDich = nap(() => prisma.transaction.findMany({
-        where: { status: { in: ['completed', 'partial'] }, createdAt: { gte: start, lte: end } },
+        where: { status: { in: PHIEU_CO_DOANH_THU }, createdAt: { gte: start, lte: end } },
         select: {
-            id: true, receiptNumber: true, total: true, tax: true,
+            id: true, receiptNumber: true, status: true, total: true, tax: true,
             items: { select: { productId: true, productName: true, quantity: true, lineTotal: true, product: { select: { costPrice: true } } } },
         },
     }))
+    const layHangTra = nap(async () => (await hangTraTrongKy(prisma, start, end)).phieu)
     const layCauHinh = nap(() => prisma.storeSettings.findFirst({ select: { businessType: true, taxCode: true } }))
     /** Bút toán TRƯỚC kỳ — để tính số dư đầu kỳ và số dư lũy kế mà không phải quét lại */
     const layButToanTruocKy = nap(() => prisma.journalEntry.findMany({
@@ -388,17 +393,17 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
     /** Phần nằm trong dtHoaDon mà sổ ghi khác giá (đơn Shopee MII — lib/chenhHoaDonMii): trừ ra khi so hoá đơn với sổ / phiếu bán. */
     let mii = { chenh: 0, cau: '' }
     let soHdHuy = 0, soHdTong = 0
+    const hieuLuc: any[] = []
+    const tienCua = (h: any) => (String(h.invoiceType || 'SALE').toUpperCase() === 'RETURN' ? -1 : 1) * (h.totalBeforeVat || 0)
     try {
         const hds = (await layHoaDon()) || []
         soHdTong = hds.length
-        const hieuLuc: any[] = []
         for (const h of hds) {
             const st = String(h.status || '').toUpperCase()
             if (st === 'CANCELLED' || st === 'REPLACED') { soHdHuy++; continue }
             if (st === 'DRAFT' || st === 'ERROR') continue
             hieuLuc.push(h)
         }
-        const tienCua = (h: any) => (String(h.invoiceType || 'SALE').toUpperCase() === 'RETURN' ? -1 : 1) * (h.totalBeforeVat || 0)
         dtHoaDon = Math.round(hieuLuc.reduce((s: number, h: any) => s + tienCua(h), 0))
         mii = await tongChenhMii(prisma, hieuLuc, tienCua)
 
@@ -413,13 +418,29 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
         })
     } catch { /* chưa có bảng EInvoice */ }
 
+    /* ── Hàng khách trả (31/12/2026) ─────────────────────────────────────────
+     * Sổ giảm ở ngày khách trả, hoá đơn và tờ khai giảm ở ngày lập tờ điều chỉnh. Phần nào chỉ có ở MỘT bên thì để riêng khỏi các phép so
+     * (lib/hangTraVaHoaDon.lechKyHangTra), không thì cả tháng khách trả lẫn tháng lập tờ đều bị kêu lệch dù làm đúng. Lệch theo cách nào nhỏ hơn thì
+     * lấy cách đó: tờ khai có khi được lập theo sổ. Không đọc được hàng trả mà kỳ này có hàng trả thì các phép so đó im. */
+    const giamTru521 = ps521.no - ps521.co
+    const hangTra: PhieuHangTra[] | null = await layHangTra()
+    const phieuBanKy = new Set<string | null>(((await layGiaoDich()) || []).map((t: any) => t.id))
+    const lechTra = hangTra && await lechKyHangTra(prisma, hangTra, hieuLuc, id => phieuBanKy.has(id)).catch(() => null)
+    const khongRoHangTra = !lechTra && (giamTru521 !== 0 || hieuLuc.some(h => ['ADJUSTMENT', 'RETURN'].includes(String(h.invoiceType || '').toUpperCase())))
+    const cong = <T,>(ds: T[] | undefined, f: (x: T) => number) => (ds ?? []).reduce((s, x) => s + f(x), 0)
+    const traChuaThue = (p: PhieuHangTra) => p.tien - p.vat
+    const rieng = tienLechKy(lechTra)
+    const deRieng = (lech: number, khacKy: number) => Math.abs(lech + khacKy) < Math.abs(lech)
+        ? { lech: lech + khacKy, cau: ` Đã để riêng ${vnd(Math.abs(khacKy))} ₫ hàng khách trả mà hóa đơn điều chỉnh chưa lập hoặc nằm ở kỳ khác.` }
+        : { lech, cau: '' }
+
     // ── 1. Đối chiếu ba nguồn doanh thu ──────────────────────────────────────
     if (coToKhai && dtToKhai !== null && !soChuaGhiDoanhThu) {
-        const lech = lechVoiToKhai(dtSo, dtToKhai, mii.chenh)
-        if (Math.abs(lech) >= NGUONG_LECH_BO_QUA) canhBao.push({
+        const { lech, cau: cauTra } = deRieng(lechVoiToKhai(dtSo, dtToKhai, mii.chenh), rieng.toKhai)
+        if (!khongRoHangTra && Math.abs(lech) >= NGUONG_LECH_BO_QUA) canhBao.push({
             code: 'dt-so-vs-tokhai', muc: Math.abs(lech) > Math.max(dtToKhai, 1) * 0.02 ? 'cao' : 'vua',
             tieuDe: 'Doanh thu trên sổ lệch với tờ khai GTGT',
-            chiTiet: `Sổ ghi ${vnd(dtSo)} ₫, tờ khai kỳ ${nhan} khai ${vnd(dtToKhai)} ₫ — lệch ${vnd(Math.abs(lech))} ₫. Đây là phép đối chiếu ĐẦU TIÊN mà đoàn thanh tra làm; lệch mà không giải trình được thì bị ấn định theo số cao hơn.`,
+            chiTiet: `Sổ ghi ${vnd(dtSo)} ₫, tờ khai kỳ ${nhan} khai ${vnd(dtToKhai)} ₫ — lệch ${vnd(Math.abs(lech))} ₫.${cauTra} Đây là phép đối chiếu ĐẦU TIÊN mà đoàn thanh tra làm; lệch mà không giải trình được thì bị ấn định theo số cao hơn.`,
             canCu: 'Điều 50 Luật Quản lý thuế 38/2019 — ấn định thuế khi số liệu kê khai không trung thực.',
             canLam: lech > 0
                 ? 'Sổ cao hơn tờ khai: kiểm tra có doanh thu chưa kê khai không, nếu có phải khai bổ sung trước khi bị phát hiện (được giảm nhẹ).'
@@ -476,7 +497,7 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
 
     let dtThucTe: number | null = null
     try {
-        const txs = (await layGiaoDich()) || []
+        const txs = khongRoHangTra ? [] : (await layGiaoDich()) || []
         /* TRỪ VAT ra cho khớp đơn vị.
          *
          * `dtSo` lấy từ TK 511 — doanh thu THUẦN, không gồm thuế đầu ra (thuế
@@ -486,7 +507,7 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
          * phần VAT (~8–10%), và với ngưỡng 80% thì chỉ cần thuế suất 10% cộng
          * chút chiết khấu là kêu oan. Chính ca test bắt được. */
         dtThucTe = Math.round(txs.reduce(
-            (t: number, x: any) => t + ((Number(x.total) || 0) - (Number(x.tax) || 0)), 0))
+            (t: number, x: any) => t + ((Number(x.total) || 0) - (Number(x.tax) || 0)), 0) - cong(hangTra ?? [], traChuaThue))
     } catch { /* không đọc được — bỏ qua */ }
 
     if (dtThucTe !== null && dtThucTe > 0) {
@@ -515,7 +536,7 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
          * đơn theo Điều 90 gắn với từng lần bán, không gắn với việc đã ghi sổ
          * hay chưa. Không nêu ra thì cửa hàng có sổ trống lại không thấy phần
          * phơi nhiễm hoá đơn ở đâu cả, vì phép so kia đã bị chặn. */
-        const chenhHoaDon = (dtThucTe ?? 0) - (dtHoaDon - mii.chenh)
+        const { lech: chenhHoaDon } = deRieng((dtThucTe ?? 0) - (dtHoaDon - mii.chenh), rieng.hoaDon)
         const cauHoaDon = (dtThucTe ?? 0) > 0 && chenhHoaDon > NGUONG_LECH_BO_QUA
             ? ` Đối chiếu có nghĩa ở đây là hóa đơn với DOANH THU THẬT: phiếu bán trong kỳ cộng lại ${vnd(dtThucTe as number)} ₫, hóa đơn đã phát hành ${vnd(dtHoaDon)} ₫ — còn ${vnd(chenhHoaDon)} ₫ chưa có hóa đơn. Nghĩa vụ lập hóa đơn gắn với từng lần bán, không phụ thuộc việc đã ghi sổ hay chưa.${mii.cau}`
             : ''
@@ -530,11 +551,11 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
     }
 
     if (!soChuaGhiDoanhThu && (dtHoaDon > 0 || dtSo > 0)) {
-        const lech = dtSo - (dtHoaDon - mii.chenh)
-        if (Math.abs(lech) >= Math.max(NGUONG_LECH_BO_QUA, dtSo * 0.01)) canhBao.push({
+        const { lech, cau: cauTra } = deRieng(dtSo - (dtHoaDon - mii.chenh), rieng.hoaDon)
+        if (!khongRoHangTra && Math.abs(lech) >= Math.max(NGUONG_LECH_BO_QUA, dtSo * 0.01)) canhBao.push({
             code: 'dt-so-vs-hoadon', muc: Math.abs(lech) > Math.max(dtSo, 1) * 0.05 ? 'cao' : 'vua',
             tieuDe: 'Doanh thu trên sổ lệch với hóa đơn điện tử đã phát hành',
-            chiTiet: `Sổ ghi ${vnd(dtSo)} ₫, tổng hóa đơn đã phát hành (trừ hóa đơn trả lại) là ${vnd(dtHoaDon)} ₫ — lệch ${vnd(Math.abs(lech))} ₫.${mii.cau}`,
+            chiTiet: `Sổ ghi ${vnd(dtSo)} ₫, tổng hóa đơn đã phát hành (trừ hóa đơn trả lại) là ${vnd(dtHoaDon)} ₫ — lệch ${vnd(Math.abs(lech))} ₫.${cauTra}${mii.cau}`,
             canCu: 'Điều 90 Luật Quản lý thuế 38/2019 và Điều 4 NĐ 123/2020 — bán hàng phải lập hóa đơn, kể cả khi khách không lấy.',
             canLam: lech > 0
                 ? 'Sổ nhiều hơn hóa đơn: có doanh thu chưa xuất hóa đơn — rà lại các đơn bán lẻ không lấy hóa đơn và xuất bù (hoặc lập hóa đơn tổng hợp theo quy định).'
@@ -545,11 +566,11 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
 
     // ── 2. Đối chiếu thuế GTGT ───────────────────────────────────────────────
     if (vatRaToKhai !== null) {
-        const lech = vatRaSo - vatRaToKhai
-        if (Math.abs(lech) >= NGUONG_LECH_BO_QUA) canhBao.push({
+        const { lech, cau: cauTra } = deRieng(vatRaSo - vatRaToKhai, rieng.thue)
+        if (!khongRoHangTra && Math.abs(lech) >= NGUONG_LECH_BO_QUA) canhBao.push({
             code: 'vat-ra-lech', muc: 'cao',
             tieuDe: 'Thuế GTGT đầu ra trên sổ lệch với tờ khai',
-            chiTiet: `Sổ (TK 3331) ${vnd(vatRaSo)} ₫, tờ khai ${vnd(vatRaToKhai)} ₫ — lệch ${vnd(Math.abs(lech))} ₫. Số này bị soi trực tiếp vì liên quan tới tiền phải nộp.`,
+            chiTiet: `Sổ (TK 3331) ${vnd(vatRaSo)} ₫, tờ khai ${vnd(vatRaToKhai)} ₫ — lệch ${vnd(Math.abs(lech))} ₫.${cauTra} Số này bị soi trực tiếp vì liên quan tới tiền phải nộp.`,
             canCu: 'Điều 8, 12 Luật Thuế GTGT 48/2024 — xác định thuế đầu ra.',
             canLam: 'Đối chiếu bảng kê hóa đơn bán ra với sổ 3331 từng tháng, tìm hóa đơn ghi sổ sai thuế suất hoặc chưa ghi.',
             tienRuiRo: Math.abs(lech), soLuong: 0, viDu: [],
@@ -755,7 +776,7 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
 
     // ── 8. Bán dưới giá vốn ──────────────────────────────────────────────────
     try {
-        const txs = (await layGiaoDich()) || []
+        const txs = ((await layGiaoDich()) || []).filter((t: any) => t.status !== 'returned')
         let soDong = 0, tienLo = 0
         const viDu: string[] = []
         for (const t of txs) {
@@ -1123,7 +1144,9 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
      * tổng hợp lại cho người dùng thấy toàn cảnh.
      *
      * Dùng SQL thô vì phải gộp theo SKU trên hai bảng lớn; bọc try/catch để nơi
-     * nào chưa có bảng/cột thì bỏ qua thay vì làm hỏng cả bản soát. */
+     * nào chưa có bảng/cột thì bỏ qua thay vì làm hỏng cả bản soát.
+     *
+     * Hàng khách trả đã nhập lại kho thì trừ ra (31/12/2026): bán, nhận lại rồi bán tiếp là MỘT món hàng, không phải hai món mà chỉ mua một. */
     try {
         const rows: any[] = await prisma.$queryRawUnsafe(`
             WITH nhap AS (
@@ -1139,14 +1162,20 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
                        MAX(i."productName") AS ten
                 FROM "TransactionItem" i
                 JOIN "Transaction" t ON t.id = i."transactionId"
-                WHERE t.status IN ('completed','partial','returned') AND i.sku IS NOT NULL AND TRIM(i.sku) <> ''
+                WHERE t.status IN ${SQL_PHIEU_CO_DOANH_THU} AND i.sku IS NOT NULL AND TRIM(i.sku) <> ''
                 GROUP BY 1
+            ), tra AS (
+                SELECT LOWER(TRIM(p.sku)) AS k, SUM(v.quantity)::float8 AS q
+                FROM "InventoryTransaction" v JOIN "Product" p ON p.id = v."productId"
+                WHERE v.type = 'return' AND v."referenceType" IN ('return','sale_return') AND EXISTS (
+                    SELECT 1 FROM "ReturnOrder" ro JOIN "Transaction" t ON t.id = ro."transactionId" OR t."receiptNumber" = ro."originalInvoice"
+                    WHERE ro.code = v."referenceId" AND ro.status IN ('refunded','exchanged','completed') AND t.status IN ${SQL_PHIEU_CO_DOANH_THU})
+                GROUP BY 1
+            ), gop AS (
+                SELECT b.k, b.ten, b.q - COALESCE(t.q,0) AS ban, COALESCE(n.q,0) AS nhap
+                FROM ban b LEFT JOIN nhap n ON n.k = b.k LEFT JOIN tra t ON t.k = b.k
             )
-            SELECT b.k AS sku, b.ten, b.q AS ban, COALESCE(n.q,0) AS nhap, (b.q - COALESCE(n.q,0)) AS thieu
-            FROM ban b LEFT JOIN nhap n ON n.k = b.k
-            WHERE b.q - COALESCE(n.q,0) > 0
-            ORDER BY (b.q - COALESCE(n.q,0)) DESC
-            LIMIT 50
+            SELECT k AS sku, ten, ban, nhap, ban - nhap AS thieu FROM gop WHERE ban - nhap > 0 ORDER BY ban - nhap DESC LIMIT 50
         `)
         if (rows && rows.length > 0) {
             const tongThieu = rows.reduce((s: number, r: any) => s + Number(r.thieu || 0), 0)
@@ -1186,6 +1215,20 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
             })
         }
     } catch { /* không đọc được thì im — không buộc tội oan */ }
+
+    /* ── 9đ. Khách trả hàng mà hóa đơn bán chưa được điều chỉnh ───────────────
+     * Chiều ngược lại của phép trên: ở đây người bán là chính cửa hàng nên việc lập tờ là của mình. Không cộng vào số truy thu: chưa điều chỉnh thì
+     * cửa hàng đang khai thừa chứ không thiếu. */
+    const choDieuChinh = lechTra?.choDieuChinh ?? []
+    if (choDieuChinh.length > 0) canhBao.push({
+        code: 'tra-hang-chua-dieu-chinh-hoa-don', muc: 'vua',
+        tieuDe: `${choDieuChinh.length} lần khách trả hàng mà hóa đơn đã xuất chưa được điều chỉnh`,
+        chiTiet: `Hàng khách trả trong kỳ ${vnd(cong(choDieuChinh, p => p.tien))} ₫ (gồm thuế) vẫn nằm nguyên trên hóa đơn đã phát hành. Doanh thu và thuế đầu ra chỉ được giảm khi có hóa đơn điều chỉnh.`,
+        canCu: 'Điều 10 Thông tư 91/2026/TT-BTC — hàng bán bị trả lại thì người bán lập hóa đơn điều chỉnh, kê khai vào kỳ của chính tờ điều chỉnh.',
+        canLam: 'Vào Hoá Đơn Điện Tử → Cần điều chỉnh, lập hóa đơn điều chỉnh cho từng phiếu trả.',
+        tienRuiRo: null, soLuong: choDieuChinh.length,
+        viDu: choDieuChinh.slice(0, 5).map(p => `${p.ma} · phiếu bán ${p.soBan} · ${vnd(p.tien)} ₫`),
+    })
 
     // ── 10. Hóa đơn đầu vào thiếu thông tin bắt buộc để khấu trừ ─────────────
     try {
@@ -1304,17 +1347,8 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
              * kiểm ngưỡng bên dưới CHƯA TỪNG kêu — kể cả khi doanh thu thật đã
              * vượt xa mốc 1 tỷ. Bảng rỗng thì lấy doanh thu bán hàng thật. */
             if (dtNam === 0) {
-                const banHang = await prisma.transaction.aggregate({
-                    where: {
-                        status: { in: ['completed', 'partial'] },
-                        createdAt: {
-                            gte: new Date(`${nam}-01-01T00:00:00.000Z`),
-                            lte: new Date(`${nam}-12-31T23:59:59.999Z`),
-                        },
-                    },
-                    _sum: { total: true },
-                }).catch(() => null)
-                const dtBan = Number(banHang?._sum?.total || 0)
+                const banHang = await doanhThuSauTra(prisma, mocNgayLoc(`${nam}-01-01`, 'dau'), mocNgayLoc(`${nam}-12-31`, 'cuoi')).catch(() => null)
+                const dtBan = banHang?.thuan ?? 0
                 if (dtBan > 0) {
                     dtNam = dtBan
                     nguonDt = 'doanh thu bán hàng thực tế (sổ doanh thu HKD chưa nhập)'
@@ -1353,7 +1387,8 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
     /* ── 12b. Cut-off doanh thu: bán trong kỳ, hóa đơn xuất sang kỳ sau ──────
      * Phép "cut-off" là bài kiểm tra kinh điển: nếu hàng đã giao trong kỳ mà
      * hóa đơn mang ngày kỳ sau thì doanh thu bị đẩy sang kỳ sau, làm sai cả tờ
-     * khai GTGT lẫn kỳ tính thuế TNDN. */
+     * khai GTGT lẫn kỳ tính thuế TNDN.
+     * Chỉ xét hóa đơn BÁN: tờ điều chỉnh của hàng khách trả (và tờ thay thế) lập sau, mang ngày của chính nó, là đúng luật. */
     try {
         const txKy = (await layGiaoDich()) || []
         const idTrongKy = new Map<string, { receiptNumber: string; total: number }>(
@@ -1364,11 +1399,11 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
             const sauKy = new Date(new Date(`${to}T00:00:00.000Z`).getTime() + 60 * 86400000).toISOString().slice(0, 10)
             const hdSau = await prisma.eInvoice.findMany({
                 where: { invoiceDate: { gt: to, lte: sauKy } },
-                select: { invoiceNumber: true, invoiceDate: true, status: true, transactionId: true, totalAmount: true },
+                select: { invoiceNumber: true, invoiceDate: true, invoiceType: true, status: true, transactionId: true, totalAmount: true },
             })
             const lech = (hdSau || []).filter((h: any) => {
                 const st = String(h.status || '').toUpperCase()
-                if (st === 'DRAFT' || st === 'ERROR' || st === 'CANCELLED') return false
+                if (st === 'DRAFT' || st === 'ERROR' || st === 'CANCELLED' || String(h.invoiceType || 'SALE').toUpperCase() !== 'SALE') return false
                 return h.transactionId && idTrongKy.has(h.transactionId)
             })
             if (lech.length > 0) {
@@ -1467,7 +1502,7 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
             // Đối ứng là doanh thu, thuế đầu ra hoặc phải thu khách → tiền bán hàng
             if (co.startsWith('511') || co.startsWith('3331') || co.startsWith('131')) tienTuBanHang += e.amount
         }
-        const dtVaThue = dtSo + vatRaSo
+        const dtVaThue = dtSo + giamTru521 + vatRaSo   // chưa trừ hàng khách trả: tiền của chúng cũng đã vào quỹ
         // Thu nợ kỳ trước làm tiền vào cao hơn doanh thu kỳ này một cách hợp lệ,
         // nên chỉ nói khi chênh lớn hơn 15% và trên 10 triệu.
         const chenh = tienTuBanHang - dtVaThue

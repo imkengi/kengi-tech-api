@@ -17,7 +17,8 @@
 
 import { laKetChuyen, tinhLaiLo, type DongSo } from './baoCaoTaiChinh'
 import { sqlNgayChungTuTrongKy } from './soHoKinhDoanh'
-import { mocNgayLoc } from './vnTime'
+import { hangTraTrongKy } from './hangTraTrongKy'
+import { mocNgayLoc, ngayVN } from './vnTime'
 
 const so = (x: unknown) => Number(x) || 0
 const MUOI_HAI_THANG = Array.from({ length: 12 }, (_, i) => i + 1)
@@ -47,10 +48,12 @@ interface PhieuBanThang { thang: number; soPhieu: number; doanhThu: number; thue
 
 /**
  * Phiếu bán còn hiệu lực từng tháng (ngày chứng từ, giờ VN) và phần CHƯA có bút doanh thu trên sổ. Doanh thu = tiền phiếu trừ VAT,
- * chưa trừ hàng trả. `reference` là khoá duy nhất nên hai phép nối không nhân dòng. Có phiếu chỉ mang bút điều chỉnh ADJ-SALE- mà
+ * trừ hàng khách trả ở THÁNG TRẢ (31/12/2026, như bút RET- trên sổ; tháng chỉ có hàng trả thì âm). Phiếu trả hết đời cũ không có phiếu trả nào thì
+ * sổ không ghi gì ⇒ không tính. `reference` là khoá duy nhất nên hai phép nối không nhân dòng. Có phiếu chỉ mang bút điều chỉnh ADJ-SALE- mà
  * không có bút SALE- gốc (bản sửa giá sàn TikTok 06/09/2026): phần đã nằm trên sổ đó được trừ khỏi số còn thiếu.
  */
 async function docPhieuBanNam(p: any, nam: number): Promise<PhieuBanThang[]> {
+    const tu = mocNgayLoc(`${nam}-01-01`, 'dau'), den = mocNgayLoc(`${nam}-12-31`, 'cuoi')
     const r: any[] = await p.$queryRawUnsafe(
         `SELECT to_char((COALESCE(t."transactionDate", t."createdAt") AT TIME ZONE 'UTC') AT TIME ZONE 'Asia/Ho_Chi_Minh', 'YYYY-MM') AS thang,
                 COUNT(*)::int AS so,
@@ -63,13 +66,23 @@ async function docPhieuBanNam(p: any, nam: number): Promise<PhieuBanThang[]> {
          FROM "Transaction" t
          LEFT JOIN "JournalEntry" j ON j.reference = 'SALE-' || t."receiptNumber"
          LEFT JOIN "JournalEntry" a ON a.reference = 'ADJ-SALE-' || t."receiptNumber"
-         WHERE t.status IN ('completed', 'partial') AND ${sqlNgayChungTuTrongKy('t')}
+         WHERE (t.status IN ('completed', 'partial') OR (t.status = 'returned' AND EXISTS (
+                    SELECT 1 FROM "ReturnOrder" r WHERE (r."transactionId" = t.id OR r."originalInvoice" = t."receiptNumber") AND r.status NOT IN ('rejected', 'cancelled')
+                ))) AND ${sqlNgayChungTuTrongKy('t')}
          GROUP BY 1`,
-        mocNgayLoc(`${nam}-01-01`, 'dau'), mocNgayLoc(`${nam}-12-31`, 'cuoi'),
+        tu, den,
     )
-    return r.map(x => ({
+    const kq: PhieuBanThang[] = r.map(x => ({
         thang: thangCua(x.thang), soPhieu: so(x.so), doanhThu: so(x.tien), thue: so(x.thue), soThieu: so(x.so_thieu), tienThieu: so(x.tien_thieu),
     }))
+    for (const x of (await hangTraTrongKy(p, tu, den)).phieu) {
+        if (x.khongLapPhieu) continue
+        const thang = thangCua(ngayVN(x.luc))
+        let o = kq.find(k => k.thang === thang)
+        if (!o) kq.push(o = { thang, soPhieu: 0, doanhThu: 0, thue: 0, soThieu: 0, tienThieu: 0 })
+        o.doanhThu -= x.tien - x.vat; o.thue -= x.vat
+    }
+    return kq
 }
 
 /** Phiếu ĐÃ HUỶ mà bút doanh thu vẫn nằm trên sổ, chưa có bút đảo — theo tháng của bút toán. */

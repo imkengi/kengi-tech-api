@@ -19,6 +19,8 @@
  */
 import { TIEN_TO_BUT_TOAN_PHIEU } from './donHoanTienSan'
 import { coBangTraNcc, docHangTraNccTheoKy, docHoaDonTraNcc, docTruPhieuNhap } from './traHangNcc'
+import { PHIEU_CO_DOANH_THU, traTheoMatHang } from './doanhThuThue'
+import { hangTraTrongKy } from './hangTraTrongKy'
 
 export type KieuCot = 'tien' | 'so' | 'ngay' | 'chu'
 
@@ -550,15 +552,16 @@ export async function boHoSoThanhTra(
                 select: { productId: true, productName: true, productSku: true, quantity: true, total: true },
             })
             const xuatKy = await prisma.transactionItem.findMany({
-                where: { transaction: { status: { in: ['completed', 'partial'] }, createdAt: { gte: start, lte: end } } },
-                select: { productId: true, productName: true, sku: true, quantity: true, lineTotal: true },
+                where: { transaction: { status: { in: PHIEU_CO_DOANH_THU }, createdAt: { gte: start, lte: end } } },
+                select: { productId: true, productName: true, sku: true, quantity: true, baseQuantity: true, lineTotal: true },
             })
             const traNcc = await docHangTraNccTheoKy(prisma, { start, end })
-            if (!nhapKy?.length && !xuatKy?.length && !traNcc.length) return null
-            type Dong = { sku: string; ten: string; slNhap: number; tienNhap: number; slTra: number; tienTra: number; slXuat: number; tienXuat: number }
+            const khachTra = await traTheoMatHang(prisma, (await hangTraTrongKy(prisma, start, end)).mon)
+            if (!nhapKy?.length && !xuatKy?.length && !traNcc.length && !khachTra.size) return null
+            type Dong = { sku: string; ten: string; slNhap: number; tienNhap: number; slTra: number; tienTra: number; slXuat: number; tienXuat: number; slKhachTra: number; tienKhachTra: number }
             const map = new Map<string, Dong>()
             const lay = (id: string, sku: string, ten: string) => {
-                if (!map.has(id)) map.set(id, { sku, ten, slNhap: 0, tienNhap: 0, slTra: 0, tienTra: 0, slXuat: 0, tienXuat: 0 })
+                if (!map.has(id)) map.set(id, { sku, ten, slNhap: 0, tienNhap: 0, slTra: 0, tienTra: 0, slXuat: 0, tienXuat: 0, slKhachTra: 0, tienKhachTra: 0 })
                 return map.get(id)!
             }
             for (const n of nhapKy || []) {
@@ -573,8 +576,13 @@ export async function boHoSoThanhTra(
             }
             for (const x of xuatKy || []) {
                 const o = lay(x.productId, x.sku || '', x.productName || '')
-                o.slXuat += x.quantity || 0
+                o.slXuat += x.baseQuantity || x.quantity || 0   // đơn vị gốc, cùng thước với nhập, trả và tồn
                 o.tienXuat += x.lineTotal || 0
+            }
+            for (const [id, t] of khachTra) {
+                const o = lay(id, t.sku, t.ten)
+                o.slKhachTra += t.soLuong
+                o.tienKhachTra += t.tien
             }
             const ids = [...map.keys()]
             const sp = await prisma.product.findMany({
@@ -591,6 +599,7 @@ export async function boHoSoThanhTra(
                 ...(traNcc.length ? [{ khoa: 'slTra', nhan: 'SL trả NCC', kieu: 'so' }, { khoa: 'tienTra', nhan: 'Giá trị trả NCC', kieu: 'tien' }] as CotBang[] : []),
                 { khoa: 'slXuat', nhan: 'SL xuất', kieu: 'so' },
                 { khoa: 'tienXuat', nhan: 'Doanh thu xuất', kieu: 'tien' },
+                ...(khachTra.size ? [{ khoa: 'slKhachTra', nhan: 'SL khách trả', kieu: 'so' }, { khoa: 'tienKhachTra', nhan: 'Giá trị khách trả', kieu: 'tien' }] as CotBang[] : []),
                 { khoa: 'tonCuoi', nhan: 'Tồn hiện tại', kieu: 'so' },
                 { khoa: 'giaTriTon', nhan: 'Giá trị tồn', kieu: 'tien' },
             ]
@@ -603,6 +612,7 @@ export async function boHoSoThanhTra(
                         slNhap: o.slNhap, tienNhap: r0(o.tienNhap),
                         slTra: o.slTra, tienTra: r0(o.tienTra),
                         slXuat: o.slXuat, tienXuat: r0(o.tienXuat),
+                        slKhachTra: o.slKhachTra, tienKhachTra: r0(o.tienKhachTra),
                         tonCuoi: ton, giaTriTon: r0(ton * (p?.costPrice || 0)),
                     }
                 })

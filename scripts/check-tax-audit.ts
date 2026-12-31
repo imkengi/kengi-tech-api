@@ -27,6 +27,8 @@ const HOM_NAY = '2026-09-25'
 const kiemTraThue: typeof kiemTraThueGoc = (prisma, ky, opts) =>
     kiemTraThueGoc(prisma, ky, { ...opts, homNay: opts?.homNay ?? HOM_NAY })
 
+import { phieuTraGia, themHangTra } from './gia-hang-tra'
+
 interface Kho {
     journal: any[]
     declarations: any[]
@@ -41,6 +43,9 @@ interface Kho {
     employees: any[]
     settings: any
     hkdRevenue: any[]
+    phieuTra?: any[]
+    /** Đọc bảng phiếu trả là hỏng */
+    hongTra?: boolean
 }
 
 /** Trả đúng những cột được chọn, như Prisma thật: mã nguồn đọc cột quên select thì ca thử phải đỏ. */
@@ -66,7 +71,8 @@ function fakePrisma(k: Kho) {
         if (w.lte !== undefined && t > new Date(w.lte).getTime()) return false
         return true
     }
-    return {
+    const coThoiGian = (t: any, i: number) => ({ id: `t${i}`, receiptNumber: '', status: 'completed', ...t, createdAt: new Date(t.createdAt) })
+    return themHangTra({
         journalEntry: { findMany: async ({ where }: any = {}) => k.journal.filter(e => chuoi(e.date, where?.date)) },
         taxDeclaration: {
             findFirst: async ({ where }: any = {}) => k.declarations.find(d => d.period === where?.period) ?? null,
@@ -93,15 +99,8 @@ function fakePrisma(k: Kho) {
                     new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime())
                 return ds[0] ?? null
             },
-            findMany: async ({ where, select }: any = {}) => chonCot(k.transactions.filter(t => ngay(t.createdAt, where?.createdAt) && khopPhieu(t, where)), select),
-            // Dùng cho đường lùi khi sổ doanh thu HKD nhập tay còn rỗng
-            aggregate: async ({ where }: any = {}) => ({
-                _sum: {
-                    total: k.transactions
-                        .filter(t => ngay(t.createdAt, where?.createdAt))
-                        .reduce((s, t) => s + (t.total || 0), 0),
-                },
-            }),
+            findMany: async ({ where, select }: any = {}) => chonCot(k.transactions.filter(t =>
+                ngay(t.createdAt, where?.createdAt) && khopPhieu(t, where) && (!where?.status?.in || where.status.in.includes(t.status ?? 'completed'))), select),
         },
         taxDeadline: { findMany: async () => k.deadlines },
         /* SQL thô. Phải phân nhánh theo câu truy vấn: một prisma giả trả cùng
@@ -127,7 +126,7 @@ function fakePrisma(k: Kho) {
         },
         storeSettings: { findFirst: async () => k.settings },
         hkdRevenueEntry: { findMany: async () => k.hkdRevenue },
-    }
+    }, { phieuTra: k.phieuTra, phieuBan: k.transactions.map(coThoiGian), hoaDon: k.invoices, hong: k.hongTra })
 }
 
 /** Cửa hàng SẠCH: sổ = tờ khai = hóa đơn, không dấu hiệu nào */
@@ -1550,6 +1549,89 @@ async function main() {
         kiemTra('Chỉ đúng nhãn menu thật: S2b - Doanh Thu',
             !!c && /S2b - Doanh Thu/.test(c.canLam) && !/nhập Sổ Doanh Thu trong phần Thuế/.test(c.canLam),
             c?.canLam)
+    }
+
+    /* ── 41g. Khách trả hàng và hoá đơn điều chỉnh (31/12/2026) ──────────────
+     * Sổ giảm ở ngày khách trả, hoá đơn và tờ khai giảm ở ngày lập tờ điều chỉnh. Cửa hàng làm đúng cả hai việc thì không tháng nào được kêu lệch;
+     * quên lập tờ thì phải nhắc; lệch thật thì vẫn phải kêu. */
+    {
+        const TR = 1_000_000
+        const ban = { id: 'b1', receiptNumber: 'HD1', status: 'completed', total: 110 * TR, tax: 10 * TR, createdAt: new Date('2026-08-05T03:00:00Z'), items: [] }
+        const but = (ngay: string, no: string, so: number) => ({ date: ngay, debitAccount: no, creditAccount: '111', amount: so })
+        const hdBan = { id: 'e1', transactionId: 'b1', invoiceNumber: '1', invoiceDate: '2026-08-05', invoiceType: 'SALE', status: 'SENT', totalBeforeVat: 100 * TR, vatAmount: 10 * TR, totalAmount: 110 * TR }
+        const to = (ngay: string, them: any = {}) => ({ id: 'e2', transactionId: 'b1', invoiceNumber: '2', invoiceDate: ngay, invoiceType: 'ADJUSTMENT', status: 'SENT', adjustReturnCode: 'RT-1',
+            totalBeforeVat: -30 * TR, vatAmount: -3 * TR, totalAmount: -33 * TR, ...them })
+        /** Tháng 8 bán 100tr, ngày 20/8 khách trả 30tr (chưa thuế), hoàn tiền mặt. */
+        const kho = (hoaDon: any[], khai: any = {}, them: any = {}) => {
+            const k = khoSach()
+            k.journal.push(but('2026-08-20', '5212', 30 * TR), but('2026-08-20', '3331', 3 * TR))
+            k.transactions = [ban]
+            k.invoices = hoaDon
+            k.phieuTra = [phieuTraGia('RT-1', ban, new Date('2026-08-20T03:00:00Z'), 33 * TR)]
+            k.declarations = k.declarations.map((d: any) => d.period === '2026-08' ? { ...d, ...khai } : d)
+            return Object.assign(k, them)
+        }
+        const ma = (h: any) => h.canhBao.map((c: any) => c.code).join(',')
+        const xem = async (k: any) => kiemTraThue(fakePrisma(k), KY)
+
+        const khacKy = await xem(kho([hdBan, to('2026-09-03')]))
+        kiemTra('Khách trả tháng 8, tờ điều chỉnh lập tháng 9, tờ khai tháng 8 giữ nguyên ⇒ tháng 8 sạch', khacKy.diem === 100 && khacKy.canhBao.length === 0, ma(khacKy))
+        const cungKy = await xem(kho([hdBan, to('2026-08-25')], { ct29: 70 * TR, ct30: 7 * TR }))
+        kiemTra('Tờ điều chỉnh lập cùng tháng, tờ khai đã giảm ⇒ sạch', cungKy.diem === 100 && cungKy.canhBao.length === 0, ma(cungKy))
+        const quen = await xem(kho([hdBan])), nhac = lay(quen, 'tra-hang-chua-dieu-chinh-hoa-don')
+        kiemTra('Chưa lập tờ điều chỉnh ⇒ nhắc đúng một việc đó, kèm mã phiếu trả và số tiền',
+            ma(quen) === 'tra-hang-chua-dieu-chinh-hoa-don' && nhac.soLuong === 1 && nhac.tienRuiRo === null && nhac.chiTiet.includes('33.000.000') && nhac.viDu[0].includes('RT-1') && nhac.viDu[0].includes('HD1'), ma(quen))
+
+        // Tháng lập tờ: hàng trả từ tháng 7, trong tháng 8 chỉ có tờ điều chỉnh
+        const banT7 = { ...ban, id: 'b0', receiptNumber: 'HD0', createdAt: new Date('2026-07-05T03:00:00Z') }
+        const thangLapTo = khoSach()
+        thangLapTo.transactions = [banT7, ban]
+        thangLapTo.invoices = [{ ...hdBan, id: 'e0', transactionId: 'b0', invoiceDate: '2026-07-05' }, hdBan, to('2026-08-02', { transactionId: 'b0', adjustReturnCode: 'RT-0' })]
+        thangLapTo.phieuTra = [phieuTraGia('RT-0', banT7, new Date('2026-07-28T03:00:00Z'), 33 * TR)]
+        thangLapTo.declarations = thangLapTo.declarations.map((d: any) => d.period === '2026-08' ? { ...d, ct29: 70 * TR, ct30: 7 * TR } : d)
+        const lapTo = await xem(thangLapTo)
+        kiemTra('Tháng 8 chỉ có tờ điều chỉnh của hàng trả tháng 7, tờ khai giảm theo tờ ⇒ sạch', lapTo.diem === 100 && lapTo.canhBao.length === 0, ma(lapTo))
+
+        // Hàng bán tháng 7 không hoá đơn, tháng 8 khách trả: sổ và tờ khai cùng giảm, hoá đơn không có gì để giảm
+        const khongHd = kho([hdBan], { ct29: 70 * TR, ct30: 7 * TR }, { transactions: [banT7, ban] })
+        khongHd.phieuTra = [phieuTraGia('RT-0', banT7, new Date('2026-08-20T03:00:00Z'), 33 * TR)]
+        const khongHoaDon = await xem(khongHd)
+        kiemTra('Khách trả hàng của đơn tháng trước không có hoá đơn ⇒ sạch', khongHoaDon.diem === 100 && khongHoaDon.canhBao.length === 0, ma(khongHoaDon))
+
+        const lechThat = await xem(kho([hdBan, to('2026-09-03')], { ct29: 20 * TR, ct30: 2 * TR }))
+        kiemTra('Có hàng trả mà tờ khai thiếu thật ⇒ vẫn kêu, cả doanh thu lẫn thuế', co(lechThat, 'dt-so-vs-tokhai') && co(lechThat, 'vat-ra-lech'), ma(lechThat))
+        const thieuHd = await xem(kho([{ ...hdBan, totalBeforeVat: 40 * TR, vatAmount: 4 * TR, totalAmount: 44 * TR }, to('2026-09-03')]))
+        kiemTra('… hoá đơn thiếu thật ⇒ vẫn kêu', co(thieuHd, 'dt-so-vs-hoadon'), ma(thieuHd))
+
+        const hong = await xem(kho([hdBan, to('2026-09-03')], { ct29: 20 * TR, ct30: 2 * TR }, { hongTra: true }))
+        kiemTra('Không đọc được phiếu trả mà sổ có hàng trả ⇒ các phép so đó im, bản soát vẫn chạy', !/dt-so-vs|vat-ra-lech|so-thieu-doanh-thu|chua-dieu-chinh/.test(ma(hong)), ma(hong))
+        const hongKhongTra = khoSach()
+        hongKhongTra.hongTra = true
+        hongKhongTra.declarations = hongKhongTra.declarations.map((d: any) => d.period === '2026-08' ? { ...d, ct29: 20 * TR } : d)
+        kiemTra('… sổ không có hàng trả nào ⇒ vẫn so như thường', co(await xem(hongKhongTra), 'dt-so-vs-tokhai'))
+
+        // Phiếu bán: khách trả hết trong tháng thì ngày bán vẫn tính đủ, ngày trả trừ lại
+        const b2 = { ...ban, id: 'b2', receiptNumber: 'HD2', status: 'returned', total: 55 * TR, tax: 5 * TR }
+        const traHet = khoSach()
+        traHet.journal.push({ date: '2026-08-06', debitAccount: '111', creditAccount: '511', amount: 50 * TR }, { date: '2026-08-06', debitAccount: '111', creditAccount: '3331', amount: 5 * TR }, but('2026-08-21', '5212', 50 * TR), but('2026-08-21', '3331', 5 * TR))
+        traHet.transactions = [ban, b2]
+        traHet.phieuTra = [phieuTraGia('RT-2', b2, new Date('2026-08-21T03:00:00Z'), 55 * TR)]
+        const hTraHet = await xem(traHet)
+        kiemTra('Khách trả cả phiếu trong tháng ⇒ doanh thu phiếu bán khớp sổ, không kêu gì', hTraHet.canhBao.length === 0, ma(hTraHet))
+
+        const nguong = async (tra: number) => {
+            const k = khoSach()
+            k.settings = { businessType: 'household' }
+            k.transactions = [{ ...ban, id: 'h1', receiptNumber: 'HDH', total: 1_200 * TR, tax: 0 }]
+            k.phieuTra = [phieuTraGia('RT-H', k.transactions[0], new Date('2026-08-22T03:00:00Z'), tra)]
+            return xem(k)
+        }
+        const duoi = await nguong(300 * TR), tren = await nguong(100 * TR)
+        kiemTra('Hộ bán 1,2 tỷ, khách trả 300tr ⇒ còn 900tr, chưa tới ngưỡng nào', !co(duoi, 'hkd-vuot-nguong-chiu-thue') && !co(duoi, 'hkd-phai-ket-noi-pos'), ma(duoi))
+        kiemTra('… khách trả 100tr ⇒ còn 1,1 tỷ, kêu đúng số đó', /1\.100\.000\.000/.test(lay(tren, 'hkd-vuot-nguong-chiu-thue')?.chiTiet || ''), lay(tren, 'hkd-vuot-nguong-chiu-thue')?.chiTiet)
+        const khongDocDuoc = khoSach()
+        Object.assign(khongDocDuoc, { settings: { businessType: 'household' }, transactions: [{ ...ban, total: 1_200 * TR, tax: 0 }], hongTra: true })
+        kiemTra('… không đọc được hàng trả ⇒ không dựa vào số chưa trừ mà kêu', !co(await xem(khongDocDuoc), 'hkd-vuot-nguong-chiu-thue'))
     }
 
     // ── 42. Hồ sơ cần chuẩn bị luôn có mặt ─────────────────────────────────

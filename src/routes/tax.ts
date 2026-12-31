@@ -6,12 +6,12 @@ import { ipNguoiGoi } from '../lib/ipNguoiGoi'
 import { authMiddleware, getBranchFilter, AuthRequest, getBranchId } from '../middleware/auth'
 import { requireRole } from '../middleware/roleMiddleware'
 import { requirePermission, coQuyen } from '../middleware/permissionMiddleware'
-import { docTheoLo, xepTheoNgayChungTu, tinhSoS2c, soLuongGoc, docPhiSanTheoMaDon, maDonCuaPhieu, phiSanKy, type PhiSanCuaKy, type QuyetToanDon, theoNgayChungTu, sqlNgayChungTuTrongKy, CHON_PHIEU_S2C, CHON_PHIEU_S2D, CHON_PHIEU_TON, CHON_HANG_DONG_NHAP } from '../lib/soHoKinhDoanh'
+import { docTheoLo, xepTheoNgayChungTu, tinhSoS2c, soLuongGoc, docPhiSanTheoMaDon, maDonCuaPhieu, phiSanKy, type PhiSanCuaKy, type QuyetToanDon, theoNgayChungTu, sqlNgayChungTuTrongKy, CHON_PHIEU_S1, CHON_PHIEU_S2C, CHON_PHIEU_S2D, CHON_PHIEU_TON, CHON_HANG_DONG_NHAP, giamGiaS2c } from '../lib/soHoKinhDoanh'
 import { createJournalEntriesForTransaction, AUTO_JOURNAL_REF_TYPES, PLATFORM_AR, tienGiamGiaPhieu, type LoiBut } from '../lib/autoJournal'
 import { postImportReceiptJournal, postExpenseJournal, postReturnJournal, postReturnCashOut, postSupplierReturnJournal } from '../lib/autoJournalPurchase'
 import { docHangTraNccTheoKy, docPhieuTraThieuSo, docTruPhieuNhap } from '../lib/traHangNcc'
 import { bangKeMuaVao } from '../lib/bangKeGtgt'
-import { TRANG_THAI_TRA_VAO_SO, boPhieuTraDonSanDaHuy, canButToanChiTien, cachChiTienCuaPhieuTra, giaVonHangTraLai } from '../lib/traHangPhieu'
+import { TRANG_THAI_TRA_VAO_SO, boPhieuTraDonSanDaHuy, boTraHetKhongPhieu, canButToanChiTien, cachChiTienCuaPhieuTra, giaVonHangTraLai } from '../lib/traHangPhieu'
 import { COA_SEED, accountName } from '../lib/chartOfAccounts'
 import { enforcePeriodLock, assertNotLocked } from '../lib/periodLock'
 import { ngayVN, ngayButToan, ngayVNCuaMoc, mocNgayLoc } from '../lib/vnTime'
@@ -41,6 +41,11 @@ import { tienThueDaNop, dieuKienButToanNopThue, ghiChuNguonDaNop } from '../lib/
 import { PIT_FORM_TYPE, pitSummary, parsePitNotes, docQuyetToanTncn, tinhQuyetToanTuBangLuong, type PitEmployeeBreakdown } from '../lib/quyetToanTncn'
 import { giamTruThang, mucGiamTruGiaCanh } from '../lib/giamTruGiaCanh'
 import { docChenhMii } from '../lib/chenhHoaDonMii'
+import { hangTraTrongKy, type HangTraTrongKy } from '../lib/hangTraTrongKy'
+import { PHIEU_CO_DOANH_THU, SQL_PHIEU_CO_DOANH_THU, congHangTra, doanhThuSauTra, dongGiamSoS2c, hangTraDonSan, hangTraNhapKho, tongPhieuBan } from '../lib/doanhThuThue'
+import { CA_CUA_HANG } from '../lib/phamViBaoCao'
+import { cauChuaTru, hangTraKhiKhai, hoaDonDieuChinhCua, xepTheoHoaDon, type KhoanTruKhiKhai } from '../lib/hangTraVaHoaDon'
+import { tienHoanKhach } from '../lib/tienHoanKhach'
 import { chiNhanhKiem, chotPhieu, docDongDem, ghiSoDem, LoiKiemKho, GIAO_DICH_KIEM_KHO } from '../lib/kiemKho'
 import { docLichNghiaVu, soDuThuePhaiNop } from '../lib/lichNghiaVuThue'
 
@@ -326,16 +331,9 @@ router.get('/revenue-check', authMiddleware, XEM_THUE, async (req: AuthRequest, 
     try {
         const prisma = req.storePrisma!
         const year = Number(req.query.year) || new Date().getFullYear()
-        const startDate = new Date(year, 0, 1)
-        const endDate = new Date(year, 11, 31, 23, 59, 59, 999)
-
-        /* Năm theo NGÀY BÁN (theoNgayChungTu) — cùng mốc tờ khai 01/CNKD và sổ S2c. Cộng trên CSDL, không kéo
-         * cả năm phiếu về chỉ để cộng một cột. */
-        const tongNam = await prisma.transaction.aggregate({
-            where: { status: { in: ['completed', 'partial'] }, ...theoNgayChungTu({ gte: startDate, lte: endDate }) },
-            _sum: { total: true },
-        })
-        const totalRevenue = Number(tongNam?._sum?.total || 0)
+        /* Năm theo NGÀY BÁN (theoNgayChungTu) trừ hàng khách trả theo NGÀY TRẢ — cùng mốc tờ khai 01/CNKD và sổ S2c (lib/doanhThuThue). */
+        const nam = await doanhThuSauTra(prisma, mocNgayLoc(`${year}-01-01`, 'dau'), mocNgayLoc(`${year}-12-31`, 'cuoi'))
+        const totalRevenue = nam.thuan
         /* Ngưỡng theo năm ở lib/luatThueHKD: 100 triệu tới 2025, 1 tỷ từ 2026 (NĐ 141/2026).
          * "Từ ngưỡng trở xuống không phải nộp" ⇒ so `>`. */
         const threshold = nguongChiuThueHKD(year)
@@ -343,6 +341,8 @@ router.get('/revenue-check', authMiddleware, XEM_THUE, async (req: AuthRequest, 
             success: true,
             data: {
                 totalRevenue, threshold,
+                /** Đã trừ khỏi totalRevenue */
+                hangTra: nam.tra,
                 isAboveThreshold: totalRevenue > threshold,
                 year,
                 canCu: canCuNguongHKD(year),
@@ -365,25 +365,16 @@ router.get('/invoices', authMiddleware, XEM_THUE, async (req: AuthRequest, res: 
 
         /* Kỳ theo NGÀY VN, cùng hàm với POST /declarations (getPeriodDateRange) — danh sách chọn hoá đơn và phép soát
          * "hoá đơn ngoài kỳ" lúc lập tờ khai phải dùng chung một thước, kể cả khi máy không chạy giờ VN. */
-        let startDate: Date, endDate: Date
-        if (month) {
-            const k = getPeriodDateRange('month', year, month)
-            startDate = k.startDate
-            endDate = k.endDate
-        } else if (quarter >= 1 && quarter <= 4) {
-            /* Kỳ QUÝ: bản trước không nhận `quarter` nên trả CẢ NĂM — hộp lập tờ khai chọn sẵn hết, tờ khai quý
-             * cộng doanh thu từ đầu năm (rồi xét ngưỡng trên số đã cộng trùng). */
-            const q = getPeriodDateRange('quarter', year, undefined, quarter)
-            startDate = q.startDate
-            endDate = q.endDate
-        } else {
-            startDate = mocNgayLoc(`${year}-01-01`, 'dau')
-            endDate = mocNgayLoc(`${year}-12-31`, 'cuoi')
-        }
+        /* Kỳ QUÝ: bản trước không nhận `quarter` nên trả CẢ NĂM — hộp lập tờ khai chọn sẵn hết, tờ khai quý
+         * cộng doanh thu từ đầu năm (rồi xét ngưỡng trên số đã cộng trùng). */
+        const ky = month ? getPeriodDateRange('month', year, month)
+            : quarter >= 1 && quarter <= 4 ? getPeriodDateRange('quarter', year, undefined, quarter)
+            : { startDate: mocNgayLoc(`${year}-01-01`, 'dau'), endDate: mocNgayLoc(`${year}-12-31`, 'cuoi'), tuNgay: `${year}-01-01`, denNgay: `${year}-12-31` }
+        const { startDate, endDate } = ky
 
         /* Theo NGÀY BÁN (theoNgayChungTu), không theo ngày tạo phiếu — cùng mốc tờ khai và sổ S2c. */
         const where: any = {
-            status: { in: ['completed', 'partial'] },
+            status: { in: PHIEU_CO_DOANH_THU },
             ...theoNgayChungTu({ gte: startDate, lte: endDate }),
         }
         if (vatOnly) {
@@ -404,14 +395,20 @@ router.get('/invoices', authMiddleware, XEM_THUE, async (req: AuthRequest, res: 
         const ngayBan = (t: any) => new Date(t.transactionDate || t.createdAt).getTime()
         transactions.sort((a, b) => ngayBan(b) - ngayBan(a))
 
+        /* Khoản sẽ TRỪ khi lập tờ khai từ danh sách này (lib/hangTraVaHoaDon.hangTraKhiKhai, chung hàm với POST /declarations):
+         * khoản có `trongKy` chỉ trừ khi phiếu bán của nó được chọn. */
+        const { tru: hangTra, chuaTru } = await hangTraKhiKhai(prisma, vatOnly, ky)
         const summary = {
             count: transactions.length,
             totalRevenue: transactions.reduce((s, t) => s + (t.total || 0), 0),
             totalTax: transactions.reduce((s, t) => s + (t.tax || 0), 0),
             totalSubtotal: transactions.reduce((s, t) => s + (t.subtotal || 0), 0),
+            hangTra: hangTra.reduce((s, x) => s + x.tien, 0),
+            hangTraVat: hangTra.reduce((s, x) => s + x.vat, 0),
+            chuaTru,
         }
 
-        res.json({ success: true, data: transactions, summary })
+        res.json({ success: true, data: transactions, hangTra, summary })
     } catch (err) {
         console.error('GET /invoices error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })
@@ -459,7 +456,7 @@ async function calculate01GTGT(prisma: any, req: any, periodType: string, year: 
     const { startDate, endDate, tuNgay, denNgay } = getPeriodDateRange(periodType, year, month, quarter)
 
     const transactions = await prisma.transaction.findMany({
-        where: { status: { in: ['completed', 'partial'] }, ...theoNgayChungTu({ gte: startDate, lte: endDate }) },
+        where: { status: { in: PHIEU_CO_DOANH_THU }, ...theoNgayChungTu({ gte: startDate, lte: endDate }) },
         select: { subtotal: true, tax: true, total: true, discount: true, discountType: true },
     })
     const taxConfigs = await prisma.taxConfig.findMany({ where: { ...getBranchFilter(req as any), status: 'active' } })
@@ -478,6 +475,13 @@ async function calculate01GTGT(prisma: any, req: any, periodType: string, year: 
     const totalSalesSubtotal = transactions.reduce(
         (s: number, t: any) => s + (t.subtotal || 0) - tienGiamGia(t), 0)
     const totalSalesTax = transactions.reduce((s: number, t: any) => s + (t.tax || 0), 0)
+    /* HÀNG KHÁCH TRẢ (31/12/2026). Đơn đã xuất hoá đơn: doanh thu giảm bằng hoá đơn điều chỉnh, các dòng ÂM của tờ đó nằm sẵn trong `dongHoaDon` ở kỳ
+     * của tờ. Đơn không có hoá đơn khai theo phiếu bán ⇒ trừ theo phiếu trả, ở kỳ khách trả. Phần còn lại chưa được trừ thì NÓI ra. */
+    const xepTra = await xepTheoHoaDon(prisma, (await hangTraTrongKy(prisma, startDate, endDate)).phieu)
+    const chuaThue = (ds: Array<{ tien: number; vat: number }>) => ds.reduce((s, p) => s + p.tien - p.vat, 0)
+    const traKhongHoaDon = chuaThue(xepTra.khongHoaDon)
+    const vatTraKhongHoaDon = xepTra.khongHoaDon.reduce((s, p) => s + p.vat, 0)
+    const chuaTru = chuaThue([...xepTra.choDieuChinh, ...xepTra.khongPhieuBan])
     let ct21 = 0, ct22 = 0, ct23 = 0, ct24 = 0, ct25 = 0, ct26 = 0, ct27 = 0, ct28 = 0
     let nguonDoanhThu = 'phiếu bán hàng'
     let loiDocHoaDon = false
@@ -513,13 +517,23 @@ async function calculate01GTGT(prisma: any, req: any, periodType: string, year: 
          * «còn bán chưa có hoá đơn» bên dưới thì nó lấp mất đúng chừng ấy doanh thu phải khai. Đọc hỏng thì ném, như phiếu bán ở trên. */
         const toHoaDon = [...new Map(dongHoaDon.filter(d => d.eInvoice).map(d => [d.eInvoice.id, d.eInvoice])).values()]
         const mii = await docChenhMii(prisma, toHoaDon)
-        let chenhMii = 0
+        /* Phần bán ĐÃ có hoá đơn, để so với phiếu bán của kỳ: chỉ hoá đơn BÁN. Tờ điều chỉnh / trả lại mà cộng vào thì doanh thu vừa giảm lại hiện lên
+         * như «bán chưa xuất hoá đơn» và bị khai lại (31/12/2026). Hoá đơn của phiếu đã huỷ cũng không tính, kẻo nó che mất phần bán chưa có hoá đơn
+         * thật; phiếu huỷ vì SỬA thành phiếu mới thì tính, vì hoá đơn đó là của phiếu mới. */
+        const phieuHuy = new Set<string>((await prisma.transaction.findMany({
+            where: { id: { in: [...new Set(toHoaDon.map(h => h.transactionId).filter(Boolean))] }, status: 'voided' }, select: { id: true },
+        })).map((t: any) => t.id))
+        if (phieuHuy.size) for (const t of await prisma.transaction.findMany({
+            where: { revisionOfId: { in: [...phieuHuy] }, status: { not: 'voided' } }, select: { revisionOfId: true },
+        })) phieuHuy.delete(t.revisionOfId)
+        let banCoHoaDon = 0
         for (const d of dongHoaDon) {
-            // Hóa đơn trả lại / điều chỉnh giảm phải TRỪ khỏi doanh thu kỳ
-            const dau = d.eInvoice?.invoiceType === 'RETURN' ? -1 : 1
+            // Hóa đơn trả lại lưu số dương ⇒ trừ; tờ điều chỉnh giảm lưu số âm sẵn
+            const loai = d.eInvoice?.invoiceType
+            const dau = loai === 'RETURN' ? -1 : 1
             const tien = dau * (d.amount || 0)
             const thue = dau * (d.vatAmount || 0)
-            chenhMii += dau * mii.cua(d.eInvoice || {}, d.amount)
+            if (loai !== 'RETURN' && loai !== 'ADJUSTMENT' && !phieuHuy.has(d.eInvoice?.transactionId)) banCoHoaDon += tien - mii.cua(d.eInvoice || {}, d.amount)
             const r = Number(d.vatRate) || 0
             if (r === 5) { ct23 += tien; ct24 += thue }
             else if (r === 8) { ct25 += tien; ct26 += thue }
@@ -542,26 +556,34 @@ async function calculate01GTGT(prisma: any, req: any, periodType: string, year: 
          * Luật Quản lý thuế còn buộc lập hóa đơn cả khi khách không lấy).
          *
          * Nên: hóa đơn cho phần tách thuế suất, cộng thêm phần bán chưa có hóa
-         * đơn vào dòng thuế suất mặc định của cửa hàng. */
-        const dtHoaDon = ct21 + ct22 + ct23 + ct25 + ct27
-        const conThieu = Math.round(totalSalesSubtotal - (dtHoaDon - chenhMii))
-        if (conThieu > 1000) {
+         * đơn vào dòng thuế suất mặc định của cửa hàng, đã trừ hàng khách trả của
+         * chính các đơn không có hoá đơn (kỳ chỉ có hàng trả thì phần này âm). */
+        const banThieu = Math.max(0, Math.round(totalSalesSubtotal - banCoHoaDon))
+        const conThieu = (banThieu > 1000 ? banThieu : 0) - Math.round(traKhongHoaDon)
+        if (Math.abs(conThieu) > 1000) {
             const thueThieu = Math.round(conThieu * defaultRate / 100)
             if (defaultRate === 0) ct22 += conThieu
             else if (defaultRate === 5) { ct23 += conThieu; ct24 += thueThieu }
             else if (defaultRate === 8) { ct25 += conThieu; ct26 += thueThieu }
             else { ct27 += conThieu; ct28 += thueThieu }
-            nguonDoanhThu = `hóa đơn điện tử đã phát hành + ${conThieu.toLocaleString('vi-VN')}đ doanh thu chưa xuất hóa đơn (tính theo thuế suất ${defaultRate}%)`
+            nguonDoanhThu = banThieu > 1000
+                ? `hóa đơn điện tử đã phát hành + ${banThieu.toLocaleString('vi-VN')}đ doanh thu chưa xuất hóa đơn (tính theo thuế suất ${defaultRate}%)`
+                : `hóa đơn điện tử đã phát hành, tính theo thuế suất ${defaultRate}%`
         }
 
         ct21 = Math.round(ct21); ct22 = Math.round(ct22)
         ct23 = Math.round(ct23); ct24 = Math.round(ct24)
         ct25 = Math.round(ct25); ct26 = Math.round(ct26)
         ct27 = Math.round(ct27); ct28 = Math.round(ct28)
-    } else if (defaultRate === 0) { ct22 = totalSalesSubtotal }
-    else if (defaultRate === 5) { ct23 = totalSalesSubtotal; ct24 = totalSalesTax }
-    else if (defaultRate === 8) { ct25 = totalSalesSubtotal; ct26 = totalSalesTax }
-    else { ct27 = totalSalesSubtotal; ct28 = totalSalesTax }
+    } else {
+        const dt = totalSalesSubtotal - traKhongHoaDon, thue = totalSalesTax - vatTraKhongHoaDon
+        if (defaultRate === 0) ct22 = dt
+        else if (defaultRate === 5) { ct23 = dt; ct24 = thue }
+        else if (defaultRate === 8) { ct25 = dt; ct26 = thue }
+        else { ct27 = dt; ct28 = thue }
+    }
+    if (traKhongHoaDon > 0) nguonDoanhThu += `. Đã trừ ${Math.round(traKhongHoaDon).toLocaleString('vi-VN')}đ hàng khách trả của đơn không có hoá đơn`
+    if (chuaTru > 0) nguonDoanhThu += `. ${cauChuaTru(chuaTru)}`
 
     const ct29 = ct21 + ct22 + ct23 + ct25 + ct27
     const ct30 = ct24 + ct26 + ct28
@@ -599,20 +621,15 @@ async function calculate01GTGT(prisma: any, req: any, periodType: string, year: 
  * đều cần; để mỗi nơi tự tính thì sớm muộn hai bên ra hai kết quả khác nhau —
  * mà đây là con số quyết định hộ có phải nộp thuế hay không.
  */
-async function doanhThuLuyKeNam(prisma: any, year: number, denNgay: Date): Promise<number> {
-    const agg = await prisma.transaction.aggregate({
-        where: {
-            status: { in: ['completed', 'partial'] },
-            // 00:00 ngày 01/01 giờ VN — cùng thước với getPeriodDateRange, không theo múi giờ máy
-            ...theoNgayChungTu({ gte: mocNgayLoc(`${year}-01-01`, 'dau'), lte: denNgay }),
-        },
-        _sum: { total: true },
-    })
+async function doanhThuLuyKeNam(prisma: any, year: number, denNgay: Date, tra: HangTraTrongKy): Promise<number> {
+    // 00:00 ngày 01/01 giờ VN — cùng thước với getPeriodDateRange, không theo múi giờ máy
+    const dau = mocNgayLoc(`${year}-01-01`, 'dau')
+    const ban = await tongPhieuBan(prisma, dau, denNgay)
     /* KHÔNG `.catch(() => null)` (20/08/2026): đọc hỏng → 0 → hai nơi gọi đều rơi về doanh thu
      * CỦA KỲ (`|| cnkdRevenue`) → luỹ kế năm nhìn nhỏ đi → kết luận "chưa vượt ngưỡng, thuế = 0".
      * Đây đúng là con số quyết định hộ có phải nộp thuế hay không, như ghi chú ngay trên: không
      * được phép quyết định trên dữ liệu chưa đọc được. Lỗi thì để nổi lên thành 500. */
-    return Number(agg?._sum?.total || 0)
+    return ban.tien - congHangTra(tra, dau, denNgay).tien
 }
 
 /**
@@ -620,36 +637,24 @@ async function doanhThuLuyKeNam(prisma: any, year: number, denNgay: Date): Promi
  * (bỏ phiếu chờ duyệt, phiếu huỷ, phiếu trả nợ nhà cung cấp), phí sàn TMĐT (đã trừ thuế sàn khấu trừ) và phần shop
  * giảm giá của đơn sàn đã quyết toán (lib/soHoKinhDoanh.phiSanKy). Dùng cho TNCN tính trên thu nhập.
  * Bản trước nhân `quantity` (đơn vị BÁN): bán 1 thùng 24 lon thì giá vốn chỉ tính 1 lon ⇒ thu nhập phình.
+ * Hàng khách trả vào lại kho trong kỳ thì trừ khỏi giá vốn; `tra` phải đọc tới HÔM NAY, vì đơn sàn bán trong kỳ có thể được hoàn ở kỳ sau.
  */
-async function chiPhiHkdKy(prisma: any, tu: Date, den: Date): Promise<{ giaVon: number; chiPhi: number; phiSan: PhiSanCuaKy }> {
+async function chiPhiHkdKy(prisma: any, tu: Date, den: Date, tra: HangTraTrongKy): Promise<{ giaVon: number; chiPhi: number; phiSan: PhiSanCuaKy }> {
     const r: any[] = await prisma.$queryRawUnsafe(
         `SELECT COALESCE(SUM(CASE WHEN ti."baseQuantity" > 0 THEN ti."baseQuantity" ELSE ti.quantity END
                              * COALESCE(p."costPrice", 0)), 0)::float8 AS gv
          FROM "TransactionItem" ti
          JOIN "Transaction" t ON t.id = ti."transactionId"
          LEFT JOIN "Product" p ON p.id = ti."productId"
-         WHERE t.status IN ('completed','partial') AND ${sqlNgayChungTuTrongKy('t')}`,
+         WHERE t.status IN ${SQL_PHIEU_CO_DOANH_THU} AND ${sqlNgayChungTuTrongKy('t')}`,
         tu, den,
     )
     const cp = await prisma.expense.aggregate({
         where: { date: { gte: tu, lte: den }, ...DIEU_KIEN_CHI_PHI_HIEU_LUC },
         _sum: { amount: true },
     })
-    const phiSan = await phiSanKy(prisma, tu, den)
-    return { giaVon: Number(r?.[0]?.gv) || 0, chiPhi: Number(cp?._sum?.amount) || 0, phiSan }
-}
-
-/** Doanh thu đơn sàn trong kỳ — cùng tiền tố phiếu với Dòng Tiền (lib/dongTien.TIEN_TO_DON_SAN). */
-async function doanhThuSanKy(prisma: any, tu: Date, den: Date): Promise<number> {
-    const r: any[] = await prisma.$queryRawUnsafe(
-        `SELECT COALESCE(SUM(t.total), 0)::float8 AS dt
-         FROM "Transaction" t
-         WHERE t.status IN ('completed','partial') AND ${sqlNgayChungTuTrongKy('t')}
-           AND (t."receiptNumber" LIKE 'ONLINE-%' OR t."receiptNumber" LIKE 'SPE-%'
-                OR t."receiptNumber" LIKE 'TIK-%' OR t."receiptNumber" LIKE 'LZD-%')`,
-        tu, den,
-    )
-    return Number(r?.[0]?.dt) || 0
+    const phiSan = await phiSanKy(prisma, tu, den, hangTraDonSan(tra))
+    return { giaVon: (Number(r?.[0]?.gv) || 0) - congHangTra(tra, tu, den).giaVon, chiPhi: Number(cp?._sum?.amount) || 0, phiSan }
 }
 
 /**
@@ -663,18 +668,29 @@ async function doanhThuSanKy(prisma: any, tu: Date, den: Date): Promise<number> 
  *    theo sổ, quyết toán năm mới chốt.
  * Tỷ lệ lưu vào tờ khai là tỷ lệ DANH NGHĨA (1%, 0,5% hoặc 17%/20% trên thu nhập); số tiền luôn do
  * hàm này tính, kể cả khi sửa tờ khai — nhân thẳng doanh thu × tỷ lệ là bỏ qua ngưỡng.
+ *
+ * Hàng khách trả (31/12/2026) trừ vào kỳ KHÁCH TRẢ, cả doanh thu, luỹ kế năm, giá vốn lẫn phần đơn sàn (lib/doanhThuThue).
+ *  - `chon`: tiền các phiếu được chọn và các khoản trừ kèm (hangTraKhiKhai).
+ *  - `nhapTay`: doanh thu người dùng tự sửa trên tờ khai ⇒ lấy đúng số đó làm cả kỳ, không trừ thêm.
  */
 async function thueCnkdCuaKy(
-    prisma: any, year: number, startDate: Date, endDate: Date, doanhThuKhai: number,
-    opts: { doanhThuCaKy?: number; tyLeGtgtPct?: number; tyLeTncnPct?: number; giaoDichChon?: boolean } = {},
+    prisma: any, year: number, startDate: Date, endDate: Date,
+    opts: { chon?: { ban: number; tru: KhoanTruKhiKhai[] }; nhapTay?: number; tyLeGtgtPct?: number; tyLeTncnPct?: number } = {},
 ) {
+    // Đọc hàng trả MỘT lượt từ đầu năm tới hôm nay: luỹ kế và kỳ lấy theo ngày trả, còn phần hoàn của đơn sàn có thể rơi vào kỳ sau
+    const tra = await hangTraTrongKy(prisma, mocNgayLoc(`${year}-01-01`, 'dau'), new Date(Math.max(Date.now(), endDate.getTime())))
+    const traKy = congHangTra(tra, startDate, endDate)
+    const banKy = await tongPhieuBan(prisma, startDate, endDate)
     // Kỳ bắt đầu ngày 01/01 theo NGÀY VN của mốc đầu kỳ (getMonth/getDate đọc theo múi giờ máy)
     const dauNam = (ngayVNCuaMoc(startDate) || '').slice(5) === '01-01'
     /* KHÔNG nuốt lỗi: đọc hỏng luỹ kế mà coi là 0 thì kết luận "chưa vượt ngưỡng, thuế = 0". */
-    const luyKeDau = dauNam ? 0 : await doanhThuLuyKeNam(prisma, year, new Date(startDate.getTime() - 1))
-    const caKy = Math.max(Number(opts.doanhThuCaKy ?? doanhThuKhai) || 0, doanhThuKhai)
+    const luyKeDau = dauNam ? 0 : await doanhThuLuyKeNam(prisma, year, new Date(startDate.getTime() - 1), tra)
+    const truKhiKhai = opts.nhapTay != null ? 0 : opts.chon ? opts.chon.tru.reduce((s, x) => s + x.tien, 0) : traKy.tien
+    const khaiThat = opts.nhapTay ?? (opts.chon ? opts.chon.ban : banKy.tien) - truKhiKhai
+    const doanhThuKhai = Math.max(0, khaiThat)      // tờ khai không ghi số âm; phần vượt nói ở nguonDoanhThu
+    const caKy = opts.nhapTay != null ? doanhThuKhai : Math.max(banKy.tien - traKy.tien, doanhThuKhai)
     const bac = cachTinhTncnHKD(luyKeDau + caKy, year).bac
-    const cp = bac === 'thu-nhap' ? await chiPhiHkdKy(prisma, startDate, endDate) : null
+    const cp = bac === 'thu-nhap' ? await chiPhiHkdKy(prisma, startDate, endDate, tra) : null
     const kq = thueKyHKD({
         nam: year, luyKeDauKy: luyKeDau, doanhThuCaKy: caKy, doanhThuKhai,
         chiPhiKy: cp ? cp.giaVon + cp.chiPhi + cp.phiSan.phiRong + cp.phiSan.giamGia : 0,
@@ -686,7 +702,7 @@ async function thueCnkdCuaKy(
 
     /* Sàn TMĐT đã khấu trừ, nộp thay 1% GTGT + 0,5% TNCN trên đơn sàn (NĐ 117/2025). Không có cột lưu
      * nên chỉ báo kèm; số trên tờ khai vẫn là thuế TÍNH trên toàn bộ doanh thu. */
-    const dtSan = kq.gtgt + kq.tncn > 0 ? Math.min(await doanhThuSanKy(prisma, startDate, endDate), caKy) : 0
+    const dtSan = kq.gtgt + kq.tncn > 0 ? Math.min(banKy.san - traKy.san, caKy) : 0
     const tyTrong = caKy > 0 ? doanhThuKhai / caKy : 1
     const thueSanKhauTru = dtSan > 0 ? {
         doanhThuSan: dtSan * tyTrong,
@@ -695,7 +711,9 @@ async function thueCnkdCuaKy(
     } : null
 
     const nguonDoanhThu = [
-        opts.giaoDichChon ? 'Giao dịch được chọn' : '',
+        opts.chon ? 'Giao dịch được chọn' : '',
+        truKhiKhai > 0 ? `Đã trừ ${vnd(truKhiKhai)}đ hàng khách trả trong kỳ` : '',
+        khaiThat < 0 ? `Hàng khách trả nhiều hơn hàng bán trong kỳ ${vnd(-khaiThat)}đ nên tờ khai ghi 0; phần vượt này muốn được giảm thuế thì khai bổ sung kỳ đã bán` : '',
         vuot
             ? `Doanh thu lũy kế từ đầu năm ${vnd(kq.luyKeCuoiKy)}đ đã vượt ngưỡng ${vnd(kq.nguong)}đ/năm — kỳ này phải nộp thuế`
               + (vuotTrongKy ? `; kỳ này vượt ngưỡng nên GTGT tính cả ${vnd(luyKeDau)}đ doanh thu các kỳ trước` : '')
@@ -730,11 +748,7 @@ async function thueCnkdCuaKy(
 
 async function calculate01CNKD(prisma: any, periodType: string, year: number, month?: number, quarter?: number) {
     const { startDate, endDate } = getPeriodDateRange(periodType, year, month, quarter)
-    const agg = await prisma.transaction.aggregate({
-        where: { status: { in: ['completed', 'partial'] }, ...theoNgayChungTu({ gte: startDate, lte: endDate }) },
-        _sum: { total: true },
-    })
-    return thueCnkdCuaKy(prisma, year, startDate, endDate, Number(agg?._sum?.total || 0))
+    return thueCnkdCuaKy(prisma, year, startDate, endDate)
 }
 
 // ── XML builder helpers ─────────────────────────────────────────────────────
@@ -860,11 +874,7 @@ router.post('/declarations', authMiddleware, KHAI_GTGT, async (req: AuthRequest,
         // Check annual revenue (used as fallback suggestion only) — năm theo NGÀY VN, không theo múi giờ máy
         const yearStart = mocNgayLoc(`${year}-01-01`, 'dau')
         const yearEnd = mocNgayLoc(`${year}-12-31`, 'cuoi')
-        const tongNam = await prisma.transaction.aggregate({
-            where: { status: { in: ['completed', 'partial'] }, ...theoNgayChungTu({ gte: yearStart, lte: yearEnd }) },
-            _sum: { total: true },
-        })
-        const annualRevenue = Number(tongNam?._sum?.total || 0)
+        const annualRevenue = (await doanhThuSauTra(prisma, yearStart, yearEnd)).thuan
 
         /* Chọn mẫu tờ khai theo LOẠI HÌNH, không phải theo doanh thu.
          *
@@ -899,13 +909,14 @@ router.post('/declarations', authMiddleware, KHAI_GTGT, async (req: AuthRequest,
         if (transactionIds && transactionIds.length > 0) {
             // Calculate from selected transactions only
             const selectedTx = await prisma.transaction.findMany({
-                where: { id: { in: transactionIds }, status: { in: ['completed', 'partial'] } },
-                select: { subtotal: true, tax: true, total: true, discount: true, discountType: true, transactionDate: true, createdAt: true },
+                where: { id: { in: transactionIds }, status: { in: PHIEU_CO_DOANH_THU } },
+                select: { id: true, subtotal: true, tax: true, total: true, discount: true, discountType: true, transactionDate: true, createdAt: true },
             })
             /* CHỈ khai phiếu BÁN TRONG KỲ (ngày chứng từ — theoNgayChungTu). Danh sách chọn từng trả CẢ NĂM cho kỳ quý và
              * hộp lập tờ khai chọn sẵn hết ⇒ tờ khai quý cộng doanh thu từ đầu năm. Có phiếu ngoài kỳ thì DỪNG và nói
              * rõ — lặng lẽ bỏ đi là khai một con số khác cái người dùng đã chọn. */
-            const { startDate: dauKyChon, endDate: cuoiKyChon } = getPeriodDateRange(periodType, year, month, quarter)
+            const kyChon = getPeriodDateRange(periodType, year, month, quarter)
+            const { startDate: dauKyChon, endDate: cuoiKyChon } = kyChon
             const ngoaiKy = selectedTx.filter((t: any) => {
                 const ms = new Date(t.transactionDate || t.createdAt).getTime()
                 return ms < dauKyChon.getTime() || ms > cuoiKyChon.getTime()
@@ -914,13 +925,19 @@ router.post('/declarations', authMiddleware, KHAI_GTGT, async (req: AuthRequest,
                 return res.status(400).json({ success: false, error: `${ngoaiKy} hoá đơn đã chọn có ngày bán ngoài kỳ ${period} — tải lại trang rồi chọn lại danh sách hoá đơn của kỳ này.` })
             }
 
+            /* Hàng khách trả: khoản nào của phiếu bán TRONG KỲ mà phiếu đó không được chọn thì bỏ, còn lại trừ hết (lib/hangTraVaHoaDon) */
+            const daChon = new Set(selectedTx.map((t: any) => t.id))
+            const { tru: moiKhoan, chuaTru } = await hangTraKhiKhai(prisma, formType === '01_GTGT', kyChon)
+            const tru = moiKhoan.filter(x => !x.trongKy || daChon.has(x.idBan))
+
             if (formType === '01_GTGT') {
                 const taxConfigs = await prisma.taxConfig.findMany({ where: { ...getBranchFilter(req as any), status: 'active' } })
                 const defaultRate = taxConfigs.find(t => t.isDefault)?.rate ?? 10
                 // Doanh thu kê khai là doanh thu THUẦN — trừ giảm giá, và `discount`
                 // có thể là phần trăm tùy `discountType` (xem chú thích ở nhánh cả kỳ)
-                const totalSubtotal = selectedTx.reduce((s, t: any) => s + (t.subtotal || 0) - tienGiamGiaPhieu(t), 0)
-                const totalTax = selectedTx.reduce((s, t) => s + (t.tax || 0), 0)
+                const truHang = tru.reduce((s, x) => s + x.tien - x.vat, 0)
+                const totalSubtotal = selectedTx.reduce((s, t: any) => s + (t.subtotal || 0) - tienGiamGiaPhieu(t), 0) - truHang
+                const totalTax = selectedTx.reduce((s, t) => s + (t.tax || 0), 0) - tru.reduce((s, x) => s + x.vat, 0)
                 let ct21 = 0, ct22 = 0, ct23 = 0, ct24 = 0, ct25 = 0, ct26 = 0, ct27 = 0, ct28 = 0
                 if (defaultRate === 0) { ct22 = totalSubtotal }
                 else if (defaultRate === 5) { ct23 = totalSubtotal; ct24 = totalTax }
@@ -937,18 +954,17 @@ router.post('/declarations', authMiddleware, KHAI_GTGT, async (req: AuthRequest,
                 const ct38 = ct35 > 0 ? ct35 + ct36 - ct37 : 0
                 const ct39 = ct35 < 0 ? Math.abs(ct35) - ct36 + ct37 : 0
                 const ct40a = 0, ct40b = ct39 - ct40a
-                calculated = { ct21, ct22, ct23, ct24, ct25, ct26, ct27, ct28, ct29, ct30, ct31, ct32, ct33, ct34, ct35, ct36, ct37, ct38, ct39, ct40a, ct40b }
+                const nguonDoanhThu = [
+                    'giao dịch được chọn',
+                    truHang > 0 ? `Đã trừ ${Math.round(truHang).toLocaleString('vi-VN')}đ hàng khách trả (hoá đơn điều chỉnh trong kỳ và phiếu trả của đơn không có hoá đơn)` : '',
+                    cauChuaTru(chuaTru.tien - chuaTru.vat),
+                ].filter(Boolean).join('. ')
+                calculated = { ct21, ct22, ct23, ct24, ct25, ct26, ct27, ct28, ct29, ct30, ct31, ct32, ct33, ct34, ct35, ct36, ct37, ct38, ct39, ct40a, ct40b, nguonDoanhThu }
             } else {
-                const cnkdRevenue = selectedTx.reduce((s, t) => s + (t.total || 0), 0)
                 /* Nhánh này TRƯỚC ĐÂY tính thuế vô điều kiện, không xét ngưỡng — trong khi nhánh
                  * lập cả kỳ thì có xét. Dùng CHUNG một hàm cho cả hai nhánh (thueCnkdCuaKy). */
-                const { startDate: dauKy, endDate: cuoiKy } = getPeriodDateRange(periodType, year, month, quarter)
-                const caKy = await prisma.transaction.aggregate({
-                    where: { status: { in: ['completed', 'partial'] }, ...theoNgayChungTu({ gte: dauKy, lte: cuoiKy }) },
-                    _sum: { total: true },
-                })
-                calculated = await thueCnkdCuaKy(prisma, year, dauKy, cuoiKy, cnkdRevenue,
-                    { doanhThuCaKy: Number(caKy?._sum?.total || 0), giaoDichChon: true })
+                calculated = await thueCnkdCuaKy(prisma, year, dauKyChon, cuoiKyChon,
+                    { chon: { ban: selectedTx.reduce((s, t) => s + (t.total || 0), 0), tru } })
             }
         } else {
             // Fallback: calculate from all transactions in period
@@ -1031,8 +1047,8 @@ router.put('/declarations/:id', authMiddleware, KHAI_GTGT, async (req: AuthReque
             if (existing && existing.formType === '01_CNKD') {
                 const { startDate, endDate } = getPeriodDateRange(existing.periodType, existing.year,
                     existing.month ?? undefined, existing.quarter ?? undefined)
-                const kq = await thueCnkdCuaKy(prisma, existing.year, startDate, endDate,
-                    Number(updateData.cnkdRevenue ?? existing.cnkdRevenue) || 0, {
+                const kq = await thueCnkdCuaKy(prisma, existing.year, startDate, endDate, {
+                        nhapTay: Number(updateData.cnkdRevenue ?? existing.cnkdRevenue) || 0,
                         tyLeGtgtPct: updateData.cnkdVatRate ?? existing.cnkdVatRate,
                         tyLeTncnPct: updateData.cnkdPitRate ?? existing.cnkdPitRate,
                     })
@@ -2629,11 +2645,11 @@ router.post('/auto-journal', authMiddleware, TAO_BUT_TOAN, async (req: AuthReque
         const _hkdKhongKhauTru = _bt === 'household' || _bt === 'individual'
 
         // ═══ 1. TRANSACTIONS → Revenue + VAT + COGS journal entries ═══
-        const txs = await prisma.transaction.findMany({
-            where: { status: { in: ['completed', 'partial'] }, AND: [theoNgayChungTu({ gte: start, lte: end })] },
+        const txs = await boTraHetKhongPhieu(prisma, await prisma.transaction.findMany({
+            where: { status: { in: PHIEU_CO_DOANH_THU }, AND: [theoNgayChungTu({ gte: start, lte: end })] },
             include: { payments: true, items: { include: { product: { select: { costPrice: true } } } } },
             orderBy: { createdAt: 'asc' },
-        })
+        }))
 
         const khongGhiDuoc: LoiBut[] = []   // bút toán bán hàng không ghi được, kèm lý do — trả về để người bấm biết
         for (const tx of txs) {
@@ -3851,23 +3867,14 @@ router.get('/hkd/s1', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Re
         const year = Number(req.query.year) || new Date().getFullYear()
         const month = req.query.month ? Number(req.query.month) : undefined
         const { start, end } = hkdDateRange(year, month)
-        // Filter by transactionDate if set, otherwise by createdAt
-        const txs = await p.transaction.findMany({
-            where: {
-                status: { in: ['completed', 'partial'] },
-                OR: [
-                    { transactionDate: { gte: start, lte: end } },
-                    { transactionDate: null, createdAt: { gte: start, lte: end } },
-                ]
-            },
-            orderBy: [{ transactionDate: 'desc' }, { createdAt: 'desc' }],
+        // Đọc THEO LÔ, cột hẹp: cả năm là vài chục nghìn phiếu, kéo nguyên bản ghi một lượt thì tràn bộ nhớ máy chủ (lib/soHoKinhDoanh)
             /* Hình thức thanh toán thật nằm ở bảng `Payment`. `Transaction` KHÔNG có cột
              * `paymentMethod` (cột đó thuộc OnlineOrder/EInvoice), nên trước đây cột "Phương thức
              * TT" của sổ doanh thu đọc `t.paymentMethod || 'cash'` ⇒ undefined ⇒ **mọi phiếu đều
-             * hiện 'cash'**, kể cả chuyển khoản. Sổ thuế không được nói chắc điều mình không biết.
-             * Kỳ báo cáo bó trong 1 tháng nên thêm một phép nối là chấp nhận được. (21/08/2026) */
-            include: { payments: { select: { type: true } } },
-        })
+             * hiện 'cash'**, kể cả chuyển khoản. Sổ thuế không được nói chắc điều mình không biết. (21/08/2026) */
+        const txs = await docTheoLo(p.transaction, { status: { in: PHIEU_CO_DOANH_THU }, ...theoNgayChungTu({ gte: start, lte: end }) }, CHON_PHIEU_S1)
+        const khachTra = (await hangTraTrongKy(p, start, end)).phieu
+        const dieuChinh = await hoaDonDieuChinhCua(p, khachTra)
         // Phiếu nào ĐÃ XUẤT HOÁ ĐƠN ĐIỆN TỬ (issued/SENT) — để sổ doanh thu lọc được
         // "chỉ báo cáo hoá đơn đã xuất". Bảng EInvoice có thể chưa tồn tại ở store
         // chưa dùng HĐĐT → lỗi thì coi như chưa phiếu nào có hoá đơn.
@@ -3883,7 +3890,8 @@ router.get('/hkd/s1', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Re
                     // đặt SIGNED rồi SENT (xem schema: DRAFT|SIGNED|SENT|CANCELLED|…).
                     // Lọc nhầm khiến hóa đơn đã ký nhưng chưa gửi bị coi là chưa xuất,
                     // và sổ doanh thu hộ kinh doanh ghi sai cả cột số hóa đơn.
-                    where: { transactionId: { in: ids.slice(i, i + CHUNK) }, status: { in: ['SIGNED', 'SENT'] } },
+                    // Tờ điều chỉnh hiện ở dòng khách trả hàng; dòng bán giữ số của tờ gốc
+                    where: { transactionId: { in: ids.slice(i, i + CHUNK) }, status: { in: ['SIGNED', 'SENT'] }, invoiceType: { notIn: ['ADJUSTMENT', 'RETURN'] } },
                     select: { transactionId: true, invoiceNumber: true, invoiceSymbol: true, issuedAt: true },
                     orderBy: { issuedAt: 'asc' },
                 })
@@ -3904,22 +3912,47 @@ router.get('/hkd/s1', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Re
             const loai = [...new Set(rows.map(r => String(r?.type || '').trim().toLowerCase()).filter(Boolean))]
             return loai.join('+')
         }
-        const rows = txs.map((t: any, i: number) => ({
-            stt: i + 1,
-            id: t.id,
-            daXuatHD: hdMap.has(t.id),
-            soHoaDonDT: hdMap.get(t.id) || '',
-            ngay: fmtDate(getDate(t)),
-            soChungTu: t.receiptNumber || '',
-            customerName: t.customerName || '',
-            soHoaDonVAT: t.vatInvoiceNumber || '',
-            doanhThuChuaThue: t.subtotal || 0,
-            chietKhau: t.discount || 0,
-            thueGTGT: t.tax || 0,
-            doanhThuThuan: (t.subtotal || 0) - (t.discount || 0),
-            tongThu: t.total || 0,
-            phuongThucTT: phuongThuc(t),
+        const dongBan = txs.map((t: any) => {
+            const giam = giamGiaS2c(t)      // `discount` có thể là phần trăm
+            return {
+                luc: getDate(t),
+                id: t.id,
+                daXuatHD: hdMap.has(t.id),
+                soHoaDonDT: hdMap.get(t.id) || '',
+                ngay: fmtDate(getDate(t)),
+                soChungTu: t.receiptNumber || '',
+                customerName: t.customerName || '',
+                soHoaDonVAT: t.vatInvoiceNumber || '',
+                doanhThuChuaThue: t.subtotal || 0,
+                chietKhau: giam,
+                thueGTGT: t.tax || 0,
+                doanhThuThuan: (t.subtotal || 0) - giam,
+                tongThu: t.total || 0,
+                phuongThucTT: phuongThuc(t),
+            }
+        })
+        /* KHÁCH TRẢ HÀNG (31/12/2026): mỗi phiếu trả một dòng ÂM ở ngày trả; phiếu bán giữ nguyên số ở ngày bán, kể cả khi trả hết (lib/doanhThuThue).
+         * «Đã xuất hoá đơn» của dòng này = đã có hoá đơn điều chỉnh. */
+        const dongTra = khachTra.map(x => ({
+            luc: x.luc,
+            id: `tra:${x.ma}`,
+            laHangTra: true,
+            soPhieuBan: x.soBan,
+            daXuatHD: dieuChinh.has(x.ma),
+            soHoaDonDT: [dieuChinh.get(x.ma)?.kyHieu, dieuChinh.get(x.ma)?.so].filter(Boolean).join(' '),
+            ngay: fmtDate(x.luc),
+            soChungTu: x.ma,
+            customerName: x.khach || '',
+            soHoaDonVAT: '',
+            doanhThuChuaThue: -(x.tien - x.vat),
+            chietKhau: 0,
+            thueGTGT: -x.vat,
+            doanhThuThuan: -(x.tien - x.vat),
+            tongThu: -x.tien,
+            phuongThucTT: '',
         }))
+        const rows = [...dongBan, ...dongTra].sort((a, b) => new Date(b.luc).getTime() - new Date(a.luc).getTime())
+            .map(({ luc: _luc, ...r }, i) => ({ stt: i + 1, ...r }))
 
         const summary = {
             tongDoanhThu: rows.reduce((s: number, r: any) => s + r.doanhThuChuaThue, 0),
@@ -3928,8 +3961,9 @@ router.get('/hkd/s1', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Re
             tongThueGTGT: rows.reduce((s: number, r: any) => s + r.thueGTGT, 0),
             tongDoanhThuThuan: rows.reduce((s: number, r: any) => s + r.doanhThuThuan, 0),
             tongThu: rows.reduce((s: number, r: any) => s + r.tongThu, 0),
-            soPhieu: rows.length,
-            soPhieuDaXuatHD: rows.filter((r: any) => r.daXuatHD).length,
+            soPhieu: dongBan.length,
+            soPhieuDaXuatHD: dongBan.filter((r: any) => r.daXuatHD).length,
+            soPhieuTra: dongTra.length,
         }
         res.json({ success: true, data: { rows, summary, year, month } })
     } catch (err) { console.error('GET /hkd/s1:', err); res.status(500).json({ success: false, error: 'Internal server error' }) }
@@ -3956,7 +3990,7 @@ router.get('/hkd/s2', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Re
             include: { items: { include: { product: CHON_HANG_DONG_NHAP } } },
             orderBy: [{ transactionDate: 'asc' }, { createdAt: 'asc' }]
         })
-        const sales = xepTheoNgayChungTu(await docTheoLo(p.transaction, { status: { in: ['completed', 'partial'] }, ...orDateFilter() }, CHON_PHIEU_S2D))
+        const sales = xepTheoNgayChungTu(await docTheoLo(p.transaction, { status: { in: PHIEU_CO_DOANH_THU }, ...orDateFilter() }, CHON_PHIEU_S2D))
         // Phiếu bán nào ĐÃ XUẤT HOÁ ĐƠN ĐIỆN TỬ → để sổ S2d lọc "chỉ dòng đã có
         // hoá đơn" (đối chiếu với tồn kho thuế: chỉ chứng từ có hoá đơn mới tính).
         const hdSet = new Set<string>()
@@ -4036,6 +4070,19 @@ router.get('/hkd/s2', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Re
                 dienGiai: `Trả hàng cho ${t.supplierName || 'NCC'}`,
             })
         }
+        // Hàng khách trả đã vào lại kho: nhập theo giá vốn, ngày nhập lại. Có hoá đơn = phiếu trả đã có hoá đơn điều chỉnh
+        const nhapLai = await hangTraNhapKho(p, (await hangTraTrongKy(p, start, end)).mon)
+        const dieuChinh = await hoaDonDieuChinhCua(p, nhapLai)
+        for (const t of nhapLai) {
+            rows.push({
+                stt: idx++, ngay: fmtDate(t.luc), soChungTu: t.ma, supplierName: '', type: 'sale_return',
+                maHang: t.sku, tenHangHoa: t.ten, dvt: t.dvt,
+                nhapSoLuong: t.nhapLai, nhapDonGia: t.giaVon / t.nhapLai, nhapThanhTien: t.giaVon,
+                xuatSoLuong: 0, xuatDonGia: 0, xuatThanhTien: 0,
+                coHoaDon: dieuChinh.has(t.ma), soHoaDon: dieuChinh.get(t.ma)?.so || '',
+                dienGiai: `Khách trả hàng - ${t.khach || 'Khách lẻ'}`,
+            })
+        }
         rows.sort((a, b) => a.ngay.localeCompare(b.ngay))
         rows.forEach((r, i) => r.stt = i + 1)
         const summary = {
@@ -4066,9 +4113,9 @@ router.get('/hkd/s2-summary', authMiddleware, XEM_THUE, async (req: AuthRequest,
         /* Phiếu nhập: CHỈ phiếu đã nhập xong (như sổ S2d) — bản trước cộng cả phiếu nháp, phiếu đang nhập và phiếu
          * đã huỷ vào tồn đầu kỳ / nhập trong kỳ; kỳ theo ngày chứng từ như phiếu bán. */
         const prevImports = await p.importReceipt.findMany({ where: { status: 'completed', ...orDate(veryOldStart, dauKyEnd) }, include: { items: true } })
-        const prevSales = await docTheoLo(p.transaction, { status: { in: ['completed', 'partial'] }, ...orDate(veryOldStart, dauKyEnd) }, CHON_PHIEU_TON)
+        const prevSales = await docTheoLo(p.transaction, { status: { in: PHIEU_CO_DOANH_THU }, ...orDate(veryOldStart, dauKyEnd) }, CHON_PHIEU_TON)
         const kyImports = await p.importReceipt.findMany({ where: { status: 'completed', ...orDate(kyStart, kyEnd) }, include: { items: true } })
-        const kySales = await docTheoLo(p.transaction, { status: { in: ['completed', 'partial'] }, ...orDate(kyStart, kyEnd) }, CHON_PHIEU_TON)
+        const kySales = await docTheoLo(p.transaction, { status: { in: PHIEU_CO_DOANH_THU }, ...orDate(kyStart, kyEnd) }, CHON_PHIEU_TON)
         // ImportReceiptItem key: productSku. TransactionItem key: sku
         const itemKey = (item: any) => item.productSku || item.sku || (item.productId ? item.productId.slice(-8).toUpperCase() : item.productName || '—')
         const ensure = (map: Record<string, any>, item: any) => {
@@ -4088,6 +4135,11 @@ router.get('/hkd/s2-summary', authMiddleware, XEM_THUE, async (req: AuthRequest,
         // Hàng trả nhà cung cấp: xuất theo giá đã nhập (cùng số với sổ chi tiết /hkd/s2)
         for (const t of await docHangTraNccTheoKy(p, { start: veryOldStart, end: dauKyEnd })) { const r = ensure(dauKyMap, t); r.sl -= t.soLuong; r.tt -= t.giaTri }
         for (const t of await docHangTraNccTheoKy(p, { start: kyStart, end: kyEnd })) { const r = ensure(xuatMap, t); r.sl += t.soLuong; r.tt += t.giaTri }
+        // Hàng khách trả đã vào lại kho: nhập theo giá vốn
+        for (const t of await hangTraNhapKho(p, (await hangTraTrongKy(p, veryOldStart, kyEnd)).mon)) {
+            const r = ensure(t.luc < kyStart ? dauKyMap : nhapMap, { productSku: t.sku, productName: t.ten, unit: t.dvt })
+            r.sl += t.nhapLai; r.tt += t.giaVon
+        }
         const allKeys = new Set([...Object.keys(dauKyMap), ...Object.keys(nhapMap), ...Object.keys(xuatMap)])
         const rowsRaw = Array.from(allKeys).sort().map((key) => {
             const dk = dauKyMap[key] || { maHang: key, tenHang: '', dvt: 'cái', sl: 0, tt: 0 }
@@ -4116,7 +4168,9 @@ router.get('/hkd/s3', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Re
         /* THEO LÔ + CỘT HẸP + TUẦN TỰ. Bản cũ đọc cả kỳ một lượt kèm NGUYÊN hàng Product cho từng
          * dòng hàng ⇒ chọn "Cả năm" (và tab Quyết toán thuế) làm sập máy chủ vì tràn heap
          * (12/11/2026, KENGISTORE ~25 nghìn phiếu). Xem lib/soHoKinhDoanh.ts. */
-        const txs = xepTheoNgayChungTu(await docTheoLo(p.transaction, { status: { in: ['completed', 'partial'] }, ...txOrDate }, CHON_PHIEU_S2C))
+        const txs = xepTheoNgayChungTu(await docTheoLo(p.transaction, { status: { in: PHIEU_CO_DOANH_THU }, ...txOrDate }, CHON_PHIEU_S2C))
+        // Hàng khách trả, đọc tới HÔM NAY: sổ chỉ ghi khoản trả trong kỳ, nhưng đơn sàn bán trong kỳ có thể được hoàn một phần ở kỳ sau
+        const tra = await hangTraTrongKy(p, start, new Date(Math.max(Date.now(), end.getTime())))
         /* CHỈ chi phí hiệu lực (lib/luatThueHKD.laChiPhiHieuLuc): bản cũ đọc MỌI phiếu chi trong kỳ —
          * kể cả phiếu TRẢ NỢ nhà cung cấp (tiền hàng đã vào giá vốn lúc bán ⇒ tính hai lần), hoá đơn
          * đầu vào CHỜ DUYỆT và phiếu đã huỷ. Chi phí phình ra thì "thu nhập chịu thuế" ở dòng (3) và
@@ -4130,7 +4184,7 @@ router.get('/hkd/s3', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Re
         try {
             phiSan = await docPhiSanTheoMaDon(p, txs.map((t: any) => maDonCuaPhieu(t.receiptNumber)).filter(Boolean) as string[])
         } catch (e: any) { console.error('GET /hkd/s3 phí sàn:', e?.message || e) }
-        const { rows, summary } = tinhSoS2c(txs, expenses, fmtDate, phiSan)
+        const { rows, summary } = tinhSoS2c(txs, expenses, fmtDate, phiSan, { dong: dongGiamSoS2c(tra, start, end, fmtDate), daTra: hangTraDonSan(tra) })
         res.json({ success: true, data: { rows, summary, year, month } })
     } catch (err) { console.error('GET /hkd/s3:', err); res.status(500).json({ success: false, error: 'Internal server error' }) }
 })
@@ -4446,7 +4500,7 @@ router.get('/hkd/s6', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Re
         let soPhieuKhongRoHinhThuc = 0      // trong kỳ
         let soPhieuKhongRoTruocKy = 0       // trước kỳ ⇒ số dư đầu kỳ có thể thiếu
         // Đầu kỳ tiền mặt
-        const prevTxs = await p.transaction.findMany({ where: { status: { in: ['completed', 'partial'] }, ...theoNgayChungTu({ lt: start }) }, select: CHON_TX })
+        const prevTxs = await p.transaction.findMany({ where: { status: { in: PHIEU_CO_DOANH_THU }, ...theoNgayChungTu({ lt: start }) }, select: CHON_TX })
         const prevExps = await p.expense.findMany({ where: { date: { lt: start } } })
         let tienMatDauKy = 0
         for (const t of prevTxs) {
@@ -4458,9 +4512,11 @@ router.get('/hkd/s6', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Re
             if (!chiBangTienMat(e)) continue
             tienMatDauKy += e.category === 'hkd_cash_thu' ? (e.amount||0) : -(e.amount||0)
         }
+        // Tiền mặt hoàn lại khách trả hàng: không nằm ở phiếu chi nào (lib/tienHoanKhach)
+        for (const x of await tienHoanKhach(p, { lt: start })) if (x.cach === 'cash') tienMatDauKy -= x.tien
         // Giao dịch tiền mặt trong kỳ
         /* Theo NGÀY BÁN (theoNgayChungTu), cùng mốc tồn đầu kỳ ngay trên — bản trước lọc theo ngày tạo mà in ngày bán. */
-        const txs = await p.transaction.findMany({ where: { status: { in: ['completed', 'partial'] }, ...theoNgayChungTu({ gte: start, lte: end }) }, orderBy: [{ transactionDate: 'asc' }, { createdAt: 'asc' }], select: CHON_TX })
+        const txs = await p.transaction.findMany({ where: { status: { in: PHIEU_CO_DOANH_THU }, ...theoNgayChungTu({ gte: start, lte: end }) }, orderBy: [{ transactionDate: 'asc' }, { createdAt: 'asc' }], select: CHON_TX })
         const expenses = await p.expense.findMany({ where: { date: { gte: start, lte: end } }, orderBy: { date: 'asc' } })
         const tmEvents: any[] = []
         for (const t of txs) {
@@ -4474,6 +4530,9 @@ router.get('/hkd/s6', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Re
             const isThu = e.category === 'hkd_cash_thu'
             const hdMatch = (e.description || '').match(/^\[([^\]]+)\]\s*(.+)$/)
             tmEvents.push({ id: e.id, rawDate: e.date, soChungTu: hdMatch ? hdMatch[1] : (isThu ? `THU-${e.id.slice(-6)}` : `CHI-${e.id.slice(-6)}`), dienGiai: hdMatch ? hdMatch[2] : (e.description || ''), thu: isThu ? e.amount : 0, chi: isThu ? 0 : e.amount, isManual: ['hkd_cash_thu','hkd_cash_chi'].includes(e.category) })
+        }
+        for (const x of await tienHoanKhach(p, { gte: start, lte: end })) {
+            if (x.cach === 'cash') tmEvents.push({ id: x.id, rawDate: x.luc, soChungTu: x.ma, dienGiai: `Hoàn tiền hàng trả - ${x.khach || 'Khách lẻ'}`, thu: 0, chi: x.tien, isManual: false })
         }
         tmEvents.sort((a, b) => new Date(a.rawDate).getTime() - new Date(b.rawDate).getTime())
         const tienMatRows: any[] = []; let tmBal = tienMatDauKy, tmThu = 0, tmChi = 0, sttTM = 1
@@ -4574,7 +4633,7 @@ router.get('/hkd/s7', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Re
         const [allTxs, allExp] = await Promise.all([
             /* Phải nạp `payments`: hình thức thanh toán THẬT nằm ở bảng đó, `Transaction` không có
              * cột `paymentMethod` (xem ghi chú dài ở `/hkd/s6`). (21/08/2026) */
-            p.transaction.findMany({ where: { status: { in: ['completed', 'partial'] }, ...txOrDate7 }, orderBy: [{ transactionDate: 'asc' }, { createdAt: 'asc' }], include: { payments: { select: { type: true, amount: true } } } }),
+            p.transaction.findMany({ where: { status: { in: PHIEU_CO_DOANH_THU }, ...txOrDate7 }, orderBy: [{ transactionDate: 'asc' }, { createdAt: 'asc' }], include: { payments: { select: { type: true, amount: true } } } }),
             p.expense.findMany({ where: { date: { gte: start, lte: end }, paidBy: { in: BANK_KEYWORDS } }, orderBy: { date: 'asc' } }),
         ])
         /* ⚠ SỬA 21/08/2026 — sổ tiền gửi này trước đây KHÔNG có một đồng tiền vào nào:
@@ -4601,8 +4660,10 @@ router.get('/hkd/s7', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Re
                 .filter((x: string) => TU_KHOA_NH.has(x))
             dongThuNH.push({ ngay: fmtDate(t.transactionDate || t.createdAt), soChungTu: t.receiptNumber || '', dienGiai: `Thu - ${t.customerName || 'Khách'}`, thu: tien, chi: 0, phuongThucTT: [...new Set(loai)].join('+') || 'bank' })
         }
+        const hoanQuaNH = (await tienHoanKhach(p, { gte: start, lte: end })).filter(x => x.cach !== 'cash')
         const items = [
             ...dongThuNH,
+            ...hoanQuaNH.map(x => ({ ngay: fmtDate(x.luc), soChungTu: x.ma, dienGiai: `Hoàn tiền hàng trả - ${x.khach || 'Khách lẻ'}`, thu: 0, chi: x.tien, phuongThucTT: 'bank_transfer' })),
             ...allExp.map((e: any) => ({ ngay: fmtDate(e.date), soChungTu: `CP-${e.id.slice(-6)}`, dienGiai: e.description || e.category || 'Chi', thu: 0, chi: e.amount || 0, phuongThucTT: e.paidBy || 'bank' })),
         ].sort((a, b) => a.ngay.localeCompare(b.ngay))
         let balance = 0
@@ -5165,6 +5226,9 @@ function zReportDayKey(input: any): Date | null {
     return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()))
 }
 
+/** Bộ lọc chi nhánh của người gọi (getBranchFilter) → phạm vi của lib/hangTraTrongKy. */
+const phamViCua = (bf: Record<string, any>) => bf.branchId ? { id: bf.branchId as string, laChinh: false, ten: null } : CA_CUA_HANG
+
 // GET /api/tax/z-reports/calculate?date=YYYY-MM-DD&registerId=...
 // Computes Z-Report figures from POS transactions for the given day.
 // Returns calculated values for the frontend to review before persisting.
@@ -5177,13 +5241,14 @@ router.get('/z-reports/calculate', authMiddleware, XEM_THUE, async (req: AuthReq
         const registerId = (req.query.registerId as string | undefined) || ''
         const day = zReportDayKey(dateStr)
         if (!day) return res.status(400).json({ success: false, error: 'date là bắt buộc (YYYY-MM-DD)' })
-        const dayStart = day
-        const dayEnd = new Date(day.getTime() + 24 * 60 * 60 * 1000 - 1)
+        // `day` là khoá lưu (00:00 UTC của ngày đó); số thì lấy theo NGÀY VIỆT NAM
+        const ngay = day.toISOString().slice(0, 10)
+        const dayStart = mocNgayLoc(ngay, 'dau'), dayEnd = mocNgayLoc(ngay, 'cuoi')
 
         const branchFilter = getBranchFilter(req as any)
         // Transactions for the day: prefer transactionDate, fall back to createdAt
         const txWhere: any = {
-            status: { in: ['completed', 'partial'] },
+            status: { in: PHIEU_CO_DOANH_THU },
             OR: [
                 { transactionDate: { gte: dayStart, lte: dayEnd } },
                 { transactionDate: null, createdAt: { gte: dayStart, lte: dayEnd } },
@@ -5201,7 +5266,7 @@ router.get('/z-reports/calculate', authMiddleware, XEM_THUE, async (req: AuthReq
         let cardSales = 0
         for (const tx of txs) {
             totalSales += Number(tx.total) || 0
-            totalDiscounts += Number(tx.discount) || 0
+            totalDiscounts += tienGiamGiaPhieu(tx)
             for (const p of (tx.payments || [])) {
                 const t = String(p.type || '').toLowerCase()
                 const amt = Number(p.amount) || 0
@@ -5210,20 +5275,11 @@ router.get('/z-reports/calculate', authMiddleware, XEM_THUE, async (req: AuthReq
             }
         }
 
-        // Returns: ReturnOrder refunded/processed during the day
-        const returns = await prisma.returnOrder.findMany({
-            where: {
-                status: { in: ['refunded', 'approved', 'processing', 'exchanged'] },
-                OR: [
-                    { refundedAt: { gte: dayStart, lte: dayEnd } },
-                    { processedAt: { gte: dayStart, lte: dayEnd } },
-                    { refundedAt: null, processedAt: null, createdAt: { gte: dayStart, lte: dayEnd } },
-                ],
-                ...branchFilter,
-            },
-        })
-        const totalReturns = returns.reduce((s: number, r: any) => s + (Number(r.totalRefund || r.refundAmount) || 0), 0)
-        const netSales = totalSales - totalReturns - totalDiscounts
+        /* Hàng khách trả trong ngày, cùng nguồn với tờ khai và báo cáo (lib/hangTraTrongKy): bản trước bỏ sót trả ở quầy ('completed') mà lại
+         * cộng cả vụ chưa hoàn tiền. `total` của phiếu đã trừ giảm giá ⇒ không trừ `totalDiscounts` lần nữa. */
+        const returns = (await hangTraTrongKy(prisma, dayStart, dayEnd, phamViCua(branchFilter))).phieu
+        const totalReturns = returns.reduce((s, r) => s + r.tien, 0)
+        const netSales = totalSales - totalReturns
 
         res.json({
             success: true,
@@ -5493,8 +5549,8 @@ router.post('/cit-declaration', authMiddleware, KHAI_TNDN, async (req: AuthReque
 })
 
 // GET /api/tax/cit-declaration/appendix/pl01-1?year=&quarter=
-// PL01-1: doanh thu theo nhóm hàng, lấy từ PHIẾU BÁN (chưa VAT). Sổ không ghi nhóm hàng, nên trả kèm doanh thu thuần trên sổ ([01] của
-// tờ khai) và phần chênh: chênh lớn là còn phiếu bán chưa vào sổ, hoặc có hàng trả / bút điều chỉnh trong quý.
+// PL01-1: doanh thu theo nhóm hàng, lấy từ PHIẾU BÁN (chưa VAT) trừ hàng khách trả theo ngày trả. Sổ không ghi nhóm hàng, nên trả kèm doanh thu
+// thuần trên sổ ([01] của tờ khai) và phần chênh: chênh lớn là còn phiếu bán, phiếu trả chưa vào sổ, hoặc có bút điều chỉnh trong quý.
 router.get('/cit-declaration/appendix/pl01-1', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
@@ -5507,7 +5563,7 @@ router.get('/cit-declaration/appendix/pl01-1', authMiddleware, XEM_THUE, async (
         const bf = getBranchFilter(req as any)
 
         const txs = await prisma.transaction.findMany({
-            where: { status: { in: ['completed', 'partial'] }, ...bf, ...theoNgayChungTu({ gte: txStart, lte: txEnd }) },
+            where: { status: { in: PHIEU_CO_DOANH_THU }, ...bf, ...theoNgayChungTu({ gte: txStart, lte: txEnd }) },
             // Chỉ lấy cột cần: cả quý là hàng chục nghìn dòng hàng, kéo theo nguyên bản ghi sản phẩm (mô tả, ảnh) là nặng máy
             select: {
                 total: true, tax: true,
@@ -5515,22 +5571,33 @@ router.get('/cit-declaration/appendix/pl01-1', authMiddleware, XEM_THUE, async (
             },
         })
 
-        const theoNhom = new Map<string, { categoryId: string; categoryName: string; quantity: number; revenue: number; discount: number; netRevenue: number; itemCount: number }>()
+        const theoNhom = new Map<string, { categoryId: string; categoryName: string; quantity: number; revenue: number; discount: number; returned: number; netRevenue: number; itemCount: number }>()
+        const nhomCua = (cat: { id: string; name: string } | null | undefined) => {
+            const key = cat?.id || 'other'
+            const r = theoNhom.get(key) ?? { categoryId: key, categoryName: cat?.name || 'Khác', quantity: 0, revenue: 0, discount: 0, returned: 0, netRevenue: 0, itemCount: 0 }
+            theoNhom.set(key, r)
+            return r
+        }
         let doanhThuPhieu = 0
         for (const tx of txs) {
             doanhThuPhieu += (tx.total || 0) - (tx.tax || 0)
             for (const it of tx.items || []) {
-                const cat = it.product?.category
-                const key = cat?.id || 'other'
-                const r = theoNhom.get(key) ?? { categoryId: key, categoryName: cat?.name || 'Khác', quantity: 0, revenue: 0, discount: 0, netRevenue: 0, itemCount: 0 }
+                const r = nhomCua(it.product?.category)
                 r.quantity += it.quantity || 0
                 r.revenue += (it.unitPrice || 0) * (it.quantity || 0)
                 r.discount += it.discount || 0
                 r.netRevenue += it.lineTotal || 0
                 r.itemCount += 1
-                theoNhom.set(key, r)
             }
         }
+        const tra = await hangTraTrongKy(prisma, txStart, txEnd, phamViCua(bf))
+        for (const p of tra.phieu) doanhThuPhieu -= p.tien - p.vat
+        const coTien = tra.mon.filter(m => m.tien)
+        const hangTraLai: any[] = coTien.length ? await prisma.product.findMany({
+            where: { id: { in: [...new Set(coTien.map(m => m.productId))] } }, select: { id: true, category: { select: { id: true, name: true } } },
+        }) : []
+        const nhomTheoHang = new Map<string, any>(hangTraLai.map(h => [h.id, h.category]))
+        for (const m of coTien) { const r = nhomCua(nhomTheoHang.get(m.productId)); r.returned += m.tien; r.netRevenue -= m.tien }
         const rows = [...theoNhom.values()].sort((a, b) => b.netRevenue - a.netRevenue).map((r, i) => ({ stt: i + 1, ...r }))
 
         // Giảm giá / phụ thu tính trên CẢ phiếu không thuộc nhóm hàng nào: để riêng một dòng cho tổng khớp tiền phiếu
@@ -5554,6 +5621,7 @@ router.get('/cit-declaration/appendix/pl01-1', authMiddleware, XEM_THUE, async (
                     totalQuantity: rows.reduce((s, r) => s + r.quantity, 0),
                     totalRevenue: rows.reduce((s, r) => s + r.revenue, 0),
                     totalDiscount: rows.reduce((s, r) => s + r.discount, 0),
+                    totalReturned: rows.reduce((s, r) => s + r.returned, 0),
                     totalNetRevenue: total,
                     transactionCount: txs.length,
                 },
