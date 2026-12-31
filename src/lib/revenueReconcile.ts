@@ -542,10 +542,10 @@ export async function doiChieuBaChieu(
         ruiRo.push({
             ma: 'tra-hang-chua-dieu-chinh-hoa-don',
             muc: 'vua',
-            tieuDe: `${lechTra!.choDieuChinh.length} lần khách trả hàng chưa có hoá đơn điều chỉnh (${choDieuChinh.toLocaleString('vi-VN')}đ)`,
-            vaSao: 'Hàng đã nhận lại, sổ đã giảm doanh thu, nhưng hoá đơn bán vẫn giữ nguyên số cũ. Cơ quan thuế nhìn theo hoá đơn, nên phần này vẫn bị tính là đã bán cho tới khi có hoá đơn điều chỉnh.',
+            tieuDe: `${lechTra!.choDieuChinh.length} lần khách trả hàng, giảm giá sau bán chưa có hoá đơn điều chỉnh (${choDieuChinh.toLocaleString('vi-VN')}đ)`,
+            vaSao: 'Sổ đã giảm doanh thu theo phiếu trả, phiếu giảm giá, nhưng hoá đơn bán vẫn giữ nguyên số cũ. Cơ quan thuế nhìn theo hoá đơn, nên phần này vẫn bị tính là đã bán cho tới khi có hoá đơn điều chỉnh.',
             canCu: 'Điều 10 Thông tư 91/2026/TT-BTC: khách trả lại hàng thì người bán lập hoá đơn điều chỉnh, khai vào kỳ của chính tờ điều chỉnh.',
-            canLam: 'Vào Hoá Đơn Điện Tử → Cần điều chỉnh, lập hoá đơn điều chỉnh cho từng phiếu trả.',
+            canLam: 'Vào Hoá Đơn Điện Tử → Cần điều chỉnh, lập hoá đơn điều chỉnh cho từng phiếu.',
             soTien: choDieuChinh,
         })
     }

@@ -1222,10 +1222,10 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
     const choDieuChinh = lechTra?.choDieuChinh ?? []
     if (choDieuChinh.length > 0) canhBao.push({
         code: 'tra-hang-chua-dieu-chinh-hoa-don', muc: 'vua',
-        tieuDe: `${choDieuChinh.length} lần khách trả hàng mà hóa đơn đã xuất chưa được điều chỉnh`,
-        chiTiet: `Hàng khách trả trong kỳ ${vnd(cong(choDieuChinh, p => p.tien))} ₫ (gồm thuế) vẫn nằm nguyên trên hóa đơn đã phát hành. Doanh thu và thuế đầu ra chỉ được giảm khi có hóa đơn điều chỉnh.`,
+        tieuDe: `${choDieuChinh.length} lần khách trả hàng, giảm giá sau bán mà hóa đơn đã xuất chưa được điều chỉnh`,
+        chiTiet: `Hàng khách trả và tiền giảm sau bán trong kỳ ${vnd(cong(choDieuChinh, p => p.tien))} ₫ (gồm thuế) vẫn nằm nguyên trên hóa đơn đã phát hành. Doanh thu và thuế đầu ra chỉ được giảm khi có hóa đơn điều chỉnh.`,
         canCu: 'Điều 10 Thông tư 91/2026/TT-BTC — hàng bán bị trả lại thì người bán lập hóa đơn điều chỉnh, kê khai vào kỳ của chính tờ điều chỉnh.',
-        canLam: 'Vào Hoá Đơn Điện Tử → Cần điều chỉnh, lập hóa đơn điều chỉnh cho từng phiếu trả.',
+        canLam: 'Vào Hoá Đơn Điện Tử → Cần điều chỉnh, lập hóa đơn điều chỉnh cho từng phiếu.',
         tienRuiRo: null, soLuong: choDieuChinh.length,
         viDu: choDieuChinh.slice(0, 5).map(p => `${p.ma} · phiếu bán ${p.soBan} · ${vnd(p.tien)} ₫`),
     })

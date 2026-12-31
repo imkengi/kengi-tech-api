@@ -56,6 +56,7 @@ function khop(dong: any, where: any): boolean {
     return Object.entries(where).every(([k, dk]: [string, any]) => {
         if (k === 'OR') return dk.some((w: any) => khop(dong, w))
         if (k === 'AND') return dk.every((w: any) => khop(dong, w))
+        if (k === 'NOT') return !khop(dong, dk)
         return khopGiaTri(dong[k], dk)
     })
 }
@@ -330,14 +331,15 @@ async function main() {
             viecMau({ ma: 'vu-tra-chua-khieu-nai', mucDo: 'khan', soLuong: 2 }), viecMau({ ma: 'khieu-nai-thua', mucDo: 'canhBao', soLuong: 1 }),
             viecMau({ ma: 'hang-hoan-chua-nhan', mucDo: 'nhac', soLuong: 6 }),
         ])
-        const san = await chay({ onlineOrder: [{ id: 'o1' }], returnOrder: [{ id: 'rt1', createdAt: TRONG }, { id: 'rt2', createdAt: NGOAI }] }, { viec })
+        const san = await chay({ onlineOrder: [{ id: 'o1' }], returnOrder: [{ id: 'rt1', createdAt: TRONG }, { id: 'rt2', createdAt: NGOAI },
+            { id: 'rt3', code: 'RT-0003', status: 'cancelled', createdAt: TRONG }, { id: 'gg1', code: 'GG-0001', status: 'completed', createdAt: TRONG }] }, { viec })
         ok('8a. Cửa hàng có đơn sàn ⇒ coBanOnline; vụ trả chưa khiếu nại 2 (đỏ), khiếu nại thua 1 (vàng)',
             san.kq.coBanOnline === true && kh(san.kq, 'traHang', 'tra-chua-khieu-nai')?.mau === 'do' && kh(san.kq, 'traHang', 'tra-khieu-nai-thua')?.mau === 'vang', qt(san.kq, 'traHang').khau)
         ok('8b. Hàng hoàn đang về mức "nhắc" ⇒ màu đang chạy (việc của ĐVVC), chưa phải việc của cửa hàng', kh(san.kq, 'traHang', 'tra-hang-dang-ve')?.so === 6 && kh(san.kq, 'traHang', 'tra-hang-dang-ve')?.mau === 'chay')
         const lau = await chay({ onlineOrder: [{ id: 'o1' }] }, { viec: boViec([viecMau({ ma: 'hang-hoan-chua-nhan', mucDo: 'canhBao', soLuong: 6, tieuDe: '6 kiện hàng hoàn chưa thấy video mở hàng — 2 kiện quá 14 ngày' })]) })
         ok('8c. …có kiện quá 14 ngày (việc lên mức cảnh báo) ⇒ vàng + câu của «Việc cần làm»',
             kh(lau.kq, 'traHang', 'tra-hang-dang-ve')?.mau === 'vang' && /quá 14 ngày/.test(kh(lau.kq, 'traHang', 'tra-hang-dang-ve')?.ghiChu?.[0] || ''))
-        ok('8d. Phiếu trả lập trong kỳ = 1, màu TRUNG TÍNH (con số gộp không nói được xong hay chưa)', kh(san.kq, 'traHang', 'tra-trong-ky')?.so === 1 && kh(san.kq, 'traHang', 'tra-trong-ky')?.mau === 'trong')
+        ok('8d. Phiếu trả lập trong kỳ = 1 (không đếm phiếu đã huỷ, phiếu giảm giá sau bán), màu TRUNG TÍNH (con số gộp không nói được xong hay chưa)', kh(san.kq, 'traHang', 'tra-trong-ky')?.so === 1 && kh(san.kq, 'traHang', 'tra-trong-ky')?.mau === 'trong')
         const quay = await chay({ returnOrder: [{ id: 'rt1', createdAt: TRONG }] }, { viec })
         ok('8e. Cửa hàng KHÔNG có đơn sàn ⇒ không vẽ các khâu vụ trả trên sàn, chỉ còn phiếu trả tại cửa hàng; coBanOnline = false',
             quay.kq.coBanOnline === false && qt(quay.kq, 'traHang').khau.map(k => k.khoa).join() === 'tra-trong-ky', qt(quay.kq, 'traHang').khau.map(k => k.khoa))

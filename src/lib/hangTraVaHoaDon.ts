@@ -166,5 +166,5 @@ export async function hangTraKhiKhai(prisma: any, congTy: boolean, ky: { startDa
 
 /** Câu nói kèm số doanh thu khi còn hàng trả chưa được trừ ('' khi không có). */
 export const cauChuaTru = (tienChuaThue: number) => tienChuaThue > 0
-    ? `Còn ${Math.round(tienChuaThue).toLocaleString('vi-VN')}đ hàng khách trả chưa trừ vì chưa có hoá đơn điều chỉnh — lập ở Hoá Đơn Điện Tử → Cần điều chỉnh, tờ điều chỉnh lập ngày nào thì trừ vào kỳ đó`
+    ? `Còn ${Math.round(tienChuaThue).toLocaleString('vi-VN')}đ hàng khách trả, giảm giá sau bán chưa trừ vì chưa có hoá đơn điều chỉnh — lập ở Hoá Đơn Điện Tử → Cần điều chỉnh, tờ điều chỉnh lập ngày nào thì trừ vào kỳ đó`
     : ''

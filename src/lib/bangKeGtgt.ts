@@ -12,7 +12,7 @@ import { mocNgayLoc } from './vnTime'
 import { docTheoLo, theoNgayChungTu } from './soHoKinhDoanh'
 import { TRANG_THAI_BAN } from './sucKhoeTaiChinhKhach'
 import { docHoaDonTraNcc, docPhieuTraChoHoaDon } from './traHangNcc'
-import { boTraHetKhongPhieu } from './traHangPhieu'
+import { boTraHetKhongPhieu, laPhieuGiamGia } from './traHangPhieu'
 import { PHIEU_CO_DOANH_THU } from './doanhThuThue'
 import { hangTraTrongKy } from './hangTraTrongKy'
 import { hoaDonDieuChinhCua, xepTheoHoaDon } from './hangTraVaHoaDon'
@@ -158,6 +158,8 @@ export async function bangKeMuaVao(prisma: any, q: any) {
 export interface DongBanRa {
     /** sale = phiếu bán · return = khách trả hàng có hoàn thuế (ghi âm, kèm số hoá đơn điều chỉnh nếu đã lập) · adjustment = hoá đơn điều chỉnh đã duyệt */
     kind: 'sale' | 'return' | 'adjustment'
+    /** Dòng 'return' này là giảm giá sau bán (phiếu GG-), khách không trả hàng */
+    giamGia?: boolean
     documentNo: string
     invoiceNo: string | null
     invoiceSymbol: string | null
@@ -233,7 +235,7 @@ export async function bangKeBanRa(prisma: any, q: any) {
             const ma = maTra(e.reference), dau = String(e.debitAccount).startsWith('3331') ? -1 : 1
             const giaTri = dau * (tienHang.get(`RET-${ma}`) ?? 0), thue = dau * r0(e.amount), to = dau < 0 ? toDieuChinh.get(ma) : undefined
             rows.push({
-                kind: 'return', documentNo: ma, invoiceNo: chu(to?.so) || null, invoiceSymbol: chu(to?.kyHieu) || null, date: e.date,
+                kind: 'return', ...(laPhieuGiamGia(ma) && { giamGia: true }), documentNo: ma, invoiceNo: chu(to?.so) || null, invoiceSymbol: chu(to?.kyHieu) || null, date: e.date,
                 customerName: phieuTra.get(ma)?.customerName || '', customerTaxCode: '',
                 goodsValue: giaTri, vatRate: suyThueSuat(giaTri, thue), vatAmount: thue,
             })

@@ -6,6 +6,7 @@
  *    - Tiền hàng trả (gồm VAT) và số lượng: theo ngày của phiếu trả, như bút toán RET-.
  *    - Giá vốn: theo ngày hàng NHẬP LẠI kho, như RETCOGS-. Hàng hỏng, hàng chưa nhập lại thì vốn đã mất ⇒ không trừ.
  *
+ *  Phiếu GIẢM GIÁ sau bán (mã GG-, lib/giamGiaHangBan) nằm chung ở đây: có tiền, không có số lượng và giá vốn.
  *  Phiếu trả được tính: TRANG_THAI_TRA_VAO_SO, bỏ phiếu nào có phiếu bán gốc mà báo cáo không cộng (đơn sàn hoàn tiền thường đã đảo phiếu bán thành
  *  'voided'). KHÔNG dùng boPhieuTraDonSanDaHuy (lib/traHangPhieu) cho việc này: hàm đó soi SỔ, giữ phiếu trả khi phiếu bán đã huỷ mà SALE- chưa đảo.
  * ═══════════════════════════════════════════════════════════════════════════════ */
@@ -13,7 +14,7 @@ import { tienGiamGiaPhieu } from './autoJournal'
 import { maDonTuPhieuTra } from './donHoanTienSan'
 import { DA_VAO_KHO_HU, ghiChuLoHu } from './hangHuKhachTra'
 import { CA_CUA_HANG, PhamViBaoCao, whereChiNhanh } from './phamViBaoCao'
-import { TRANG_THAI_TRA_VAO_SO, nguonPhieuTra, nguonThatCuaCacPhieuTra, traHangTheoPhieu } from './traHangPhieu'
+import { TRANG_THAI_TRA_VAO_SO, laPhieuGiamGia, nguonPhieuTra, nguonThatCuaCacPhieuTra, traHangTheoPhieu } from './traHangPhieu'
 
 /** Chứng từ mà một khoản hàng trả thuộc về */
 export interface ChungTuTra {
@@ -124,8 +125,10 @@ export async function hangTraTrongKy(prisma: any, tu: Date, den: Date, pv: PhamV
         // Tiền hoàn đã trừ phần giảm giá cả phiếu, thành tiền dòng bán thì chưa ⇒ quy về cùng thước để trả hết là mặt hàng về đúng 0
         const giam = t ? tienGiamGiaPhieu(t) : 0
         const quyVe = t?.subtotal > giam ? t.subtotal / (t.subtotal - giam) : 1
-        const coGia = cacMon.some((i: any) => i.quantity * i.unitPrice > 0)
-        const phan = (i: any): number => coGia ? i.quantity * i.unitPrice : i.quantity
+        // Phiếu giảm giá sau bán không có số lượng: đơn giá là số tiền bớt của cả dòng
+        const giaTri = (i: any): number => laPhieuGiamGia(r.code) ? i.unitPrice : i.quantity * i.unitPrice
+        const coGia = cacMon.some((i: any) => giaTri(i) > 0)
+        const phan = (i: any): number => coGia ? giaTri(i) : i.quantity
         const tongPhan = cacMon.reduce((s: number, i: any) => s + phan(i), 0)
         if (tongPhan > 0) for (const i of cacMon) ghi(ct, r.createdAt, i.productId, { tien: Math.round((tien - vat) * (phan(i) / tongPhan) * quyVe) })
 

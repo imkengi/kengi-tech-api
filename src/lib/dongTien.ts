@@ -41,7 +41,7 @@
 import { laChungTuMisa } from './cuaHangGuong'
 import { docNgayThuPhieuRiengKV, docPhieuThuRiengKV, laPhieuThuRiengKV, type PhieuThuRiengKV } from './phieuThuKiotViet'
 import { tienHoanKhach, type TienHoanKhach } from './tienHoanKhach'
-import { traHangTheoPhieu } from './traHangPhieu'
+import { laPhieuGiamGia, traHangTheoPhieu } from './traHangPhieu'
 
 export type Chieu = 'thu' | 'chi'
 export type NhomTien = 'ban-hang' | 'thu-no' | 'thu-khac' | 'tra-ncc' | 'nhap-hang' | 'luong' | 'chi-phi' | 'hoan-tien' | 'chuyen-rut'
@@ -468,10 +468,10 @@ export function tinhDongTien(v: DauVaoDongTien): KetQuaDongTien {
         const pt = phuongThucThanhToan(h.cach)
         dong.push({
             id: `rt:${h.id}`, chieu: 'chi', nhom: 'hoan-tien', ngay, luc: h.luc.toISOString(), tien: h.tien,
-            moTa: `Hoàn tiền trả hàng${h.khach ? ` — ${h.khach}` : ''}`, doiTac: h.khach, ma: h.ma,
+            moTa: `Hoàn tiền ${laPhieuGiamGia(h.ma) ? 'giảm giá sau bán' : 'trả hàng'}${h.khach ? ` — ${h.khach}` : ''}`, doiTac: h.khach, ma: h.ma,
             phuongThuc: pt, theoPhuongThuc: motPT(pt, h.tien), nguon: 'tra-hang', trangThai: 'hieu-luc',
             tinhTong: true, refId: h.id, khachId: h.khachId, taiKhoanId: null,
-            ...(h.soBan ? { ghiChu: `Trả hàng của phiếu bán ${h.soBan}.` } : {}),
+            ...(h.soBan ? { ghiChu: `${laPhieuGiamGia(h.ma) ? 'Giảm giá' : 'Trả hàng'} của phiếu bán ${h.soBan}.` } : {}),
         })
     }
 

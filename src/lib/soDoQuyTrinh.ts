@@ -27,6 +27,7 @@
 
 import { TRANG_THAI_TINH } from './tinhLaiTongMuaKhach'
 import { demPhieuXuatHoaDonLoi, NGAY_SOI_LOI_HD, TRAN_LOI_HD } from './demHoaDonDienTu'
+import { DAU_MA_GIAM_GIA } from './traHangPhieu'
 import type { KetQuaViecCanLam, ViecCanLam } from './viecCanLam'
 
 export type MauKhau = 'do' | 'vang' | 'chay' | 'xanh' | 'trong' | 'xam'
@@ -535,7 +536,7 @@ export async function tinhSoDoQuyTrinh(prisma: any, ts: ThamSoSoDo): Promise<Ket
             }))
         }
         if (coPhieuTra) {
-            const trongKyTra = await b.doc('Phiếu trả hàng', () => prisma.returnOrder.count({ where: { createdAt: trongKy } }))
+            const trongKyTra = await b.doc('Phiếu trả hàng', () => prisma.returnOrder.count({ where: { createdAt: trongKy, status: { not: 'cancelled' }, NOT: { code: { startsWith: DAU_MA_GIAM_GIA } } } }))
             ds.push(khau({
                 // màu trung tính: phiếu trả tại quầy ghi là xong ngay, phiếu trả sàn thì còn dài — một con số gộp không kết luận được gì
                 khoa: 'tra-trong-ky', ten: 'Phiếu trả đã ghi', so: trongKyTra, mau: 'trong',

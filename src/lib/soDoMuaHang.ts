@@ -19,6 +19,7 @@
 // ═══════════════════════════════════════════════════════════════════════════════
 
 import { tinhSucKhoeTaiChinh, tapPhieuNoThat, type PhieuNo } from './sucKhoeTaiChinhKhach'
+import { PHIEU_TRA_KHONG_TINH } from './traHangPhieu'
 
 const TRAN_PHIEU = 3000
 const TRAN_NO = 3000
@@ -206,13 +207,13 @@ export async function soDoMuaHang(prisma: any, khachId: string, opts: { soThang?
     const phieuDaCoPhieuTra = new Set<string>()
     for (let i = 0; i < soPhieu.length; i += KHOI) {
         const ds: any[] = await prisma.returnOrder.findMany({
-            where: { originalInvoice: { in: soPhieu.slice(i, i + KHOI) }, status: { not: 'rejected' } },
+            where: { originalInvoice: { in: soPhieu.slice(i, i + KHOI) }, status: { notIn: PHIEU_TRA_KHONG_TINH } },
             select: { code: true, originalInvoice: true, status: true, reason: true, createdAt: true, items: { select: { productId: true, productName: true, quantity: true, returnReason: true } } },
         })
         for (const r of ds) {
             phieuDaCoPhieuTra.add(r.originalInvoice)
             for (const it of r.items || []) {
-                if (!(Number(it.quantity) > 0)) continue
+                if (!(Number(it.quantity) > 0)) continue   // phiếu giảm giá sau bán: món ghi số lượng 0, không có hàng nào về
                 suCo.push({
                     loai: 'tra', ma: r.code, ngay: new Date(r.createdAt).toISOString(), p: it.productId || null, ten: it.productName || null,
                     sl: Number(it.quantity), lyDo: it.returnReason || r.reason || null, trangThai: String(r.status), xong: null, dangSua: false,

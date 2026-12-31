@@ -41,6 +41,17 @@ export const cachChiTienCuaPhieuTra = (refundMethod: string | null | undefined):
  *  ghi sổ hỏng thì không nơi nào báo, dù log hứa "vào Đối chiếu sổ sách để ghi bù"). Sàn 'approved' / 'pending' chưa ghi. */
 export const TRANG_THAI_TRA_VAO_SO = ['refunded', 'exchanged', 'completed']
 
+/** PHIẾU GIẢM GIÁ HÀNG BÁN (31/12/2026, lib/giamGiaHangBan): bớt tiền sau khi đã bán, hàng khách vẫn giữ. Cũng là một dòng ReturnOrder để tiền, nợ, sổ,
+ *  thuế, hoá đơn điều chỉnh đi chung đường với hàng trả; khác ở đầu mã này, mỗi món quantity = 0 và unitPrice = số tiền giảm của cả dòng. */
+export const DAU_MA_GIAM_GIA = 'GG-'
+export const laPhieuGiamGia = (ma: string | null | undefined): boolean => String(ma || '').startsWith(DAU_MA_GIAM_GIA)
+/** Chữ dùng ở sổ, bảng kê, dòng tiền: phiếu này là khách trả hàng hay giảm giá sau bán. */
+export const tenPhieuTra = (ma: string | null | undefined): string => laPhieuGiamGia(ma) ? 'Giảm giá hàng bán' : 'Khách trả hàng'
+/** Câu chặn huỷ / sửa / chuyển xe một phiếu bán đã có phiếu `ma`; `traHang` = phần nói tiếp khi đó là hàng trả. */
+export const cauDaCoPhieuTra = (ma: string | null | undefined, viec: string, traHang: string): string => laPhieuGiamGia(ma)
+    ? `đã giảm giá sau bán (${ma}) — không ${viec} được nữa. Lập nhầm thì huỷ phiếu giảm giá ở trang Trả hàng trước.`
+    : `đã có trả hàng${ma ? ` (${ma})` : ''} — ${traHang}`
+
 /**
  * Bỏ các phiếu trả ĐƠN SÀN mà phiếu bán của đơn đã huỷ và sổ không còn doanh thu của đơn (27/12/2026): huỷ trước khi lên sổ, hoặc SALE- đã đảo
  * bằng REV-/VOID-. Ghi thêm RET- (Nợ 5212) là trừ doanh thu của một đơn không có doanh thu. Lúc đồng bộ vụ trả, services/returnSync đã theo luật
@@ -81,9 +92,12 @@ export interface TraHangCuaPhieu {
     truNo: number
     soPhieuTra: number
     maPhieuTra: string[]
+    /** Tổng tiền các phiếu GIẢM GIÁ còn hiệu lực: không nằm trong daTra / soPhieuTra (không có hàng nào về); phần trừ nợ thì đã nằm trong truNo */
+    giamGia: number
+    maGiamGia: string[]
 }
 
-const rong = (): TraHangCuaPhieu => ({ daTra: 0, truNo: 0, soPhieuTra: 0, maPhieuTra: [] })
+const rong = (): TraHangCuaPhieu => ({ daTra: 0, truNo: 0, soPhieuTra: 0, maPhieuTra: [], giamGia: 0, maGiamGia: [] })
 
 export function phanTruNoCuaPhieuTra(r: { refundMethod?: string | null; totalRefund?: number | null; refundAmount?: number | null }): number {
     if (!CACH_HOAN_TRU_NO.includes(String(r?.refundMethod || ''))) return 0
@@ -121,10 +135,16 @@ export async function traHangTheoPhieu(prisma: any, phieu: Array<{ id: string; r
         const id = (r.transactionId && ids.has(r.transactionId)) ? r.transactionId : theoSo.get(r.originalInvoice)
         if (!id) continue
         const x = kq.get(id) || rong()
-        x.daTra += Math.round(Number(r.totalRefund) || 0)
+        const tien = Math.round(Number(r.totalRefund) || 0)
         x.truNo += phanTruNoCuaPhieuTra(r)
-        x.soPhieuTra += 1
-        x.maPhieuTra.push(r.code)
+        if (laPhieuGiamGia(r.code)) {
+            x.giamGia += tien
+            x.maGiamGia.push(r.code)
+        } else {
+            x.daTra += tien
+            x.soPhieuTra += 1
+            x.maPhieuTra.push(r.code)
+        }
         kq.set(id, x)
     }
     return kq
@@ -162,13 +182,13 @@ export function donViCuaDong(
  *  dòng trên xuống ⇒ khách trả 1 Cái 990.000 mà máy hoàn 1 Thùng 5.400.000 và cộng kho 6. Nay nơi gọi gửi kèm `dongId` (id dòng, có ở lượt xem
  *  trước); chỉ gửi mã hàng thì vẫn chia như cũ (app bản cũ, tích hợp ngoài).
  *
- *  ReturnItem không lưu dòng nào — chỉ mã, số lượng theo đơn vị đã bán và đơn giá thực hoàn — nên số đã trả của từng dòng ở các lần TRƯỚC phải suy
- *  lại: chiaSoDaTra khớp mã + đơn giá thực hoàn, phần không khớp giá nào mới chia theo thứ tự dòng.
+ *  Từ 31/12/2026 ReturnItem lưu luôn id dòng (cột dongId). Phiếu trả lập trước đó chỉ có mã, số lượng theo đơn vị đã bán và đơn giá thực hoàn nên số
+ *  đã trả của từng dòng phải suy lại: chiaSoDaTra khớp mã + đơn giá thực hoàn, phần không khớp giá nào mới chia theo thứ tự dòng.
  * ═══════════════════════════════════════════════════════════════════════════════ */
 export interface DongPhieuTra { id: string; productId: string; quantity: number; lineTotal: number }
 /** Phần của phiếu bán cần để tính giá thực trả: `giamGiaPhieu` = tienGiamGiaPhieu(phiếu) (lib/autoJournal). */
 export interface PhieuTinhTra { subtotal: number; giamGiaPhieu: number }
-export interface MonDaTra { productId?: string | null; quantity?: number | null; unitPrice?: number | null }
+export interface MonDaTra { productId?: string | null; quantity?: number | null; unitPrice?: number | null; dongId?: string | null }
 
 /** Tiền thật của cả dòng: thành tiền (đã trừ chiết khấu dòng) bớt phần giảm giá của cả phiếu, chia theo tỷ trọng. */
 const tienThucCuaDong = (d: { lineTotal: number }, p: PhieuTinhTra): number =>
@@ -184,7 +204,7 @@ export function giaTriTraCuaDong(d: { quantity: number; lineTotal: number }, sl:
  * Chia các món đã trả xuống từng dòng phiếu. `theoDong`: id dòng → số đã trả (theo đơn vị của dòng); `dongCuaMon[k]`: dòng của món thứ k (null =
  * mã không có trên phiếu, hoặc dòng đã hết chỗ); `phanCuaMon[k]`: món thứ k chia vào những dòng nào, mỗi dòng bao nhiêu (món ghi giá gộp thì nhiều dòng).
  *
- * Mỗi món trong phiếu trả là của ĐÚNG MỘT dòng, đơn giá = tiền hoàn / số lượng làm tròn đồng ⇒ lệch giá thực của dòng không quá 1đ. Món khớp giá được
+ * Món có `dongId` thì đúng dòng đó. Món đời cũ là của ĐÚNG MỘT dòng, đơn giá = tiền hoàn / số lượng làm tròn đồng ⇒ lệch giá thực của dòng không quá 1đ. Món khớp giá được
  * xếp trước HẾT, rồi mới tới món không khớp (phiếu trả lập trước 02/12/2026 ghi giá gộp) — xếp lẫn thì món không rõ giá giành mất chỗ của món rõ.
  * Hai dòng cùng mã cùng giá mà khác đơn vị (chỉ gặp ở quà tặng 0đ) thì không phân biệt được ⇒ theo thứ tự dòng.
  */
@@ -202,6 +222,8 @@ export function chiaSoDaTra(dong: DongPhieuTra[], daTra: MonDaTra[], p: PhieuTin
         con[k] = con[k]! - n
         phanCuaMon[k]!.push({ id: d.id, sl: n })
     }
+    const dongGhi = daTra.map(m => dong.find(d => !!m?.dongId && d.id === m.dongId))
+    dongGhi.forEach((d, k) => { if (d) xep(k, d) })
     daTra.forEach((m, k) => {
         if (!m?.productId || m.unitPrice == null) return
         const khop = dong.filter(d => d.productId === m.productId && d.quantity > 0
@@ -212,7 +234,44 @@ export function chiaSoDaTra(dong: DongPhieuTra[], daTra: MonDaTra[], p: PhieuTin
     daTra.forEach((m, k) => {
         if (m?.productId) for (const d of dong) if (d.productId === m.productId) xep(k, d)
     })
-    return { theoDong, dongCuaMon: phanCuaMon.map(x => x[0]?.id ?? null), phanCuaMon }
+    return { theoDong, dongCuaMon: phanCuaMon.map((x, k) => x[0]?.id ?? dongGhi[k]?.id ?? null), phanCuaMon }
+}
+
+/**
+ * Màn hình đang lập phiếu có phiếu trả / giảm giá nào CHƯA thấy không (`daThay` = các mã thấy lúc xem trước). Mạng chập chờn, máy chủ đã lưu mà người bấm
+ * không biết rồi bấm lại ⇒ phiếu thứ hai, hoàn tiền hai lần. Trả câu nói rõ phiếu vừa có để họ xem lại; null = không có gì mới, hoặc nơi gửi bản cũ không khai.
+ */
+export function cauPhieuVuaThem(soPhieu: string, truoc: Array<{ code: string; totalRefund?: unknown }>, daThay: unknown, viec: 'trả' | 'giảm'): string | null {
+    const moi = Array.isArray(daThay) ? truoc.filter(r => !daThay.includes(r.code)) : []
+    if (!moi.length) return null
+    const ke = moi.map(r => `${r.code} (${Math.round(Number(r.totalRefund) || 0).toLocaleString('vi-VN')}đ)`).join(', ')
+    return `Phiếu ${soPhieu} vừa có thêm ${ke} — xem lại, vẫn muốn ${viec} thêm thì bấm lần nữa.`
+}
+
+/** Số hàng của một dòng mà khách CÒN GIỮ, và tiền đã giảm giá sau bán đang nằm trên số hàng đó (chưa gồm VAT). */
+export interface DongSauGiam { con: number; giam: number }
+
+/** Khách trả `sl` trong số hàng còn giữ thì bấy nhiêu tiền đã giảm đi theo hàng: hoàn ít đi đúng số này. Trả nhiều lần thì các phần cộng lại đúng bằng số đã giảm. */
+export const phanGiamKhiTra = (d: DongSauGiam | undefined, sl: number): number =>
+    d && d.giam > 0 && d.con > 0 && sl > 0 ? Math.round(d.giam) - Math.round(d.giam * Math.max(0, d.con - sl) / d.con) : 0
+
+/**
+ * Đi qua các phiếu trả và phiếu giảm giá của một phiếu bán theo ĐÚNG THỨ TỰ LẬP (`mon` = mọi món, cũ trước). Tiền giảm chia đều cho số hàng khách đang giữ lúc
+ * giảm; sau đó khách trả một phần thì phần giảm của số trả rời đi theo hàng, phần còn lại nằm trên hàng khách giữ.
+ */
+export function dongSauGiam(dong: DongPhieuTra[], mon: MonDaTra[], p: PhieuTinhTra): Map<string, DongSauGiam> {
+    const kq = new Map<string, DongSauGiam>(dong.map(d => [d.id, { con: d.quantity, giam: 0 }]))
+    const { phanCuaMon } = chiaSoDaTra(dong, mon, p)
+    mon.forEach((m, k) => {
+        const g = m?.dongId ? kq.get(m.dongId) : undefined
+        if (g && !(Number(m.quantity) > 0)) { if (g.con > 0) g.giam += Math.max(0, Number(m.unitPrice) || 0); return }
+        for (const { id, sl } of phanCuaMon[k]!) {
+            const d = kq.get(id)!
+            d.giam = d.con > 0 ? d.giam * Math.max(0, d.con - sl) / d.con : 0
+            d.con = Math.max(0, d.con - sl)
+        }
+    })
+    return kq
 }
 
 /** Gắn `donVi` + `heSo` cho từng món của các phiếu trả (ReturnItem không lưu đơn vị) để giao diện ghi được «1 Thùng», «1 Cái». */
@@ -282,11 +341,16 @@ export function noConLaiCuaPhieu(t: { status?: string | null; total?: number | n
 export type NguonPhieuTra = 'quay' | 'nhap_tay' | 'kiotviet' | 'san'
 export const LY_DO_TRA_KIOTVIET = 'Nhập từ KiotViet'
 export const MOI_NGUON_TRA: NguonPhieuTra[] = ['quay', 'nhap_tay', 'kiotviet', 'san']
-export const NHAN_NGUON_TRA: Record<NguonPhieuTra, string> = {
+/** Nhóm để LỌC và đếm ở trang Trả hàng: phiếu giảm giá sau bán cũng lập từ Giao dịch (nguồn 'quay') nhưng không phải hàng trả nên đứng riêng. */
+export type NhomPhieuTra = NguonPhieuTra | 'giam_gia'
+export const MOI_NHOM_TRA: NhomPhieuTra[] = [...MOI_NGUON_TRA, 'giam_gia']
+export const nhomPhieuTra = (ma: string | null | undefined, nguon: NguonPhieuTra): NhomPhieuTra => laPhieuGiamGia(ma) ? 'giam_gia' : nguon
+export const NHAN_NGUON_TRA: Record<NhomPhieuTra, string> = {
     quay: 'Trả ở Giao dịch',
     nhap_tay: 'Nhập tay',
     kiotviet: 'KiotViet',
     san: 'Sàn TMĐT',
+    giam_gia: 'Giảm giá sau bán',
 }
 
 export interface PhieuTraDeNhan {
@@ -322,10 +386,10 @@ export async function nguonThatCuaCacPhieuTra(prisma: any, ds: Array<PhieuTraDeN
     return kq
 }
 
-/** Điều kiện Prisma lọc phiếu trả theo một / nhiều nguồn ('quay,san'). Không nhận ra nguồn nào ⇒ null. */
+/** Điều kiện Prisma lọc phiếu trả theo một / nhiều nhóm ('quay,san'; 'giam_gia' tách khỏi 'quay'). Không nhận ra nhóm nào ⇒ null. */
 export function dieuKienNguonTra(chuoi: unknown): any | null {
     const ds = String(chuoi || '').split(',').map(s => s.trim()).filter(Boolean)
-        .filter((s): s is NguonPhieuTra => (MOI_NGUON_TRA as string[]).includes(s))
+        .filter((s): s is NhomPhieuTra => (MOI_NHOM_TRA as string[]).includes(s))
     if (!ds.length) return null
     const laSan = { OR: [{ channelId: { not: null } }, { refundMethod: 'platform_refund' }, { code: { startsWith: 'RTN-' } }] }
     // refundMethod có NULL: `not` của Prisma bỏ luôn dòng NULL ⇒ OR với null
@@ -337,11 +401,13 @@ export function dieuKienNguonTra(chuoi: unknown): any | null {
         ],
     }
     const taiQuay = { OR: [{ status: 'completed' }, { status: 'cancelled', transactionId: { not: null } }] }
-    const mot = (n: NguonPhieuTra): any => {
+    const giamGia = { code: { startsWith: DAU_MA_GIAM_GIA } }
+    const mot = (n: NhomPhieuTra): any => {
         switch (n) {
             case 'san': return laSan
             case 'kiotviet': return { AND: [khongSan, { reason: LY_DO_TRA_KIOTVIET }] }
-            case 'quay': return { AND: [khongSan, { NOT: { reason: LY_DO_TRA_KIOTVIET } }, taiQuay] }
+            case 'quay': return { AND: [khongSan, { NOT: { reason: LY_DO_TRA_KIOTVIET } }, taiQuay, { NOT: giamGia }] }
+            case 'giam_gia': return giamGia
             case 'nhap_tay': return { AND: [khongSan, { NOT: { reason: LY_DO_TRA_KIOTVIET } }, { NOT: taiQuay }] }
         }
     }
@@ -381,7 +447,9 @@ export function viecPhieuTra(
 export function lyDoKhoaPhieuTra(n: NguonPhieuTra, code?: string | null): string | null {
     const so = code ? `Phiếu ${code}` : 'Phiếu này'
     switch (n) {
-        case 'quay': return `${so} lập từ Trả hàng ở Giao dịch / POS — tiền hoàn, trừ nợ, kho và sổ đã ghi xong lúc trả nên không sửa từng phần được. Lập nhầm thì bấm «Huỷ phiếu trả» rồi lập lại.`
+        case 'quay': return laPhieuGiamGia(code)
+            ? `${so} là phiếu giảm giá sau bán — tiền hoàn, trừ nợ và sổ đã ghi xong lúc lập nên không sửa từng phần được. Lập nhầm thì bấm «Huỷ phiếu giảm giá» rồi lập lại.`
+            : `${so} lập từ Trả hàng ở Giao dịch / POS — tiền hoàn, trừ nợ, kho và sổ đã ghi xong lúc trả nên không sửa từng phần được. Lập nhầm thì bấm «Huỷ phiếu trả» rồi lập lại.`
         case 'kiotviet': return `${so} đồng bộ từ KiotViet — xử lý trên KiotViet, Kengi tự cập nhật theo (KiotViet giữ tồn kho và công nợ).`
         case 'san': return `${so} là vụ trả hàng trên sàn — trạng thái do sàn quyết; hàng hoàn về xử lý ở Bán hàng online › Trả hàng (trạm quay nhận hàng, kho hư hỏng, khiếu nại).`
         default: return null

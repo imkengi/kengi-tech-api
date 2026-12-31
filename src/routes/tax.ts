@@ -11,7 +11,7 @@ import { createJournalEntriesForTransaction, AUTO_JOURNAL_REF_TYPES, PLATFORM_AR
 import { postImportReceiptJournal, postExpenseJournal, postReturnJournal, postReturnCashOut, postSupplierReturnJournal } from '../lib/autoJournalPurchase'
 import { docHangTraNccTheoKy, docPhieuTraThieuSo, docTruPhieuNhap } from '../lib/traHangNcc'
 import { bangKeMuaVao } from '../lib/bangKeGtgt'
-import { TRANG_THAI_TRA_VAO_SO, boPhieuTraDonSanDaHuy, boTraHetKhongPhieu, canButToanChiTien, cachChiTienCuaPhieuTra, giaVonHangTraLai } from '../lib/traHangPhieu'
+import { TRANG_THAI_TRA_VAO_SO, boPhieuTraDonSanDaHuy, boTraHetKhongPhieu, canButToanChiTien, cachChiTienCuaPhieuTra, giaVonHangTraLai, laPhieuGiamGia } from '../lib/traHangPhieu'
 import { COA_SEED, accountName } from '../lib/chartOfAccounts'
 import { enforcePeriodLock, assertNotLocked } from '../lib/periodLock'
 import { ngayVN, ngayButToan, ngayVNCuaMoc, mocNgayLoc } from '../lib/vnTime'
@@ -3937,6 +3937,7 @@ router.get('/hkd/s1', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Re
             luc: x.luc,
             id: `tra:${x.ma}`,
             laHangTra: true,
+            laGiamGia: laPhieuGiamGia(x.ma),
             soPhieuBan: x.soBan,
             daXuatHD: dieuChinh.has(x.ma),
             soHoaDonDT: [dieuChinh.get(x.ma)?.kyHieu, dieuChinh.get(x.ma)?.so].filter(Boolean).join(' '),
@@ -4532,7 +4533,7 @@ router.get('/hkd/s6', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Re
             tmEvents.push({ id: e.id, rawDate: e.date, soChungTu: hdMatch ? hdMatch[1] : (isThu ? `THU-${e.id.slice(-6)}` : `CHI-${e.id.slice(-6)}`), dienGiai: hdMatch ? hdMatch[2] : (e.description || ''), thu: isThu ? e.amount : 0, chi: isThu ? 0 : e.amount, isManual: ['hkd_cash_thu','hkd_cash_chi'].includes(e.category) })
         }
         for (const x of await tienHoanKhach(p, { gte: start, lte: end })) {
-            if (x.cach === 'cash') tmEvents.push({ id: x.id, rawDate: x.luc, soChungTu: x.ma, dienGiai: `Hoàn tiền hàng trả - ${x.khach || 'Khách lẻ'}`, thu: 0, chi: x.tien, isManual: false })
+            if (x.cach === 'cash') tmEvents.push({ id: x.id, rawDate: x.luc, soChungTu: x.ma, dienGiai: `${laPhieuGiamGia(x.ma) ? 'Hoàn tiền giảm giá' : 'Hoàn tiền hàng trả'} - ${x.khach || 'Khách lẻ'}`, thu: 0, chi: x.tien, isManual: false })
         }
         tmEvents.sort((a, b) => new Date(a.rawDate).getTime() - new Date(b.rawDate).getTime())
         const tienMatRows: any[] = []; let tmBal = tienMatDauKy, tmThu = 0, tmChi = 0, sttTM = 1
@@ -4663,7 +4664,7 @@ router.get('/hkd/s7', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Re
         const hoanQuaNH = (await tienHoanKhach(p, { gte: start, lte: end })).filter(x => x.cach !== 'cash')
         const items = [
             ...dongThuNH,
-            ...hoanQuaNH.map(x => ({ ngay: fmtDate(x.luc), soChungTu: x.ma, dienGiai: `Hoàn tiền hàng trả - ${x.khach || 'Khách lẻ'}`, thu: 0, chi: x.tien, phuongThucTT: 'bank_transfer' })),
+            ...hoanQuaNH.map(x => ({ ngay: fmtDate(x.luc), soChungTu: x.ma, dienGiai: `${laPhieuGiamGia(x.ma) ? 'Hoàn tiền giảm giá' : 'Hoàn tiền hàng trả'} - ${x.khach || 'Khách lẻ'}`, thu: 0, chi: x.tien, phuongThucTT: 'bank_transfer' })),
             ...allExp.map((e: any) => ({ ngay: fmtDate(e.date), soChungTu: `CP-${e.id.slice(-6)}`, dienGiai: e.description || e.category || 'Chi', thu: 0, chi: e.amount || 0, phuongThucTT: e.paidBy || 'bank' })),
         ].sort((a, b) => a.ngay.localeCompare(b.ngay))
         let balance = 0

@@ -98,18 +98,19 @@ export async function tinhDoanhSo(sp: any, cfg: CauHinhDoanhSo, customerIds: str
         theoKhach.set(key, s)
     }
 
-    // Hàng trả của chính các phiếu đó — theo giá thực đã bán trên phiếu gốc (đơn giá trên phiếu trả có khi là giá niêm yết)
+    // Hàng trả của chính các phiếu đó — theo giá thực đã bán trên phiếu gốc (đơn giá trên phiếu trả có khi là giá niêm yết); phiếu giảm giá GG- thì
+    // đơn giá là số tiền bớt của cả dòng, không có số lượng
     const tra: any[] = await sp.$queryRawUnsafe(
         `SELECT t."customerId" AS k,
-                COALESCE(SUM(ri."quantity" * COALESCE(
+                COALESCE(SUM(CASE WHEN r."code" LIKE 'GG-%' THEN ri."unitPrice" ELSE ri."quantity" * COALESCE(
                     (SELECT SUM(x."lineTotal") / NULLIF(SUM(x."quantity"), 0) FROM "TransactionItem" x
-                      WHERE x."transactionId" = t."id" AND x."productId" = ri."productId"), ri."unitPrice")), 0)::float AS tien,
+                      WHERE x."transactionId" = t."id" AND x."productId" = ri."productId"), ri."unitPrice") END), 0)::float AS tien,
                 COALESCE(SUM(ri."quantity"), 0)::float AS sl
            FROM "ReturnOrder" r
            JOIN "Transaction" t ON t."receiptNumber" = r."originalInvoice"
            JOIN "ReturnItem" ri ON ri."returnOrderId" = r."id"
            JOIN "Product" p ON p."id" = ri."productId"
-          WHERE r."status" <> 'rejected'
+          WHERE r."status" NOT IN ('rejected', 'cancelled')
             AND t."customerId" = ANY($1::text[]) AND t."status" = ANY($2::text[])
             AND COALESCE(t."transactionDate", t."createdAt") BETWEEN $3 AND $4 ${locNhom}
           GROUP BY t."customerId"`,

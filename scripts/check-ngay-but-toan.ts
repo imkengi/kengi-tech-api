@@ -541,7 +541,7 @@ async function kiemKyThue() {
         const T12 = { periodType: 'month', year: 2026, month: 12 }, tron = (n: any) => Math.round(Number(n))
         const cho = (await lap(T12, 'company', khoTra([toBan]))).d
         ca('01/GTGT hàng khách trả: đơn chưa hoá đơn trừ 500.000đ; đơn có hoá đơn chưa có tờ điều chỉnh thì KHÔNG trừ mà nói rõ còn 1.000.000đ',
-            tron(cho.ct27) === 6_500_000 && tron(cho.ct28) === 650_000 && /Đã trừ 500\.000đ/.test(cho.nguonDoanhThu) && /Còn 1\.000\.000đ hàng khách trả chưa trừ/.test(cho.nguonDoanhThu), tt(cho))
+            tron(cho.ct27) === 6_500_000 && tron(cho.ct28) === 650_000 && /Đã trừ 500\.000đ/.test(cho.nguonDoanhThu) && /Còn 1\.000\.000đ hàng khách trả, giảm giá sau bán chưa trừ/.test(cho.nguonDoanhThu), tt(cho))
         const cung = (await lap(T12, 'company', khoTra([toBan, toGiam('2026-12-12')]))).d
         ca('… tờ điều chỉnh lập trong tháng: [27] giảm thêm 1.000.000đ đúng một lần, không hiện lại như «chưa xuất hoá đơn»',
             tron(cung.ct27) === 5_500_000 && tron(cung.ct28) === 550_000 && !/chưa trừ/.test(cung.nguonDoanhThu), tt(cung))

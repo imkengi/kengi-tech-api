@@ -15,8 +15,8 @@ import { adjustSellableStock, getOrCreateDefaultWarehouse, khoHuHong } from '../
 import { postReturnJournal, postReturnRestockCogs, refsOfReturn } from '../lib/autoJournalPurchase'
 import { docDauHuy, lyDoChanPhieu, mocNgayVN, ngayVN, gioVN } from '../lib/nguonPhieu'
 import {
-    nguonThatCuaCacPhieuTra, dieuKienNguonTra, viecPhieuTra, lyDoKhoaPhieuTra, NHAN_NGUON_TRA, MOI_NGUON_TRA,
-    TRANG_THAI_CHO_XU_LY, type NguonPhieuTra,
+    nguonThatCuaCacPhieuTra, dieuKienNguonTra, viecPhieuTra, lyDoKhoaPhieuTra, NHAN_NGUON_TRA, MOI_NHOM_TRA, nhomPhieuTra, laPhieuGiamGia,
+    DAU_MA_GIAM_GIA, TRANG_THAI_CHO_XU_LY, type NguonPhieuTra,
 } from '../lib/traHangPhieu'
 
 const router = Router()
@@ -30,6 +30,7 @@ const router = Router()
  *  phiếu: «Hoàn tiền» phiếu sàn lập phiếu RF- âm (tiền ra giả, giảm doanh thu), «Nhập kho lại» phiếu KiotViet /
  *  sàn cộng kho hai lần, Xoá xoá cứng phiếu đã cộng kho, Duyệt / Từ chối báo thành công mà không đổi gì (lược
  *  đồ kiểm tra bỏ `status`).
+ *  Phiếu GIẢM GIÁ sau bán (mã GG-, PUT /transactions/:id/giam-gia) nằm chung danh sách, lọc bằng nguon=giam_gia; các thẻ số chỉ đếm hàng trả.
  *  Trả hàng của một phiếu bán TRONG Kengi phải đi PUT /transactions/:id/return (tính tiền theo giá đã bán, VAT,
  *  trừ nợ, chặn trả quá) — POST /returns từ chối và chỉ đường.
  * ═══════════════════════════════════════════════════════════════════════════════ */
@@ -57,8 +58,9 @@ function chanNeuKhoa(res: Response, r: any, nguon: NguonPhieuTra): boolean {
 
 const kemNguon = (r: any, nguon: NguonPhieuTra) => ({
     ...r,
+    loai: laPhieuGiamGia(r.code) ? 'giam_gia' : 'tra_hang',
     nguon,
-    nhanNguon: NHAN_NGUON_TRA[nguon],
+    nhanNguon: NHAN_NGUON_TRA[nhomPhieuTra(r.code, nguon)],
     viec: viecPhieuTra(r, nguon),
     lyDoKhoa: r.status === 'cancelled' ? null : lyDoKhoaPhieuTra(nguon, r.code),
     dauHuy: r.status === 'cancelled' ? docDauHuy(r.notes) : null,
@@ -99,13 +101,14 @@ function dieuKienLocPhieuTra(req: AuthRequest, q: any, o: { macDinh30Ngay?: bool
 }
 
 /** ?nguon= có lọc mà nguồn THẬT của phiếu (gồm bảng nối KiotViet) không nằm trong đó ⇒ bỏ. */
-function dungNguonLoc(q: any, n: NguonPhieuTra): boolean {
-    const loc = String(q?.nguon || '').split(',').map((s: string) => s.trim()).filter((s: string) => (MOI_NGUON_TRA as string[]).includes(s))
-    return !loc.length || loc.includes(n)
+function dungNguonLoc(q: any, r: any, n: NguonPhieuTra): boolean {
+    const loc = nhomDangLoc(q)
+    return !loc.length || loc.includes(nhomPhieuTra(r.code, n))
 }
+const nhomDangLoc = (q: any): string[] => String(q?.nguon || '').split(',').map((s: string) => s.trim()).filter((s: string) => (MOI_NHOM_TRA as string[]).includes(s))
 
 // ═══════════════════════════════════════════════════════════════════════════════
-//  GET /api/returns — ?nguon=quay,nhap_tay,kiotviet,san &status= &search= &startDate= &endDate= (ngày VN) &page &limit
+//  GET /api/returns — ?nguon=quay,nhap_tay,kiotviet,san,giam_gia &status= &search= &startDate= &endDate= (ngày VN) &page &limit
 // ═══════════════════════════════════════════════════════════════════════════════
 
 router.get('/', authMiddleware, requirePermission('returns.view'), async (req: AuthRequest, res: Response) => {
@@ -127,7 +130,7 @@ router.get('/', authMiddleware, requirePermission('returns.view'), async (req: A
         const catBot = !limit && rows.length > 5000
         const nguonMap = await nguonThatCuaCacPhieuTra(prisma, catBot ? rows.slice(0, 5000) : rows)
         // Lọc nguồn bằng điều kiện CSDL không thấy bảng nối KiotViet — lọc lại theo nguồn THẬT
-        const ds = (catBot ? rows.slice(0, 5000) : rows).filter(r => dungNguonLoc(q, nguonMap.get(r.id)!))
+        const ds = (catBot ? rows.slice(0, 5000) : rows).filter(r => dungNguonLoc(q, r, nguonMap.get(r.id)!))
         res.json({
             success: true,
             data: ds.map(r => kemNguon(r, nguonMap.get(r.id)!)),
@@ -159,7 +162,9 @@ router.get('/stats', authMiddleware, requirePermission('returns.view'), async (r
         })
         const catBot = rows.length > 20000
         const nguonMap = await nguonThatCuaCacPhieuTra(prisma, catBot ? rows.slice(0, 20000) : rows)
-        const ds = (catBot ? rows.slice(0, 20000) : rows).filter(r => dungNguonLoc(q, nguonMap.get(r.id)!))
+        const tatCa = (catBot ? rows.slice(0, 20000) : rows).filter(r => dungNguonLoc(q, r, nguonMap.get(r.id)!))
+        // Thẻ số, lý do, biểu đồ nói về HÀNG TRẢ ⇒ phiếu giảm giá sau bán đếm riêng, trừ khi đang lọc đúng nhóm đó
+        const ds = nhomDangLoc(q).join() === 'giam_gia' ? tatCa : tatCa.filter(r => !laPhieuGiamGia(r.code))
 
         const dem = (st: string) => ds.filter(r => r.status === st).length
         const cong = (loc: (r: any) => boolean, truong: 'totalRefund' | 'refundAmount' = 'totalRefund') =>
@@ -169,7 +174,12 @@ router.get('/stats', authMiddleware, requirePermission('returns.view'), async (r
         const byReason: Record<string, { count: number; amount: number }> = {}
         const byMethod: Record<string, number> = {}
         const theoNguon: Record<string, { soPhieu: number; tien: number; choXuLy: number }> = {}
-        for (const n of MOI_NGUON_TRA) theoNguon[n] = { soPhieu: 0, tien: 0, choXuLy: 0 }
+        for (const n of MOI_NHOM_TRA) theoNguon[n] = { soPhieu: 0, tien: 0, choXuLy: 0 }
+        for (const r of tatCa) {
+            const n = nhomPhieuTra(r.code, nguonMap.get(r.id)!)
+            if (hieuLuc(r)) { theoNguon[n].soPhieu++; theoNguon[n].tien += Number(r.totalRefund) || 0 }
+            if (TRANG_THAI_CHO_XU_LY.includes(r.status)) theoNguon[n].choXuLy++
+        }
         for (const r of ds) {
             if (hieuLuc(r)) {
                 const k = String(r.reason || 'other')
@@ -178,9 +188,6 @@ router.get('/stats', authMiddleware, requirePermission('returns.view'), async (r
                 byReason[k].amount += Number(r.totalRefund) || 0
             }
             if (r.refundMethod) byMethod[r.refundMethod] = (byMethod[r.refundMethod] || 0) + 1
-            const n = nguonMap.get(r.id)!
-            if (hieuLuc(r)) { theoNguon[n].soPhieu++; theoNguon[n].tien += Number(r.totalRefund) || 0 }
-            if (TRANG_THAI_CHO_XU_LY.includes(r.status)) theoNguon[n].choXuLy++
         }
 
         // Xu hướng theo NGÀY VN (≤ 62 ngày) hoặc theo THÁNG — bản cũ cắt ngày theo UTC: trả lúc 0h–7h sáng rơi sang hôm trước
@@ -220,7 +227,7 @@ router.get('/stats', authMiddleware, requirePermission('returns.view'), async (r
                 choXuLy: ds.filter(r => TRANG_THAI_CHO_XU_LY.includes(r.status)).length,
                 byReason: Object.entries(byReason).map(([reason, v]) => ({ reason, count: v.count, amount: Math.round(v.amount) })).sort((a, b) => b.count - a.count),
                 byMethod: Object.entries(byMethod).map(([method, count]) => ({ method, count })),
-                theoNguon: MOI_NGUON_TRA.map(n => ({ nguon: n, nhan: NHAN_NGUON_TRA[n], ...theoNguon[n], tien: Math.round(theoNguon[n].tien) })),
+                theoNguon: MOI_NHOM_TRA.map(n => ({ nguon: n, nhan: NHAN_NGUON_TRA[n], ...theoNguon[n], tien: Math.round(theoNguon[n].tien) })),
                 trend,
                 chiaTheo,
                 khoang: { tu: tu ? ngayVN(tu) : null, den: den ? ngayVN(new Date(den.getTime() - 1)) : null },
@@ -244,7 +251,7 @@ router.get('/analytics', authMiddleware, requirePermission('returns.view'), asyn
         const since = new Date(Date.now() - Number(days) * 86400_000)
 
         const returns = await prisma.returnOrder.findMany({
-            where: { createdAt: { gte: since }, status: { notIn: ['rejected', 'cancelled'] } },
+            where: { createdAt: { gte: since }, status: { notIn: ['rejected', 'cancelled'] }, NOT: { code: { startsWith: DAU_MA_GIAM_GIA } } },
             include: { items: true },
         })
 
@@ -306,6 +313,7 @@ router.post('/', authMiddleware, requirePermission('returns.create'), validate(C
         const tenKhach = String(b.customerName || '').trim()
         if (!soHD) return res.status(400).json({ success: false, error: 'Original invoice required' })
         if (!tenKhach) return res.status(400).json({ success: false, error: 'Customer name required' })
+        if (laPhieuGiamGia(String(b.code || '').trim())) return res.status(400).json({ success: false, error: `Mã ${DAU_MA_GIAM_GIA}… dành cho phiếu giảm giá sau bán — đổi mã phiếu trả.` })
 
         /* 1. Hoá đơn là PHIẾU BÁN TRONG KENGI ⇒ không lập ở đây. Bản trước: tiền hoàn lấy từ trình duyệt (đơn giá × SL,
          * bỏ giảm giá / VAT), không chặn trả quá / trả phiếu đã huỷ, trừ Customer.debt hễ khách còn nợ BẤT KỲ phiếu nào

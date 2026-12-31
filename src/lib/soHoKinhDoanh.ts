@@ -12,6 +12,7 @@
 
 import { tienGiamGiaPhieu } from './autoJournal'
 import { daQuyetToanSql } from './phiSanGiuLai'
+import { tenPhieuTra } from './traHangPhieu'
 
 /** Số phiếu mỗi lô. Mỗi lô là 3 câu (phiếu, dòng hàng, hàng): đủ nhỏ để không ôm heap,
  *  đủ to để sổ cả năm chỉ hơn chục lô. */
@@ -386,7 +387,7 @@ export function tinhSoS2c(txs: any[], expenses: any[], fmtDate: (d: any) => stri
     }
     for (const x of hangTra?.dong ?? []) {
         const ngay = fmtDate(x.luc), tenKH = x.khach ? ' - ' + x.khach : ''
-        if (x.doanhThu) rows.push({ ngay, soChungTu: x.ma, dienGiai: `Khách trả hàng${tenKH}`, doanhThu: -x.doanhThu, chiPhi: 0, loiNhuan: -x.doanhThu, nhom: '', loaiChiPhi: 'Doanh thu' })
+        if (x.doanhThu) rows.push({ ngay, soChungTu: x.ma, dienGiai: `${tenPhieuTra(x.ma)}${tenKH}`, doanhThu: -x.doanhThu, chiPhi: 0, loiNhuan: -x.doanhThu, nhom: '', loaiChiPhi: 'Doanh thu' })
         if (x.giaVon) rows.push({ ngay, soChungTu: x.ma, dienGiai: `Giảm giá vốn do hàng trả vào lại kho${tenKH}`, doanhThu: 0, chiPhi: -x.giaVon, loiNhuan: x.giaVon, nhom: 'a', loaiChiPhi: '(a) Nguyên liệu, vật liệu, hàng hóa (COGS)' })
     }
     for (const [ngay, b] of sanTheoNgay) {

@@ -15,7 +15,7 @@
  * đúng cái bẫy `{ not: x }` / `NOT` của Prisma bỏ mất dòng NULL.
  */
 import returnsRouter from '../src/routes/returns'
-import { nguonPhieuTra, dieuKienNguonTra, viecPhieuTra, MOI_NGUON_TRA, LY_DO_TRA_KIOTVIET } from '../src/lib/traHangPhieu'
+import { nguonPhieuTra, nhomPhieuTra, dieuKienNguonTra, viecPhieuTra, MOI_NHOM_TRA, LY_DO_TRA_KIOTVIET } from '../src/lib/traHangPhieu'
 import { UpdateReturnSchema } from '../src/schemas'
 import fs from 'fs'
 import path from 'path'
@@ -239,17 +239,18 @@ async function main() {
         phieuTra(), phieuTra({ refundMethod: null }), phieuTra({ status: 'rejected', refundMethod: 'bank_transfer' }),
         phieuTra({ status: 'completed', channelId: 'kenh2' }), phieuKv({ status: 'completed' }),
         phieuQuay({ status: 'cancelled' }), phieuTra({ status: 'cancelled' }), phieuSan({ status: 'cancelled', transactionId: 't1' }), phieuKv({ status: 'cancelled', transactionId: 't1' }),
+        phieuQuay({ code: 'GG-0001' }), phieuQuay({ code: 'GG-0002', status: 'cancelled', refundMethod: null }),
     ]
     dung('nguồn: phiếu ở quầy đã huỷ vẫn là quay (nhận ra nhờ gắn phiếu bán), phiếu nhập tay đã huỷ vẫn là nhap_tay',
         nguonPhieuTra(phieuQuay({ status: 'cancelled' })) === 'quay' && nguonPhieuTra(phieuTra({ status: 'cancelled' })) === 'nhap_tay')
     const lech: any[] = []
     for (const r of mau) {
-        const trung = MOI_NGUON_TRA.filter(n => qua(r, dieuKienNguonTra(n)))
-        if (trung.length !== 1 || trung[0] !== nguonPhieuTra(r)) lech.push({ code: r.code, refundMethod: r.refundMethod, trung, dung: nguonPhieuTra(r) })
+        const trung = MOI_NHOM_TRA.filter(n => qua(r, dieuKienNguonTra(n))), dungNhom = nhomPhieuTra(r.code, nguonPhieuTra(r))
+        if (trung.length !== 1 || trung[0] !== dungNhom) lech.push({ code: r.code, refundMethod: r.refundMethod, trung, dung: dungNhom })
     }
-    dung(`bộ lọc nguồn CSDL: ${mau.length} phiếu mẫu, mỗi phiếu khớp ĐÚNG một nguồn và trùng nguonPhieuTra`, lech.length === 0, lech)
+    dung(`bộ lọc nguồn CSDL: ${mau.length} phiếu mẫu, mỗi phiếu khớp ĐÚNG một nhóm (phiếu giảm giá GG- đứng riêng)`, lech.length === 0, lech)
     dung('bộ lọc nhiều nguồn ?nguon=quay,san = OR của từng nguồn',
-        mau.every(r => qua(r, dieuKienNguonTra('quay,san')) === (['quay', 'san'].includes(nguonPhieuTra(r)))))
+        mau.every(r => qua(r, dieuKienNguonTra('quay,san')) === (['quay', 'san'].includes(nhomPhieuTra(r.code, nguonPhieuTra(r))))))
     dung('nguồn lạ / rỗng ⇒ không lọc (null)', dieuKienNguonTra('xyz') === null && dieuKienNguonTra('') === null && dieuKienNguonTra(undefined) === null)
 
     const vTay = viecPhieuTra(phieuTra())
@@ -336,8 +337,8 @@ async function main() {
         dung('stats: tiền thật chi ra (refundAmount) = 250.000 — phần trừ nợ không tính là tiền ra', d.tienChiRa === 250000, d.tienChiRa)
         dung('stats: chờ xử lý = 2 phiếu / 140.000', d.choXuLy === 2 && d.pendingRefund === 140000, { choXuLy: d.choXuLy, pendingRefund: d.pendingRefund })
         const tn = Object.fromEntries((d.theoNguon || []).map((x: any) => [x.nguon, x]))
-        dung('stats: theoNguon đủ 4 nguồn, đếm đúng (quay 1, nhập tay 2 hiệu lực, sàn 1 chờ)',
-            d.theoNguon?.length === 4 && tn.quay?.soPhieu === 1 && tn.nhap_tay?.soPhieu === 2 && tn.san?.choXuLy === 1 && tn.kiotviet?.soPhieu === 0, d.theoNguon)
+        dung('stats: theoNguon đủ 4 nguồn + giảm giá sau bán, đếm đúng (quay 1, nhập tay 2 hiệu lực, sàn 1 chờ)',
+            d.theoNguon?.length === 5 && tn.giam_gia?.soPhieu === 0 && tn.quay?.soPhieu === 1 && tn.nhap_tay?.soPhieu === 2 && tn.san?.choXuLy === 1 && tn.kiotviet?.soPhieu === 0, d.theoNguon)
         dung('stats: lý do của phiếu bị từ chối không vào byReason', !(d.byReason || []).some((x: any) => x.reason === 'Không hợp lệ'), d.byReason)
         const b = await goi(db, 'get', '/stats', { query: { all: '1' } })
         dung('stats ?all=1 ⇒ mọi lúc (6 phiếu)', b.than?.data?.total === 6, b.than?.data?.total)

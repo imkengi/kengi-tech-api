@@ -286,8 +286,8 @@ async function main() {
     dung('28/12 trả 1 Cái ⇒ hoàn 990.000, cộng kho 1, giá vốn 700.000, phiếu vẫn completed (bản trước: 5.400.000, cộng kho 6)',
         d2.ma === 200 && d2.than?.data?.returnOrder?.totalRefund === 990000 && khoCong(d2) === '1' && d2.theKho[0]?.quantity === 1 && ref(d2.so, 'RETCOGS-RT-0007')?.amount === 700000 && ref(d2.so, 'RET-RT-0007')?.amount === 990000 && d2.than.data.status === 'completed',
         { ma: d2.ma, ro: d2.than?.data?.returnOrder, kho: d2.congTon, so: d2.so })
-    dung('28/12 phiếu trả lưu 1 món × 990.000; câu trả lời có dongId + đơn vị, không ghi hai trường đó xuống CSDL',
-        d2.phieuTra[0]?.items?.create?.length === 1 && d2.phieuTra[0].items.create[0].quantity === 1 && d2.phieuTra[0].items.create[0].unitPrice === 990000 && !('dongId' in d2.phieuTra[0].items.create[0]) && !('donVi' in d2.phieuTra[0].items.create[0])
+    dung('28/12 phiếu trả lưu 1 món × 990.000; 31/12 ghi cả dòng đã trả (dongId) xuống CSDL, đơn vị chỉ có trong câu trả lời',
+        d2.phieuTra[0]?.items?.create?.length === 1 && d2.phieuTra[0].items.create[0].quantity === 1 && d2.phieuTra[0].items.create[0].unitPrice === 990000 && d2.phieuTra[0].items.create[0].dongId === 'dC' && !('donVi' in d2.phieuTra[0].items.create[0])
         && d2.than?.data?.returnOrder?.items?.[0]?.dongId === 'dC' && d2.than.data.returnOrder.items[0].donVi === 'Cái', { pt: d2.phieuTra[0]?.items, ro: d2.than?.data?.returnOrder?.items })
     const d3 = await traHang({ reason: 'x', returnItems: chon(['dT', 1]) }, thungCai())
     dung('28/12 trả 1 Thùng ⇒ hoàn 5.400.000, cộng kho 6, giá vốn 4.200.000', d3.ma === 200 && d3.than?.data?.returnOrder?.totalRefund === 5400000 && khoCong(d3) === '6' && ref(d3.so, 'RETCOGS-RT-0007')?.amount === 4200000, { ma: d3.ma, ro: d3.than?.data?.returnOrder, kho: d3.congTon })

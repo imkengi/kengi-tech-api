@@ -44,8 +44,8 @@ import { moTaLoi } from '../lib/gomLoi'
 import { hoaDonCuaKhach, mstHopLe } from '../lib/hoaDonKhach'
 import { traMst } from '../lib/traMst'
 import { docDauHuy } from '../lib/nguonPhieu'
-import { nguonPhieuTra } from '../lib/traHangPhieu'
-import { coTenTrenHoaDon, daGiamTruoc, dongDieuChinh, tenSoSanh, type MonTra } from '../lib/dongDieuChinh'
+import { dongSauGiam, laPhieuGiamGia, nguonPhieuTra, phanGiamKhiTra, PHIEU_TRA_KHONG_TINH } from '../lib/traHangPhieu'
+import { coTenTrenHoaDon, daGiamTruoc, dongDieuChinh, dongGiamGia, tenSoSanh, type MonTra } from '../lib/dongDieuChinh'
 import { tienGiamGiaPhieu } from '../lib/autoJournal'
 import { DAU_DAO_HOAN_TIEN, laLoiKetNoiCsdl } from '../lib/donHoanTienSan'
 import { laPhieuMii, NEN_TANG_MII, snTuPhieuMii } from '../lib/miiShopee'
@@ -2748,13 +2748,16 @@ export async function hoaDonCanDieuChinh(prisma: any, chiMa?: string[]) {
             }
         }
         const refund = Number(r.refundAmount) || 0
+        // Phiếu giảm giá sau bán (GG-): cùng cần tờ điều chỉnh, nhưng khách giữ nguyên hàng nên không bao giờ là «trả toàn bộ»
+        const giamGia = laPhieuGiamGia(r.returnCode)
         // Hoàn ≥ 98% tổng tiền coi như trả TOÀN BỘ; còn lại là trả một phần. Cả hai đều ĐIỀU CHỈNH GIẢM theo
         // dòng hàng của phiếu trả (trả toàn bộ ⇒ giảm hết) — xem ghi chú đầu hàm vì sao không đề xuất thay thế.
-        const fullReturn = total > 0 && refund >= total * 0.98
+        const fullReturn = !giamGia && total > 0 && refund >= total * 0.98
         const laSan = !!r.platform || String(r.receiptNumber || '').startsWith('ONLINE-')
         return {
             ...giu,
             loai: 'tra_hang',
+            giamGia,
             nguonTra: laSan ? 'san' : nguonPhieuTra({
                 code: r.returnCode, channelId: returnChannelId, refundMethod: returnRefundMethod,
                 reason: returnReason, status: r.returnStatus,
@@ -2765,7 +2768,9 @@ export async function hoaDonCanDieuChinh(prisma: any, chiMa?: string[]) {
             traToanBo: fullReturn,
             dieuChinhToanBo: false,
             suggestion: 'adjust',
-            suggestionLabel: (fullReturn
+            suggestionLabel: (giamGia
+                ? `Giảm giá sau bán (${refund.toLocaleString('vi-VN')}đ/${total.toLocaleString('vi-VN')}đ), khách giữ nguyên hàng → lập HĐ ĐIỀU CHỈNH giảm tiền`
+                : fullReturn
                 ? 'Trả toàn bộ → lập HĐ ĐIỀU CHỈNH GIẢM toàn bộ'
                 : `Trả một phần (${refund.toLocaleString('vi-VN')}đ/${total.toLocaleString('vi-VN')}đ) → lập HĐ ĐIỀU CHỈNH giảm`)
                 + (daDieuChinh ? `. Hoá đơn này đã điều chỉnh giảm ${tien(daDieuChinh)} cho lần trước` : ''),
@@ -3852,7 +3857,7 @@ const tenRutGon = (s: any): string => tenSoSanh(tenSoSanh(s)
  * hàng → tên gần giống. Ra nhiều mặt hàng thì coi như không tìm được, không chọn hộ.
  */
 async function timMatHangTra(prisma: any, it: any, dongPhieu: any[], chiGhiTien: boolean): Promise<MonTra[]> {
-    const mon = { ten: String(it.productName || ''), sku: it.sku || null, quantity: Number(it.quantity) || 1, unitPrice: Number(it.unitPrice) || 0 }
+    const mon = { ten: String(it.productName || ''), sku: it.sku || null, quantity: Number(it.quantity) || 1, unitPrice: Number(it.unitPrice) || 0, dongId: it.dongId || null }
     const la = (productId: string | null, canGia = false): MonTra[] => [{ ...mon, productId, canGia }]
     const co = (id: any): boolean => !!id && dongPhieu.some(d => d.productId === id)
     const chiMot = (ds: any[]): string | null => { const ma = new Set<string>(ds.map(d => d.productId)); return ma.size === 1 ? [...ma][0]! : null }
@@ -3881,6 +3886,30 @@ async function timMatHangTra(prisma: any, it: any, dongPhieu: any[], chiGhiTien:
     if (duyNhat) return la(duyNhat, chiGhiTien || !!it.productId)
     const a = tenRutGon(it.productName)
     return la(a ? theoTen(t => { const b = tenRutGon(t); return !!b && (a.includes(b) || b.includes(a)) }) : null, true)
+}
+
+/**
+ * Khách trả món đã được GIẢM GIÁ sau bán (phiếu GG- lập trước phiếu trả này): mỗi món trả mang theo bao nhiêu tiền giảm. Tính lại đúng như lúc trả
+ * (routes/transactions). Khoá = id món của phiếu trả; không có phiếu giảm giá nào trước đó thì rỗng. Chỉ phiếu trả ở quầy mới có. Đọc hỏng thì NÉM.
+ */
+async function tienGiamTheoMonTra(prisma: any, tx: any, ro: any): Promise<Map<string, number>> {
+    const kq = new Map<string, number>()
+    if (!tx || ro.status !== 'completed') return kq
+    const truoc: any[] = await prisma.returnOrder.findMany({
+        where: { OR: [{ originalInvoice: tx.receiptNumber }, { transactionId: tx.id }], status: { notIn: PHIEU_TRA_KHONG_TINH }, createdAt: { lt: ro.createdAt } },
+        include: { items: true }, orderBy: { createdAt: 'asc' },
+    })
+    if (!truoc.some(r => laPhieuGiamGia(r.code))) return kq
+    const sau = dongSauGiam(tx.items, truoc.flatMap(r => r.items || []), { subtotal: Number(tx.subtotal) || 0, giamGiaPhieu: tienGiamGiaPhieu(tx) })
+    const daTra = new Map<string, number>()   // một dòng có thể tách hai món: hàng nguyên và hàng hư
+    for (const i of ro.items || []) {
+        const d = i.dongId ? sau.get(i.dongId) : undefined
+        if (!d) continue
+        const dau = daTra.get(i.dongId) || 0, toi = dau + (Number(i.quantity) || 0)
+        kq.set(i.id, phanGiamKhiTra(d, toi) - phanGiamKhiTra(d, dau))
+        daTra.set(i.dongId, toi)
+    }
+    return kq
 }
 
 /** Các tờ điều chỉnh còn hiệu lực đã lập cho một hoá đơn, tờ cũ đứng trước. Hai bản ghi cùng số là MỘT tờ (xem LA_BAN_GHI_LAP). */
@@ -3960,12 +3989,18 @@ export async function dungDongDieuChinh(prisma: any, original: any, returnCode: 
         // Bung combo như lúc phát hành, trừ dòng mà hoá đơn gốc ghi thẳng tên combo (hoá đơn xuất trước khi khai combo)
         const ban: any[] = []
         for (const d of dongPhieu) ban.push(...(coTenTrenHoaDon(d, hoaDon) ? [d] : await expandComboItems(prisma, [d])))
-        const mon: MonTra[] = []
-        for (const it of dongTra) mon.push(...await timMatHangTra(prisma, it, dongPhieu, chiGhiTien))
-        items = dongDieuChinh({
-            phieu: { subtotal: Number(tx?.subtotal) || 0, giamGiaPhieu: tx ? tienGiamGiaPhieu(tx) : 0 },
-            dongPhieu, ban, hoaDon, daLap: truoc.flatMap(d => d.items || []), mon, thueSuat: rateGoc,
-        })
+        const phieu = { subtotal: Number(tx?.subtotal) || 0, giamGiaPhieu: tx ? tienGiamGiaPhieu(tx) : 0 }
+        if (laPhieuGiamGia(ro.code)) {
+            items = dongGiamGia({
+                phieu, dongPhieu, ban, hoaDon, thueSuat: rateGoc,
+                mon: dongTra.map(i => ({ dongId: i.dongId || null, ten: String(i.productName || ''), sku: i.sku, tien: lam(Number(i.unitPrice) || 0) })),
+            })
+        } else {
+            const daGiam = await tienGiamTheoMonTra(prisma, tx, ro)
+            const mon: MonTra[] = []
+            for (const it of dongTra) mon.push(...(await timMatHangTra(prisma, it, dongPhieu, chiGhiTien)).map(m => ({ ...m, daGiam: daGiam.get(it.id) || 0 })))
+            items = dongDieuChinh({ phieu, dongPhieu, ban, hoaDon, daLap: truoc.flatMap(d => d.items || []), mon, thueSuat: rateGoc })
+        }
     } else {
         // Phiếu trả không có dòng hàng (hoàn tiền thuần) → buộc phải ghi 1 dòng tổng
         items.push({
@@ -4183,7 +4218,7 @@ router.post('/:id/adjust', einvoiceAuth, requireRole('admin', 'manager'), async 
                 const dangLap = computed.totalAmount
                 computed = computeItems(boTruongXem((await dungDongDieuChinh(prisma, original, ma, truoc) as any).items))
                 maCuaTo = [ma]
-                lyDo = `Khách trả hàng — phiếu trả ${ma} (ghi bù tờ phát hành lúc đứt mạng, đối chiếu số tiền với tờ trên cổng VNPT)`
+                lyDo = `${laPhieuGiamGia(ma) ? 'Giảm giá hàng bán — phiếu' : 'Khách trả hàng — phiếu trả'} ${ma} (ghi bù tờ phát hành lúc đứt mạng, đối chiếu số tiền với tờ trên cổng VNPT)`
                 if (maPhieu.length || Math.abs(computed.totalAmount - dangLap) > 1) {
                     loiGhiBu = `Phiếu trả ${ma} đã có hoá đơn điều chỉnh số ${toTruoc.invoiceNumber} từ lần lập trước (lúc đó đứt mạng nên sổ chưa ghi). Đã ghi bù vào sổ, chưa lập thêm tờ nào. Tải lại danh sách để xem còn phải giảm gì không.`
                 }

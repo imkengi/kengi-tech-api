@@ -214,7 +214,7 @@ export async function soatSoSach(
         const soLuong = traChuaGhi.length + chiTraChuaGhi.length
         if (soLuong > 0) vanDe.push({
             code: 'tra-chua-ghi', muc: soTrong ? (laHoKinhDoanh ? 'thap' : 'vua') : 'cao',
-            tieuDe: `${soLuong} phiếu trả hàng chưa vào sổ đủ`,
+            tieuDe: `${soLuong} phiếu trả hàng, giảm giá chưa vào sổ đủ`,
             chiTiet: [
                 traChuaGhi.length ? `${traChuaGhi.length} phiếu, tổng ${vnd(tien)} ₫ đã trả lại khách nhưng doanh thu trên sổ vẫn giữ nguyên.` : '',
                 chiTraChuaGhi.length ? `${chiTraChuaGhi.length} phiếu vừa trừ nợ vừa chi tiền đã giảm doanh thu nhưng chưa ghi ${vnd(tienChi)} ₫ tiền chi lại khách (Nợ 131 / Có 111|112) — sổ quỹ đang cao hơn thực tế.` : '',

@@ -1418,6 +1418,8 @@ model ReturnItem {
   // Hang hong da ghi nhan huy — KHONG nhap lai kho. Tach khoi restocked vi mot
   // mon chi duoc di MOT trong hai duong; gop chung se khong biet hang dang o dau.
   disposed      Boolean @default(false)
+  // Id dong phieu ban (TransactionItem) ma mon nay thuoc ve — phieu lap tu 31/12/2026. Mon cua phieu giam gia GG-: quantity = 0, unitPrice = so tien giam cua ca dong.
+  dongId        String?
 
   returnOrder ReturnOrder @relation(fields: [returnOrderId], references: [id], onDelete: Cascade)
 

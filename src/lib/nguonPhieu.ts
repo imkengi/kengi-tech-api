@@ -66,12 +66,13 @@ export const laNguonSan = (n: NguonPhieu) => n === 'shopee' || n === 'tiktok' ||
 /** Phiếu đồng bộ từ nơi khác — Kengi không được đổi tiền / kho / trạng thái của nó. */
 export const laPhieuDongBo = (n: NguonPhieu) => n === 'kiotviet' || n === 'misa' || laNguonSan(n)
 
-export type ViecTrenPhieu = 'huy' | 'thu_no' | 'tra_hang' | 'cap_nhat' | 'chuyen_xe'
+export type ViecTrenPhieu = 'huy' | 'thu_no' | 'tra_hang' | 'giam_gia' | 'cap_nhat' | 'chuyen_xe'
 
 const TEN_VIEC: Record<ViecTrenPhieu, string> = {
     huy: 'huỷ',
     thu_no: 'thu nợ',
     tra_hang: 'trả hàng',
+    giam_gia: 'giảm giá',
     cap_nhat: 'cập nhật',
     chuyen_xe: 'chuyển sang xe',
 }
@@ -143,6 +144,7 @@ export function viecDuocLam(
         huy: !dongBo && conHieuLuc && !t?.returnedAt,
         thu_no: !dongBo && st === 'partial',
         tra_hang: !dongBo && conHieuLuc,
+        giam_gia: !dongBo && conHieuLuc,
         cap_nhat: !dongBo && conHieuLuc && !t?.returnedAt,
         chuyen_xe: n === 'quay' && conHieuLuc && !t?.returnedAt,
     }

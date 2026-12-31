@@ -17,7 +17,7 @@ import { COT_HOA_DON_KHACH } from '../lib/hoaDonKhach'
 import { traMst, LoiTraMst, boSungTuMst } from '../lib/traMst'
 import { docNgayPhieuThu, MA_PHIEU_THU_KV, maTuDongTraNoKV } from '../lib/phieuThuKiotViet'
 import { docGioTraNoHoaDon, coChuThanhToanNo } from '../lib/traNoTheoHoaDon'
-import { CACH_HOAN_GHI_RO, phanTruNoCuaPhieuTra } from '../lib/traHangPhieu'
+import { CACH_HOAN_GHI_RO, laPhieuGiamGia, phanTruNoCuaPhieuTra } from '../lib/traHangPhieu'
 import { idKhachKhongDau } from '../lib/timKhachKhongDau'
 
 const router = Router()
@@ -748,7 +748,7 @@ export async function buildDebtHistory(prisma: any, custId: string): Promise<{
             where: { transactionId: { in: idDaTraHang }, status: 'completed', refundMethod: { in: CACH_HOAN_GHI_RO } },
             select: { id: true, code: true, totalRefund: true, refundAmount: true, refundMethod: true, createdAt: true, transactionId: true },
         })
-        const coPhieuTra = new Set(traQuay.map((r: any) => String(r.transactionId)))
+        const coPhieuTra = new Set(traQuay.filter((r: any) => !laPhieuGiamGia(r.code)).map((r: any) => String(r.transactionId)))
 
         // Helper: generate PT code from receipt number or sequential
         const makePTCode = (receiptNumber?: string) => {
@@ -848,7 +848,7 @@ export async function buildDebtHistory(prisma: any, custId: string): Promise<{
          * đầu kỳ và «Nợ cũ» của mọi phiếu trước đó cao lên đúng số ấy. */
         const daTruNo = new Map<string, number>()
         for (const e of debtEntries) {
-            const ma = e.type === 'return' ? /^Trả hàng theo HĐ .+ \((\S+)\)$/.exec(String(e.description || ''))?.[1] : undefined
+            const ma = e.type === 'return' ? /^(?:Trả hàng theo|Giảm giá) HĐ .+ \((\S+)\)$/.exec(String(e.description || ''))?.[1] : undefined
             if (ma) daTruNo.set(ma, (daTruNo.get(ma) || 0) + (Number(e.amount) || 0))
         }
         const phieuCuaKhach = new Set(transactions.filter((t: any) => t.customerId === custId).map((t: any) => String(t.id)))
@@ -858,8 +858,9 @@ export async function buildDebtHistory(prisma: any, custId: string): Promise<{
             const tienChi = giaTri - truNo
             const khongTru = phieuCuaKhach.has(String(r.transactionId)) ? Math.round(truNo - (daTruNo.get(r.code) || 0)) : 0
             const chung = { code: r.code, date: new Date(r.createdAt).toISOString(), type: 'return' as const, balance: 0, hoaDonId: String(r.transactionId) }
-            if (giaTri > 0) history.push({ id: `tra-${r.id}`, label: 'Trả hàng', amount: -giaTri, ...chung })
-            if (tienChi > 0) history.push({ id: `tra-${r.id}-chi`, label: 'Hoàn tiền trả hàng', amount: tienChi, ...chung })
+            const giamGia = laPhieuGiamGia(r.code)
+            if (giaTri > 0) history.push({ id: `tra-${r.id}`, label: giamGia ? 'Giảm giá hàng bán' : 'Trả hàng', amount: -giaTri, ...chung })
+            if (tienChi > 0) history.push({ id: `tra-${r.id}-chi`, label: giamGia ? 'Hoàn tiền giảm giá' : 'Hoàn tiền trả hàng', amount: tienChi, ...chung })
             if (khongTru > 0) history.push({ id: `tra-${r.id}-het`, label: 'Khách hết nợ, không trừ', amount: khongTru, ...chung })
         }
 
@@ -933,7 +934,8 @@ export async function buildDebtHistory(prisma: any, custId: string): Promise<{
             /^Nợ từ HĐ /,
             /^Thanh toán nợ HĐ /,
             /^Trả hàng theo HĐ /,
-            /^Huỷ phiếu trả \S+ - HĐ /,   // lib/huyPhieuTraBan: phiếu trả đã huỷ không còn dòng nào ở trên, khoản trừ nợ của nó cũng bỏ qua
+            /^Giảm giá HĐ .+ \(GG-\S+\)$/,   // lib/giamGiaHangBan
+            /^Huỷ phiếu (?:trả|giảm giá) \S+ - HĐ /,   // lib/huyPhieuTraBan: phiếu đã huỷ không còn dòng nào ở trên, khoản trừ nợ của nó cũng bỏ qua
             /^Hủy đơn .+ - xóa nợ$/,
             /^Hủy phiếu thu( nợ)? HĐ /,
         ]

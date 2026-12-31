@@ -19,7 +19,9 @@ import { BAN_LUI_TOI_DA_NGAY, SO_PHIEU_MAY, chuBoPhieu, gioBanCuaMay, laPhieuDaG
 import { khoaSoChan } from '../lib/periodLock'
 import {
     traHangTheoPhieu, noConLaiCuaPhieu, phanTruNoCuaPhieuTra, cachHoanPhieuTra, donViCuaDong, giaTriTraCuaDong, chiaSoDaTra, ganDonViMonTra, PHIEU_TRA_KHONG_TINH,
+    cauDaCoPhieuTra, cauPhieuVuaThem, dongSauGiam, laPhieuGiamGia, phanGiamKhiTra,
 } from '../lib/traHangPhieu'
+import { giamGiaHangBan, LoiGiamGia } from '../lib/giamGiaHangBan'
 import { postReturnJournal, postReturnCashOut } from '../lib/autoJournalPurchase'
 import { emitStockChanged, webhooksActive, emitEntityEvent, invoicePayload } from '../lib/webhookDispatch'
 import { moTaLoi } from '../lib/gomLoi'
@@ -335,7 +337,8 @@ router.get('/', authMiddleware, requirePermission('pos.view'), napPhamViBaoCao, 
             viecDuocLam: viecDuocLam(t as any),
             // Nợ còn lại THẬT (đã trừ phần trả hàng trừ nợ); null = không đọc được phiếu trả
             conNo,
-            daTraHang: tra ? { tien: tra.daTra, truNo: tra.truNo, soPhieu: tra.soPhieuTra, ma: tra.maPhieuTra } : null,
+            daTraHang: tra?.soPhieuTra ? { tien: tra.daTra, truNo: tra.truNo, soPhieu: tra.soPhieuTra, ma: tra.maPhieuTra } : null,
+            daGiamGia: tra?.maGiamGia.length ? { tien: tra.giamGia, ma: tra.maGiamGia } : null,
             dauHuy: t.status === 'voided' ? docDauHuy(t.notes) : null,
             salespersonId: (t as any).salespersonId || null,
             salespersonName: (t as any).salespersonName || null,
@@ -461,7 +464,7 @@ router.get('/stats', authMiddleware, requirePermission('pos.view'), napPhamViBao
         const completedCount = dem('completed') + dem('partial')
 
         // 2) Trả hàng + nợ còn lại: phiếu đã có trả hàng trong bộ lọc ⇒ đọc phiếu trả (phần trừ nợ, tổng đã trả)
-        let noTruBangHang = 0, tienDaTra = 0, soPhieuCoTra = 0
+        let noTruBangHang = 0, tienDaTra = 0, soPhieuCoTra = 0, tienGiamGia = 0, soPhieuGiamGia = 0
         let noChuaTruTra = false
         const coTra: any[] = await prisma.transaction.findMany({
             where: { AND: [...dkKhongTrangThai, { NOT: { returnedAt: null } }, { NOT: { status: 'voided' } }] },
@@ -478,7 +481,9 @@ router.get('/stats', authMiddleware, requirePermission('pos.view'), napPhamViBao
                     const x = m.get(t.id)
                     if (!x) continue
                     tienDaTra += x.daTra
-                    soPhieuCoTra += 1
+                    if (x.soPhieuTra) soPhieuCoTra += 1
+                    tienGiamGia += x.giamGia
+                    if (x.maGiamGia.length) soPhieuGiamGia += 1
                     if (t.status === 'partial') noTruBangHang += Math.min(x.truNo, Math.max(0, (Number(t.total) || 0) - (Number(t.amountReceived) || 0)))
                 }
             }
@@ -633,6 +638,7 @@ router.get('/stats', authMiddleware, requirePermission('pos.view'), napPhamViBao
                 theoTrangThai,
                 theoNguon,
                 traHang: { soPhieu: soPhieuCoTra, tien: tienDaTra },
+                giamGiaSauBan: { soPhieu: soPhieuGiamGia, tien: tienGiamGia },
                 ...(noChuaTruTra ? { noChuaTruTra: true } : {}),
                 ...(traHangCatBot ? { traHangCatBot: true } : {}),
                 nhanVien,
@@ -821,24 +827,25 @@ router.get('/:id', authMiddleware, requirePermission('pos.view'), async (req: Au
         const nguon = await nguonThatCuaPhieu(prisma, transaction as any)
         const viec = viecDuocLam(transaction as any, nguon)
         const lyDoKhongLam: Record<string, string> = {}
-        for (const v of ['huy', 'thu_no', 'tra_hang', 'cap_nhat', 'chuyen_xe'] as const) {
+        for (const v of ['huy', 'thu_no', 'tra_hang', 'giam_gia', 'cap_nhat', 'chuyen_xe'] as const) {
             const ly = lyDoChanTheoNguon(nguon, transaction.receiptNumber, v)
             if (ly) lyDoKhongLam[v] = ly
         }
         let phieuTra: any[] | null = []
         try {
-            phieuTra = await prisma.returnOrder.findMany({
+            phieuTra = await (prisma as any).returnOrder.findMany({
                 where: { OR: [{ originalInvoice: transaction.receiptNumber }, { transactionId: transaction.id }] },
                 select: {
                     id: true, code: true, status: true, totalRefund: true, refundAmount: true, refundMethod: true, reason: true,
                     staffName: true, createdAt: true,
-                    items: { select: { productId: true, productName: true, quantity: true, unitPrice: true, condition: true, returnReason: true, restocked: true } },
+                    items: { select: { productId: true, productName: true, quantity: true, unitPrice: true, dongId: true, condition: true, returnReason: true, restocked: true } },
                 },
                 orderBy: { createdAt: 'asc' },
             })
         } catch (e) { console.warn('[giao-dich/:id] không đọc được phiếu trả:', moTaLoi(e)); phieuTra = null }
         const conHieuLuc = (phieuTra || []).filter((r: any) => !PHIEU_TRA_KHONG_TINH.includes(String(r.status)))
         const truNo = conHieuLuc.reduce((s: number, r: any) => s + phanTruNoCuaPhieuTra(r), 0)
+        const congTien = (giamGia: boolean) => phieuTra ? conHieuLuc.reduce((s: number, r: any) => s + (laPhieuGiamGia(r.code) === giamGia ? Number(r.totalRefund) || 0 : 0), 0) : null
 
         res.json({
             success: true,
@@ -859,9 +866,10 @@ router.get('/:id', authMiddleware, requirePermission('pos.view'), async (req: Au
                 lyDoKhongLam,
                 phieuTra: phieuTra
                     ? ganDonViMonTra<any>(phieuTra, transaction.items as any, { subtotal: Number(transaction.subtotal) || 0, giamGiaPhieu: tienGiamGiaPhieu(transaction as any) })
-                        .map((r: any) => ({ ...r, truNo: phanTruNoCuaPhieuTra(r), createdAt: r.createdAt?.toISOString?.() ?? r.createdAt }))
+                        .map((r: any) => ({ ...r, loai: laPhieuGiamGia(r.code) ? 'giam_gia' : 'tra_hang', truNo: phanTruNoCuaPhieuTra(r), createdAt: r.createdAt?.toISOString?.() ?? r.createdAt }))
                     : null,
-                daTraHang: phieuTra ? conHieuLuc.reduce((s: number, r: any) => s + (Number(r.totalRefund) || 0), 0) : null,
+                daTraHang: congTien(false),
+                daGiamGia: congTien(true),
                 conNo: transaction.status === 'partial' ? (phieuTra ? noConLaiCuaPhieu(transaction as any, truNo) : null) : 0,
                 dauHuy: transaction.status === 'voided' ? docDauHuy(transaction.notes) : null,
             },
@@ -1167,12 +1175,12 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
                     OR: [{ originalInvoice: revisionSource.receiptNumber }, { transactionId: revisionSource.id }],
                     status: { notIn: ['rejected', 'cancelled'] },
                 },
-                select: { code: true },
+                select: { code: true }, orderBy: { code: 'desc' },   // có cả hàng trả (RT-) lẫn giảm giá (GG-) thì nói hàng trả
             })
             if (revisionSource.returnedAt || traTruoc) {
                 res.status(400).json({
                     success: false,
-                    error: `Phiếu ${revisionSource.receiptNumber} đã có trả hàng${traTruoc?.code ? ` (${traTruoc.code})` : ''} — không cập nhật được nữa. Trả nốt phần còn lại bằng Trả hàng rồi lập phiếu mới.`,
+                    error: `Phiếu ${revisionSource.receiptNumber} ${cauDaCoPhieuTra(traTruoc?.code, 'cập nhật', 'không cập nhật được nữa. Trả nốt phần còn lại bằng Trả hàng rồi lập phiếu mới.')}`,
                 })
                 return
             }
@@ -1944,12 +1952,12 @@ router.put('/:id/void', authMiddleware, requirePermission('pos.create_order'), a
                 OR: [{ originalInvoice: existing.receiptNumber }, { transactionId: existing.id }],
                 status: { notIn: ['rejected', 'cancelled'] },
             },
-            select: { code: true },
+            select: { code: true }, orderBy: { code: 'desc' },
         })
         if (existing.returnedAt || traTruoc) {
             res.status(400).json({
                 success: false,
-                error: `Phiếu ${existing.receiptNumber} đã có trả hàng${traTruoc?.code ? ` (${traTruoc.code})` : ''} — không huỷ được nữa. Trả nốt phần còn lại bằng Trả hàng.`,
+                error: `Phiếu ${existing.receiptNumber} ${cauDaCoPhieuTra(traTruoc?.code, 'huỷ', 'không huỷ được nữa. Trả nốt phần còn lại bằng Trả hàng.')}`,
             })
             return
         }
@@ -2163,7 +2171,8 @@ router.put('/:id/pay-debt', authMiddleware, requirePermission('pos.create_order'
         const traHang = (await traHangTheoPhieu(prisma, [existing])).get(existing.id)
         const remainingDebt = noConLaiCuaPhieu(existing, traHang?.truNo || 0)
         if (remainingDebt <= 0) {
-            res.status(400).json({ success: false, error: `Phiếu ${existing.receiptNumber} không còn nợ${traHang?.truNo ? ' — phần còn lại đã trừ bằng hàng trả' : ''}.` })
+            const truBang = [traHang?.soPhieuTra ? 'hàng trả' : '', traHang?.maGiamGia.length ? 'giảm giá sau bán' : ''].filter(Boolean).join(' và ')
+            res.status(400).json({ success: false, error: `Phiếu ${existing.receiptNumber} không còn nợ${traHang?.truNo ? ` — phần còn lại đã trừ bằng ${truBang}` : ''}.` })
             return
         }
 
@@ -2308,7 +2317,9 @@ router.put('/:id/pay-debt', authMiddleware, requirePermission('pos.create_order'
  * trừ vào nợ của phiếu TRƯỚC, phần dư mới chi tiền (body.hoanTien 'tien_mat' | 'chuyen_khoan', mặc định tiền mặt).
  * body.returnItems = [{ dongId, productId, quantity }] ⇒ trả ĐÚNG dòng đó (dongId = dong[].id của lượt xem trước); chỉ gửi { productId, quantity }
  * thì chia lần lượt từ dòng trên xuống như trước 28/12/2026 — phiếu có 1 Thùng + 2 Cái cùng một hàng thì trả 1 là trả cả Thùng.
+ * Dòng đã GIẢM GIÁ SAU BÁN (phiếu GG-, PUT /:id/giam-gia) thì hoàn theo giá sau giảm: khách không nhận lại phần tiền đã được bớt.
  * body.xemTruoc = true ⇒ chỉ tính, KHÔNG ghi — POS / trang Giao dịch hiện đúng con số máy chủ sẽ ghi.
+ * body.daThay = daTraTruoc + giamGiaTruoc của lượt xem trước ⇒ phiếu vừa có thêm mã khác thì 409 PHIEU_VUA_DOI (mạng chập chờn, bấm lại là trả hai lần).
  * Bút toán ghi SAU khi lưu (như huỷ phiếu): RET-/RETVAT-/RETCOGS- + RETCHI- (phần chi tiền khi vừa trừ nợ vừa chi).
  * Hỏng thì ghi ERROR; Đối chiếu sổ sách ghi bù được (quét cả phiếu trả 'completed'). Bộ soát: check:tra-hang-pos. */
 router.put('/:id/return', authMiddleware, requirePermission('pos.create_order'), async (req: AuthRequest, res: Response) => {
@@ -2368,21 +2379,24 @@ router.put('/:id/return', authMiddleware, requirePermission('pos.create_order'),
          * phần nhiều lần (phiếu vẫn 'completed' nên lọt qua) cộng dồn vượt số bán: bán 2 trả 2 lần × 2 ⇒ cộng 4 vào
          * kho, hoàn tiền gấp đôi. Giờ trừ đi mọi phiếu RT- của hoá đơn này (theo số phiếu, hoặc transactionId với
          * phiếu lập ở trang Trả hàng), trừ phiếu bị từ chối / huỷ. */
-        const phieuTraTruoc: any[] = await prisma.returnOrder.findMany({
+        const phieuTraTruoc: any[] = await (prisma as any).returnOrder.findMany({
             where: {
                 OR: [{ originalInvoice: existing.receiptNumber }, { transactionId: existing.id }],
                 status: { notIn: PHIEU_TRA_KHONG_TINH },
             },
             select: {
                 code: true, totalRefund: true, refundAmount: true, refundMethod: true,
-                items: { select: { productId: true, quantity: true, unitPrice: true } },
+                items: { select: { productId: true, quantity: true, unitPrice: true, dongId: true } },
             },
             orderBy: { createdAt: 'asc' },
         })
         /* Phiếu có thể có NHIỀU DÒNG CÙNG MÃ (1 Thùng + 2 Cái, hoặc POS "+" nhân dòng để bán giá khác) ⇒ mọi số đếm khoá theo id DÒNG, không theo mã.
-         * Phiếu trả không lưu dòng nào nên số đã trả ở các lần trước được khớp lại theo mã + đơn giá thực hoàn (lib/traHangPhieu chiaSoDaTra). */
+         * Phiếu trả lập trước 31/12/2026 không lưu dòng nào nên khớp lại theo mã + đơn giá thực hoàn (lib/traHangPhieu chiaSoDaTra). */
         const phieuTinh = { subtotal: Number(existing.subtotal) || 0, giamGiaPhieu: tienGiamGiaPhieu(existing as any) }
-        const { theoDong: daTraDong } = chiaSoDaTra(existing.items, (phieuTraTruoc || []).flatMap((r: any) => r.items || []), phieuTinh)
+        const monTruoc = (phieuTraTruoc || []).flatMap((r: any) => r.items || [])
+        const { theoDong: daTraDong } = chiaSoDaTra(existing.items, monTruoc, phieuTinh)
+        const sauGiam = dongSauGiam(existing.items, monTruoc, phieuTinh)
+        const maTraTruoc: string[] = (phieuTraTruoc || []).map((r: any) => r.code).filter((ma: string) => !laPhieuGiamGia(ma))
         const conDong = (it: { id: string; quantity: number }) => Math.max(0, it.quantity - (daTraDong.get(it.id) || 0))
 
         /* SỐ TRẢ LẦN NÀY của từng dòng (khoá = id dòng). Món gửi kèm dongId trả đúng dòng đó; món chỉ có productId chia lần lượt vào phần còn lại của các
@@ -2470,8 +2484,8 @@ router.put('/:id/return', authMiddleware, requirePermission('pos.create_order'),
             // Không còn gì để trả (đã trả hết ở các lần trước / mã không có trên phiếu) — KHÔNG lập phiếu RT- rỗng 0đ.
             res.status(400).json({
                 success: false,
-                error: phieuTraTruoc?.length
-                    ? `Phiếu ${existing.receiptNumber} không còn món nào để trả — đã trả ở ${phieuTraTruoc.map((r: any) => r.code).join(', ')}`
+                error: maTraTruoc.length
+                    ? `Phiếu ${existing.receiptNumber} không còn món nào để trả — đã trả ở ${maTraTruoc.join(', ')}`
                     : 'Không có món nào trên phiếu khớp danh sách trả',
             })
             return
@@ -2481,7 +2495,8 @@ router.put('/:id/return', authMiddleware, requirePermission('pos.create_order'),
          * cấp đơn phân bổ theo tỷ trọng lineTotal — không dùng unitPrice thô (hoàn dư cho đơn có giảm giá). Phiếu có
          * thuế GTGT (total = tiền hàng − giảm giá + thuế) ⇒ cộng phần thuế tương ứng: bản cũ hoàn thiếu đúng phần VAT
          * khách đã trả (soát 02/12/2026 A21), trả toàn bộ thì phiếu trả nhỏ hơn số khách đã trả. */
-        const giaTriDong = (item: { lineTotal: number; quantity: number }, qty: number) => giaTriTraCuaDong(item, qty, phieuTinh)
+        const giaTriDong = (item: { id: string; lineTotal: number; quantity: number }, qty: number) =>
+            giaTriTraCuaDong(item, qty, phieuTinh) - phanGiamKhiTra(sauGiam.get(item.id), qty)
         const tienHang = itemsToReturn.reduce((sum, item) => sum + giaTriDong(item, traDong.get(item.id) || 0), 0)
         const thue = Math.max(0, Number(existing.tax) || 0)
         const coSoThue = phieuTinh.subtotal - phieuTinh.giamGiaPhieu
@@ -2526,7 +2541,8 @@ router.put('/:id/return', authMiddleware, requirePermission('pos.create_order'),
             tienHang, vatTra, tongHoan: returnTotal,
             conNoTruoc, truNo, tienChi, refundMethod, hoanTien: hoanBang === 'bank_transfer' ? 'chuyen_khoan' : 'tien_mat',
             traToanBo: isFullReturn, trangThaiMoi,
-            daTraTruoc: (phieuTraTruoc || []).map((r: any) => r.code),
+            daTraTruoc: maTraTruoc,
+            giamGiaTruoc: (phieuTraTruoc || []).map((r: any) => r.code).filter(laPhieuGiamGia),
             trenXe: chuyenXe ? chuyenXe.code : null,
             coKhoHu: !!khoHu,
         }
@@ -2540,16 +2556,25 @@ router.put('/:id/return', authMiddleware, requirePermission('pos.create_order'),
                     dong: existing.items.map((it: any) => {
                         const { donVi, heSo } = donViCuaDong(it, it.product)
                         const sl = traDong.get(it.id) || 0
+                        const daGiam = Math.round(sauGiam.get(it.id)?.giam || 0)
+                        // Dòng đã giảm giá sau bán: giá của số hàng khách còn giữ; chưa giảm thì giá đã bán
+                        const slGia = daGiam > 0 ? conDong(it) : it.quantity
                         return {
                             id: it.id, productId: it.productId, productName: it.productName, sku: it.sku,
                             donVi, heSo, soLuongBan: it.quantity, daTra: daTraDong.get(it.id) || 0, conTra: conDong(it),
-                            donGiaThuc: it.quantity ? Math.round(giaTriDong(it, it.quantity) / it.quantity) : 0,
+                            donGiaThuc: slGia ? Math.round(giaTriDong(it, slGia) / slGia) : 0, daGiam,
                             soLuongTra: sl, tienTra: giaTriDong(it, sl),
                         }
                     }),
                     ...tomTat,
                 },
             })
+            return
+        }
+
+        const vuaThem = cauPhieuVuaThem(existing.receiptNumber, phieuTraTruoc || [], req.body?.daThay, 'trả')
+        if (vuaThem) {
+            res.status(409).json({ success: false, error: vuaThem, code: 'PHIEU_VUA_DOI' })
             return
         }
 
@@ -2611,6 +2636,7 @@ router.put('/:id/return', authMiddleware, requirePermission('pos.create_order'),
                             sku: i.sku,
                             quantity: i.quantity,
                             unitPrice: i.unitPrice,
+                            dongId: i.dongId,
                             // Hàng đã về kho (hoặc lên lại xe) ngay lúc trả — trang Trả hàng không mời "Nhập kho lại" nữa.
                             restocked: !i.hu,
                             ...(i.hu ? { disposed: true, condition: DA_VAO_KHO_HU, returnReason: i.lyDoHu } : {}),
@@ -2805,6 +2831,36 @@ router.put('/:id/return', authMiddleware, requirePermission('pos.create_order'),
         }
         console.error('Return transaction error:', err)
         res.status(500).json({ success: false, error: 'Không lưu được phiếu trả — chưa có gì thay đổi, thử lại sau.' })
+    }
+})
+
+/* PUT /api/transactions/:id/giam-gia — GIẢM GIÁ HÀNG BÁN sau khi đã bán (31/12/2026, lib/giamGiaHangBan): hàng khách vẫn giữ, chỉ bớt tiền.
+ * Quyền returns.edit (quản lý, chủ shop): thu ngân không tự bớt tiền phiếu đã bán được. body = { dong: [{ dongId, tien }] | tongGiam, lyDo, hoanTien, xemTruoc }. */
+router.put('/:id/giam-gia', authMiddleware, requirePermission('returns.edit'), async (req: AuthRequest, res: Response) => {
+    try {
+        const prisma = req.storePrisma! as any
+        const phieu: any = await prisma.transaction.findUnique({
+            where: { id: String(req.params.id) },
+            include: { items: { include: { product: { select: { baseUnit: true, unitConversions: { select: { fromUnit: true, toUnit: true, conversionRate: true } } } } } } },
+        })
+        if (!phieu || !canAccessBranch(req, phieu.branchId)) return res.status(404).json({ success: false, error: 'Không tìm thấy phiếu bán' })
+        const chan = await lyDoChanPhieu(prisma, phieu, 'giam_gia')
+        if (chan) return res.status(409).json({ success: false, error: chan, code: 'PHIEU_DONG_BO' })
+
+        const nguoi = await prisma.user.findUnique({ where: { id: req.user!.userId }, select: { name: true } }).catch(() => null)
+        const kq = await giamGiaHangBan(prisma, phieu, req.body || {}, { userId: req.user!.userId, userName: nguoi?.name || req.user?.email || 'Nhân viên', maChuyen: maChuyenTuHeader(req.headers) })
+        if (!kq.phieu) return res.json({ success: true, data: { xemTruoc: true, receiptNumber: phieu.receiptNumber, dong: kq.dong, ...kq.tomTat } })
+
+        const schema = req.user?.storeSchema || 'default'
+        for (const khoa of [`${schema}:*:transactions:*`, `${schema}:*:dashboard:*`, `${schema}:dashboard:*`]) cacheDel(khoa).catch(() => { })
+        const than = { returnCode: kq.phieu.code, totalRefund: kq.phieu.totalRefund }
+        publishEvent(req.user?.storeSchema, 'transaction:returned', { id: phieu.id, receiptNumber: phieu.receiptNumber, ...than }, getBranchId(req)).catch(() => { })
+        emitEntityEvent(prisma, 'invoice.updated', { ...invoicePayload(kq.ban), changeType: 'price_reduction', ...than }, req.user?.storeSchema).catch(() => { })
+        return res.json({ success: true, data: { ...kq.ban, phieuGiamGia: { id: kq.phieu.id, code: kq.phieu.code, dong: kq.dong, ...kq.tomTat } } })
+    } catch (err) {
+        if (err instanceof LoiGiamGia) return res.status(err.ma).json({ success: false, error: err.message, ...(err.code ? { code: err.code } : {}) })
+        console.error('Giam gia hang ban error:', err)
+        return res.status(500).json({ success: false, error: 'Không lưu được phiếu giảm giá — chưa có gì thay đổi, thử lại sau.' })
     }
 })
 
@@ -3029,10 +3085,10 @@ router.post('/:id/revise', authMiddleware, requirePermission('pos.create_order')
             }
             const traTruoc = await prisma.returnOrder.findFirst({
                 where: { OR: [{ originalInvoice: existing.receiptNumber }, { transactionId: existing.id }], status: { notIn: ['rejected', 'cancelled'] } },
-                select: { code: true },
+                select: { code: true }, orderBy: { code: 'desc' },
             })
             if (existing.returnedAt || traTruoc) {
-                res.status(400).json({ success: false, error: `Phiếu ${existing.receiptNumber} đã có trả hàng${traTruoc?.code ? ` (${traTruoc.code})` : ''} — không cập nhật được nữa.` })
+                res.status(400).json({ success: false, error: `Phiếu ${existing.receiptNumber} ${cauDaCoPhieuTra(traTruoc?.code, 'cập nhật', 'không cập nhật được nữa.')}` })
                 return
             }
         }
@@ -3340,12 +3396,12 @@ router.post('/:id/convert-to-van', authMiddleware, requirePermission('transactio
         }
         const traTruocChuyen = await prisma.returnOrder.findFirst({
             where: { OR: [{ originalInvoice: transaction.receiptNumber }, { transactionId: transaction.id }], status: { notIn: ['rejected', 'cancelled'] } },
-            select: { code: true },
+            select: { code: true }, orderBy: { code: 'desc' },
         })
         if (transaction.returnedAt || traTruocChuyen) {
             res.status(400).json({
                 success: false,
-                error: `Đơn ${transaction.receiptNumber} đã có trả hàng${traTruocChuyen?.code ? ` (${traTruocChuyen.code})` : ''} — phần đã trả đã về kho cửa hàng, không chuyển sang chuyến được nữa.`,
+                error: `Đơn ${transaction.receiptNumber} ${cauDaCoPhieuTra(traTruocChuyen?.code, 'chuyển sang chuyến', 'phần đã trả đã về kho cửa hàng, không chuyển sang chuyến được nữa.')}`,
             })
             return
         }

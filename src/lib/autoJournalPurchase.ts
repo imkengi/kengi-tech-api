@@ -16,7 +16,7 @@
  *   PAYSUP-<mã phiếu>-<n> trả nợ NCC lần sau     Nợ 331  / Có 111|112
  *   EXP-<id>              chi phí                Nợ 641|642 / Có 111|112
  *   EXPVAT-<id>           VAT của chi phí        Nợ 1331 / Có 111|112
- *   RET-<mã phiếu trả>    hàng bán bị trả lại    Nợ 5212 / Có 111|131
+ *   RET-<mã phiếu trả>    hàng bán bị trả lại    Nợ 5212 / Có 111|131 (phiếu giảm giá sau bán GG-…: Nợ 5213)
  *   RETVAT-<mã>           giảm VAT đầu ra        Nợ 3331 / Có 111|131
  *   RETCOGS-<mã>          nhập lại kho           Nợ 156  / Có 632
  *   TRANCC…-<mã phiếu trả NCC>  trả hàng nhà cung cấp — xem khối «TRẢ HÀNG NHÀ CUNG CẤP» bên dưới
@@ -31,6 +31,7 @@
  * ngày vào kỳ đã khoá bị NÉM LỖI chứ không ghi nửa vời.
  */
 import { khoaSoChan, loiKhoaSo } from './periodLock'
+import { laPhieuGiamGia } from './traHangPhieu'
 import { ngayButToan } from './vnTime'
 
 /* Ngày bút toán = NGÀY VIỆT NAM của chứng từ (04/12/2026) — hàm chung lib/vnTime.ngayButToan. Bản cũ cắt UTC:
@@ -414,7 +415,7 @@ export interface ReturnForJournal {
 
 /**
  * Nợ 5212 / Có 111|131 (giảm doanh thu), Nợ 3331 / Có 111|131 (giảm VAT đầu ra),
- * Nợ 156 / Có 632 (nhập lại kho).
+ * Nợ 156 / Có 632 (nhập lại kho). Phiếu giảm giá sau bán (mã GG-) ghi Nợ 5213 thay cho 5212: chọn ở ĐÂY để «Ghi bù» và «Đồng bộ bút toán» cũng ra đúng.
  * Trả bằng store_credit / đổi hàng thì không xuất quỹ: đối ứng ghi 131 — coi như
  * khoản còn nợ lại khách, đúng bản chất và không làm lệch sổ quỹ tiền mặt.
  */
@@ -437,16 +438,17 @@ export async function postReturnJournal(
     const tienHang = Math.round((Number(r.totalRefund) || 0) - vat)
     const khach = r.customerName ? ` - KH: ${r.customerName}` : ''
     const hdGoc = r.originalInvoice ? ` (HĐ ${r.originalInvoice})` : ''
+    const giamGia = laPhieuGiamGia(r.code), tenKhoan = giamGia ? 'Giảm giá hàng bán' : 'Hàng bán bị trả lại'
 
     if (await ghi(client, {
-        date, description: `Hàng bán bị trả lại ${r.code}${hdGoc}${khach}`,
-        debitAccount: '5212', debitAccountName: 'Hàng bán bị trả lại',
+        date, description: `${tenKhoan} ${r.code}${hdGoc}${khach}`,
+        debitAccount: giamGia ? '5213' : '5212', debitAccountName: tenKhoan,
         creditAccount: doiUng.code, creditAccountName: doiUng.name,
         amount: tienHang, reference: `RET-${r.code}`, referenceType: 'return', branchId, userId,
     })) result.created.push({ type: 'return', ref: `RET-${r.code}`, amount: tienHang })
 
     if (vat > 0 && await ghi(client, {
-        date, description: `Giảm thuế GTGT đầu ra do trả hàng ${r.code}`,
+        date, description: `Giảm thuế GTGT đầu ra do ${giamGia ? 'giảm giá' : 'trả hàng'} ${r.code}`,
         debitAccount: '3331', debitAccountName: 'Thuế giá trị gia tăng phải nộp',
         creditAccount: doiUng.code, creditAccountName: doiUng.name,
         amount: vat, reference: `RETVAT-${r.code}`, referenceType: 'return', branchId, userId,

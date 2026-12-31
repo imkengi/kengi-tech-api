@@ -312,7 +312,7 @@ export const TAX_TOOLS: Tool[] = [
                             hoaDon: [r.invoiceSymbol, r.invoiceNumber].filter(Boolean).join(' ') || null,
                             phieu: r.receiptNumber,
                             vi: r.loai === 'huy_phieu' ? 'phiếu bán đã huỷ' : r.loai === 'sua_phieu' ? `phiếu đã sửa thành ${r.suaThanh}`
-                                : r.nguonTra === 'quay' ? 'trả hàng ở quầy' : r.nguonTra === 'kiotviet' ? 'trả hàng (KiotViet)'
+                                : r.giamGia ? 'giảm giá sau bán, khách giữ nguyên hàng' : r.nguonTra === 'quay' ? 'trả hàng ở quầy' : r.nguonTra === 'kiotviet' ? 'trả hàng (KiotViet)'
                                 : r.nguonTra === 'nhap_tay' ? 'phiếu trả nhập tay' : 'trả hàng đơn sàn',
                             phieuTra: r.returnCode,
                             tienHoan: tien(r.refundAmount),
