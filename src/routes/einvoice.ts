@@ -41,6 +41,7 @@ import { requirePermission } from '../middleware/permissionMiddleware'
 import { getProvider, PROVIDERS } from '../services/einvoice'
 import type { EInvoiceProviderConfig, EInvoiceData } from '../services/einvoice'
 import { moTaLoi } from '../lib/gomLoi'
+import { lienQuanHoaDon } from '../lib/chungTuPhieuTra'
 import { hoaDonCuaKhach, mstHopLe } from '../lib/hoaDonKhach'
 import { traMst } from '../lib/traMst'
 import { docDauHuy } from '../lib/nguonPhieu'
@@ -2577,7 +2578,7 @@ router.put('/buyer/by-order/:orderNumber', einvoiceAuth, requirePermission('einv
 const TRANG_THAI_PHIEU_TRA_DA_TRA = `'approved','refunded','processing','completed'`
 
 /** Hoá đơn còn không quá chừng này (đồng) thì coi như đã giảm hết: phần lẻ do làm tròn từng dòng, từng tờ. */
-const LE_LAM_TRON = 1_000
+export const LE_LAM_TRON = 1_000
 
 /** Tách ghi chú, lý do thành từng từ để tìm đúng mã phiếu trả (RT-1 không được khớp RT-10). Viết kiểu chạy được cả ở Postgres lẫn JavaScript. */
 const TACH_TU = '[\\s,;:()"]+|[.]+(?=\\s|$)'
@@ -2642,9 +2643,12 @@ function nguyenNhanPhieuHuy(notes: string | null | undefined, soPhieu: string) {
  *  Trả toàn bộ / phiếu đã huỷ ⇒ điều chỉnh giảm TOÀN BỘ (traToanBo); phiếu huỷ không có phiếu trả ⇒ dựng dòng từ chính
  *  HĐ gốc (GET /:id/adjust-preview?toanBo=1). Quy định không cho huỷ HĐ đã phát hành (xem POST /:id/adjust).
  *
- *  `chiMa` (31/12/2026, tờ khai GTGT và bảng kê bán ra — lib/hangTraVaHoaDon): chỉ xét các phiếu trả này, không kèm phiếu huỷ. */
-export async function hoaDonCanDieuChinh(prisma: any, chiMa?: string[]) {
-    const TRAN = Math.max(300, chiMa?.length ?? 0)
+ *  `chiMa` (31/12/2026, tờ khai GTGT và bảng kê bán ra — lib/hangTraVaHoaDon): chỉ xét các phiếu trả này, không kèm phiếu huỷ.
+ *  `chiBan` (01/01/2027, chứng từ đi kèm phiếu trả — lib/chungTuPhieuTra): chỉ xét hoá đơn của các phiếu bán này, CÓ kèm phiếu huỷ. */
+export async function hoaDonCanDieuChinh(prisma: any, chiMa?: string[], chiBan?: string[]) {
+    // Một phiếu bán có thể có vài phiếu trả, trần cắt mất dòng thì phiếu đang chờ hiện thành đã xong
+    const TRAN = Math.max(300, chiMa?.length ?? 0, (chiBan?.length ?? 0) * 10)
+    const chiHoi = chiMa ?? chiBan
     const COT_HD = `e.id, e."invoiceNumber", e."invoiceSymbol", e."invoiceDate", e.status,
                e."totalAmount", e."buyerName", e."transactionId", e."replacedByInvoiceId",
                e.notes, e."createdAt" AS "issuedAt",
@@ -2669,6 +2673,7 @@ export async function hoaDonCanDieuChinh(prisma: any, chiMa?: string[]) {
     const CHUA_CO_TO = `NOT EXISTS (SELECT 1 FROM ${TO_DA_LAP}
               AND (dc."adjustReturnCode" = ro.code OR (dc."adjustReturnCode" IS NULL AND (ro.code = ANY(${TU_GHI_CHU})
                    OR (dc."createdAt" >= ro."createdAt" AND NOT EXISTS (SELECT 1 FROM "ReturnOrder" khac WHERE khac.code = ANY(${TU_GHI_CHU})))))))`
+    const CUA_BAN = !chiMa && chiBan ? '\n          AND e."transactionId" = ANY($1::text[])' : ''
     // Giá trị hàng trả = totalRefund (trả ở quầy ghi refundAmount = tiền mặt THỰC chi — trừ vào nợ thì 0đ, mà hoá
     // đơn vẫn phải giảm đủ giá trị hàng); sàn / nhập tay ghi hai cột bằng nhau.
     const tra = (noi: string) => `(
@@ -2682,7 +2687,7 @@ export async function hoaDonCanDieuChinh(prisma: any, chiMa?: string[]) {
         JOIN "ReturnOrder" ro ON ${noi}
         WHERE ${CON_HIEU_LUC}
           AND LOWER(ro.status) IN (${TRANG_THAI_PHIEU_TRA_DA_TRA})
-          AND ${CHUA_CO_TO}${chiMa ? '\n          AND ro.code = ANY($1::text[])' : ''}
+          AND ${CHUA_CO_TO}${chiMa ? '\n          AND ro.code = ANY($1::text[])' : ''}${CUA_BAN}
         ORDER BY ro."createdAt" DESC
         LIMIT ${TRAN})`
     const huy = `(
@@ -2693,7 +2698,7 @@ export async function hoaDonCanDieuChinh(prisma: any, chiMa?: string[]) {
                0 AS "returnItemCount"
         ${TU}
         WHERE ${CON_HIEU_LUC}
-          AND t.status = 'voided'
+          AND t.status = 'voided'${CUA_BAN}
         ORDER BY t."createdAt" DESC
         LIMIT ${TRAN})`
     const rows: any[] = await prisma.$queryRawUnsafe([
@@ -2704,7 +2709,7 @@ export async function hoaDonCanDieuChinh(prisma: any, chiMa?: string[]) {
         tra(`ro."transactionId" = t.id`),                                // trả ở quầy / KiotViet
         tra(`ro."originalInvoice" = t."receiptNumber"`),                 // nhập tay theo số phiếu
         ...(chiMa ? [] : [huy]),
-    ].join('\n        UNION ALL\n'), ...(chiMa ? [chiMa] : []))
+    ].join('\n        UNION ALL\n'), ...(chiHoi ? [chiHoi] : []))
 
     // Phiếu đã huỷ ⇒ CẢ hoá đơn phải thay thế / huỷ: một dòng là đủ, bỏ các dòng trả hàng của cùng hoá đơn.
     const hdPhieuHuy = new Set(rows.filter(r => r.nguonDong === 'huy').map(r => String(r.id)))
@@ -3433,6 +3438,8 @@ router.get('/:id', einvoiceAuth, requirePermission('einvoice.view'), async (req:
          * apiKey thô — mà route này mọi người đăng nhập (cả thu ngân) gọi được. Web không đọc _config; XML / PDF dùng nội bộ
          * qua getInvoiceWithItems. GET /config mới là đường xem cấu hình (đã che mật khẩu). Bộ soát: check:hddt-an-toan. */
         const { _config, ...ra } = inv as any
+        // Phiếu bán, hoá đơn gốc, tờ điều chỉnh, phiếu trả quanh tờ này; null = không đọc được, bản thân hoá đơn vẫn xem được
+        ra.lienQuan = await lienQuanHoaDon(prisma, inv).catch((e: any) => { console.error('[einvoice/:id] không đọc được chứng từ liên quan:', moTaLoi(e)); return null })
         res.json({ success: true, data: ra })
     } catch (err: any) {
         console.error('GET /einvoice/:id error:', err)
@@ -3932,13 +3939,13 @@ async function cacToDieuChinh(prisma: any, hoaDon: any): Promise<any[]> {
 const tongDaGiam = (truoc: any[]): number => truoc.reduce((s, d) => s + Math.abs(Number(d.totalAmount) || 0), 0)
 
 /** Những mã phiếu trả tờ điều chỉnh này nói tới: cột adjustReturnCode; tờ cũ và tờ gộp nhiều phiếu trả thì mã nằm trong ghi chú. */
-const tachTu = (s: unknown): string[] => String(s || '').split(new RegExp(TACH_TU)).filter(Boolean)
+export const tachTu = (s: unknown): string[] => String(s || '').split(new RegExp(TACH_TU)).filter(Boolean)
 const loiDaCoTo = (truoc: any[], maPhieu: string[]): string | null => {
     const to = truoc.find(d => (d.adjustReturnCode ? [d.adjustReturnCode] : tachTu(d.notes)).some((m: string) => maPhieu.includes(m)))
     return to ? `Phiếu trả ${maPhieu.join(', ')} đã có hoá đơn điều chỉnh số ${to.invoiceNumber || '(chưa có số)'}, không lập thêm tờ nữa` : null
 }
 /** Mã mọi phiếu trả của một phiếu bán, nối bằng đúng các cách của hoaDonCanDieuChinh. Đọc hỏng thì NÉM. */
-async function maPhieuTraCua(prisma: any, transactionId: string): Promise<string[]> {
+export async function maPhieuTraCua(prisma: any, transactionId: string): Promise<string[]> {
     const so = String((await prisma.transaction.findUnique({ where: { id: transactionId }, select: { receiptNumber: true } }))?.receiptNumber || '')
     const don = so.startsWith('ONLINE-') ? so.slice(7) : ''
     const ds = await prisma.returnOrder.findMany({

@@ -30,7 +30,8 @@ import { Prisma as StoreNS } from '../generated/store-client'
 const router = Router()
 
 export const NHOM_TAI_LIEU = ['contracts_customer', 'docs_supplier', 'internal', 'other'] as const
-export const LOAI_LIEN_KET = ['customer', 'supplier', 'vehicle', 'employee', 'product', 'other'] as const
+// 'return' = phiếu khách trả / giảm giá (ReturnOrder), 'supplier_return' = phiếu trả nhà cung cấp (SupplierReturn): biên bản, ảnh hàng, tệp đi kèm phiếu
+export const LOAI_LIEN_KET = ['customer', 'supplier', 'vehicle', 'employee', 'product', 'return', 'supplier_return', 'other'] as const
 const TRAN_CUA_HANG = Number(process.env.VAULT_TRAN_CUA_HANG_GB || 50) * 1024 ** 3
 const ZIP_TOI_DA_TEP = 150
 const ZIP_TOI_DA_BYTE = 1_000_000_000 // Cloud Run cắt yêu cầu sau 900 giây — 1 GB cần ~9 Mbps là kịp
@@ -637,7 +638,7 @@ router.post('/tai-len/bat-dau', async (req: AuthRequest, res: Response) => {
         }
         const lienKet = b.referenceType && (LOAI_LIEN_KET as readonly string[]).includes(b.referenceType) ? String(b.referenceType) : null
         const nhom = (NHOM_TAI_LIEU as readonly string[]).includes(b.category) ? b.category
-            : lienKet === 'customer' ? 'contracts_customer' : lienKet === 'supplier' ? 'docs_supplier' : 'internal'
+            : lienKet === 'customer' ? 'contracts_customer' : lienKet === 'supplier' || lienKet === 'supplier_return' ? 'docs_supplier' : 'internal'
         const id = `v${crypto.randomBytes(12).toString('hex')}`
         const key = kho.khoaMoi(n.schema, id)
         await n.prisma.storageFile.create({

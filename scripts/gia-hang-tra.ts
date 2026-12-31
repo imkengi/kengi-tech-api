@@ -6,6 +6,8 @@
  * kia được trả lời theo điều kiện như Prisma thật, mọi câu khác vẫn về kho giả cũ.
  */
 
+import { LE_LAM_TRON, tachTu } from '../src/routes/einvoice'
+
 /** Khớp một dòng với `where` của Prisma. Như CSDL thật: so sánh với null thì không khớp, `not` cũng bỏ dòng null. */
 export function khopWhere(r: any, w: any): boolean {
     if (!w) return true
@@ -87,9 +89,25 @@ export function sqlHangTra(sql: string, ts: any[], o: { phieuBan: any[]; phieuTr
     if (sql.includes('ro.code = ANY($1::text[])')) return o.phieuTra.filter(r => ts[0].includes(r.code)).flatMap(r => {
         const t = o.phieuBan.find(x => x.id === r.transactionId || x.receiptNumber === r.originalInvoice)
         const h = t && (o.hoaDon ?? []).find(x => x.transactionId === t.id && laHoaDonBan(x))
-        const cuaPhieu = (x: any) => x.adjustReturnCode === r.code || (!x.adjustReturnCode && String(x.notes || '').split(/[\s,;:()"]+/).includes(r.code))
+        const cuaPhieu = (x: any) => x.adjustReturnCode === r.code || (!x.adjustReturnCode && tachTu(x.notes).includes(r.code))
         if (!h || o.hoaDon!.some(x => x.transactionId === t.id && x.invoiceType === 'ADJUSTMENT' && cuaPhieu(x))) return []
         return [{ ...h, nguonDong: 'tra', receiptNumber: t.receiptNumber, txTotal: t.total, returnId: r.id, returnCode: r.code, returnStatus: r.status, refundAmount: r.totalRefund, returnDate: r.createdAt, returnRefundMethod: r.refundMethod, daDieuChinh: 0 }]
+    })
+    // routes/einvoice.hoaDonCanDieuChinh(prisma, undefined, các phiếu bán): mọi phần còn chờ của các phiếu bán đó; phiếu bán đã huỷ thì một dòng cho cả hoá đơn
+    if (sql.includes('e."transactionId" = ANY($1::text[])')) return (o.hoaDon ?? []).filter(h => ts[0].includes(h.transactionId) && laHoaDonBan(h) && !h.replacedByInvoiceId).flatMap(h => {
+        const t = o.phieuBan.find(x => x.id === h.transactionId), to = o.hoaDon!.filter(x => x.transactionId === h.transactionId && x.invoiceType === 'ADJUSTMENT' && HOA_DON_CON_HIEU_LUC.includes(x.status))
+        const daDieuChinh = to.reduce((s, x) => s + Math.abs(x.totalAmount), 0)
+        if (!t || (daDieuChinh && h.totalAmount - daDieuChinh <= LE_LAM_TRON)) return []
+        const chung = { ...h, receiptNumber: t.receiptNumber, txTotal: t.total, txStatus: t.status, txNotes: t.notes ?? null, daDieuChinh }
+        if (t.status === 'voided') return [{ ...chung, nguonDong: 'huy', returnId: null, returnCode: null, refundAmount: t.total }]
+        const don = t.receiptNumber.startsWith('ONLINE-') ? t.receiptNumber.slice(7) : null
+        // Tờ không nêu phiếu trả nào thì chỉ tính cho phiếu trả có trước nó
+        const cuaPhieu = (x: any, r: any) => x.adjustReturnCode ? x.adjustReturnCode === r.code
+            : tachTu(x.notes).includes(r.code) || (x.createdAt >= r.createdAt && !o.phieuTra.some(k => tachTu(x.notes).includes(k.code)))
+        return o.phieuTra
+            .filter(r => ['approved', 'refunded', 'processing', 'completed'].includes(r.status) && (r.transactionId === t.id || r.originalInvoice === t.receiptNumber || (don && (don === r.originalInvoice || don.endsWith(`-${r.originalInvoice}`)))))
+            .filter(r => !to.some(x => cuaPhieu(x, r)))
+            .map(r => ({ ...chung, nguonDong: 'tra', returnId: r.id, returnCode: r.code, returnStatus: r.status, refundAmount: r.totalRefund, returnDate: r.createdAt, returnRefundMethod: r.refundMethod }))
     })
     return undefined
 }

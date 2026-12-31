@@ -3,10 +3,11 @@ import { errorDetail } from '../lib/errorResponse'
 import { moTaLoi } from '../lib/gomLoi'
 import { authMiddleware, getBranchFilter, AuthRequest, getBranchId, canAccessBranch } from '../middleware/auth'
 import { validate } from '../middleware/validate'
-import { requirePermission } from '../middleware/permissionMiddleware'
+import { coQuyen, requirePermission } from '../middleware/permissionMiddleware'
 import { cacheDel } from '../lib/cache'
 import { publishEvent } from '../lib/pubsub'
 import { emitEntityEvent, invoicePayload } from '../lib/webhookDispatch'
+import { chungTuPhieuTra, hoaDonCuaDanhSach } from '../lib/chungTuPhieuTra'
 import { huyPhieuTraBan, LoiHuyTra } from '../lib/huyPhieuTraBan'
 import { DA_VAO_KHO_HU, moTaHu, nhapHangHuKhachTra } from '../lib/hangHuKhachTra'
 import { CreateReturnSchema, UpdateReturnSchema } from '../schemas'
@@ -109,6 +110,7 @@ const nhomDangLoc = (q: any): string[] => String(q?.nguon || '').split(',').map(
 
 // ═══════════════════════════════════════════════════════════════════════════════
 //  GET /api/returns — ?nguon=quay,nhap_tay,kiotviet,san,giam_gia &status= &search= &startDate= &endDate= (ngày VN) &page &limit
+//  &kemHoaDon=1 (chỉ khi có limit): mỗi phiếu kèm tình trạng hoá đơn của đơn gốc; `hoaDon` null = không đọc được
 // ═══════════════════════════════════════════════════════════════════════════════
 
 router.get('/', authMiddleware, requirePermission('returns.view'), async (req: AuthRequest, res: Response) => {
@@ -131,15 +133,32 @@ router.get('/', authMiddleware, requirePermission('returns.view'), async (req: A
         const nguonMap = await nguonThatCuaCacPhieuTra(prisma, catBot ? rows.slice(0, 5000) : rows)
         // Lọc nguồn bằng điều kiện CSDL không thấy bảng nối KiotViet — lọc lại theo nguồn THẬT
         const ds = (catBot ? rows.slice(0, 5000) : rows).filter(r => dungNguonLoc(q, r, nguonMap.get(r.id)!))
+        const kemHoaDon = !!limit && q.kemHoaDon === '1'
+        const hoaDon = kemHoaDon ? await hoaDonCuaDanhSach(prisma, ds).catch((e: any) => {
+            console.error('[returns] không đọc được hoá đơn của danh sách phiếu trả:', moTaLoi(e))
+            return null
+        }) : null
         res.json({
             success: true,
-            data: ds.map(r => kemNguon(r, nguonMap.get(r.id)!)),
+            data: ds.map(r => ({ ...kemNguon(r, nguonMap.get(r.id)!), ...(kemHoaDon ? { hoaDon: hoaDon?.get(r.id) ?? null } : {}) })),
             ...(limit ? { pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil((total || 0) / limit)) } } : {}),
             ...(catBot ? { catBot: true } : {}),
         })
     } catch (err) {
         console.error('Get returns error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })
+    }
+})
+
+// GET /api/returns/:id/chung-tu — hoá đơn, tờ điều chỉnh, tiền hoàn, bút toán, thẻ kho, lô hàng hư nối với phiếu này (lib/chungTuPhieuTra)
+router.get('/:id/chung-tu', authMiddleware, requirePermission('returns.view'), async (req: AuthRequest, res: Response) => {
+    try {
+        const doc = await docPhieuTra(req, res)
+        if (!doc) return
+        res.json({ success: true, data: await chungTuPhieuTra(req.storePrisma!, doc.r, doc.nguon, { butToan: await coQuyen(req, 'tax.view') }) })
+    } catch (err) {
+        console.error('Return documents error:', moTaLoi(err))
+        res.status(500).json({ success: false, error: 'Không đọc được chứng từ của phiếu trả — thử tải lại trang' })
     }
 })
 

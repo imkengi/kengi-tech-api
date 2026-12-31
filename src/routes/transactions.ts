@@ -22,6 +22,7 @@ import {
     cauDaCoPhieuTra, cauPhieuVuaThem, dongSauGiam, laPhieuGiamGia, phanGiamKhiTra,
 } from '../lib/traHangPhieu'
 import { giamGiaHangBan, LoiGiamGia } from '../lib/giamGiaHangBan'
+import { hoaDonVaPhieuTraSan } from '../lib/chungTuPhieuTra'
 import { postReturnJournal, postReturnCashOut } from '../lib/autoJournalPurchase'
 import { emitStockChanged, webhooksActive, emitEntityEvent, invoicePayload } from '../lib/webhookDispatch'
 import { moTaLoi } from '../lib/gomLoi'
@@ -845,6 +846,7 @@ router.get('/:id', authMiddleware, requirePermission('pos.view'), async (req: Au
         } catch (e) { console.warn('[giao-dich/:id] không đọc được phiếu trả:', moTaLoi(e)); phieuTra = null }
         const conHieuLuc = (phieuTra || []).filter((r: any) => !PHIEU_TRA_KHONG_TINH.includes(String(r.status)))
         const truNo = conHieuLuc.reduce((s: number, r: any) => s + phanTruNoCuaPhieuTra(r), 0)
+        const chungTu = await hoaDonVaPhieuTraSan(prisma, transaction, phieuTra)
         const congTien = (giamGia: boolean) => phieuTra ? conHieuLuc.reduce((s: number, r: any) => s + (laPhieuGiamGia(r.code) === giamGia ? Number(r.totalRefund) || 0 : 0), 0) : null
 
         res.json({
@@ -872,6 +874,9 @@ router.get('/:id', authMiddleware, requirePermission('pos.view'), async (req: Au
                 daGiamGia: congTien(true),
                 conNo: transaction.status === 'partial' ? (phieuTra ? noConLaiCuaPhieu(transaction as any, truNo) : null) : 0,
                 dauHuy: transaction.status === 'voided' ? docDauHuy(transaction.notes) : null,
+                // Hoá đơn điện tử thật + phiếu trả của đơn sàn (null = không đọc được). Tiền ở daTraHang, conNo không tính phiếu trả của sàn.
+                hoaDonDienTu: chungTu.hoaDonDienTu,
+                phieuTraSan: chungTu.phieuTraSan,
             },
         })
     } catch (err) {

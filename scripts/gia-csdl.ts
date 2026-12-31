@@ -14,6 +14,7 @@ const QUAN_HE: Record<string, Record<string, [string, string, boolean]>> = {
     transactionItem: { product: ['product', 'productId', false] },
     eInvoiceItem: { eInvoice: ['eInvoice', 'eInvoiceId', false] },
     returnOrder: { items: ['returnItem', 'returnOrderId', true] },
+    supplierReturn: { items: ['supplierReturnItem', 'returnId', true] },
     product: { unitConversions: ['unitConversion', 'productId', true], category: ['category', 'categoryId', false] },
     salesTrip: { items: ['salesTripItem', 'tripId', true], vehicle: ['vehicle', 'vehicleId', false], warehouse: ['warehouse', 'warehouseId', false] },
 }

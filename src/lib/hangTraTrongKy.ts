@@ -36,7 +36,8 @@ export interface HangTraTrongKy { phieu: PhieuHangTra[]; mon: MonHangTra[] }
 /** Phiếu trả của đơn online (sàn, web). Phiếu nhập từ tệp Excel cũng mang đầu mã RTN- nhưng không thuộc đơn online nào. */
 const cuaDonOnline = (r: any): boolean => nguonPhieuTra(r) === 'san' && !String(r.code).startsWith('RTN-IMP-')
 
-const soPhieuBan = (r: any): string => cuaDonOnline(r) ? `ONLINE-${maDonTuPhieuTra(r.code, r.originalInvoice) ?? r.originalInvoice}` : r.originalInvoice
+/** Số phiếu bán gốc theo chữ trên phiếu trả: phiếu của đơn online chỉ mang mã đơn (có khi thiếu tiền tố sàn). */
+export const soPhieuBan = (r: any): string => cuaDonOnline(r) ? `ONLINE-${maDonTuPhieuTra(r.code, r.originalInvoice) ?? r.originalInvoice}` : r.originalInvoice
 
 /**
  * Hàng khách trả từ `tu` tới `den` (gồm cả hai đầu), trong phạm vi chi nhánh `pv`.

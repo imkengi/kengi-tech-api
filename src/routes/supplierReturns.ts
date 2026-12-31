@@ -3,6 +3,7 @@
  *
  *   GET  /              danh sách phiếu trả (tìm, NCC, ngày trả, trạng thái, chờ hoá đơn điều chỉnh) + số tổng
  *   GET  /:id           một phiếu
+ *   GET  /:id/chung-tu  phiếu nhập + hoá đơn gốc, phiếu thu tiền hoàn, bút toán, thẻ kho của phiếu đó (lib/chungTuPhieuTra)
  *   POST /xem-truoc     tính thử đúng như lúc ghi, KHÔNG ghi gì
  *   POST /              lập phiếu (theo phiếu nhập: receiptId; tự do: supplierId)
  *   PUT  /:id/hoa-don   ghi / bỏ hoá đơn điều chỉnh của NCC (giảm thuế đầu vào theo ngày tờ đó)
@@ -10,8 +11,9 @@
  */
 import { Router, Response } from 'express'
 import { authMiddleware, AuthRequest, canAccessBranch, getBranchFilter, getBranchId } from '../middleware/auth'
-import { requirePermission } from '../middleware/permissionMiddleware'
+import { coQuyen, requirePermission } from '../middleware/permissionMiddleware'
 import { cacheDel } from '../lib/cache'
+import { chungTuPhieuTraNcc } from '../lib/chungTuPhieuTra'
 import { moTaLoi } from '../lib/gomLoi'
 import { mocNgayLoc, ngayVN } from '../lib/vnTime'
 import {
@@ -149,6 +151,17 @@ router.get('/:id', authMiddleware, requirePermission('import.view', 'inventory.v
         if (!p || !canAccessBranch(req, p.branchId)) { res.status(404).json({ success: false, error: 'Không tìm thấy phiếu trả hàng' }); return }
         res.json({ success: true, data: gon(p) })
     } catch (e) { traLoi(res, e, 'đọc phiếu', 'Không đọc được phiếu trả hàng — thử tải lại trang') }
+})
+
+// GET /api/supplier-returns/:id/chung-tu
+router.get('/:id/chung-tu', authMiddleware, requirePermission('import.view', 'inventory.view', 'payment_due.view'), async (req: AuthRequest, res: Response) => {
+    try {
+        const prisma = req.storePrisma! as any
+        const co = await docPhieu(req, res)
+        if (!co) return
+        const p = await prisma.supplierReturn.findUnique({ where: { id: co.id }, include: { items: true } })
+        res.json({ success: true, data: await chungTuPhieuTraNcc(prisma, p, { butToan: await coQuyen(req, 'tax.view') }) })
+    } catch (e) { traLoi(res, e, 'đọc chứng từ', 'Không đọc được chứng từ của phiếu trả — thử tải lại trang') }
 })
 
 // POST /api/supplier-returns — lập phiếu

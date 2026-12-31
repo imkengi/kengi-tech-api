@@ -4,14 +4,15 @@
  *  Đơn đã xuất hoá đơn thì doanh thu và thuế chỉ giảm khi có HOÁ ĐƠN ĐIỀU CHỈNH, vào kỳ của chính tờ đó (Thông tư 91/2026 Điều 10), không phải kỳ
  *  khách trả. Đơn chưa xuất hoá đơn được khai theo phiếu bán nên trừ theo phiếu trả, vào kỳ khách trả.
  * ═══════════════════════════════════════════════════════════════════════════════ */
-import { hoaDonCanDieuChinh } from '../routes/einvoice'
+import { hoaDonCanDieuChinh, tachTu } from '../routes/einvoice'
 import { PHIEU_CO_DOANH_THU } from './doanhThuThue'
 import { hangTraTrongKy, type PhieuHangTra } from './hangTraTrongKy'
 import { theoNgayChungTu } from './soHoKinhDoanh'
 import { boTraHetKhongPhieu } from './traHangPhieu'
 import { ngayVN } from './vnTime'
 
-const HIEU_LUC = ['SIGNED', 'SENT', 'issued']
+/** EInvoice.status của tờ còn hiệu lực */
+export const HIEU_LUC = ['SIGNED', 'SENT', 'issued']
 
 export interface XepHangTra {
     /** Đơn không có hoá đơn trong máy ⇒ trừ theo phiếu trả */
@@ -61,7 +62,7 @@ async function toGiamTrongKy(prisma: any, tuNgay: string, denNgay: string): Prom
 }
 
 /** Tờ điều chỉnh `h` có lập cho phiếu trả `ma` không (một tờ gộp nhiều phiếu trả thì các mã nằm trong ghi chú). */
-const toCuaPhieuTra = (h: any, ma: string) => h.adjustReturnCode ? h.adjustReturnCode === ma : String(h.notes || '').split(/[\s,;:()"]+/).includes(ma)
+const toCuaPhieuTra = (h: any, ma: string) => h.adjustReturnCode ? h.adjustReturnCode === ma : tachTu(h.notes).includes(ma)
 
 /** Xếp phiếu trả theo tình trạng hoá đơn. Luật «đã có tờ điều chỉnh riêng chưa» là của hoaDonCanDieuChinh, để khớp trang Cần điều chỉnh. */
 export async function xepTheoHoaDon(prisma: any, phieu: PhieuHangTra[]): Promise<XepHangTra> {

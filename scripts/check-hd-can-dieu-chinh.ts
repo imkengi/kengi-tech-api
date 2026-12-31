@@ -184,6 +184,11 @@ async function main() {
         await hoaDonCanDieuChinh(giaDb([], hoi), ['RT-1'])
         ok('A13. hỏi riêng vài phiếu trả (tờ khai, bảng kê): mọi nhánh lọc đúng các mã đó, không kèm phiếu bán đã huỷ',
             (hoi[0]?.match(/ro\.code = ANY\(\$1::text\[\]\)/g) || []).length === 4 && !/t\.status = 'voided'/.test(hoi[0]!) && !/ANY\(\$1/.test(sql))
+        const hoiBan: any[][] = []
+        await hoaDonCanDieuChinh({ $queryRawUnsafe: async (...a: any[]) => { hoiBan.push(a); return [] } }, undefined, Array.from({ length: 40 }, (_, i) => `t${i}`))
+        const cauBan = String(hoiBan[0]?.[0])
+        ok('A14. hỏi riêng vài phiếu bán (trang Trả Hàng, chi tiết phiếu): cả 5 nhánh lọc đúng các phiếu đó, KỂ CẢ phiếu đã huỷ, trần đủ chỗ cho phiếu trả nhiều lần',
+            cauBan.split('e."transactionId" = ANY($1::text[])').length - 1 === 5 && /t\.status = 'voided'/.test(cauBan) && hoiBan[0]?.[1]?.length === 40 && cauBan.split('LIMIT 400').length - 1 === 5, [hoiBan[0]?.[1]?.length, cauBan.match(/LIMIT \d+/g)])
         ok('A12. bản ghi lặp cùng số không tính là một tờ', dem(`cu."invoiceNumber" = dc."invoiceNumber"`) === 9, dem(`cu."invoiceNumber" = dc."invoiceNumber"`))
     }
 
