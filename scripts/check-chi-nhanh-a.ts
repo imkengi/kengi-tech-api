@@ -246,10 +246,16 @@ async function main() {
     ca('C9 nhập nhanh: thẻ kho theo chi nhánh của KHO nhận', /if \(khoNhan\) chiNhanhNhap = khoNhan\.branchId \?\? null/.test(inv) && /branchId: chiNhanhNhap,/.test(inv))
 
     const ir = doc('src/routes/importReceipts.ts')
-    for (const [ten, mau] of [['PUT /:id/return', "router.put('/:id/return'"], ['GET /:id/return-history', "router.get('/:id/return-history'"], ['DELETE /:id/return/:batchId', "router.delete('/:id/return/:batchId'"]] as const) {
-        const i = ir.indexOf(mau)
-        const doan = i > 0 ? ir.slice(i, i + 1200) : ''
-        ca(`C10 phiếu nhập ${ten}: phiếu chi nhánh khác ⇒ 404 như các nút khác của phiếu`, /if \(!receipt \|\| !canAccessBranch\(req, receipt\.branchId\)\)/.test(doan))
+    // 31/12/2026: ba đường trả hàng cũ của phiếu nhập và mọi đường /supplier-returns/:id chạy ở routes/supplierReturns.ts
+    const srt = doc('src/routes/supplierReturns.ts')
+    const than = (dau: string) => { const i = srt.indexOf(dau); return i > 0 ? srt.slice(i, srt.indexOf('\n}', i)) : '' }
+    ca('C10 hàm lấy phiếu nhập / phiếu trả của các đường trả hàng NCC đều khoá theo chi nhánh ⇒ 404',
+        /if \(r && canAccessBranch\(req, r\.branchId\)\) return r\s+res\.status\(404\)/.test(than('const docPhieuNhap = '))
+        && /if \(p && canAccessBranch\(req, p\.branchId\)\) return p\s+res\.status\(404\)/.test(than('async function docPhieu('))
+        && /if \(!r \|\| !canAccessBranch\(req, r\.branchId\)\) throw new LoiTraNcc\(404/.test(than('async function chanPhieuChiNhanhKhac(')))
+    for (const [ten, ham] of [['PUT /:id/return', 'traTheoPhieuCu'], ['GET /:id/return-history', 'lichSuTraCu'], ['DELETE /:id/return/:batchId', 'huyTraCu']] as const) {
+        ca(`C10 phiếu nhập ${ten}: phiếu chi nhánh khác ⇒ 404 như các nút khác của phiếu`,
+            ir.includes(`), ${ham})`) && /await docPhieuNhap\(req, res\)/.test(than(`export async function ${ham}(`)))
     }
     ca('C11 nhapKhoCacDong ghi branchId của phiếu vào thẻ kho', /supplierName: p\.supplierName,\s*branchId: p\.branchId,/.test(ir))
 

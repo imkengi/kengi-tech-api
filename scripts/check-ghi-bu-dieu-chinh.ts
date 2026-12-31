@@ -73,7 +73,8 @@ function prismaGia(kho: Kho): any {
         periodLock: { findFirst: async () => (kho.khoaDen ? { lockDate: kho.khoaDen, periodType: 'month', createdAt: new Date() } : null), findMany: async () => [] },
         storeSettings: { findFirst: async () => ({ businessType: 'company' }) },
         customer: { aggregate: async () => ({ _sum: { debt: 0 } }) },
-        ...Object.fromEntries(['importReceipt', 'expense', 'inventoryTransaction', 'product', 'supplier', 'chartOfAccount', 'payrollRecord', 'fixedAsset'].map(t => [t, rong])),
+        ...Object.fromEntries(['importReceipt', 'expense', 'inventoryTransaction', 'product', 'supplier', 'chartOfAccount', 'payrollRecord', 'fixedAsset', 'supplierReturn'].map(t => [t, rong])),
+        $queryRawUnsafe: async () => [{ co: false }],   // chưa có bảng phiếu trả NCC
     }
     return new Proxy(bang, { get: (t, k: string) => { if (k in t || k === 'then') return t[k]; throw new Error(`kho giả: chạm bảng lạ «${k}»`) } })
 }

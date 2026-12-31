@@ -19,6 +19,7 @@
  *   RET-<mã phiếu trả>    hàng bán bị trả lại    Nợ 5212 / Có 111|131
  *   RETVAT-<mã>           giảm VAT đầu ra        Nợ 3331 / Có 111|131
  *   RETCOGS-<mã>          nhập lại kho           Nợ 156  / Có 632
+ *   TRANCC…-<mã phiếu trả NCC>  trả hàng nhà cung cấp — xem khối «TRẢ HÀNG NHÀ CUNG CẤP» bên dưới
  *
  * Ghi hỏng thì KHÔNG chặn nghiệp vụ gốc (phiếu nhập, phiếu chi vẫn lưu), nhưng
  * từ 03/09/2026 KHÔNG còn nuốt im lặng: trùng khóa là chuyện bình thường của cơ
@@ -206,6 +207,91 @@ export async function postSupplierPaymentJournal(client: any, o: {
         amount: o.amount, reference: `PAYSUP-${o.receiptCode}-${o.seq}`, referenceType: 'import',
         branchId: o.branchId ?? null, userId: o.userId ?? null,
     })
+}
+
+/* ─── TRẢ HÀNG NHÀ CUNG CẤP (31/12/2026) ─────────────────────────────────────
+ *   TRANCC-<mã phiếu trả>    hàng trả lại NCC        Nợ 331 / Có 156
+ *   TRANCCGV-<mã>            phần NCC không trả lại  Nợ 632 / Có 156  (vận chuyển, phí trả hàng, NCC nhận giá thấp hơn)
+ *                            NCC trả hơn giá sổ      Nợ 331 / Có 632
+ *   TRANCCTHU-<mã>           NCC hoàn tiền ngay      Nợ 111|112 / Có 331
+ *   TRANCCVAT-<mã>[-n]       hoá đơn điều chỉnh NCC  Nợ 331 / Có 1331 — ngày CỦA TỜ HOÁ ĐƠN, chỉ công ty khấu trừ thuế
+ * Hàng rời kho theo đúng GIÁ TRỊ SỔ đã ghi lúc nhập (giaTriKho), nên 156 không còn treo phần phí của hàng đã trả. */
+
+export interface SupplierReturnForJournal {
+    code: string
+    supplierName?: string | null
+    receiptCode?: string | null
+    ngayTra?: Date | null
+    tienHang?: number | null
+    giamGiaPhieu?: number | null
+    tienThue?: number | null
+    giaTriKho?: number | null
+    hoanTien?: number | null
+    hoanBang?: string | null
+    hdDieuChinhSo?: string | null
+    hdDieuChinhNgay?: Date | null
+    hdDieuChinhThue?: number | null
+    branchId?: string | null
+}
+
+const SO_LAN_GHI_THUE_TRA_NCC = 9
+/** Khoá bút toán thuế của hoá đơn điều chỉnh: sửa tờ hoá đơn thì đảo dòng cũ rồi ghi dòng `-2`, `-3`… */
+export const refThueTraNcc = (code: string) => [`TRANCCVAT-${code}`,
+    ...Array.from({ length: SO_LAN_GHI_THUE_TRA_NCC - 1 }, (_, i) => `TRANCCVAT-${code}-${i + 2}`)]
+/** Danh sách reference của một phiếu trả hàng NCC */
+export const refsOfSupplierReturn = (code: string) => [`TRANCC-${code}`, `TRANCCGV-${code}`, `TRANCCTHU-${code}`, ...refThueTraNcc(code)]
+
+interface ButToanTraNcc { ref: string; date: string; description: string; no: [string, string]; co: [string, string]; amount: number }
+
+/** Bút toán một phiếu trả NCC PHẢI có (hàm thuần): nơi ghi sổ, đối chiếu và ghi bù cùng dùng một bản. */
+export function butToanTraNcc(r: SupplierReturnForJournal, vatKhauTru: boolean): ButToanTraNcc[] {
+    const ra: ButToanTraNcc[] = []
+    if (!r?.code) return ra
+    const TK331: [string, string] = ['331', 'Phải trả người bán'], TK156: [string, string] = ['156', 'Hàng hóa'], TK632: [string, string] = ['632', 'Giá vốn hàng bán']
+    const ngay = fmtDate(r.ngayTra || new Date())
+    const duoi = `${r.receiptCode ? ` (phiếu nhập ${r.receiptCode})` : ''}${r.supplierName ? ` - NCC: ${r.supplierName}` : ''}`
+    // Hộ kinh doanh không khấu trừ: thuế nằm trong giá hàng ⇒ phần NCC trả lại gồm cả thuế
+    const nccTra = Math.round((Number(r.tienHang) || 0) - (Number(r.giamGiaPhieu) || 0) + (vatKhauTru ? 0 : Number(r.tienThue) || 0))
+    const kho = Math.round(Number(r.giaTriKho) || 0)
+    const them = (ref: string, no: [string, string], co: [string, string], amount: number, description: string, date = ngay) => {
+        if (amount > 0) ra.push({ ref, date, description, no, co, amount })
+    }
+    them(`TRANCC-${r.code}`, TK331, TK156, Math.min(nccTra, kho), `Trả hàng nhà cung cấp ${r.code}${duoi}`)
+    if (kho > nccTra) them(`TRANCCGV-${r.code}`, TK632, TK156, kho - nccTra, `Phần giá trị hàng trả NCC không hoàn lại ${r.code}${duoi}`)
+    else them(`TRANCCGV-${r.code}`, TK331, TK632, nccTra - kho, `NCC nhận lại cao hơn giá trị sổ ${r.code}${duoi}`)
+    const tien = tkTien(r.hoanBang)
+    them(`TRANCCTHU-${r.code}`, [tien.code, tien.name], TK331, Math.round(Number(r.hoanTien) || 0), `NCC hoàn tiền hàng trả ${r.code}${duoi}`)
+    if (vatKhauTru && r.hdDieuChinhSo && r.hdDieuChinhNgay) {
+        them(`TRANCCVAT-${r.code}`, TK331, ['1331', 'Thuế GTGT được khấu trừ của hàng hóa, dịch vụ'], Math.round(Number(r.hdDieuChinhThue) || 0),
+            `Giảm thuế GTGT đầu vào do trả hàng ${r.code}, hoá đơn điều chỉnh ${r.hdDieuChinhSo}${duoi}`, fmtDate(r.hdDieuChinhNgay))
+    }
+    return ra
+}
+
+/** Các bút toán phiếu trả này còn THIẾU trên sổ. Dòng thuế sống ở khoá nào trong dãy `-2`, `-3`… cũng tính là có. */
+export const thieuButToanTraNcc = (r: SupplierReturnForJournal, vatKhauTru: boolean, daGhi: (ref: string) => boolean): ButToanTraNcc[] =>
+    butToanTraNcc(r, vatKhauTru).filter(b => b.ref.startsWith('TRANCCVAT-') ? !refThueTraNcc(r.code).some(daGhi) : !daGhi(b.ref))
+
+/**
+ * Ghi sổ một phiếu trả NCC. `chiThue` = chỉ ghi dòng thuế của hoá đơn điều chỉnh, bằng đúng khoá này (tờ hoá đơn thường tới sau
+ * ngày trả hàng). Mặc định KHÔNG ghi lại dòng đã có — khoá `reference` chặn trùng như mọi bút toán tự động.
+ */
+export async function postSupplierReturnJournal(
+    client: any, r: SupplierReturnForJournal, opts: JournalOpts & { vatKhauTru?: boolean; chiThue?: string } = {},
+): Promise<JournalResult> {
+    const result: JournalResult = { created: [] }
+    const branchId = opts.branchId ?? r?.branchId ?? null
+    const laThue = (ref: string) => ref.startsWith('TRANCCVAT-')
+    const ds = butToanTraNcc(r, opts.vatKhauTru !== false).filter(b => !opts.chiThue || laThue(b.ref))
+    for (const ngay of new Set(ds.map(b => b.date))) await chanKhoaSo(client, opts, branchId, ngay, `phiếu trả hàng NCC ${r.code}`)
+    for (const b of ds) {
+        const ref = opts.chiThue && laThue(b.ref) ? opts.chiThue : b.ref
+        if (await ghi(client, {
+            date: b.date, description: b.description, debitAccount: b.no[0], debitAccountName: b.no[1], creditAccount: b.co[0], creditAccountName: b.co[1],
+            amount: b.amount, reference: ref, referenceType: 'import_return', branchId, userId: opts.userId ?? null,
+        })) result.created.push({ type: 'supplier-return', ref, amount: b.amount })
+    }
+    return result
 }
 
 /* ─── CHI PHÍ ────────────────────────────────────────────────────────────── */

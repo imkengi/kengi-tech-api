@@ -22,6 +22,8 @@ import { requirePermission } from '../middleware/permissionMiddleware'
 const XEM_SO = requirePermission('tax.view')
 import { errMsg } from '../lib/errorResponse'
 import { accountName } from '../lib/chartOfAccounts'
+import { mocNgayLoc } from '../lib/vnTime'
+import { docPhieuTraCuaNcc, docTruPhieuNhap } from '../lib/traHangNcc'
 
 const router = Router()
 
@@ -250,20 +252,30 @@ router.get('/sub-ledger/:type/:id', authMiddleware, XEM_SO, async (req: AuthRequ
                 prisma.supplier.findUnique({ where: { id } }).catch(() => null),
                 prisma.importReceipt.findMany({ where: { supplierId: id, status: { not: 'cancelled' }, createdAt: { gte: start, lte: end } }, orderBy: { createdAt: 'asc' }, select: { id: true, code: true, totalCost: true, paidAmount: true, paymentStatus: true, status: true, createdAt: true, transactionDate: true, note: true } }).catch(() => []),
             ])
-            let balance = 0
+            // Hàng trả NCC đã cấn vào paidAmount của phiếu nhập ⇒ tách thành dòng riêng theo ngày trả, đừng để lẫn vào tiền đã trả
+            const truHangTra = await docTruPhieuNhap(prisma, receipts.map((r: any) => r.id))
+            const phieuTra = await docPhieuTraCuaNcc(prisma, id, { gte: mocNgayLoc(gte, 'dau'), lte: mocNgayLoc(lte, 'cuoi') })
             const rows = receipts.map((r: any) => {
                 // Each import receipt increases the payable (credit side of 331);
                 // the amount already paid to the supplier is the debit side.
                 // Receipts created before payment tracking default to paymentStatus
                 // 'paid' with paidAmount 0 — treat those as fully settled.
                 const credit = r.totalCost || 0
-                const debit = r.paymentStatus === 'paid' ? credit : Math.min(credit, r.paidAmount || 0)
-                balance += credit - debit
+                const debit = Math.max(0, (r.paymentStatus === 'paid' ? credit : Math.min(credit, r.paidAmount || 0)) - (truHangTra.get(r.id) || 0))
                 return {
                     id: r.id, date: r.transactionDate || r.createdAt, description: `Nhập hàng ${r.code}${r.note ? ' - ' + r.note : ''}`,
-                    code: r.code, status: r.status, debit, credit, balance,
+                    code: r.code, status: r.status, debit, credit, balance: 0,
                 }
             })
+            for (const p of phieuTra) {
+                rows.push({
+                    id: p.id, date: p.ngayTra, description: `Trả hàng nhà cung cấp ${p.code}${p.receiptCode ? ` (phiếu nhập ${p.receiptCode})` : ''}`,
+                    code: p.code, status: p.status, debit: (p.truPhieu || 0) + (p.truNoChung || 0), credit: 0, balance: 0,
+                })
+            }
+            if (phieuTra.length) rows.sort((a: any, b: any) => new Date(a.date).getTime() - new Date(b.date).getTime())
+            let balance = 0
+            for (const r of rows) { balance += r.credit - r.debit; r.balance = balance }
             const totalCredit = rows.reduce((s: number, r: any) => s + r.credit, 0)
             const totalDebit = rows.reduce((s: number, r: any) => s + r.debit, 0)
             return res.json({

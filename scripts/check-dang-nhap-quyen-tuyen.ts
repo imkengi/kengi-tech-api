@@ -105,7 +105,7 @@ const coMacDinh = fs.readdirSync(path.join(GOC, 'src', 'routes')).filter(t => t.
 ok('không tuyến nào còn đặt mật khẩu "123456"', coMacDinh.length === 0, coMacDinh)
 
 // ═══ C. Kiểm kê quyền ═══
-nhom('C. Kiểm kê quyền — 6 tệp từng hở')
+nhom('C. Kiểm kê quyền — 6 tệp từng hở + phiếu trả hàng NCC')
 type Tuyen = { tep: string; method: string; duong: string; dong: string }
 const KHAI = /^router\.(get|post|put|patch|delete)\('([^']*)',/
 const tuyenCua = (tep: string): Tuyen[] => doc(`src/routes/${tep}`).split(/\r?\n/)
@@ -125,7 +125,7 @@ const MIEN: Record<string, Record<string, string>> = {
     },
 }
 const MIEN_GET_KHO = 'inventory.ts' // đọc tồn: POS / nhân viên bán cần — chỉ tuyến GHI tồn mới đòi quyền
-const TEP = ['onlineOrders.ts', 'importReceipts.ts', 'importData.ts', 'einvoice.ts', 'inventory.ts']
+const TEP = ['onlineOrders.ts', 'importReceipts.ts', 'importData.ts', 'einvoice.ts', 'inventory.ts', 'supplierReturns.ts']
 const thieu: string[] = []
 let soTuyen = 0
 for (const tep of TEP) {
@@ -227,6 +227,16 @@ const CA: Ca[] = [
     ['chỉ được XEM kho + XEM nhập hàng', 'importReceipts.ts', 'post', '/', false, 'tạo phiếu nhập'],
     ['chỉ được XEM kho + XEM nhập hàng', 'importReceipts.ts', 'put', '/:id/pay', false, 'trả tiền NCC'],
     ['chỉ được XEM kho + XEM nhập hàng', 'importReceipts.ts', 'post', '/tra-theo-ncc', false, 'trả tiền NCC theo NCC'],
+    // Phiếu trả hàng NCC (31/12/2026): xem theo quyền xem nhập hàng; lập / huỷ / ghi hoá đơn đòi quyền ghi
+    ['chỉ được XEM kho + XEM nhập hàng', 'supplierReturns.ts', 'get', '/', true, 'xem phiếu trả NCC'],
+    ['chỉ được XEM kho + XEM nhập hàng', 'supplierReturns.ts', 'get', '/:id', true, 'mở một phiếu trả NCC'],
+    ['chỉ được XEM kho + XEM nhập hàng', 'supplierReturns.ts', 'post', '/', false, 'lập phiếu trả NCC (kho + công nợ + sổ)'],
+    ['chỉ được XEM kho + XEM nhập hàng', 'supplierReturns.ts', 'put', '/:id/cancel', false, 'huỷ phiếu trả NCC'],
+    ['chỉ được XEM kho + XEM nhập hàng', 'supplierReturns.ts', 'put', '/:id/hoa-don', false, 'ghi hoá đơn điều chỉnh của NCC'],
+    ['thu ngân (vai trò cashier mặc định)', 'supplierReturns.ts', 'get', '/', false, 'xem phiếu trả NCC (có giá nhập)'],
+    ['thu ngân (vai trò cashier mặc định)', 'supplierReturns.ts', 'post', '/', false, 'lập phiếu trả NCC'],
+    ['quản lý (vai trò manager mặc định)', 'supplierReturns.ts', 'post', '/', true, 'module nhập hàng'],
+    ['quản lý (vai trò manager mặc định)', 'supplierReturns.ts', 'put', '/:id/cancel', true, 'module nhập hàng'],
 ]
 for (const [hoSo, tep, method, duong, phaiDuoc, viSao] of CA) {
     const h = HO_SO[hoSo]!

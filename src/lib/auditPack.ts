@@ -18,6 +18,7 @@
  *     luận thì ghi "không kiểm được", vì báo bừa làm kế toán mất niềm tin.
  */
 import { TIEN_TO_BUT_TOAN_PHIEU } from './donHoanTienSan'
+import { coBangTraNcc, docHangTraNccTheoKy, docHoaDonTraNcc, docTruPhieuNhap } from './traHangNcc'
 
 export type KieuCot = 'tien' | 'so' | 'ngay' | 'chu'
 
@@ -206,9 +207,10 @@ export async function boHoSoThanhTra(
                 where: { status: 'completed', createdAt: { gte: start, lte: end } },
                 select: {
                     code: true, vatInvoiceNo: true, hasVatInvoice: true, supplierName: true,
-                    totalCost: true, vatAmount: true, transactionDate: true, createdAt: true,
+                    totalCost: true, totalDiscount: true, vatAmount: true, transactionDate: true, createdAt: true,
                 },
             })
+            const dieuChinhTra = await docHoaDonTraNcc(prisma, { start, end })
             const chi = await prisma.expense.findMany({
                 where: { date: { gte: start, lte: end } },
                 select: {
@@ -238,9 +240,16 @@ export async function boHoSoThanhTra(
                     nguoiBan: n.supplierName || '',
                     mstBan: '',
                     noiDung: 'Nhập hàng ' + (n.code || ''),
-                    truocThue: r0(n.totalCost) - vat,
+                    truocThue: r0(n.totalCost) - r0(n.totalDiscount),   // totalCost là tiền hàng CHƯA thuế
                     thue: vat,
                     khauTru: n.hasVatInvoice ? 'Có' : 'Không',
+                })
+            }
+            for (const t of dieuChinhTra) {
+                dong.push({
+                    kyHieu: t.hdDieuChinhKyHieu || '', soHd: t.hdDieuChinhSo, ngay: ngayCua(t, 'hdDieuChinhNgay'), nguoiBan: t.supplierName || '', mstBan: '',
+                    noiDung: `Điều chỉnh giảm do trả hàng ${t.code}${t.receiptCode ? ` (phiếu nhập ${t.receiptCode})` : ''}`,
+                    truocThue: 0 - r0(t.hdDieuChinhTien), thue: 0 - r0(t.hdDieuChinhThue), khauTru: 'Có',
                 })
             }
             for (const c of chi || []) {
@@ -481,10 +490,11 @@ export async function boHoSoThanhTra(
             const nhap = await prisma.importReceipt.findMany({
                 where: { status: 'completed', paymentStatus: { in: ['unpaid', 'partial'] } },
                 select: {
-                    code: true, supplierName: true, totalCost: true, paidAmount: true,
+                    id: true, code: true, supplierName: true, totalCost: true, paidAmount: true,
                     dueDate: true, transactionDate: true, createdAt: true,
                 },
             })
+            const truHangTra = await docTruPhieuNhap(prisma, nhap.map((n: any) => n.id))   // paidAmount gồm cả hàng trả lại NCC
             /* SỐ DƯ ĐẦU KỲ từng NCC (Supplier.payable — nhập tay / đồng bộ KiotViet, phần KV nói nợ mà phiếu
              * chưa giải thích; ÂM = đã trả chưa gắn phiếu). Không có dòng này thì tổng sổ chi tiết = Σ phiếu
              * (HUTI 20,46 tỷ) không khớp danh sách NCC / KV (20,15 tỷ) — đúng cái "phải khớp dư Có 331" mà
@@ -497,6 +507,7 @@ export async function boHoSoThanhTra(
                 { khoa: 'ncc', nhan: 'Nhà cung cấp' },
                 { khoa: 'phaiTra', nhan: 'Phải trả', kieu: 'tien' },
                 { khoa: 'daTra', nhan: 'Đã trả', kieu: 'tien' },
+                ...(truHangTra.size ? [{ khoa: 'hangTra', nhan: 'Hàng trả lại', kieu: 'tien' } as CotBang] : []),
                 { khoa: 'conNo', nhan: 'Còn nợ', kieu: 'tien' },
                 { khoa: 'hanTra', nhan: 'Hạn trả', kieu: 'ngay' },
             ]
@@ -522,7 +533,8 @@ export async function boHoSoThanhTra(
                         ngay: ngayCua(n, 'transactionDate', 'createdAt'),
                         ncc: n.supplierName || '',
                         phaiTra: r0(n.totalCost),
-                        daTra: r0(n.paidAmount),
+                        daTra: r0((n.paidAmount || 0) - (truHangTra.get(n.id) || 0)),
+                        hangTra: r0(truHangTra.get(n.id) || 0),
                         conNo: r0((n.totalCost || 0) - (n.paidAmount || 0)),
                         hanTra: ngayCua(n, 'dueDate'),
                     })),
@@ -541,17 +553,23 @@ export async function boHoSoThanhTra(
                 where: { transaction: { status: { in: ['completed', 'partial'] }, createdAt: { gte: start, lte: end } } },
                 select: { productId: true, productName: true, sku: true, quantity: true, lineTotal: true },
             })
-            if (!nhapKy?.length && !xuatKy?.length) return null
-            type Dong = { sku: string; ten: string; slNhap: number; tienNhap: number; slXuat: number; tienXuat: number }
+            const traNcc = await docHangTraNccTheoKy(prisma, { start, end })
+            if (!nhapKy?.length && !xuatKy?.length && !traNcc.length) return null
+            type Dong = { sku: string; ten: string; slNhap: number; tienNhap: number; slTra: number; tienTra: number; slXuat: number; tienXuat: number }
             const map = new Map<string, Dong>()
             const lay = (id: string, sku: string, ten: string) => {
-                if (!map.has(id)) map.set(id, { sku, ten, slNhap: 0, tienNhap: 0, slXuat: 0, tienXuat: 0 })
+                if (!map.has(id)) map.set(id, { sku, ten, slNhap: 0, tienNhap: 0, slTra: 0, tienTra: 0, slXuat: 0, tienXuat: 0 })
                 return map.get(id)!
             }
             for (const n of nhapKy || []) {
                 const o = lay(n.productId, n.productSku || '', n.productName || '')
                 o.slNhap += n.quantity || 0
                 o.tienNhap += n.total || 0
+            }
+            for (const t of traNcc) {
+                const o = lay(t.productId, t.productSku, t.productName)
+                o.slTra += t.soLuong
+                o.tienTra += t.giaTri
             }
             for (const x of xuatKy || []) {
                 const o = lay(x.productId, x.sku || '', x.productName || '')
@@ -570,6 +588,7 @@ export async function boHoSoThanhTra(
                 { khoa: 'dvt', nhan: 'ĐVT' },
                 { khoa: 'slNhap', nhan: 'SL nhập', kieu: 'so' },
                 { khoa: 'tienNhap', nhan: 'Giá trị nhập', kieu: 'tien' },
+                ...(traNcc.length ? [{ khoa: 'slTra', nhan: 'SL trả NCC', kieu: 'so' }, { khoa: 'tienTra', nhan: 'Giá trị trả NCC', kieu: 'tien' }] as CotBang[] : []),
                 { khoa: 'slXuat', nhan: 'SL xuất', kieu: 'so' },
                 { khoa: 'tienXuat', nhan: 'Doanh thu xuất', kieu: 'tien' },
                 { khoa: 'tonCuoi', nhan: 'Tồn hiện tại', kieu: 'so' },
@@ -582,6 +601,7 @@ export async function boHoSoThanhTra(
                     return {
                         sku: o.sku, ten: o.ten, dvt: p?.baseUnit || '',
                         slNhap: o.slNhap, tienNhap: r0(o.tienNhap),
+                        slTra: o.slTra, tienTra: r0(o.tienTra),
                         slXuat: o.slXuat, tienXuat: r0(o.tienXuat),
                         tonCuoi: ton, giaTriTon: r0(ton * (p?.costPrice || 0)),
                     }
@@ -1132,6 +1152,16 @@ async function truyVetNhapHang(
     })
     if (!btNhap) canhBao.push('Chưa ghi sổ phiếu nhập: tồn kho thực tế và sổ sách sẽ lệch.')
 
+    // Hàng đã trả lại NCC: cấn vào paidAmount của phiếu ⇒ tách ra khỏi «đã trả tiền»
+    let phieuTra: any[] = []
+    try {
+        phieuTra = await coBangTraNcc(prisma) ? await prisma.supplierReturn.findMany({
+            where: { status: 'completed', OR: [{ receiptId: n.id }, { items: { some: { receiptCode: n.code } } }] }, orderBy: { ngayTra: 'asc' },
+            select: { code: true, receiptId: true, ngayTra: true, soLuong: true, tongTien: true, truPhieu: true, canHoaDon: true, hdDieuChinhSo: true },
+        }) : []
+    } catch { canhBao.push('Không đọc được phiếu trả hàng nhà cung cấp của lô này.') }
+    const hangTra = r0(phieuTra.filter(t => t.receiptId === n.id).reduce((s, t) => s + (t.truPhieu || 0), 0))
+    const daTraTien = Math.max(0, r0(n.paidAmount) - hangTra)
     const conNo = r0(n.totalCost) - r0(n.paidAmount)
     const traNgay = conNo <= 0
     const NGUONG_TIEN_MAT = 5_000_000
@@ -1140,12 +1170,26 @@ async function truyVetNhapHang(
         ten: 'Thanh toán cho nhà cung cấp',
         trangThai: 'co',
         chiTiet: traNgay
-            ? `Đã trả đủ ${r0(n.paidAmount).toLocaleString('vi-VN')}đ.`
-            : `Đã trả ${r0(n.paidAmount).toLocaleString('vi-VN')}đ, còn nợ ${conNo.toLocaleString('vi-VN')}đ (theo dõi trên TK 331).`,
+            ? `Đã trả đủ ${daTraTien.toLocaleString('vi-VN')}đ${hangTra ? `, phần còn lại trừ bằng hàng trả lại ${hangTra.toLocaleString('vi-VN')}đ` : ''}.`
+            : `Đã trả ${daTraTien.toLocaleString('vi-VN')}đ${hangTra ? `, trừ hàng trả lại ${hangTra.toLocaleString('vi-VN')}đ` : ''}, còn nợ ${conNo.toLocaleString('vi-VN')}đ (theo dõi trên TK 331).`,
         cauHoi: 'Trả bằng tiền mặt hay chuyển khoản, chứng từ thanh toán đâu?',
     })
     if (r0(n.totalCost) >= NGUONG_TIEN_MAT && n.hasVatInvoice) {
         canhBao.push(`Lô hàng ${r0(n.totalCost).toLocaleString('vi-VN')}đ ≥ 5 triệu: phải có chứng từ thanh toán KHÔNG DÙNG TIỀN MẶT mới được khấu trừ GTGT và tính chi phí (Luật Thuế GTGT 48/2024, NĐ 181/2025 áp dụng từ 01/7/2025).`)
+    }
+
+    if (phieuTra.length) {
+        const cho = phieuTra.filter(t => t.canHoaDon && !t.hdDieuChinhSo)
+        moc.push({
+            buoc: 6,
+            ten: 'Hàng trả lại nhà cung cấp',
+            trangThai: cho.length ? 'thieu' : 'co',
+            chiTiet: phieuTra.map(t => `${t.code} ngày ${ngayCua(t, 'ngayTra')}: ${t.soLuong} sản phẩm, ${r0(t.tongTien).toLocaleString('vi-VN')}đ, `
+                + (t.hdDieuChinhSo ? `hóa đơn điều chỉnh số ${t.hdDieuChinhSo}` : t.canHoaDon ? 'CHƯA có hóa đơn điều chỉnh của NCC' : 'lô không có hóa đơn')).join('; ') + '.',
+            cauHoi: 'Hàng trả lại có hóa đơn điều chỉnh giảm của người bán không, thuế đầu vào đã giảm chưa?',
+            dulieu: phieuTra,
+        })
+        if (cho.length) canhBao.push(`${cho.map(t => t.code).join(', ')}: đã trả hàng nhưng chưa có hóa đơn điều chỉnh giảm của nhà cung cấp — thuế đầu vào của số hàng này chưa được giảm.`)
     }
 
     return {

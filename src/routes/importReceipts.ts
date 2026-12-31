@@ -17,15 +17,10 @@ import { tinhHanTraTheoQuyTac, quyTacTuSupplier, nhanQuyTac, mucHanTra } from '.
 import { congNoHienThi, conLaiPhieu, docNoThatTheoPhieu, keHoachGachNo, neoNoTheoTongNcc, type PhieuNeo } from '../lib/congNoNcc'
 import { quyDoiDongMaGop, ghiChuQuyDoi, LoiQuyDoiMaGop, type DaQuyDoi } from '../lib/quyDoiMaGop'
 import { ngayVN, mocNgayLoc, ngayButToan } from '../lib/vnTime'
-import { cacheDel } from '../lib/cache'
+import { docTruPhieuNhap, thanhTienDongNhap } from '../lib/traHangNcc'
+import { donDemNcc, huyTraCu, lichSuTraCu, traTheoPhieuCu } from './supplierReturns'
 
 /* ─── PHỤ TRỢ CHUNG CHO TẠO / XÁC NHẬN / HUỶ / XOÁ PHIẾU (03/12/2026) ─────────────────────────── */
-
-/** Danh sách NCC (GET /suppliers) đệm 300 giây và tính sẵn CÔNG NỢ từ phiếu nhập — phiếu đổi mà không dọn
- *  đệm thì cột «Còn nợ» trễ tới 5 phút (trả xong vẫn thấy nợ, bấm trả lần nữa). Cùng khoá với suppliers.ts. */
-const donDemNcc = (req: AuthRequest) => {
-    cacheDel(`${req.user?.storeSchema || 'default'}:suppliers:*`).catch(() => { })
-}
 
 /** Thành tiền một dòng. Ưu tiên `total` client gửi (= cột «Thành tiền» trên hoá đơn, đã làm tròn chuẩn).
  *  total = 0 CHỈ được tin khi dòng có chiết khấu ≥ giá gốc (hàng tặng / giảm 100%) — bản cũ coi mọi số 0 là
@@ -39,12 +34,6 @@ export function thanhTienDong(item: any): number {
         if (t === 0 && Number(item?.discount) > 0 && Number(item.discount) >= goc - 0.5) return 0
     }
     return goc
-}
-
-/** Dòng ĐÃ LƯU trong phiếu: cột total là thành tiền tính lúc lập (đã trừ chiết khấu dòng) ⇒ tin nó, kể cả 0. */
-const thanhTienDaLuu = (it: any): number => {
-    const t = Number(it?.total)
-    return it?.total !== null && it?.total !== undefined && Number.isFinite(t) && t >= 0 ? t : (Number(it?.quantity) || 0) * (Number(it?.costPrice) || 0)
 }
 
 /** Hạn trả gõ tay 'YYYY-MM-DD' = NGÀY VN ⇒ lưu 00:00 giờ VN, cùng cách với hạn suy từ điều khoản NCC.
@@ -236,7 +225,7 @@ async function chanDaoPhieu(prisma: any, receipt: any, viec: 'huỷ' | 'xoá'): 
     }
     const daTraHang = (receipt.items || []).some((i: any) => (Number(i.returnedQuantity) || 0) > 0)
     if (receipt.status === 'partial_return' || receipt.status === 'returned' || daTraHang) {
-        return { status: 409, error: `Phiếu đã có hàng trả lại NCC — xoá các lần trả trong «Lịch sử trả hàng» của phiếu trước, rồi mới ${viec} phiếu.` }
+        return { status: 409, error: `Phiếu đã có hàng trả lại NCC — huỷ phiếu trả hàng NCC của phiếu này trước, rồi mới ${viec} phiếu.` }
     }
     let soLanTra = 0
     try {
@@ -249,7 +238,7 @@ async function chanDaoPhieu(prisma: any, receipt: any, viec: 'huỷ' | 'xoá'): 
         return {
             status: 409,
             error: `Phiếu đã được ghi trả tiền NCC sau khi lập (sổ quỹ có phiếu chi). Tiền đó đã chi thật nên không ${viec} phiếu được — `
-                + 'nhập sai số lượng thì dùng «Trả hàng NCC» cho phần sai; NCC hoàn tiền thì ghi phiếu thu.',
+                + 'nhập sai số lượng thì dùng «Trả hàng NCC» cho phần sai, ghi luôn số tiền NCC hoàn trong phiếu trả đó.',
         }
     }
     return null
@@ -1105,7 +1094,6 @@ router.get('/', authMiddleware, requirePermission('import.view', 'inventory.view
                 { items: { some: { productSku: ci } } },
             ]
         }
-        if (status) where.status = String(status)
         if (supplierId) where.supplierId = String(supplierId)
         // Có/không hoá đơn VAT (tồn kho thuế)
         if (vat === 'true') where.hasVatInvoice = true
@@ -1152,7 +1140,10 @@ router.get('/', authMiddleware, requirePermission('import.view', 'inventory.view
         const skip = (pageNum - 1) * size
 
         const whereNoStatus: any = { ...where }
-        delete whereNoStatus.status
+        // Phiếu có hàng đã trả NCC vẫn là 'completed' ⇒ lọc theo dòng hàng, không theo trạng thái (31/12/2026)
+        const coHangTra = { items: { some: { returnedQuantity: { gt: 0 } } } }
+        if (['tra-hang', 'partial_return', 'returned'].includes(String(status))) where.AND = [...(where.AND || []), coHangTra]
+        else if (status) where.status = String(status)
 
         // TUẦN TỰ, không Promise.all: 5 truy vấn song song = 1 lượt tải trang ôm 5
         // kết nối trong pool per-store nhỏ (PRISMA_POOL_SIZE=8) → trùng cron là cạn
@@ -1182,6 +1173,9 @@ router.get('/', authMiddleware, requirePermission('import.view', 'inventory.view
             _sum: { totalCost: true, paidAmount: true }, _count: true,
         })
 
+        const soCoTra = await prisma.importReceipt.count({ where: { ...whereNoStatus, AND: [...(whereNoStatus.AND || []), coHangTra] } })
+        const truHangTra = await docTruPhieuNhap(prisma, receipts.map(r => r.id))
+
         const byStatus: Record<string, number> = Object.fromEntries(statusGroups.map((g: any) => [g.status, g._count]))
         const completedValue = completedAgg._sum.totalCost || 0
         const summary = {
@@ -1190,13 +1184,12 @@ router.get('/', authMiddleware, requirePermission('import.view', 'inventory.view
                 tien: Math.max(0, Math.round((noAgg._sum.totalCost || 0) - (noAgg._sum.paidAmount || 0))),
             },
             processing: byStatus['processing'] || 0,
-            // Đếm thô theo từng trạng thái (chip «Trả một phần» / «Đã trả hết» cần tách riêng hai trạng thái trả hàng)
             theoTrangThai: byStatus,
             total,
             draft: byStatus['draft'] || 0,
             completed: byStatus['completed'] || 0,
             cancelled: byStatus['cancelled'] || 0,
-            returned: (byStatus['returned'] || 0) + (byStatus['partial_return'] || 0),
+            returned: soCoTra,
             totalValue: completedValue,
             avgValue: completedAgg._count ? Math.round(completedValue / completedAgg._count) : 0,
             topSuppliers: topSup.map((t: any) => ({ name: t.supplierName || 'Không có NCC', value: t._sum.totalCost || 0 })),
@@ -1214,6 +1207,8 @@ router.get('/', authMiddleware, requirePermission('import.view', 'inventory.view
                     transactionDate: (r as any).transactionDate?.toISOString() || r.createdAt.toISOString(),
                     dueDate: (r as any).dueDate ? ngayVN((r as any).dueDate) : null,
                     updatedAt: r.updatedAt.toISOString(),
+                    // Phần paidAmount là HÀNG TRẢ cấn vào phiếu, không phải tiền đã trả NCC
+                    truHangTra: truHangTra.get(r.id) || 0,
                     // returnedQtyMap: productId -> returnedQuantity (stored directly on items)
                     returnedQtyMap: Object.fromEntries(
                         (r.items || []).map((i: any) => [i.productId, i.returnedQuantity ?? 0])
@@ -1258,7 +1253,10 @@ router.get('/:id', authMiddleware, requirePermission('import.view', 'inventory.v
         )
         res.json({
             success: true,
-            data: { ...receipt, createdAt: receipt.createdAt.toISOString(), updatedAt: receipt.updatedAt.toISOString(), returnedQtyMap },
+            data: {
+                ...receipt, createdAt: receipt.createdAt.toISOString(), updatedAt: receipt.updatedAt.toISOString(), returnedQtyMap,
+                truHangTra: (await docTruPhieuNhap(prisma, [receipt.id])).get(receipt.id) || 0,
+            },
         })
     } catch (err) {
         console.error('Get import receipt error:', err)
@@ -1527,9 +1525,9 @@ router.put('/:id/complete', authMiddleware, requirePermission('import.confirm', 
             + (Number(rAny.importTax) || 0) + (Number(rAny.otherFees) || 0)
             - (Number(rAny.totalDiscount) || 0)
         // Thành tiền ĐÃ LƯU của dòng (dòng tặng 0đ là 0 thật, không lùi về SL × giá)
-        const cTotal = dongs.reduce((s: number, it: any) => s + thanhTienDaLuu(it), 0)
+        const cTotal = dongs.reduce((s: number, it: any) => s + thanhTienDongNhap(it), 0)
         const landedUnit = (it: any) => {
-            const lt = thanhTienDaLuu(it)
+            const lt = thanhTienDongNhap(it)
             const alloc = cTotal > 0 ? cExtra * (lt / cTotal) : 0
             return Math.round((lt + alloc) / (it.quantity || 1))
         }
@@ -1870,261 +1868,12 @@ router.put('/:id/pay', authMiddleware, requirePermission('import.edit', 'cashflo
     }
 })
 
-// PUT /api/import-receipts/:id/return — Return imported goods to supplier
-router.put('/:id/return', authMiddleware, requirePermission('import.edit'), async (req: AuthRequest, res: Response) => {
-    try {
-        const prisma = req.storePrisma!
-        const receipt = await prisma.importReceipt.findUnique({
-            where: { id: String(req.params.id) },
-            include: { items: true },
-        })
-        if (!receipt || !canAccessBranch(req, receipt.branchId)) { res.status(404).json({ success: false, error: 'Không tìm thấy phiếu nhập — có thể đã bị xoá' }); return }
-        if (receipt.status !== 'completed' && receipt.status !== 'partial_return') {
-            res.status(400).json({ success: false, error: 'Chỉ có thể trả hàng phiếu đã hoàn thành' }); return
-        }
-
-        const user = (req as any).user
-        const dbUser = await prisma.user.findUnique({ where: { id: user.userId || user.id } })
-        const userName = dbUser?.name || user.email || 'Unknown'
-
-        const returnItems: { productId: string; quantity: number; reason?: string }[] = req.body.items
-        if (!returnItems || returnItems.length === 0) {
-            res.status(400).json({ success: false, error: 'Vui lòng chọn sản phẩm cần trả' }); return
-        }
-
-        let totalReturnCost = 0
-        let totalReturnQty = 0
-
-        // ── Validate & process each return item ──────────────────────────────
-        for (const ri of returnItems) {
-            const receiptItem = receipt.items.find(i => i.productId === ri.productId)
-            if (!receiptItem) {
-                res.status(400).json({ success: false, error: `Sản phẩm ${ri.productId} không có trong phiếu` }); return
-            }
-
-            // returnedQuantity is tracked directly on the item (not via inventoryTransaction)
-            const alreadyReturned = (receiptItem as any).returnedQuantity ?? 0
-            const canReturn = receiptItem.quantity - alreadyReturned
-
-            if (ri.quantity <= 0) {
-                res.status(400).json({ success: false, error: `Số lượng trả phải lớn hơn 0 cho ${receiptItem.productName}` }); return
-            }
-            if (ri.quantity > canReturn) {
-                res.status(400).json({
-                    success: false,
-                    error: `${receiptItem.productName}: chỉ còn ${canReturn} SP có thể trả (đã trả ${alreadyReturned}/${receiptItem.quantity})`
-                }); return
-            }
-        }
-
-        // ── Generate unique batchId for this return session ──────────────────
-        const now = new Date()
-        const batchId = `RETURN-${now.toISOString().slice(0, 10).replace(/-/g, '')}-${Date.now().toString(36).toUpperCase()}`
-
-        // ── All valid — execute updates ───────────────────────────────────────
-        for (const ri of returnItems) {
-            const receiptItem = receipt.items.find(i => i.productId === ri.productId)!
-
-            // 1. Increment returnedQuantity on the receipt item
-            await (prisma as any).importReceiptItem.update({
-                where: { id: receiptItem.id },
-                data: { returnedQuantity: { increment: ri.quantity } },
-            })
-
-            // 2. Decrement product stock (mirror sang kho main của chi nhánh phiếu)
-            await adjustSellableStock(prisma, ri.productId, receipt.branchId, -ri.quantity)
-
-            totalReturnCost += receiptItem.costPrice * ri.quantity
-            totalReturnQty += ri.quantity
-
-            // 3. Log inventory transaction — note stores batchId for later undo
-            await prisma.inventoryTransaction.create({
-                data: {
-                    type: 'export',
-                    productId: ri.productId,
-                    productName: receiptItem.productName,
-                    productSku: receiptItem.productSku,
-                    quantity: -ri.quantity,
-                    reason: ri.reason || `Trả hàng nhập theo phiếu ${receipt.code}`,
-                    note: batchId,  // ← batch identifier for targeted undo
-                    referenceId: receipt.code,
-                    referenceType: 'import_return',
-                    unitPrice: receiptItem.costPrice,
-                    supplierId: receipt.supplierId,
-                    supplierName: receipt.supplierName,
-                    branchId: receipt.branchId ?? null,
-                    userId: user.userId || user.id,
-                    userName,
-                },
-            })
-        }
-
-        // ── Determine new status based on accumulated returnedQuantity ────────
-        // Re-fetch items to get updated returnedQuantity values
-        const updatedItems = await (prisma as any).importReceiptItem.findMany({
-            where: { receiptId: receipt.id },
-        })
-        const totalOriginalQty = updatedItems.reduce((s: number, i: any) => s + i.quantity, 0)
-        const totalReturnedQty = updatedItems.reduce((s: number, i: any) => s + (i.returnedQuantity ?? 0), 0)
-        const isFullReturn = totalReturnedQty >= totalOriginalQty
-        const newStatus = isFullReturn ? 'returned' : 'partial_return'
-
-        const updated = await prisma.importReceipt.update({
-            where: { id: String(req.params.id) },
-            data: { status: newStatus },
-            include: { items: true },
-        })
-
-        res.json({
-            success: true,
-            data: {
-                ...updated,
-                createdAt: updated.createdAt.toISOString(),
-                updatedAt: updated.updatedAt.toISOString(),
-                returnedQty: totalReturnQty,
-                returnedCost: totalReturnCost,
-                batchId,
-            },
-        })
-    } catch (err: any) {
-        console.error('Return import receipt error:', err?.message || err)
-        res.status(500).json({ success: false, error: 'Không ghi được lần trả hàng NCC — tải lại trang xem đã ghi chưa rồi mới làm lại', detail: errorDetail(err) })
-    }
-})
-
-// GET /api/import-receipts/:id/return-history — List all return batches for a receipt
-router.get('/:id/return-history', authMiddleware, requirePermission('import.view', 'inventory.view', 'payment_due.view'), async (req: AuthRequest, res: Response) => {
-    try {
-        const prisma = req.storePrisma!
-        const receipt = await prisma.importReceipt.findUnique({
-            where: { id: String(req.params.id) },
-            include: { items: true },
-        })
-        if (!receipt || !canAccessBranch(req, receipt.branchId)) { res.status(404).json({ success: false, error: 'Không tìm thấy phiếu nhập — có thể đã bị xoá' }); return }
-
-        // Get all return transactions, grouped by batchId (stored in note field)
-        const txns = await prisma.inventoryTransaction.findMany({
-            where: { referenceId: receipt.code, referenceType: 'import_return' },
-            orderBy: { createdAt: 'asc' },
-        })
-
-        // Group by batchId (note field)
-        const batchMap = new Map<string, any>()
-        for (const txn of txns) {
-            const batchId = txn.note || 'LEGACY'
-            if (!batchMap.has(batchId)) {
-                batchMap.set(batchId, {
-                    batchId,
-                    createdAt: txn.createdAt.toISOString(),
-                    userName: txn.userName,
-                    totalQty: 0,
-                    totalCost: 0,
-                    items: [],
-                })
-            }
-            const batch = batchMap.get(batchId)!
-            const qty = Math.abs(txn.quantity)
-            batch.totalQty += qty
-            batch.totalCost += qty * (txn.unitPrice || 0)
-            batch.items.push({
-                productId: txn.productId,
-                productName: txn.productName,
-                productSku: txn.productSku,
-                quantity: qty,
-                unitPrice: txn.unitPrice || 0,
-            })
-        }
-
-        res.json({
-            success: true,
-            data: Array.from(batchMap.values()).reverse(), // newest first
-        })
-    } catch (err: any) {
-        console.error('Return history error:', err?.message || err)
-        res.status(500).json({ success: false, error: 'Không đọc được lịch sử trả hàng — thử tải lại trang' })
-    }
-})
-
-// DELETE /api/import-receipts/:id/return/:batchId — Undo a specific return batch
-router.delete('/:id/return/:batchId', authMiddleware, requirePermission('import.edit'), async (req: AuthRequest, res: Response) => {
-    try {
-        const prisma = req.storePrisma!
-        const batchId = String(req.params.batchId)
-
-        const receipt = await prisma.importReceipt.findUnique({
-            where: { id: String(req.params.id) },
-            include: { items: true },
-        })
-        if (!receipt || !canAccessBranch(req, receipt.branchId)) { res.status(404).json({ success: false, error: 'Không tìm thấy phiếu nhập — có thể đã bị xoá' }); return }
-
-        // Find only this batch's transactions (note = batchId)
-        const batchTxns = await prisma.inventoryTransaction.findMany({
-            where: { referenceId: receipt.code, referenceType: 'import_return', note: batchId },
-        })
-        if (batchTxns.length === 0) {
-            res.status(404).json({ success: false, error: `Không tìm thấy phiếu trả ${batchId}` }); return
-        }
-
-        // 1. Restore stock for each product in this batch
-        for (const txn of batchTxns) {
-            if (!txn.productId) continue
-            const returnedQty = Math.abs(txn.quantity)
-            await adjustSellableStock(prisma, txn.productId, receipt.branchId, returnedQty)
-
-            // 2. Decrement returnedQuantity on the receipt item
-            const receiptItem = receipt.items.find(i => i.productId === txn.productId)
-            if (receiptItem) {
-                const current = (receiptItem as any).returnedQuantity ?? 0
-                await (prisma as any).importReceiptItem.update({
-                    where: { id: receiptItem.id },
-                    data: { returnedQuantity: Math.max(0, current - returnedQty) },
-                })
-            }
-        }
-
-        // 3. Delete only this batch's transactions
-        await prisma.inventoryTransaction.deleteMany({
-            where: { referenceId: receipt.code, referenceType: 'import_return', note: batchId },
-        })
-
-        // 4. Re-fetch items to recalculate status
-        const updatedItems = await (prisma as any).importReceiptItem.findMany({
-            where: { receiptId: receipt.id },
-        })
-        const totalOriginalQty = updatedItems.reduce((s: number, i: any) => s + i.quantity, 0)
-        const totalReturnedQty = updatedItems.reduce((s: number, i: any) => s + (i.returnedQuantity ?? 0), 0)
-
-        let newStatus: string
-        if (totalReturnedQty <= 0) newStatus = 'completed'
-        else if (totalReturnedQty >= totalOriginalQty) newStatus = 'returned'
-        else newStatus = 'partial_return'
-
-        const updated = await prisma.importReceipt.update({
-            where: { id: String(req.params.id) },
-            data: { status: newStatus },
-            include: { items: true },
-        })
-
-        // Build new returnedQtyMap
-        const returnedQtyMap = Object.fromEntries(
-            (updated.items || []).map((i: any) => [i.productId, i.returnedQuantity ?? 0])
-        )
-
-        res.json({
-            success: true,
-            message: `Đã hủy phiếu trả ${batchId} thành công`,
-            data: {
-                ...updated,
-                createdAt: updated.createdAt.toISOString(),
-                updatedAt: updated.updatedAt.toISOString(),
-                returnedQtyMap,
-            },
-        })
-    } catch (err: any) {
-        console.error('Undo batch return error:', err?.message || err)
-        res.status(500).json({ success: false, error: 'Không huỷ được lần trả hàng — tải lại trang xem đã huỷ chưa rồi mới làm lại', detail: errorDetail(err) })
-    }
-})
+/* Trả hàng NCC: chứng từ riêng ở /api/supplier-returns (lib/traHangNcc.ts, 31/12/2026). Phiếu nhập GIỮ trạng thái 'completed' —
+ * bản cũ đổi sang 'partial_return'/'returned' nên trả một món là cả phiếu rớt khỏi bảng kê thuế, tồn kho thuế, lịch thanh toán.
+ * Ba tuyến dưới giữ cho trang còn mở bản web cũ. */
+router.put('/:id/return', authMiddleware, requirePermission('import.edit'), traTheoPhieuCu)
+router.get('/:id/return-history', authMiddleware, requirePermission('import.view', 'inventory.view', 'payment_due.view'), lichSuTraCu)
+router.delete('/:id/return/:batchId', authMiddleware, requirePermission('import.edit'), huyTraCu)
 
 // DELETE /api/import-receipts/:id — nháp/đã huỷ: xoá thẳng; đã nhập kho: đảo tồn + bút toán rồi xoá
 /* Xem daoPhieuDaNhapKho: bản cũ trừ tồn KẸP Ở 0 (mã âm 557 xoá phiếu 10 cái ⇒ +557 cái ma), không đảo

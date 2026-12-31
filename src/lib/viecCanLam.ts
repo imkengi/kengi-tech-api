@@ -22,6 +22,7 @@ import {
     type PhieuChoXuat, type PhieuLoiHoaDon, type LyDoLoiHoaDon,
 } from './demHoaDonDienTu'
 import { ngayVN } from './vnTime'
+import { docPhieuTraChoHoaDon } from './traHangNcc'
 
 export type MucDo = 'khan' | 'canhBao' | 'nhac'
 
@@ -436,6 +437,23 @@ export async function tinhViecCanLam(prisma: any, opts?: { branchFilter?: any })
             tieuDe: `${trungHD} số hoá đơn nhập bị trùng`,
             chiTiet: 'Cùng một tờ hoá đơn vào sổ hai lần: tồn kho thừa, giá vốn lệch, nợ NCC ghi thừa và thuế GTGT khấu trừ khai trùng.',
             soLuong: trungHD, duongDan: '/dashboard-import', nhanNut: 'Xem phiếu trùng',
+        })
+    }
+
+    // ─── 9b. Đã trả hàng NCC mà NCC chưa gửi hoá đơn điều chỉnh ───────────────
+    const choDieuChinh = await doAn('Phiếu trả hàng NCC chờ hoá đơn', () => docPhieuTraChoHoaDon(prisma, { loc: bo }), hong)
+    if (choDieuChinh?.length > 0) {
+        const cuNhat = (Date.now() - new Date(choDieuChinh[0].ngayTra).getTime()) / 86400_000
+        items.push({
+            ma: 'tra-ncc-cho-hoa-don', nhom: 'thue', mucDo: cuNhat > 15 ? 'canhBao' : 'nhac',
+            tieuDe: `${choDieuChinh.length} phiếu trả hàng NCC chờ hoá đơn điều chỉnh`,
+            chiTiet: 'Hàng đã trả nhưng hoá đơn mua vào vẫn ghi đủ số. Nhắc nhà cung cấp lập hoá đơn điều chỉnh giảm, nhận được thì nhập số vào phiếu trả.',
+            soLuong: choDieuChinh.length, soTien: choDieuChinh.reduce((s: number, p: any) => s + p.giaTri, 0),
+            duongDan: '/dashboard-import-returns?hoaDon=cho', nhanNut: 'Xem phiếu trả',
+            danhSach: choDieuChinh.slice(0, 20).map((p: any) => ({
+                ma: p.code, moTa: [p.supplierName, ngayHD(new Date(p.ngayTra)), tienHD(p.giaTri)].filter(Boolean).join(' · '),
+                duongDan: `/dashboard-import-returns?id=${encodeURIComponent(p.id)}`,
+            })),
         })
     }
 

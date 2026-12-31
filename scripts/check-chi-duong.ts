@@ -47,11 +47,13 @@ const DUOC_DUYET: Array<{ duong: string; ai: string }> = [
     { duong: 'Bán Hàng Online → Lazada Pilot', ai: 'CHỈ cửa hàng được quản trị bật tiện ích Lazada Pilot (permission online_products.view; ghi chỉ quản lý / chủ)' },
     // 17/10/2026: nhóm 'Hệ Thống' › mục 'Cài Đặt' (layout.tsx), tab id 'ai' nhãn 'Trợ lý AI' (dashboard-settings/page.tsx) — lưu key chỉ admin
     { duong: 'Hệ Thống → Cài Đặt', ai: 'mọi loại hình (permission settings.view; tab Trợ lý AI: chỉ admin lưu key)' },
+    // 31/12/2026: nhóm 'Cung Ứng' › mục 'Trả Hàng Nhập' ngay dưới 'Nhập Hàng' (FE lib/menuCuaHang.ts) — route /dashboard-import-returns
+    { duong: 'Cung Ứng → Trả Hàng Nhập', ai: 'mọi loại hình (permission import.view)' },
 ]
 
 /* Tên nhóm menu cấp 1. Dò `Nhóm → ` sau khi đã gỡ hết đường đã duyệt ra —
  * nếu còn sót nghĩa là có một đường chưa ai kiểm. */
-const NHOM = /(Thuế|Kế Toán|Vận Hành|Hệ Thống|Cài Đặt|Cài đặt|Nhập Hàng|Kho|Báo Cáo|Bán Hàng Online|Bán Hàng|Hàng Hoá|Khách Hàng) → /
+const NHOM = /(Thuế|Kế Toán|Vận Hành|Hệ Thống|Cài Đặt|Cài đặt|Nhập Hàng|Cung Ứng|Kho|Báo Cáo|Bán Hàng Online|Bán Hàng|Hàng Hoá|Khách Hàng) → /
 
 let dat = 0, hong = 0
 function ok(ten: string, dk: boolean, thucTe?: any) {

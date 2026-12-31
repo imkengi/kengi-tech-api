@@ -20,7 +20,8 @@ import { Router, Response } from 'express'
 import { authMiddleware, AuthRequest } from '../middleware/auth'
 import { errMsg } from '../lib/errorResponse'
 import { createJournalEntriesForTransaction, type LoiBut } from '../lib/autoJournal'
-import { postImportReceiptJournal, postExpenseJournal, traNccDaCoTrenSo, postReturnJournal, postReturnCashOut, postStockAdjustJournal } from '../lib/autoJournalPurchase'
+import { postImportReceiptJournal, postExpenseJournal, traNccDaCoTrenSo, postReturnJournal, postReturnCashOut, postStockAdjustJournal, postSupplierReturnJournal } from '../lib/autoJournalPurchase'
+import { docPhieuTraThieuSo, docTruPhieuNhap } from '../lib/traHangNcc'
 import { soatSoSach, LOAI_KHO_DA_CO_BUT_TOAN } from '../lib/reconcile'
 import { TRANG_THAI_TRA_VAO_SO, boPhieuTraDonSanDaHuy, canButToanChiTien, cachChiTienCuaPhieuTra, giaVonHangTraLai } from '../lib/traHangPhieu'
 import { requirePermission } from '../middleware/permissionMiddleware'
@@ -152,8 +153,10 @@ router.post('/reconcile/fix', authMiddleware, GHI_BU, async (req: AuthRequest, r
         })
         const impsLo = conNguyen(imps, (i: any) => daGhi(`IMP-${i.code}`), Math.max(0, quota))
         quota -= impsLo.length
+        const truHangTra = await docTruPhieuNhap(prisma)   // paidAmount gồm cả hàng trả NCC — IMPPAY- chỉ ghi TIỀN
         for (const i of impsLo) {
-            const r = await postImportReceiptJournal(prisma, i as any, { branchId: i.branchId ?? null, userId, vatKhauTru, boQuaKhoaSo })
+            const phieu = { ...i, paidAmount: Math.max(0, (i.paidAmount || 0) - (truHangTra.get(i.id) || 0)) }
+            const r = await postImportReceiptJournal(prisma, phieu as any, { branchId: i.branchId ?? null, userId, vatKhauTru, boQuaKhoaSo })
             daTao.push(...r.created)
         }
 
@@ -199,6 +202,15 @@ router.post('/reconcile/fix', authMiddleware, GHI_BU, async (req: AuthRequest, r
             }, { branchId: ret.branchId ?? null, userId, boQuaKhoaSo })
             daTao.push(...r.created)
             if (thieuChi(ret)) await ghiChi(ret)
+        }
+
+        // Phiếu trả hàng nhà cung cấp
+        const traNcc = await docPhieuTraThieuSo(prisma, { start, end }, vatKhauTru)
+        const traNccLo = conNguyen(traNcc, () => false, Math.max(0, quota))
+        quota -= traNccLo.length
+        for (const { phieu } of traNccLo) {
+            const r = await postSupplierReturnJournal(prisma, phieu, { branchId: phieu.branchId ?? null, userId, vatKhauTru, boQuaKhoaSo })
+            daTao.push(...r.created)
         }
 
         // Điều chỉnh/kiểm kê kho — giá vốn lấy theo giá hiện tại của sản phẩm

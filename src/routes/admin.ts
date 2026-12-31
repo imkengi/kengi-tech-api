@@ -3338,6 +3338,73 @@ router.post('/migrate', async (_req: Request, res: Response) => {
                 // Từng lô, không gom chung (04/09/2026)
                 await (sp as any).$executeRawUnsafe(`ALTER TABLE "DamagedEntry" ADD COLUMN IF NOT EXISTS "conLai" INTEGER`)
                 await (sp as any).$executeRawUnsafe(`ALTER TABLE "DamagedEntry" ADD COLUMN IF NOT EXISTS "nguonEntryId" TEXT`)
+                // Phiếu trả hàng nhà cung cấp (31/12/2026) — lib/traHangNcc.ts
+                await (sp as any).$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS "SupplierReturn" (
+                    "id" TEXT NOT NULL PRIMARY KEY,
+                    "code" TEXT NOT NULL,
+                    "status" TEXT NOT NULL DEFAULT 'completed',
+                    "receiptId" TEXT,
+                    "receiptCode" TEXT,
+                    "supplierId" TEXT,
+                    "supplierName" TEXT,
+                    "nguonKho" TEXT NOT NULL DEFAULT 'kho-chinh',
+                    "soLuong" INTEGER NOT NULL DEFAULT 0,
+                    "tienHang" DOUBLE PRECISION NOT NULL DEFAULT 0,
+                    "giamGiaPhieu" DOUBLE PRECISION NOT NULL DEFAULT 0,
+                    "tienThue" DOUBLE PRECISION NOT NULL DEFAULT 0,
+                    "tongTien" DOUBLE PRECISION NOT NULL DEFAULT 0,
+                    "giaTriKho" DOUBLE PRECISION NOT NULL DEFAULT 0,
+                    "hoanTien" DOUBLE PRECISION NOT NULL DEFAULT 0,
+                    "hoanBang" TEXT,
+                    "bankAccountId" TEXT,
+                    "cashReceiptId" TEXT,
+                    "truPhieu" DOUBLE PRECISION NOT NULL DEFAULT 0,
+                    "truNoChung" DOUBLE PRECISION NOT NULL DEFAULT 0,
+                    "canHoaDon" BOOLEAN NOT NULL DEFAULT false,
+                    "hdDieuChinhKyHieu" TEXT,
+                    "hdDieuChinhSo" TEXT,
+                    "hdDieuChinhNgay" TIMESTAMP(3),
+                    "hdDieuChinhTien" DOUBLE PRECISION,
+                    "hdDieuChinhThue" DOUBLE PRECISION,
+                    "lyDo" TEXT,
+                    "ghiChu" TEXT,
+                    "ngayTra" TIMESTAMP(3) NOT NULL,
+                    "maLenh" TEXT,
+                    "branchId" TEXT,
+                    "userId" TEXT,
+                    "userName" TEXT,
+                    "cancelledAt" TIMESTAMP(3),
+                    "cancelledBy" TEXT,
+                    "cancelReason" TEXT,
+                    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )`)
+                await (sp as any).$executeRawUnsafe(`CREATE UNIQUE INDEX IF NOT EXISTS "SupplierReturn_code_key" ON "SupplierReturn"("code")`)
+                await (sp as any).$executeRawUnsafe(`CREATE UNIQUE INDEX IF NOT EXISTS "SupplierReturn_maLenh_key" ON "SupplierReturn"("maLenh")`)
+                await (sp as any).$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "SupplierReturn_receiptId_idx" ON "SupplierReturn"("receiptId")`)
+                await (sp as any).$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "SupplierReturn_supplierId_idx" ON "SupplierReturn"("supplierId")`)
+                await (sp as any).$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "SupplierReturn_ngayTra_idx" ON "SupplierReturn"("ngayTra")`)
+                await (sp as any).$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "SupplierReturn_status_idx" ON "SupplierReturn"("status")`)
+                await (sp as any).$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "SupplierReturn_branchId_idx" ON "SupplierReturn"("branchId")`)
+                await (sp as any).$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS "SupplierReturnItem" (
+                    "id" TEXT NOT NULL PRIMARY KEY,
+                    "returnId" TEXT NOT NULL REFERENCES "SupplierReturn"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+                    "receiptItemId" TEXT,
+                    "receiptCode" TEXT,
+                    "productId" TEXT NOT NULL,
+                    "productName" TEXT NOT NULL,
+                    "productSku" TEXT NOT NULL,
+                    "quantity" INTEGER NOT NULL,
+                    "unitPrice" DOUBLE PRECISION NOT NULL,
+                    "total" DOUBLE PRECISION NOT NULL,
+                    "giaTriKho" DOUBLE PRECISION NOT NULL DEFAULT 0,
+                    "coHoaDon" BOOLEAN NOT NULL DEFAULT false,
+                    "loHu" TEXT,
+                    "lyDo" TEXT
+                )`)
+                await (sp as any).$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "SupplierReturnItem_returnId_idx" ON "SupplierReturnItem"("returnId")`)
+                await (sp as any).$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "SupplierReturnItem_receiptItemId_idx" ON "SupplierReturnItem"("receiptItemId")`)
+                await (sp as any).$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "SupplierReturnItem_productId_idx" ON "SupplierReturnItem"("productId")`)
                 // Tên đăng nhập ngắn cho nhân viên (04/09/2026)
                 await (sp as any).$executeRawUnsafe(`ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "username" TEXT`)
                 await (sp as any).$executeRawUnsafe(`CREATE UNIQUE INDEX IF NOT EXISTS "User_username_key" ON "User"("username")`)

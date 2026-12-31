@@ -45,6 +45,7 @@ import financialReportRoutes from './routes/financialReports'
 import salesTrackingRoutes from './routes/salesTracking'
 import salesOrderRoutes from './routes/salesOrders'
 import importReceiptRoutes from './routes/importReceipts'
+import supplierReturnRoutes from './routes/supplierReturns'
 import storeSettingsRoutes from './routes/storeSettings'
 import settingsRoutes from './routes/settings'
 import branchRoutes from './routes/branches'
@@ -318,6 +319,7 @@ app.use('/api/employees', employeeRoutes)
 app.use('/api/sales-tracking', salesTrackingRoutes)
 app.use('/api/sales-orders', salesOrderRoutes)
 app.use('/api/import-receipts', importReceiptRoutes)
+app.use('/api/supplier-returns', supplierReturnRoutes)
 app.use('/api/notifications', notificationRoutes)
 app.use('/api/warranties', warrantyRoutes)
 app.use('/api/repairs', repairRoutes)

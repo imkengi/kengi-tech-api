@@ -15,6 +15,7 @@ import { postStockAdjustJournal } from '../lib/autoJournalPurchase'
 import { docThamSoTonKho, cauTonKho } from '../lib/danhSachTonKho'
 import { quyDoiDongMaGop, LoiQuyDoiMaGop } from '../lib/quyDoiMaGop'
 import { xemGiaVonTheKho, dongGhiGiaBan, boGiaVonDongKho } from '../lib/anTruongTheoQuyen'
+import { traTuDoCu } from './supplierReturns'
 
 const router = Router()
 
@@ -838,80 +839,8 @@ router.post('/migrate-references', authMiddleware, requireRole('admin'), async (
     }
 })
 
-// ─── POST /api/inventory/free-return ─────────────────────────────────────────
-// Trả hàng nhập tự do (không gắn với phiếu nhập cụ thể)
-// Dùng cho: thanh lý, vét kho, trả hàng không rõ nguồn gốc phiếu
-router.post('/free-return', authMiddleware, requirePermission('import.create', 'import.edit'), async (req: AuthRequest, res: Response) => {
-    try {
-        const prisma = req.storePrisma!
-        const user = req.user!
-        const userName = (user as any).name || user.email || 'Hệ thống'
-
-        const { items, reason, supplierId, supplierName, refundMethod } = req.body
-        if (!items || !Array.isArray(items) || items.length === 0) {
-            res.status(400).json({ success: false, error: 'Vui lòng chọn ít nhất 1 sản phẩm' }); return
-        }
-        
-        const methodText = refundMethod === 'cash' ? 'Nhận tiền mặt' : refundMethod === 'offset' ? 'Cấn trừ công nợ' : ''
-        const baseReason = reason || 'Trả hàng nhập tự do (thanh lý)'
-        const defaultReason = methodText ? `${baseReason} - ${methodText}` : baseReason
-
-        const batchId = `FRET-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${Date.now().toString(36).toUpperCase()}`
-        const results = []
-
-        for (const item of items) {
-            const { productId, quantity, unitPrice: providedPrice, reason: itemReason } = item
-            if (!productId || !quantity || quantity <= 0) continue
-
-            const product = await prisma.product.findUnique({ where: { id: String(productId) } })
-            if (!product) continue
-
-            // Tự động điền giá nhập gần nhất nếu không cung cấp
-            let unitPrice = Number(providedPrice) || 0
-            if (!unitPrice) {
-                const lastImport = await (prisma as any).inventoryTransaction.findFirst({
-                    where: { productId: String(productId), type: 'import', unitPrice: { gt: 0 } },
-                    orderBy: { createdAt: 'desc' },
-                })
-                unitPrice = Number((lastImport as any)?.unitPrice) || Number(product.costPrice) || 0
-            }
-
-            // Trả hàng ra (-qty): mirror Product.stock + kho main. Bỏ clamp Math.max
-            // vốn che lỗi lệch tồn; không ép âm ở đây vì đây là xuất hàng hợp lệ.
-            // ATOMIC (#24): trừ tồn + ghi thẻ kho cùng 1 transaction (tránh mất ledger).
-            await prisma.$transaction(async (tx: any) => {
-                await adjustSellableStock(tx, String(productId), getBranchId(req), -quantity)
-                await tx.inventoryTransaction.create({
-                    data: {
-                        type: 'export',
-                        productId: String(productId),
-                        productName: product.name,
-                        productSku: product.sku,
-                        quantity: -quantity,
-                        reason: itemReason ? (methodText ? `${itemReason} - ${methodText}` : itemReason) : defaultReason,
-                        note: batchId,
-                        referenceId: batchId,
-                        referenceType: 'import_return',
-                        unitPrice,
-                        supplierId: supplierId || null,
-                        supplierName: supplierName || null,
-                        branchId: getBranchId(req) || null,
-                        userId: user.userId || (user as any).id,
-                        userName,
-                    },
-                })
-            })
-            const newStock = product.stock - quantity
-
-            results.push({ productId, productName: product.name, quantity, unitPrice, newStock })
-        }
-
-        res.json({ success: true, data: { batchId, items: results } })
-    } catch (err: any) {
-        console.error('Free return error:', err?.message || err)
-        res.status(500).json({ success: false, error: 'Internal server error', detail: errorDetail(err) })
-    }
-})
+// Trả hàng nhập tự do — nay là phiếu trả hàng NCC (routes/supplierReturns.ts); tuyến này giữ cho trang còn mở bản web cũ
+router.post('/free-return', authMiddleware, requirePermission('import.create', 'import.edit'), traTuDoCu)
 
 // ─── Document type label map ─────────────────────────────────────────────────
 // referenceType → loại chứng từ trong thẻ kho
@@ -924,7 +853,9 @@ function getDocumentType(referenceType: string | null, type: string, quantity: n
         return { label: 'Nhập hàng mua', shortLabel: 'NHM', direction: 'in' }
     }
     if (referenceType === 'import_return') {
-        return { label: 'Trả hàng mua', shortLabel: 'THM', direction: 'out' }
+        return quantity > 0
+            ? { label: 'Huỷ trả hàng mua', shortLabel: 'HTM', direction: 'in' }
+            : { label: 'Trả hàng mua', shortLabel: 'THM', direction: 'out' }
     }
     if (referenceType === 'sale' || referenceType === 'online_order') {
         return { label: 'Xuất bán hàng', shortLabel: 'XBH', direction: 'out' }

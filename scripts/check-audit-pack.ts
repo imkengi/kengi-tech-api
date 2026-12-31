@@ -153,7 +153,7 @@ function khoDayDu(): Kho {
             { invoiceNumber: '0000002', invoiceSymbol: '1C26TAA', invoiceDate: '2026-08-07', invoiceType: 'SALE', status: 'CANCELLED', buyerName: 'Khách lẻ', buyerTaxCode: null, paymentMethod: 'TM', totalBeforeVat: 5_000_000, vatAmount: 500_000, totalAmount: 5_500_000, lookupCode: null, transactionId: null },
         ],
         imports: [
-            { id: 'i1', code: 'PN001', status: 'completed', paymentStatus: 'paid', supplierName: 'NCC Một', totalCost: 8_800_000, vatAmount: 800_000, paidAmount: 8_800_000, hasVatInvoice: true, vatInvoiceNo: '0009999', userName: 'Thủ kho', transactionDate: new Date('2026-08-10'), createdAt: new Date('2026-08-10') },
+            { id: 'i1', code: 'PN001', status: 'completed', paymentStatus: 'paid', supplierName: 'NCC Một', totalCost: 8_000_000, vatAmount: 800_000, paidAmount: 8_000_000, hasVatInvoice: true, vatInvoiceNo: '0009999', userName: 'Thủ kho', transactionDate: new Date('2026-08-10'), createdAt: new Date('2026-08-10') },
             { id: 'i2', code: 'PN002', status: 'completed', paymentStatus: 'unpaid', supplierName: 'NCC Hai', totalCost: 3_000_000, vatAmount: 0, paidAmount: 0, hasVatInvoice: false, vatInvoiceNo: null, userName: 'Thủ kho', transactionDate: new Date('2026-08-15'), createdAt: new Date('2026-08-15'), dueDate: new Date('2026-09-15') },
         ],
         importItems: [
@@ -225,7 +225,7 @@ async function main() {
     ok('gộp cả phiếu nhập lẫn phiếu chi', muaVao.dong.length === 4, muaVao.dong.length)
     ok('đánh dấu rõ khoản KHÔNG CÓ HĐ',
         muaVao.dong.filter(d => d.soHd === 'KHÔNG CÓ HĐ').length === 2, muaVao.dong.map(d => d.soHd))
-    ok('cột giá trị chưa thuế đã trừ VAT khỏi tổng phiếu nhập',
+    ok('cột giá trị chưa thuế = tiền hàng trên phiếu nhập (totalCost chưa gồm VAT — không trừ thêm lần nữa)',
         muaVao.dong.some(d => d.noiDung?.includes('PN001') && d.truocThue === 8_000_000),
         muaVao.dong.find(d => d.noiDung?.includes('PN001')))
     ok('tổng thuế đầu vào = 800k + 200k', muaVao.tong.thue === 1_000_000, muaVao.tong.thue)

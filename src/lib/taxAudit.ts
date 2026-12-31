@@ -20,6 +20,7 @@ import { giamTruThangToiDa } from './giamTruGiaCanh'
 import { lechVoiToKhai, tongChenhMii } from './chenhHoaDonMii'
 import { nguongChiuThueHKD, canCuNguongHKD, cachTinhTncnHKD, laHoKinhDoanh as laHoKinhDoanhLoaiHinh } from './luatThueHKD'
 import { docThueSuatTndn, THUE_SUAT_TNDN } from './thueSuatTndn'
+import { docPhieuTraChoHoaDon, docTruPhieuNhap } from './traHangNcc'
 
 export type MucRuiRo = 'cao' | 'vua' | 'thap'
 
@@ -287,7 +288,7 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
     const layPhieuNhap = nap(() => prisma.importReceipt.findMany({
         where: { status: 'completed', createdAt: { gte: start, lte: end } },
         select: {
-            code: true, totalCost: true, vatAmount: true, paidAmount: true,
+            id: true, code: true, totalCost: true, vatAmount: true, paidAmount: true,
             hasVatInvoice: true, supplierName: true, supplierId: true,
         },
     }))
@@ -661,8 +662,9 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
     // ── 5. Phiếu nhập có hóa đơn GTGT nhưng trả ngay bằng tiền mặt ───────────
     try {
         const nhaps = (await layPhieuNhap()) || []
+        const truHangTra = await docTruPhieuNhap(prisma)   // paidAmount gồm cả hàng trả lại NCC — chỗ này hỏi TIỀN đã trả
         const nghiNgo = nhaps.filter((r: any) =>
-            r.hasVatInvoice && (r.paidAmount || 0) >= NGUONG_KHONG_TIEN_MAT)
+            r.hasVatInvoice && (r.paidAmount || 0) - (truHangTra.get(r.id) || 0) >= NGUONG_KHONG_TIEN_MAT)
         if (nghiNgo.length > 0) {
             const vat = nghiNgo.reduce((s: number, r: any) => s + (r.vatAmount || 0), 0)
             canhBao.push({
@@ -1163,6 +1165,27 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
             })
         }
     } catch { /* thiếu bảng hoặc DB không phải Postgres — bỏ qua */ }
+
+    /* ── 9d. Đã trả hàng NCC mà chưa có hóa đơn điều chỉnh giảm ──────────────
+     * Người bán nhận lại hàng thì người bán lập hóa đơn điều chỉnh, bên mua giảm thuế đầu vào theo tờ đó. Chưa có tờ này thì hóa đơn gốc bên cơ quan
+     * thuế vẫn ghi đủ số hàng, còn kho đã xuất trả — đoàn đối chiếu tồn kho là lòi ra. Không cộng vào số truy thu: nghĩa vụ lập tờ là của người bán. */
+    try {
+        const choHoaDon = await docPhieuTraChoHoaDon(prisma, { den: end })
+        if (choHoaDon.length > 0) {
+            const thue = laHoKinhDoanh ? 0 : Math.round(choHoaDon.reduce((s, p) => s + p.thue, 0))
+            canhBao.push({
+                code: 'tra-ncc-chua-hoa-don', muc: thue > 0 ? 'vua' : 'thap',
+                tieuDe: `${choHoaDon.length} phiếu trả hàng nhà cung cấp chưa có hóa đơn điều chỉnh`,
+                chiTiet: `Hàng đã trả trị giá ${vnd(choHoaDon.reduce((s, p) => s + p.giaTri, 0))} ₫ (chưa thuế) nhưng hóa đơn mua vào chưa được điều chỉnh giảm. `
+                    + (thue > 0 ? `Thuế GTGT đầu vào ${vnd(thue)} ₫ của số hàng này vẫn đang được khấu trừ.`
+                        : 'Hóa đơn gốc vẫn ghi đủ số lượng, trong khi kho đã xuất trả — tồn kho trên sổ thấp hơn tồn kho tính theo hóa đơn.'),
+                canCu: 'Điều 10 Thông tư 91/2026/TT-BTC — hàng bán bị trả lại thì người bán lập hóa đơn điều chỉnh; người mua kê khai điều chỉnh ở kỳ nhận hóa đơn điều chỉnh.',
+                canLam: 'Yêu cầu nhà cung cấp lập hóa đơn điều chỉnh giảm cho từng phiếu trả, rồi nhập số hóa đơn đó vào phiếu ở Cung Ứng → Trả Hàng Nhập.',
+                tienRuiRo: thue > 0 ? thue : null, soLuong: choHoaDon.length,
+                viDu: choHoaDon.slice(0, 5).map(p => `${p.code}${p.supplierName ? ' · ' + p.supplierName : ''} · ${vnd(p.giaTri)} ₫`),
+            })
+        }
+    } catch { /* không đọc được thì im — không buộc tội oan */ }
 
     // ── 10. Hóa đơn đầu vào thiếu thông tin bắt buộc để khấu trừ ─────────────
     try {

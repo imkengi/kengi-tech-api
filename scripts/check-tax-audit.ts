@@ -869,6 +869,43 @@ async function main() {
             !co(h, 'ban-vuot-hoa-don-vao') && h.diem === 100)
     }
 
+    // ── 29b. Trả hàng NCC mà chưa có hóa đơn điều chỉnh (31/12/2026) ────────
+    {
+        const phieuTra = (o: any = {}) => ({
+            id: 't1', code: 'THN-1', status: 'completed', canHoaDon: true, hdDieuChinhSo: null, supplierName: 'NCC Một',
+            ngayTra: new Date('2026-08-10T03:00:00.000Z'), tienHang: 11_000_000, giamGiaPhieu: 1_000_000, tienThue: 1_000_000, ...o,
+        })
+        /* Lọc đủ mọi điều kiện của câu đọc: bỏ sót một điều kiện là ca «phải im» đạt oan. */
+        const voiPhieu = (k: Kho, ds: any[]) => ({
+            ...fakePrisma(k),
+            supplierReturn: {
+                findMany: async ({ where: w, select }: any) => chonCot(ds.filter(p => Object.entries(w).every(([c, v]: [string, any]) =>
+                    c === 'ngayTra' ? +p.ngayTra <= +v.lte : p[c] === v)), select),
+            },
+        })
+        const h = await kiemTraThue(voiPhieu(khoSach(), [phieuTra(), phieuTra({ id: 't2', code: 'THN-2' })]) as any, KY)
+        const c = lay(h, 'tra-ncc-chua-hoa-don')
+        kiemTra('Đã trả hàng NCC mà chưa có hóa đơn điều chỉnh ⇒ kêu, nêu thuế đang khấu trừ thừa',
+            !!c && c.muc === 'vua' && c.soLuong === 2 && c.tienRuiRo === 2_000_000 && /20\.000\.000/.test(c.chiTiet), JSON.stringify(c))
+        kiemTra('… không cộng vào số truy thu (người lập tờ điều chỉnh là NCC)', h.uocTinhPhat.truyThu === 0, `truyThu=${h.uocTinhPhat.truyThu}`)
+
+        const im = await kiemTraThue(voiPhieu(khoSach(), [
+            phieuTra({ hdDieuChinhSo: '0000123' }), phieuTra({ status: 'cancelled' }), phieuTra({ canHoaDon: false }),
+            phieuTra({ ngayTra: new Date('2026-09-02T03:00:00.000Z') }),
+        ]) as any, KY)
+        kiemTra('Đã có hóa đơn điều chỉnh / phiếu huỷ / lô mua không hóa đơn / trả ở kỳ sau ⇒ im', !co(im, 'tra-ncc-chua-hoa-don') && im.diem === 100)
+
+        const hong: any = voiPhieu(khoSach(), [phieuTra()])
+        hong.supplierReturn.findMany = async () => { throw new Error('mất kết nối') }
+        const hh = await kiemTraThue(hong, KY)
+        kiemTra('Không đọc được bảng phiếu trả ⇒ im, bản soát vẫn chạy', !co(hh, 'tra-ncc-chua-hoa-don') && hh.diem === 100)
+
+        const k = khoSach(); k.settings = { businessType: 'household' }
+        const cc = lay(await kiemTraThue(voiPhieu(k, [phieuTra()]) as any, KY), 'tra-ncc-chua-hoa-don')
+        kiemTra('Hộ kinh doanh (không khấu trừ thuế) ⇒ chỉ nhắc mức thấp, không nêu tiền rủi ro',
+            !!cc && cc.muc === 'thap' && cc.tienRuiRo === null && !/khấu trừ/.test(cc.chiTiet), JSON.stringify(cc))
+    }
+
     // ── 30. Hóa đơn nhảy số / trùng số / lùi ngày ──────────────────────────
     {
         const k = khoSach()

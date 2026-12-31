@@ -520,6 +520,91 @@ model ImportReceiptItem {
   @@index([receiptId])
 }
 
+/// PHIẾU TRẢ HÀNG NHÀ CUNG CẤP (31/12/2026) — chứng từ RIÊNG, ngày riêng, mã THN-YYYYMMDD-XXX.
+///
+/// Phiếu nhập gốc GIỮ NGUYÊN trạng thái 'completed': «đã trả bao nhiêu» nằm ở ImportReceiptItem.returnedQuantity. Bản cũ
+/// đổi phiếu nhập sang 'partial_return'/'returned' nên trả MỘT món là cả phiếu rớt khỏi bảng kê thuế, tồn kho thuế, lịch
+/// thanh toán NCC… (mọi nơi lọc status = 'completed').
+///
+/// Tiền: tongTien = NCC phải trả lại = tienHang − giamGiaPhieu + tienThue. NCC hoàn ngay `hoanTien` (phiếu thu), phần còn
+/// lại trừ công nợ: `truPhieu` cấn vào chính phiếu nhập (ImportReceipt.paidAmount), dư thì `truNoChung` trừ Supplier.payable.
+/// ⚠ Vì vậy paidAmount của phiếu nhập gồm CẢ hàng đã trả — chỗ nào cần TIỀN THẬT đã trả phải trừ Σ truPhieu.
+/// Mọi phép tính ở src/lib/traHangNcc.ts; huỷ phiếu đảo hết và giữ lại phiếu ở 'cancelled'.
+model SupplierReturn {
+  id                String    @id @default(cuid())
+  code              String    @unique
+  status            String    @default("completed") // 'completed' | 'cancelled'
+  receiptId         String?
+  receiptCode       String?
+  supplierId        String?
+  supplierName      String?
+  nguonKho          String    @default("kho-chinh") // 'kho-chinh' | 'kho-hu' (kho hư hỏng)
+  soLuong           Int       @default(0)
+  tienHang          Float     @default(0)
+  giamGiaPhieu      Float     @default(0)
+  tienThue          Float     @default(0)
+  tongTien          Float     @default(0)
+  giaTriKho         Float     @default(0) // giá trị hàng trả đang nằm trên TK 156 (Có 156)
+  hoanTien          Float     @default(0)
+  hoanBang          String? // 'cash' | 'bank'
+  bankAccountId     String?
+  cashReceiptId     String?
+  truPhieu          Float     @default(0)
+  truNoChung        Float     @default(0)
+  /// Hàng trả có hoá đơn GTGT đầu vào ⇒ NCC phải lập hoá đơn điều chỉnh giảm (thuế đầu vào giảm theo KỲ của tờ đó)
+  canHoaDon         Boolean   @default(false)
+  hdDieuChinhKyHieu String?
+  hdDieuChinhSo     String?
+  hdDieuChinhNgay   DateTime?
+  hdDieuChinhTien   Float?
+  hdDieuChinhThue   Float?
+  lyDo              String?
+  ghiChu            String?
+  ngayTra           DateTime
+  maLenh            String?   @unique
+  branchId          String?
+  userId            String?
+  userName          String?
+  cancelledAt       DateTime?
+  cancelledBy       String?
+  cancelReason      String?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  items SupplierReturnItem[]
+
+  @@index([receiptId])
+  @@index([supplierId])
+  @@index([ngayTra])
+  @@index([status])
+  @@index([branchId])
+}
+
+model SupplierReturnItem {
+  id            String  @id @default(cuid())
+  returnId      String
+  /// Dòng phiếu nhập đã trừ returnedQuantity (null = hàng không lần ra phiếu nhập)
+  receiptItemId String?
+  receiptCode   String?
+  productId     String
+  productName   String
+  productSku    String
+  quantity      Int
+  unitPrice     Float // giá NCC nhận lại, chưa VAT
+  total         Float
+  giaTriKho     Float   @default(0) // phần giá trị của dòng đang nằm trên TK 156
+  coHoaDon      Boolean @default(false)
+  /// JSON [{id, soLuong}] — các lô kho hư hỏng đã trừ, để huỷ phiếu trả lại đúng lô
+  loHu          String?
+  lyDo          String?
+
+  supplierReturn SupplierReturn @relation(fields: [returnId], references: [id], onDelete: Cascade)
+
+  @@index([returnId])
+  @@index([receiptItemId])
+  @@index([productId])
+}
+
 // ─── Promotions ────────────────────────────────────────────────────────────────
 
 model Promotion {
@@ -2477,7 +2562,7 @@ model DamagedEntry {
   quantity      Int
   // nhap: 'tu-kho' (trừ tồn kho chính) | 'ngoai' (không đụng tồn kho chính)
   nguon         String?
-  // xuat: 'ban-tiep' | 'sua-xong' | 'huy'
+  // xuat: 'ban-tiep' | 'sua-xong' | 'huy' | 'tra-ncc' (phiếu trả hàng NCC — lib/traHangNcc.ts)
   cachXuLy      String?
   /// Phí sửa chữa TỔNG của lượt xuất này; chia cho quantity ra phí mỗi cái
   phiSuaChua    Float    @default(0)

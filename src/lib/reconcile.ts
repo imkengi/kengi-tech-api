@@ -14,6 +14,7 @@ import { dieuChinhDoanhThuConSong, khoaDieuChinhDoanhThu } from './autoJournal'
 import { TRANG_THAI_TRA_VAO_SO, boPhieuTraDonSanDaHuy, canButToanChiTien } from './traHangPhieu'
 import { laHoKinhDoanh as laHoKinhDoanhLoaiHinh } from './luatThueHKD'
 import { theoNgayChungTu } from './soHoKinhDoanh'
+import { docPhieuTraThieuSo, tongTruNoChungNcc } from './traHangNcc'
 
 /** Dòng thẻ kho 'adjustment' mà giá trị kho ĐÃ nằm trong bút toán khác ⇒ KHÔNG đòi ADJ-<id> (03/12/2026):
  *  huỷ phiếu ('void') và sửa phiếu ('revision') hoàn kho kèm đảo COGS- bằng VOID- (autoJournal.reverseJournalEntriesForTransaction);
@@ -21,8 +22,9 @@ import { theoNgayChungTu } from './soHoKinhDoanh'
  *  Ghi bù ADJ- cho chúng là ghi HAI lần giá trị kho.
  *  Thêm 03/12/2026: 'kiotviet' = đồng bộ KiotViet GHI ĐÈ tồn cho khớp KV — phần chênh đó chính là hàng đã bán/nhập
  *  bên KV, mà hoá đơn và phiếu nhập KV đã vào sổ qua COGS-/IMP- (services/kiotvietSync); 'misa_opening' = dòng dựng
- *  cho khớp tồn ĐẦU KỲ MISA — số dư đầu kỳ không được ghi thành điều chỉnh kho (sẽ đi vào lãi/lỗ). */
-export const LOAI_KHO_DA_CO_BUT_TOAN = ['void', 'revision', 'convert_van', 'kiotviet', 'misa_opening']
+ *  cho khớp tồn ĐẦU KỲ MISA — số dư đầu kỳ không được ghi thành điều chỉnh kho (sẽ đi vào lãi/lỗ).
+ *  Thêm 31/12/2026: 'import_return' = huỷ phiếu trả hàng NCC, hàng về lại kho kèm đảo TRANCC- (lib/traHangNcc). */
+export const LOAI_KHO_DA_CO_BUT_TOAN = ['void', 'revision', 'convert_van', 'kiotviet', 'misa_opening', 'import_return']
 
 export type Muc = 'cao' | 'vua' | 'thap'
 
@@ -45,7 +47,7 @@ export interface KetQuaSoat {
     ghiBuDuoc: boolean
     tongButToanKy: number
     vanDe: VanDe[]
-    thieu: { ban: number; nhap: number; chi: number; tra: number; kho: number }
+    thieu: { ban: number; nhap: number; chi: number; tra: number; traNcc: number; kho: number }
 }
 
 const vnd = (v: number) => Math.round(v).toLocaleString('vi-VN')
@@ -223,6 +225,18 @@ export async function soatSoSach(
         })
     }
 
+    // ─── 4a. Phiếu trả hàng nhà cung cấp chưa vào sổ (31/12/2026) ────────────
+    const traNccChuaGhi = await docPhieuTraThieuSo(prisma, { start, end }, !laHoKinhDoanh)
+    if (traNccChuaGhi.length > 0) {
+        const tien = traNccChuaGhi.reduce((s, x) => s + x.thieu, 0)
+        vanDe.push({
+            code: 'tra-ncc-chua-ghi', muc: soTrong ? (laHoKinhDoanh ? 'thap' : 'vua') : 'cao',
+            tieuDe: `${traNccChuaGhi.length} phiếu trả hàng nhà cung cấp chưa vào sổ đủ`,
+            chiTiet: `Tổng ${vnd(tien)} ₫ — hàng đã trả nhà cung cấp mà hàng hóa và công nợ phải trả trên sổ vẫn giữ nguyên.`,
+            tien, soLuong: traNccChuaGhi.length, viDu: traNccChuaGhi.slice(0, 5).map(x => x.phieu.code), ghiBuDuoc: true,
+        })
+    }
+
     // ─── 4b. Điều chỉnh/kiểm kê kho chưa vào sổ ─────────────────────────────
     const khoChuaGhi: Array<{ id: string; productName: string | null; quantity: number }> = []
     {
@@ -297,7 +311,10 @@ export async function soatSoSach(
          * sẽ bị báo lệch mãi. So 331 với Σ PHIẾU chưa trả (cùng thế giới bút toán); phần số dư đầu kỳ nêu riêng. */
         let that = Math.round(khongGanNcc)
         for (const [, tien] of phieuTheoNcc) that += Math.round(tien)
-        const tongSoDuDauKy = nccs.reduce((s2, n) => s2 + (Number(n.payable) || 0), 0)
+        // Hàng trả NCC trừ vào nợ CHUNG: sổ 331 đã giảm (TRANCC-) còn Σ phiếu nhập thì chưa. Phần này CÓ bút toán ⇒ không phải số dư đầu kỳ
+        const traVaoNoChung = Math.round(await tongTruNoChungNcc(prisma))
+        that -= traVaoNoChung
+        const tongSoDuDauKy = nccs.reduce((s2, n) => s2 + (Number(n.payable) || 0), 0) + traVaoNoChung
         const lech = Math.round(so) - that
         if (Math.abs(lech) >= 1000) vanDe.push({
             code: 'lech-331', muc: soTrong ? (laHoKinhDoanh ? 'thap' : 'vua')
@@ -462,7 +479,7 @@ export async function soatSoSach(
         vanDe,
         thieu: {
             ban: banChuaGhi.length, nhap: nhapChuaGhi.length,
-            chi: chiChuaGhi.length, tra: traChuaGhi.length,
+            chi: chiChuaGhi.length, tra: traChuaGhi.length, traNcc: traNccChuaGhi.length,
             kho: khoChuaGhi.length,
         },
     }

@@ -9,6 +9,7 @@ import { cacheDel } from '../lib/cache'
 import { nextCode } from '../lib/codeGenerator'
 import { emitEntityEvent } from '../lib/webhookDispatch'
 import { conLaiPhieu } from '../lib/congNoNcc'
+import { coBangTraNcc, docPhieuTraCuaNcc, docTruPhieuNhap } from '../lib/traHangNcc'
 
 const router = Router()
 
@@ -229,25 +230,11 @@ router.get('/:id/debt-history', authMiddleware, async (req: AuthRequest, res: Re
         })
         if (!supplier) return res.status(404).json({ success: false, error: 'Không tìm thấy nhà cung cấp — có thể đã bị xoá' })
 
-        // Get from both tables and inventory returns
-        const [purchaseOrders, importReceipts, inventoryReturns] = await Promise.all([
-            prisma.purchaseOrder.findMany({
-                where: { supplierId },
-                orderBy: { createdAt: 'asc' },
-            }),
-            prisma.importReceipt.findMany({
-                where: { supplierId },
-                orderBy: { createdAt: 'asc' },
-            }),
-            (prisma as any).inventoryTransaction.findMany({
-                where: { 
-                    supplierId, 
-                    type: 'export',
-                    reason: { contains: 'Cấn trừ công nợ' }
-                },
-                orderBy: { createdAt: 'asc' },
-            })
-        ])
+        // Tuần tự — mỗi cửa hàng chỉ có một kết nối
+        const purchaseOrders = await prisma.purchaseOrder.findMany({ where: { supplierId }, orderBy: { createdAt: 'asc' } })
+        const importReceipts = await prisma.importReceipt.findMany({ where: { supplierId }, orderBy: { createdAt: 'asc' } })
+        const phieuTra = await docPhieuTraCuaNcc(prisma, supplierId)
+        const truHangTra = await docTruPhieuNhap(prisma, importReceipts.map(r => r.id))
 
         interface DebtHistoryItem {
             id: string
@@ -316,9 +303,9 @@ router.get('/:id/debt-history', authMiddleware, async (req: AuthRequest, res: Re
             // Real payment tracking: paidAmount on the receipt. Receipts created
             // before tracking default to paymentStatus 'paid' with paidAmount 0 —
             // treat those as fully settled.
-            const paid = (ir as any).paymentStatus === 'paid'
+            const paid = ((ir as any).paymentStatus === 'paid'
                 ? ir.totalCost
-                : Math.min(ir.totalCost, (ir as any).paidAmount || 0)
+                : Math.min(ir.totalCost, (ir as any).paidAmount || 0)) - (truHangTra.get(ir.id) || 0)   // hàng trả có dòng riêng bên dưới
             if (paid > 0) {
                 history.push({
                     id: `${ir.id}-pay`,
@@ -334,17 +321,17 @@ router.get('/:id/debt-history', authMiddleware, async (req: AuthRequest, res: Re
             }
         }
 
-        // Process Inventory Returns
-        for (const ret of inventoryReturns) {
-            const val = Math.abs(ret.quantity) * (ret.unitPrice || 0)
-            if (val > 0) {
+        // Phiếu trả hàng NCC (31/12/2026): phần trừ nợ; phần NCC hoàn tiền ngay không đụng công nợ
+        for (const t of phieuTra) {
+            const tien = (t.truPhieu || 0) + (t.truNoChung || 0)
+            if (tien > 0) {
                 history.push({
-                    id: ret.id,
-                    code: ret.referenceId || `RET-${ret.id.substring(0, 4).toUpperCase()}`,
-                    date: (ret.transactionDate || ret.createdAt).toISOString(),
+                    id: t.id,
+                    code: t.code,
+                    date: t.ngayTra.toISOString(),
                     type: 'return',
-                    label: 'Trả hàng cấn trừ nợ',
-                    amount: -val,
+                    label: t.receiptCode ? `Trả hàng nhập (phiếu ${t.receiptCode})` : 'Trả hàng nhập',
+                    amount: -tien,
                     balance: 0,
                 })
             }
@@ -362,7 +349,7 @@ router.get('/:id/debt-history', authMiddleware, async (req: AuthRequest, res: Re
          * nhận. Nên ở đây phải đẩy thẳng payable lên đầu rồi cộng tiếp phát
          * sinh thì dòng cuối mới khớp con số trang danh sách.
          */
-        const openingPayable = (supplier as any).payable || 0
+        const openingPayable = ((supplier as any).payable || 0) + phieuTra.reduce((s, t) => s + (t.truNoChung || 0), 0)   // phần này đã có dòng «Trả hàng» riêng
         if (Math.round(openingPayable) !== 0) {
             history.unshift({
                 id: `${supplierId}-opening`,
@@ -498,6 +485,10 @@ router.delete('/:id', authMiddleware, requireRole('admin', 'manager'), async (re
         const soPhieu = await prisma.importReceipt.count({ where: { supplierId: id } })
         if (soPhieu > 0) {
             return res.status(409).json({ success: false, code: 'CO_PHIEU_NHAP', error: `«${toDelete.name}» đã có ${soPhieu} phiếu nhập — xoá sẽ làm mất chỗ dựa của lịch sử nhập hàng và công nợ. Chuyển sang «Ngừng hợp tác» thay vì xoá.` })
+        }
+        const soPhieuTra = await coBangTraNcc(prisma) ? await (prisma as any).supplierReturn.count({ where: { supplierId: id } }) : 0
+        if (soPhieuTra > 0) {
+            return res.status(409).json({ success: false, code: 'CO_PHIEU_TRA', error: `«${toDelete.name}» đã có ${soPhieuTra} phiếu trả hàng — chuyển sang «Ngừng hợp tác» thay vì xoá.` })
         }
         const poCount = await prisma.purchaseOrder.count({ where: { supplierId: id } })
         if (poCount > 0) {

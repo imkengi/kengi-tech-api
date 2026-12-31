@@ -5,6 +5,7 @@ import { enforcePeriodLock } from '../lib/periodLock'
 import { emitEntityEvent } from '../lib/webhookDispatch'
 import { docPhieuThuRiengKV } from '../lib/phieuThuKiotViet'
 import { mocNgayLoc } from '../lib/vnTime'
+import { coBangTraNcc } from '../lib/traHangNcc'
 import { thuNoKhach, loiThuNoChoHttp, huyPhieuThu, revertDebtCollection, phieuThuGon as receiptPayload } from '../lib/thuNoKhach'
 
 const router = Router()
@@ -104,6 +105,13 @@ router.get('/phieu-thu-kv', authMiddleware, async (req: AuthRequest, res: Respon
         res.status(500).json({ success: false, error: 'Lỗi khi lấy phiếu thu KiotViet' })
     }
 })
+
+/** Phiếu thu do phiếu trả hàng NCC sinh ra: sửa/xoá riêng ở sổ quỹ thì phiếu trả vẫn ghi «NCC đã hoàn» ⇒ chỉ đi qua phiếu trả. */
+async function chanPhieuThuTraNcc(prisma: any, id: string): Promise<string | null> {
+    if (!(await coBangTraNcc(prisma))) return null
+    const p = await prisma.supplierReturn.findFirst({ where: { cashReceiptId: id, status: 'completed' }, select: { code: true } })
+    return p ? `Phiếu thu này do phiếu trả hàng nhà cung cấp ${p.code} lập ra — vào Cung Ứng → Trả Hàng Nhập, huỷ phiếu ${p.code} rồi lập lại cho đúng.` : null
+}
 
 // Huỷ phiếu thu / hoàn phần trừ nợ: lib/thuNoKhach.ts (huyPhieuThu, revertDebtCollection) — dùng chung với sổ nợ khách và trang Công Nợ
 
@@ -210,6 +218,9 @@ router.put('/:id', authMiddleware, requireRole('admin', 'manager'), async (req: 
         if (!existing) return res.status(404).json({ success: false, error: 'Không tìm thấy phiếu thu' })
         if (!canAccessBranch(req, existing.branchId)) return res.status(404).json({ success: false, error: 'Không tìm thấy phiếu thu' })
 
+        const chan = await chanPhieuThuTraNcc(prisma, id)
+        if (chan) return res.status(409).json({ success: false, code: 'PHIEU_TRA_NCC', error: chan })
+
         const data: any = {}
         if (description !== undefined) data.description = String(description).trim()
         if (amount !== undefined) data.amount = Number(amount)
@@ -240,6 +251,8 @@ router.post('/:id/cancel', authMiddleware, requireRole('admin', 'manager'), asyn
         if (!existing) return res.status(404).json({ success: false, error: 'Không tìm thấy phiếu thu' })
         if (!canAccessBranch(req, existing.branchId)) return res.status(404).json({ success: false, error: 'Không tìm thấy phiếu thu' })
         if (existing.status === 'cancelled') return res.status(400).json({ success: false, error: 'Phiếu thu đã bị hủy trước đó' })
+        const chan = await chanPhieuThuTraNcc(prisma, id)
+        if (chan) return res.status(409).json({ success: false, code: 'PHIEU_TRA_NCC', error: chan })
 
         const receipt = await huyPhieuThu(prisma, existing, reason)
 
@@ -259,6 +272,9 @@ router.delete('/:id', authMiddleware, requireRole('admin', 'manager'), async (re
         const existing = await prisma.cashReceipt.findUnique({ where: { id } })
         if (!existing) return res.status(404).json({ success: false, error: 'Không tìm thấy phiếu thu' })
         if (!canAccessBranch(req, existing.branchId)) return res.status(404).json({ success: false, error: 'Không tìm thấy phiếu thu' })
+
+        const chan = await chanPhieuThuTraNcc(prisma, id)
+        if (chan) return res.status(409).json({ success: false, code: 'PHIEU_TRA_NCC', error: chan })
 
         // A cancelled receipt was already reverted at cancel time — only revert active ones
         if (existing.status !== 'cancelled') {

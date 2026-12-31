@@ -8,7 +8,9 @@ import { requireRole } from '../middleware/roleMiddleware'
 import { requirePermission, coQuyen } from '../middleware/permissionMiddleware'
 import { docTheoLo, xepTheoNgayChungTu, tinhSoS2c, soLuongGoc, docPhiSanTheoMaDon, maDonCuaPhieu, phiSanKy, type PhiSanCuaKy, type QuyetToanDon, theoNgayChungTu, sqlNgayChungTuTrongKy, CHON_PHIEU_S2C, CHON_PHIEU_S2D, CHON_PHIEU_TON, CHON_HANG_DONG_NHAP } from '../lib/soHoKinhDoanh'
 import { createJournalEntriesForTransaction, AUTO_JOURNAL_REF_TYPES, PLATFORM_AR, tienGiamGiaPhieu, type LoiBut } from '../lib/autoJournal'
-import { postImportReceiptJournal, postExpenseJournal, postReturnJournal, postReturnCashOut } from '../lib/autoJournalPurchase'
+import { postImportReceiptJournal, postExpenseJournal, postReturnJournal, postReturnCashOut, postSupplierReturnJournal } from '../lib/autoJournalPurchase'
+import { docHangTraNccTheoKy, docPhieuTraThieuSo, docTruPhieuNhap } from '../lib/traHangNcc'
+import { bangKeMuaVao } from '../lib/bangKeGtgt'
 import { TRANG_THAI_TRA_VAO_SO, boPhieuTraDonSanDaHuy, canButToanChiTien, cachChiTienCuaPhieuTra, giaVonHangTraLai } from '../lib/traHangPhieu'
 import { COA_SEED, accountName } from '../lib/chartOfAccounts'
 import { enforcePeriodLock, assertNotLocked } from '../lib/periodLock'
@@ -440,6 +442,18 @@ function getPeriodDateRange(periodType: string, year: number, month?: number, qu
     return { startDate: mocNgayLoc(tuNgay, 'dau'), endDate: mocNgayLoc(denNgay, 'cuoi'), tuNgay, denNgay }
 }
 
+/**
+ * [31] giá trị và [32] thuế GTGT mua vào của kỳ = đúng tổng BẢNG KÊ MUA VÀO (lib/bangKeGtgt, phần có hoá đơn hoặc đã ghi tiền thuế vào sổ):
+ * phiếu nhập + phiếu chi + hoá đơn phí sàn − hoá đơn điều chỉnh của NCC khi trả hàng.
+ *
+ * Trước 31/12/2026 hai nhánh lập tờ khai tự cộng phiếu nhập và phiếu chi: không thấy hàng trả NCC và hoá đơn phí sàn, lấy cả phiếu chi còn chờ duyệt,
+ * và trừ tiền thuế khỏi giá trị hàng dù ImportReceipt.totalCost vốn chưa gồm thuế.
+ */
+async function muaVaoTheoBangKe(prisma: any, periodType: string, year: number, month?: number, quarter?: number): Promise<{ ct31: number; ct32: number }> {
+    const { totals } = await bangKeMuaVao(prisma, periodType === 'quarter' && quarter ? { year, quarter } : { year, month: month || 1 })
+    return { ct31: totals.invoiced.goodsValue, ct32: totals.invoiced.vatAmount }
+}
+
 // ── Helper: calculate 01/GTGT data from transactions & imports ──────────────
 async function calculate01GTGT(prisma: any, req: any, periodType: string, year: number, month?: number, quarter?: number) {
     const { startDate, endDate, tuNgay, denNgay } = getPeriodDateRange(periodType, year, month, quarter)
@@ -448,15 +462,6 @@ async function calculate01GTGT(prisma: any, req: any, periodType: string, year: 
         where: { status: { in: ['completed', 'partial'] }, ...theoNgayChungTu({ gte: startDate, lte: endDate }) },
         select: { subtotal: true, tax: true, total: true, discount: true, discountType: true },
     })
-    const imports = await prisma.importReceipt.findMany({
-        where: { status: 'completed', ...theoNgayChungTu({ gte: startDate, lte: endDate }) },
-        select: { totalCost: true, vatAmount: true, hasVatInvoice: true },
-    })
-    // Chi phí có hóa đơn cũng phát sinh thuế GTGT đầu vào được khấu trừ
-    const chiPhiKy = await prisma.expense.findMany({
-        where: { date: { gte: startDate, lte: endDate } },
-        select: { amount: true, vatAmount: true, invoiceNo: true, status: true },
-    }).catch(() => [])
     const taxConfigs = await prisma.taxConfig.findMany({ where: { ...getBranchFilter(req as any), status: 'active' } })
     const defaultRate = taxConfigs.find((t: any) => t.isDefault)?.rate ?? 10
 
@@ -561,34 +566,9 @@ async function calculate01GTGT(prisma: any, req: any, periodType: string, year: 
     const ct29 = ct21 + ct22 + ct23 + ct25 + ct27
     const ct30 = ct24 + ct26 + ct28
 
-    /* THUẾ GTGT ĐẦU VÀO PHẢI LẤY SỐ THẬT TRÊN HÓA ĐƠN.
-     *
-     * Bản trước tính: giá trị mua vào = tổng giá nhập, thuế đầu vào = tổng giá
-     * nhập × 10%. Ba chỗ sai cùng lúc:
-     *   1. Nhân với thuế suất BÁN RA của cửa hàng, không phải thuế suất ghi trên
-     *      hóa đơn mua vào (hàng 5%, 8%, không chịu thuế đều bị nhân 10%).
-     *   2. Không nhìn `hasVatInvoice` — lô hàng mua KHÔNG có hóa đơn cũng được
-     *      tính khấu trừ, tức là kê khai khấu trừ số thuế không tồn tại.
-     *   3. `totalCost` đã BAO GỒM thuế, nhân tiếp 10% là cộng thuế trên thuế.
-     *
-     * Đây không phải sai lệch hiển thị: khai khấu trừ thừa là nộp thiếu thuế,
-     * và khi cơ quan thuế đối chiếu dữ liệu hóa đơn toàn quốc thì ra ngay.
-     *
-     * Nay cộng đúng `vatAmount` của những phiếu CÓ hóa đơn, và gộp cả chi phí có
-     * hóa đơn (điện, nước, thuê mặt bằng…) — chúng cũng là thuế đầu vào được
-     * khấu trừ mà bản trước bỏ sót hoàn toàn. */
-    const nhapCoHoaDon = imports.filter((i: any) => i.hasVatInvoice)
-    const vatNhap = nhapCoHoaDon.reduce((s: number, i: any) => s + (i.vatAmount || 0), 0)
-    const giaTriNhap = nhapCoHoaDon.reduce(
-        (s: number, i: any) => s + Math.max(0, (i.totalCost || 0) - (i.vatAmount || 0)), 0)
-
-    const chiCoHoaDon = (chiPhiKy || []).filter((c: any) => c.invoiceNo && c.status !== 'cancelled')
-    const vatChi = chiCoHoaDon.reduce((s: number, c: any) => s + (c.vatAmount || 0), 0)
-    const giaTriChi = chiCoHoaDon.reduce(
-        (s: number, c: any) => s + Math.max(0, (c.amount || 0) - (c.vatAmount || 0)), 0)
-
-    const ct31 = Math.round(giaTriNhap + giaTriChi)
-    const ct32 = Math.round(vatNhap + vatChi)
+    /* THUẾ GTGT ĐẦU VÀO PHẢI LẤY SỐ THẬT TRÊN HÓA ĐƠN (không nhân tổng giá nhập với thuế suất bán ra): khai khấu trừ thừa là nộp thiếu thuế, và
+     * khi cơ quan thuế đối chiếu dữ liệu hóa đơn toàn quốc thì ra ngay. */
+    const { ct31, ct32 } = await muaVaoTheoBangKe(prisma, periodType, year, month, quarter)
     const ct33 = ct32
     const ct34 = 0
     const ct35 = ct30 - ct33 - ct34
@@ -949,29 +929,8 @@ router.post('/declarations', authMiddleware, KHAI_GTGT, async (req: AuthRequest,
                 const ct29 = ct21 + ct22 + ct23 + ct25 + ct27
                 const ct30 = ct24 + ct26 + ct28
 
-                /* Thuế GTGT đầu vào — lấy SỐ THẬT trên hóa đơn, giống nhánh tính
-                 * cả kỳ. Bản trước ở đây nhân tổng giá nhập với thuế suất BÁN RA
-                 * của cửa hàng và không nhìn `hasVatInvoice`, tức là kê khai khấu
-                 * trừ cả số thuế không tồn tại; `totalCost` lại đã gồm thuế nên
-                 * còn cộng thuế trên thuế. */
-                const { startDate, endDate } = getPeriodDateRange(periodType, year, month, quarter)
-                const imports = await prisma.importReceipt.findMany({
-                    where: { status: 'completed', ...theoNgayChungTu({ gte: startDate, lte: endDate }) },
-                    select: { totalCost: true, vatAmount: true, hasVatInvoice: true },
-                })
-                const chiKy = await prisma.expense.findMany({
-                    where: { date: { gte: startDate, lte: endDate } },
-                    select: { amount: true, vatAmount: true, invoiceNo: true, status: true },
-                }).catch(() => [] as any[])
-
-                const nhapCoHd = imports.filter((i: any) => i.hasVatInvoice)
-                const chiCoHd = (chiKy as any[]).filter(c => c.invoiceNo && c.status !== 'cancelled')
-                const ct31 = Math.round(
-                    nhapCoHd.reduce((s: number, i: any) => s + Math.max(0, (i.totalCost || 0) - (i.vatAmount || 0)), 0)
-                    + chiCoHd.reduce((s: number, c: any) => s + Math.max(0, (c.amount || 0) - (c.vatAmount || 0)), 0))
-                const ct32 = Math.round(
-                    nhapCoHd.reduce((s: number, i: any) => s + (i.vatAmount || 0), 0)
-                    + chiCoHd.reduce((s: number, c: any) => s + (c.vatAmount || 0), 0))
+                // Thuế GTGT đầu vào: số thật trên hóa đơn, cùng phép tính với nhánh cả kỳ
+                const { ct31, ct32 } = await muaVaoTheoBangKe(prisma, periodType, year, month, quarter)
                 const ct33 = ct32
                 const ct34 = 0, ct35 = ct30 - ct33 - ct34
                 const ct36 = 0, ct37 = 0
@@ -2723,12 +2682,19 @@ router.post('/auto-journal', authMiddleware, TAO_BUT_TOAN, async (req: AuthReque
          * lúc phát sinh. Bản cũ ở đây chỉ ghi Nợ 156 = totalCost: bỏ mất VAT đầu
          * vào (1331), bỏ phí vận chuyển/thuế NK/chiết khấu khỏi giá vốn, và
          * không hề ghi phần đã trả tiền NCC → TK 331 phình mãi không giảm. */
+        const truHangTra = await docTruPhieuNhap(prisma)   // paidAmount gồm cả hàng trả NCC — IMPPAY- chỉ ghi TIỀN
         for (const imp of imports) {
             const ref = `IMP-${imp.code}`
             if (existingRefs.has(ref)) continue
-            const r = await postImportReceiptJournal(prisma, imp as any, {
+            const r = await postImportReceiptJournal(prisma, { ...imp, paidAmount: Math.max(0, (imp.paidAmount || 0) - (truHangTra.get(imp.id) || 0)) } as any, {
                 branchId: imp.branchId || branchId, userId, vatKhauTru: !_hkdKhongKhauTru, boQuaKhoaSo,
             })
+            for (const entry of r.created) { created.push(entry); existingRefs.add(entry.ref) }
+        }
+
+        // ═══ 3a. Phiếu trả hàng nhà cung cấp ═══
+        for (const { phieu } of await docPhieuTraThieuSo(prisma, { start, end }, !_hkdKhongKhauTru)) {
+            const r = await postSupplierReturnJournal(prisma, phieu, { branchId: phieu.branchId || branchId, userId, vatKhauTru: !_hkdKhongKhauTru, boQuaKhoaSo })
             for (const entry of r.created) { created.push(entry); existingRefs.add(entry.ref) }
         }
 
@@ -4059,6 +4025,17 @@ router.get('/hkd/s2', authMiddleware, XEM_THUE, async (req: AuthRequest, res: Re
                 })
             }
         }
+        // Hàng trả nhà cung cấp: xuất kho theo đúng giá đã nhập, ngày trả
+        for (const t of await docHangTraNccTheoKy(p, { start, end })) {
+            rows.push({
+                stt: idx++, ngay: fmtDate(t.ngay), soChungTu: t.soChungTu, supplierName: t.supplierName || 'NCC', type: 'import_return',
+                maHang: t.productSku || t.productId.slice(-8).toUpperCase(), tenHangHoa: t.productName, dvt: t.dvt,
+                nhapSoLuong: 0, nhapDonGia: 0, nhapThanhTien: 0,
+                xuatSoLuong: t.soLuong, xuatDonGia: Math.round(t.giaTri / t.soLuong), xuatThanhTien: t.giaTri,
+                coHoaDon: t.coHoaDon, soHoaDon: t.soHoaDon,
+                dienGiai: `Trả hàng cho ${t.supplierName || 'NCC'}`,
+            })
+        }
         rows.sort((a, b) => a.ngay.localeCompare(b.ngay))
         rows.forEach((r, i) => r.stt = i + 1)
         const summary = {
@@ -4108,6 +4085,9 @@ router.get('/hkd/s2-summary', authMiddleware, XEM_THUE, async (req: AuthRequest,
         const xuatMap: Record<string, any> = {}
         for (const imp of kyImports) for (const item of (imp.items || [])) { const r = ensure(nhapMap, item); r.sl += item.quantity || 0; r.tt += item.total || ((item.quantity || 0) * (item.costPrice || 0)) }
         for (const sale of kySales) for (const item of (sale.items || [])) { const r = ensure(xuatMap, item); r.sl += soLuongGoc(item); r.tt += soLuongGoc(item) * (item.product?.costPrice || 0) }
+        // Hàng trả nhà cung cấp: xuất theo giá đã nhập (cùng số với sổ chi tiết /hkd/s2)
+        for (const t of await docHangTraNccTheoKy(p, { start: veryOldStart, end: dauKyEnd })) { const r = ensure(dauKyMap, t); r.sl -= t.soLuong; r.tt -= t.giaTri }
+        for (const t of await docHangTraNccTheoKy(p, { start: kyStart, end: kyEnd })) { const r = ensure(xuatMap, t); r.sl += t.soLuong; r.tt += t.giaTri }
         const allKeys = new Set([...Object.keys(dauKyMap), ...Object.keys(nhapMap), ...Object.keys(xuatMap)])
         const rowsRaw = Array.from(allKeys).sort().map((key) => {
             const dk = dauKyMap[key] || { maHang: key, tenHang: '', dvt: 'cái', sl: 0, tt: 0 }

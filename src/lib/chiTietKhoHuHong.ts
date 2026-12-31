@@ -95,7 +95,7 @@ const LY_DO_CHUYEN: Record<string, string> = {
     restock: 'Nhập lại kho', other: 'Khác',
     sales_trip_damaged: 'Hàng hư mang về từ chuyến xe',
 }
-const CACH_XU_LY: Record<string, string> = { 'ban-tiep': 'Bán tiếp', 'sua-xong': 'Sửa xong', huy: 'Huỷ' }
+const CACH_XU_LY: Record<string, string> = { 'ban-tiep': 'Bán tiếp', 'sua-xong': 'Sửa xong', huy: 'Huỷ', 'tra-ncc': 'Trả nhà cung cấp' }
 
 /** Dòng "[Nhận hàng hoàn] …" cuối cùng trong ghi chú phiếu trả — tình trạng trạm quay ghi. */
 function dongNhanHangHoan(notes?: string | null): string | null {

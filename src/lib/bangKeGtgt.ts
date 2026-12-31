@@ -11,6 +11,7 @@ import { resolvePeriod } from './toKhaiGtgt'
 import { mocNgayLoc } from './vnTime'
 import { docTheoLo, theoNgayChungTu } from './soHoKinhDoanh'
 import { TRANG_THAI_BAN } from './sucKhoeTaiChinhKhach'
+import { docHoaDonTraNcc, docPhieuTraChoHoaDon } from './traHangNcc'
 
 const r0 = (v: unknown) => Math.round(Number(v) || 0)
 const chu = (v: unknown) => String(v ?? '').trim()
@@ -38,8 +39,8 @@ const theoNgay = (a: { date: unknown }, b: { date: unknown }) => new Date(a.date
 // ─── MUA VÀO ─────────────────────────────────────────────────────────────────
 
 export interface DongMuaVao {
-    /** import = phiếu nhập · expense = phiếu chi có hoá đơn · platform-fee = hoá đơn phí sàn nhập ở sổ */
-    kind: 'import' | 'expense' | 'platform-fee'
+    /** import = phiếu nhập · import-return = hoá đơn điều chỉnh giảm của NCC khi trả hàng (ghi âm) · expense = phiếu chi có hoá đơn · platform-fee = hoá đơn phí sàn nhập ở sổ */
+    kind: 'import' | 'import-return' | 'expense' | 'platform-fee'
     /** Chứng từ trên Kengi (mã phiếu nhập, nội dung phiếu chi) */
     documentNo: string
     invoiceNo: string | null
@@ -55,7 +56,8 @@ export interface DongMuaVao {
     hasInvoice: boolean
 }
 
-/** Cùng ba nguồn đưa thuế đầu vào vào sổ (Nợ 133): phiếu nhập, phiếu chi, hoá đơn phí sàn ⇒ tổng tiền thuế ở đây khớp chỉ tiêu [25]. */
+/** Cùng các nguồn đưa thuế đầu vào vào sổ: phiếu nhập, phiếu chi, hoá đơn phí sàn (Nợ 133), hoá đơn điều chỉnh khi trả hàng NCC (Có 133) ⇒ tổng tiền
+ *  thuế ở đây khớp chỉ tiêu [25]. */
 export async function bangKeMuaVao(prisma: any, q: any) {
     const { p, khoang } = ky(q)
 
@@ -63,7 +65,8 @@ export async function bangKeMuaVao(prisma: any, q: any) {
         code: true, supplierId: true, supplierName: true, totalCost: true, totalDiscount: true, vatAmount: true,
         hasVatInvoice: true, vatInvoiceNo: true, transactionDate: true, createdAt: true,
     })
-    const maNcc = [...new Set(nhap.map(r => r.supplierId).filter(Boolean))]
+    const traNcc = await docHoaDonTraNcc(prisma, { start: khoang.gte, end: khoang.lte })
+    const maNcc = [...new Set([...nhap, ...traNcc].map(r => r.supplierId).filter(Boolean))]
     const ncc = new Map<string, any>((maNcc.length
         ? await prisma.supplier.findMany({ where: { id: { in: maNcc } }, select: { id: true, name: true, taxCode: true } })
         : []).map((s: any) => [s.id, s]))
@@ -79,6 +82,17 @@ export async function bangKeMuaVao(prisma: any, q: any) {
             hasInvoice: !!(r.hasVatInvoice || chu(r.vatInvoiceNo)),
         }
     })
+
+    /* Trả hàng NCC: kê ÂM theo tờ hoá đơn điều chỉnh NCC lập khi nhận lại hàng, vào kỳ của CHÍNH tờ đó (Thông tư 91/2026 Điều 10), không phải kỳ
+     * trả hàng. Phiếu trả chưa có tờ này thì chưa giảm đồng nào — đếm riêng ở waitingReturnInvoice. */
+    for (const t of traNcc) {
+        const giaTri = r0(t.hdDieuChinhTien), thue = r0(t.hdDieuChinhThue), nha = ncc.get(t.supplierId)
+        rows.push({
+            kind: 'import-return', documentNo: t.code, invoiceNo: chu(t.hdDieuChinhSo) || null, invoiceSymbol: chu(t.hdDieuChinhKyHieu) || null,
+            date: t.hdDieuChinhNgay, supplierName: t.supplierName || nha?.name || '', supplierTaxCode: nha?.taxCode || '',
+            goodsValue: 0 - giaTri, vatRate: suyThueSuat(giaTri, thue), vatAmount: 0 - thue, hasInvoice: true,
+        })
+    }
 
     // Trả tiền nhà cung cấp không kê: hoá đơn của khoản đó đã nằm ở phiếu nhập. Expense.amount là số đã chi, GỒM thuế.
     const chi = await docTheoLo(prisma.expense, {
@@ -115,6 +129,7 @@ export async function bangKeMuaVao(prisma: any, q: any) {
 
     rows.sort(theoNgay)
     const duaVaoToKhai = rows.filter(r => r.hasInvoice || r.vatAmount !== null)
+    const choHoaDonTra = await docPhieuTraChoHoaDon(prisma, { den: khoang.lte })
     return {
         form: '01-2/GTGT',
         title: 'Bảng kê hóa đơn, chứng từ hàng hóa, dịch vụ mua vào',
@@ -128,6 +143,8 @@ export async function bangKeMuaVao(prisma: any, q: any) {
             missingInvoice: tong(rows.filter(r => !r.hasInvoice && r.vatAmount === null)),
             /** Có hoá đơn nhưng chưa ghi tiền thuế */
             missingVat: tong(duaVaoToKhai.filter(r => r.vatAmount === null)),
+            /** Phiếu trả hàng NCC tới hết kỳ mà NCC chưa gửi hoá đơn điều chỉnh ⇒ thuế đầu vào chưa giảm phần này */
+            waitingReturnInvoice: tong(choHoaDonTra.map(c => ({ goodsValue: r0(c.giaTri), vatAmount: r0(c.thue) }))),
         },
     }
 }
