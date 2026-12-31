@@ -8,7 +8,7 @@ import { cacheDel } from '../lib/cache'
 import { publishEvent } from '../lib/pubsub'
 import { emitEntityEvent, invoicePayload } from '../lib/webhookDispatch'
 import { huyPhieuTraBan, LoiHuyTra } from '../lib/huyPhieuTraBan'
-import { DA_VAO_KHO_HU, nhapHangHuKhachTra } from '../lib/hangHuKhachTra'
+import { DA_VAO_KHO_HU, moTaHu, nhapHangHuKhachTra } from '../lib/hangHuKhachTra'
 import { CreateReturnSchema, UpdateReturnSchema } from '../schemas'
 import { nextCode } from '../lib/codeGenerator'
 import { adjustSellableStock, getOrCreateDefaultWarehouse, khoHuHong } from '../lib/warehouseHelper'
@@ -630,7 +630,7 @@ router.post('/:id/restock', authMiddleware, requirePermission('returns.edit', 'r
  * dongKhoConAm) cộng thẻ kho phiếu bán + các phiếu trả của đơn — thiếu dấu này là món đã huỷ bị cộng vào tồn bán được.
  */
 async function ghiHangKhongVaoTon(tx: any, r: { id: string; code: string; originalInvoice: string; branchId?: string | null }, it: any, khoHu: string | null, lyDo: string | null, nguoi: { userId: string; userName: string }) {
-    const maLyDo = [it.returnReason, lyDo].filter(Boolean).join(' — ') || (it.condition === 'defective' ? 'Lỗi' : 'Hư hỏng')
+    const maLyDo = [moTaHu(it.returnReason), lyDo].filter(Boolean).join(' — ') || (it.condition === 'defective' ? 'Lỗi' : 'Hư hỏng')
     if (khoHu) {
         await tx.returnItem.update({ where: { id: it.id }, data: { condition: DA_VAO_KHO_HU, returnReason: maLyDo.slice(0, 500) } })
         await nhapHangHuKhachTra(tx, khoHu, r, {

@@ -10,6 +10,10 @@ import { updateWarehouseStock } from './warehouseHelper'
 /** ReturnItem.condition của món đã nằm trong kho hư hỏng — cùng chữ với duyệt trả hàng đơn sàn (routes/onlineOrders). */
 export const DA_VAO_KHO_HU = 'hu-hong'
 
+/** Phiếu trả nhập tay gửi lý do bằng MÃ của ô chọn (web, Android): mã nói vì sao khách trả chứ không nói món hư thế nào ⇒ không ghi vào lô, trừ «hư hỏng khi giao». */
+const MA_LY_DO_TRA: Record<string, string> = { defective: '', wrong_product: '', not_satisfied: '', other: '', damaged: 'Hư hỏng khi giao' }
+export const moTaHu = (lyDo?: string | null): string => MA_LY_DO_TRA[String(lyDo || '')] ?? String(lyDo || '').trim()
+
 /** Ghi chú của lô — huỷ phiếu trả (lib/huyPhieuTraBan) và đếm hàng trả (lib/hangTraTrongKy) tìm lại lô bằng đúng câu này. */
 export const ghiChuLoHu = (maPhieuTra: string, soPhieuBan: string) => `Khách trả — phiếu ${maPhieuTra} (HĐ ${soPhieuBan})`
 

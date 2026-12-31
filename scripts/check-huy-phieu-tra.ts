@@ -189,6 +189,10 @@ async function main() {
         await huy(ch, id); giong('… huỷ ⇒ giá vốn nhập lại từng dòng cũng đảo', ch, truoc)
         dung('… thẻ kho của phiếu cộng lại bằng 0, kể cả dấu dispose', ['p1', 'p2'].every(p => ch.bang('inventoryTransaction').filter(t => t.productId === p).reduce((s, t) => s + t.quantity, 0) === 0), ch.bang('inventoryTransaction'))
         r = await lap(ch, { items: [{ productName: 'Món không mã', quantity: 1, unitPrice: 50000, condition: 'damaged' }] }); id = r.d.data.id; r = await goi(ch, returnsRouter, 'post', '/:id/dispose', { id, body: { vaoKhoHu: true } }); dung('món chưa nối mã ⇒ 400, chưa bỏ gì', r.ma === 400 && /chưa nối/.test(r.d.error) && !cuaPhieu(ch, id).items?.length && !ch.bang('returnItem').some(i => i.returnOrderId === id && i.disposed), r.d)
+        // 31/12/2026: ô chọn trên web gửi lý do bằng mã ⇒ kho hư hỏng từng hiện chữ «defective»
+        const loHu = async (returnReason: string, condition: string, o: O, reason?: string) => { const c = moCuaHang(mon2()); const k = await lap(c, { items: [{ productId: 'p2', productName: 'Hàng B', quantity: 1, unitPrice: 50000, condition, returnReason }], ...o }); if (!o.hangHuVaoKho) await goi(c, returnsRouter, 'post', '/:id/dispose', { id: k.d.data.id, body: { vaoKhoHu: true, reason } }); return c.bang('damagedEntry')[0]?.lyDo }
+        const chuHu = [await loHu('defective', 'defective', { hangHuVaoKho: true }), await loHu('wrong_product', 'damaged', { hangHuVaoKho: true }), await loHu('damaged', 'damaged', { hangHuVaoKho: true }), await loHu('defective', 'defective', {}, 'Cháy motor'), await loHu('Móp vỏ', 'damaged', {}, 'khách làm rơi')]
+        dung('mã lý do không lọt vào kho hư hỏng, chữ tự gõ thì giữ', chuHu.join(' | ') === 'Lỗi | Hư hỏng | Hư hỏng khi giao | Cháy motor | Móp vỏ — khách làm rơi', chuHu)
         ch.bang('warehouse').find(w => w.id === 'hu')!.isActive = false; r = await lap(ch, { hangHuVaoKho: true }); dung('chưa có kho hư hỏng ⇒ 409, chưa lập phiếu', r.ma === 409 && r.d.code === 'KHONG_CO_KHO_HU', r.d)
     }
     // ═══ 11. Quyền ═══
