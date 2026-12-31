@@ -933,6 +933,7 @@ export async function buildDebtHistory(prisma: any, custId: string): Promise<{
             /^Nợ từ HĐ /,
             /^Thanh toán nợ HĐ /,
             /^Trả hàng theo HĐ /,
+            /^Huỷ phiếu trả \S+ - HĐ /,   // lib/huyPhieuTraBan: phiếu trả đã huỷ không còn dòng nào ở trên, khoản trừ nợ của nó cũng bỏ qua
             /^Hủy đơn .+ - xóa nợ$/,
             /^Hủy phiếu thu( nợ)? HĐ /,
         ]

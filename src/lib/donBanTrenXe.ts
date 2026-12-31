@@ -167,6 +167,33 @@ export async function truSoBanChuyen(
     return { soLuong: tong }
 }
 
+/**
+ * Ngược của trả hàng trên xe, cho HUỶ PHIẾU TRẢ (31/12/2026, lib/huyPhieuTraBan): hàng rời xe theo khách, số bán + doanh thu chuyến cộng lại, nhật ký
+ * 'return_cancel' bỏ phần tiền mặt tài xế đã hoàn (routes/salesTrips › tienCuaChuyen). false = chuyến vừa đóng, nơi gọi phải huỷ cả giao dịch CSDL.
+ */
+export async function layHangTraXuongXe(
+    tx: AnyPrisma, chuyen: ChuyenXe, dong: DongLenXe[], soTien: number,
+    nhatKy: { notes: string; userId: string; userName?: string | null; metadata: Record<string, any> },
+): Promise<boolean> {
+    let tong = 0
+    for (const d of dong) {
+        await updateWarehouseStock(tx, chuyen.warehouseId, d.productId, -d.soLuong)
+        await tx.salesTripItem.updateMany({ where: { tripId: chuyen.id, productId: d.productId }, data: { soldQty: { increment: d.soLuong } } })
+        tong += d.soLuong
+    }
+    const g = await tx.salesTrip.updateMany({
+        where: { id: chuyen.id, status: { notIn: CHUYEN_DA_KET_THUC } }, data: { totalSold: { increment: tong }, totalRevenue: { increment: soTien } },
+    })
+    if (g.count !== 1) return false
+    await tx.salesTripLog.create({
+        data: {
+            tripId: chuyen.id, action: 'return_cancel', notes: nhatKy.notes, userId: nhatKy.userId, userName: nhatKy.userName ?? null,
+            metadata: JSON.stringify({ ...nhatKy.metadata, items: dong.map(d => ({ productId: d.productId, sku: d.sku ?? null, qty: d.soLuong })) }),
+        },
+    })
+    return true
+}
+
 /** Hàng hoá lên lại xe (cộng kho XE, không cộng Product.stock / kho chính) + truSoBanChuyen. Gọi TRONG giao dịch CSDL. */
 export async function traHangLenXe(
     tx: AnyPrisma,

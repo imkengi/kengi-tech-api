@@ -28,8 +28,10 @@ router.post('/reindex', authMiddleware, requireRole('admin'), async (req: AuthRe
         const allProducts = await prisma.product.findMany({ select: { id: true, sku: true, name: true, stock: true } })
 
         // 2. Sum quantity from InventoryTransaction grouped by productId
+        // 'dispose' = dấu của hàng trả không vào tồn (routes/returns): cộng vào là dựng tồn khống
         const stockSums = await prisma.inventoryTransaction.groupBy({
             by: ['productId'],
+            where: { type: { not: 'dispose' } },
             _sum: { quantity: true },
         })
         const stockMap = new Map<string, number>()
@@ -74,6 +76,7 @@ router.post('/reindex', authMiddleware, requireRole('admin'), async (req: AuthRe
 
         const branchSums = await prisma.inventoryTransaction.groupBy({
             by: ['productId', 'branchId'],
+            where: { type: { not: 'dispose' } },
             _sum: { quantity: true },
         })
 
@@ -539,19 +542,19 @@ router.get('/io-report', authMiddleware, async (req: AuthRequest, res: Response)
             `WITH later AS (
                 SELECT "productId", COALESCE(SUM(quantity), 0) AS net_later
                 FROM "InventoryTransaction"
-                WHERE "createdAt" > $2 AND ${locIt}
+                WHERE "createdAt" > $2 AND type <> 'dispose' AND ${locIt}
                 GROUP BY "productId"
             ),
             inward AS (
                 SELECT "productId", COALESCE(SUM(quantity), 0) AS qty_in
                 FROM "InventoryTransaction"
-                WHERE "createdAt" >= $1 AND "createdAt" <= $2 AND quantity > 0 AND ${locIt}
+                WHERE "createdAt" >= $1 AND "createdAt" <= $2 AND quantity > 0 AND type <> 'dispose' AND ${locIt}
                 GROUP BY "productId"
             ),
             outward AS (
                 SELECT "productId", COALESCE(SUM(quantity), 0) AS qty_out
                 FROM "InventoryTransaction"
-                WHERE "createdAt" >= $1 AND "createdAt" <= $2 AND quantity < 0 AND ${locIt}
+                WHERE "createdAt" >= $1 AND "createdAt" <= $2 AND quantity < 0 AND type <> 'dispose' AND ${locIt}
                 GROUP BY "productId"
             )
             SELECT
@@ -864,6 +867,11 @@ function getDocumentType(referenceType: string | null, type: string, quantity: n
     if (referenceType === 'sale_return' || referenceType === 'customer_return' || (referenceType === 'return' && quantity >= 0)) {
         return { label: 'Trả hàng bán', shortLabel: 'THB', direction: 'in' }
     }
+    // Hàng hư khách trả vào thẳng kho hư hỏng (31/12/2026, lib/hangHuKhachTra): số lượng 0, tồn bán được không đổi
+    if (referenceType === 'return_damaged') return { label: 'Khách trả hàng hư', shortLabel: 'THH', direction: 'adjust' }
+    // Dấu của hàng trả không vào tồn bán được (routes/returns › ghiHangKhongVaoTon)
+    if (referenceType === 'sale_return_dispose') return { label: 'Hàng trả không nhập kho bán', shortLabel: 'HTK', direction: 'adjust' }
+    if (referenceType === 'return_cancel') return { label: 'Huỷ trả hàng bán', shortLabel: 'HTB', direction: 'out' }
     // Hàng hư mang về khi đóng chuyến xe → kho hư hỏng (02/12/2026, salesTrips close)
     if (referenceType === 'sales_trip_damaged') {
         return { label: 'Chuyển kho hư hỏng', shortLabel: 'CKH', direction: 'out' }
@@ -946,7 +954,7 @@ router.get('/stock-card/:productId', authMiddleware, async (req: AuthRequest, re
         if (startDate) {
             const { createdAt: _boNgay, ...dieuKienKhac } = where
             const truocKy = await prisma.inventoryTransaction.aggregate({
-                where: { ...dieuKienKhac, createdAt: { lt: new Date(startDate as string) } },
+                where: { ...dieuKienKhac, type: { not: 'dispose' }, createdAt: { lt: new Date(startDate as string) } },
                 _sum: { quantity: true },
             })
             dauKy = Number(truocKy._sum.quantity) || 0
@@ -956,7 +964,7 @@ router.get('/stock-card/:productId', authMiddleware, async (req: AuthRequest, re
         let totalOut = 0
 
         const entries = transactions.map(tx => {
-            const qty = tx.quantity
+            const qty = tx.type === 'dispose' ? 0 : tx.quantity   // dấu của hàng trả không vào tồn: vẫn hiện dòng, không cộng số
             runningBalance += qty
             if (qty > 0) totalIn += qty
             else totalOut += Math.abs(qty)

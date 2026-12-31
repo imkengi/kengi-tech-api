@@ -22,7 +22,7 @@ export const xemGiaVonTheKho = (req: AuthRequest) => coQuyen(req, 'products.view
  * cấp, chuyển chi nhánh, đóng chuyến xe ghi GIÁ VỐN. Chỉ kể loại đã đối chiếu nơi ghi — loại khác (thêm sau này, dòng cũ
  * không ghi loại) coi là giá vốn, để loại mới quên khai thì ẩn chứ không lộ.
  */
-const DONG_GHI_GIA_BAN = new Set(['sale', 'void', 'revision', 'return', 'sale_return', 'sale_return_dispose'])
+const DONG_GHI_GIA_BAN = new Set(['sale', 'void', 'revision', 'return', 'return_cancel', 'return_damaged', 'sale_return', 'sale_return_dispose'])
 export const dongGhiGiaBan = (referenceType: string | null | undefined) => DONG_GHI_GIA_BAN.has(String(referenceType || ''))
 
 /** Bỏ giá vốn khỏi một dòng thẻ kho. `costPriceAfter` dòng nào cũng là giá vốn, kể cả dòng bán. */

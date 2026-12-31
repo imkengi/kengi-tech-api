@@ -383,6 +383,9 @@ async function kiemBuocDoc() {
         ok('8n. Phiếu trả ở quầy: phần chi tiền thành dòng Hoàn tiền; trừ nợ, đã huỷ, đơn sàn thì không', kq3.tongHop.tongChi === 5_120_000 + 150_000
             && JSON.stringify(kq3.dong.filter(d => d.id.startsWith('rt:')).map(d => [d.ma, d.tien, d.phuongThuc]).sort()) === JSON.stringify([['RT-A', 100_000, 'tien-mat'], ['RT-B', 50_000, 'chuyen-khoan']]), kq3.dong.filter(d => d.nguon === 'tra-hang'))
         ok('8o. … và phiếu bán chịu còn nợ sau khi trừ 270.000 hàng trả', kq.tongHop.khongTinh.banChiu.tien - kq3.tongHop.khongTinh.banChiu.tien === 270_000, [kq.tongHop.khongTinh.banChiu, kq3.tongHop.khongTinh.banChiu])
+        const haiCn = [phieuTraGia('RT-1', g1, luc, 30_000, { branchId: 'cn1' }), phieuTraGia('RT-2', g1, luc, 40_000, { branchId: 'cn2' })]
+        const cn1 = await docDongTien(taoDbGia({ phieuTra: haiCn }).db, { tu: TU, den: DEN, branchId: 'cn1' })
+        ok('8q. Xem một chi nhánh ⇒ không lẫn tiền hoàn của chi nhánh khác', cn1.dong.filter(d => d.id.startsWith('rt:')).map(d => d.ma).join() === 'RT-1', cn1.dong.filter(d => d.id.startsWith('rt:')))
         const hongTra = await docDongTien(taoDbGia({ hongTra: true }).db, { tu: TU, den: DEN })
         ok('8p. Đọc phiếu trả hỏng ⇒ vẫn trả kết quả + cảnh báo', hongTra.tongHop.tongThu === 1_250_000 && hongTra.tongHop.canhBao.some(c => /hàng khách trả/.test(c)))
     }

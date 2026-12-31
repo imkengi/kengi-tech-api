@@ -9,7 +9,8 @@ import { cacheGet, cacheSet, cacheDel } from '../lib/cache'
 import { publishEvent } from '../lib/pubsub'
 import { createJournalEntriesForTransaction, postDebtCollectionJournal, reverseJournalEntriesForTransaction, tienGiamGiaPhieu, khoaThuNoHoaDon } from '../lib/autoJournal'
 import { nextCode } from '../lib/codeGenerator'
-import { getOrCreateDefaultWarehouse, updateWarehouseStock, adjustSellableStock, laDichVu } from '../lib/warehouseHelper'
+import { getOrCreateDefaultWarehouse, updateWarehouseStock, adjustSellableStock, khoHuHong, laDichVu } from '../lib/warehouseHelper'
+import { DA_VAO_KHO_HU, nhapHangHuKhachTra } from '../lib/hangHuKhachTra'
 import { laNguoiChiNhanhPhu, demChiNhanhHoatDong } from '../lib/daChiNhanh'
 import { chuyenDangMoCuaDon, maChuyenTuHeader, maDichVuTrongDon, traHangLenXe, truSoBanChuyen, CHUYEN_DANG_BAN, nhanTrangThaiChuyen, tienMatCuaThanhToan, type DongLenXe } from '../lib/donBanTrenXe'
 import { nguonCuaPhieu, nguonThatCuaPhieu, nguonThatCuaCacPhieu, lyDoChanPhieu, lyDoChanTheoNguon, viecDuocLam, dieuKienNguon, NHAN_NGUON, gioVN, docDauHuy, mocNgayVN } from '../lib/nguonPhieu'
@@ -20,7 +21,7 @@ import {
     traHangTheoPhieu, noConLaiCuaPhieu, phanTruNoCuaPhieuTra, cachHoanPhieuTra, donViCuaDong, giaTriTraCuaDong, chiaSoDaTra, ganDonViMonTra, PHIEU_TRA_KHONG_TINH,
 } from '../lib/traHangPhieu'
 import { postReturnJournal, postReturnCashOut } from '../lib/autoJournalPurchase'
-import { emitStockChanged, webhooksActive, emitEntityEvent } from '../lib/webhookDispatch'
+import { emitStockChanged, webhooksActive, emitEntityEvent, invoicePayload } from '../lib/webhookDispatch'
 import { moTaLoi } from '../lib/gomLoi'
 import { docNgayThuPhieuRiengKV } from '../lib/phieuThuKiotViet'
 import { traDonGiaoVePhieuGoc } from './shipping'
@@ -31,35 +32,6 @@ const router = Router()
  *  năm phiếu tới cùng lúc thì rớt một, hay gặp khi mấy máy bán hàng có mạng lại cùng gửi phiếu chờ. Không đợi quá 8 giây: web và Android bỏ cuộc ở
  *  giây 15, ghi xong sau lúc đó thì người bán tưởng hỏng mà lập thêm phiếu nữa. */
 const GIAO_DICH = { maxWait: 8_000, timeout: 30_000 }
-
-// Payload gọn cho webhook hóa đơn (Transaction = hóa đơn bán)
-const invoicePayload = (t: any) => ({
-    id: t?.id,
-    receiptNumber: t?.receiptNumber ?? null,
-    status: t?.status ?? null,
-    total: t?.total ?? null,
-    subtotal: t?.subtotal ?? null,
-    discount: t?.discount ?? null,
-    tax: t?.tax ?? null,
-    paymentMethod: t?.paymentMethod ?? null,
-    paymentStatus: t?.paymentStatus ?? null,
-    customerId: t?.customerId ?? null,
-    customerName: t?.customerName ?? null,
-    channel: t?.channel ?? null,
-    branchId: t?.branchId ?? null,
-    itemCount: Array.isArray(t?.items) ? t.items.length : undefined,
-    // Chi tiết từng mặt hàng trong hóa đơn (nếu có include items)
-    items: Array.isArray(t?.items) ? t.items.map((it: any) => ({
-        productId: it.productId,
-        productName: it.productName,
-        sku: it.sku ?? null,
-        quantity: it.quantity,
-        unitPrice: it.unitPrice,
-        discount: it.discount ?? 0,
-        lineTotal: it.lineTotal,
-    })) : undefined,
-    createdAt: t?.createdAt,
-})
 
 // Lỗi hết hàng khi trừ kho có guard chống âm — throw bên trong $transaction
 // để rollback toàn bộ đơn, handler bắt và trả 409.
@@ -859,7 +831,8 @@ router.get('/:id', authMiddleware, requirePermission('pos.view'), async (req: Au
                 where: { OR: [{ originalInvoice: transaction.receiptNumber }, { transactionId: transaction.id }] },
                 select: {
                     id: true, code: true, status: true, totalRefund: true, refundAmount: true, refundMethod: true, reason: true,
-                    staffName: true, createdAt: true, items: { select: { productId: true, productName: true, quantity: true, unitPrice: true } },
+                    staffName: true, createdAt: true,
+                    items: { select: { productId: true, productName: true, quantity: true, unitPrice: true, condition: true, returnReason: true, restocked: true } },
                 },
                 orderBy: { createdAt: 'asc' },
             })
@@ -2415,6 +2388,8 @@ router.put('/:id/return', authMiddleware, requirePermission('pos.create_order'),
         /* SỐ TRẢ LẦN NÀY của từng dòng (khoá = id dòng). Món gửi kèm dongId trả đúng dòng đó; món chỉ có productId chia lần lượt vào phần còn lại của các
          * dòng cùng mã. Không gửi danh sách ⇒ trả hết phần còn lại của cả phiếu (xem trước thì chưa chọn gì). */
         const traDong = new Map<string, number>()
+        // Phần HƯ trong số trả của từng dòng (lib/hangHuKhachTra); mỗi tình trạng hư một lô
+        const huDong = new Map<string, Array<{ sl: number; lyDo: string }>>()
         const conChon = (it: { id: string; quantity: number }) => conDong(it) - (traDong.get(it.id) || 0)
         const tuChoi = (error: string) => { res.status(400).json({ success: false, error }) }
         const soXinHong = (xin: number, ten: string): string | null => {
@@ -2429,14 +2404,19 @@ router.put('/:id/return', authMiddleware, requirePermission('pos.create_order'),
             // 1. Món gửi kèm dòng. Dòng không còn / lệch mã ⇒ báo tải lại, không bỏ qua: bỏ qua là hoàn thiếu mà người bấm không biết.
             const xinTheoDong = new Map<string, number>()
             for (const ri of returnItems) {
-                if (!ri?.dongId) continue
+                if (!ri?.dongId) {
+                    if (ri?.tinhTrang === 'hu') return tuChoi('Hàng hư phải chọn đúng dòng trên phiếu — tải lại phiếu rồi chọn lại.')
+                    continue
+                }
                 const d = existing.items.find(i => i.id === ri.dongId && (!ri.productId || i.productId === ri.productId))
                 if (!d) return tuChoi(`Phiếu ${existing.receiptNumber} không có dòng hàng vừa chọn — tải lại phiếu rồi chọn lại.`)
                 const xin = Number(ri.quantity)
                 const hong = soXinHong(xin, d.productName)
                 if (hong) return tuChoi(hong)
-                if (xin > 0) xinTheoDong.set(d.id, (xinTheoDong.get(d.id) || 0) + xin)
-                else if (!xemTruoc) return tuChoi(`Chưa ghi số lượng trả của "${d.productName}"`)
+                if (xin > 0) {
+                    xinTheoDong.set(d.id, (xinTheoDong.get(d.id) || 0) + xin)
+                    if (ri.tinhTrang === 'hu') huDong.set(d.id, [...(huDong.get(d.id) || []), { sl: xin, lyDo: String(ri.lyDoHu || '').trim() || reason }])
+                } else if (!xemTruoc) return tuChoi(`Chưa ghi số lượng trả của "${d.productName}"`)
             }
             for (const d of existing.items) {
                 const xin = xinTheoDong.get(d.id) || 0
@@ -2526,7 +2506,21 @@ router.put('/:id/return', authMiddleware, requirePermission('pos.create_order'),
          * còn mở ⇒ khách trả hàng cho tài xế: hàng hoá lên lại XE (không về kho cửa hàng), chuyến trừ số bán + doanh thu
          * theo tiền hoàn. Trả ở cửa hàng (không mã chuyến) ⇒ như cũ. Dịch vụ luôn hoàn đường quầy. lib/donBanTrenXe.ts */
         const chuyenXe = await chuyenDangMoCuaDon(prisma, existing as any, maChuyenTuHeader(req.headers))
-        const maDichVu = chuyenXe ? await maDichVuTrongDon(prisma, itemsToReturn.map(i => i.productId)) : new Set<string>()
+        const maDichVu = chuyenXe || huDong.size ? await maDichVuTrongDon(prisma, itemsToReturn.map(i => i.productId)) : new Set<string>()
+        // Trên xe không tách hàng hư: hàng lên lại xe, lúc đóng chuyến tài xế đếm riêng hàng hư và máy chuyển sang kho hư hỏng
+        const khoHu = chuyenXe ? null : await khoHuHong(prisma, existing.branchId ?? null)
+        if (huDong.size) {
+            const dichVu = itemsToReturn.find(i => huDong.has(i.id) && maDichVu.has(String(i.productId)))
+            if (dichVu) return tuChoi(`"${dichVu.productName}" là dịch vụ, không có hàng để đưa vào kho hư hỏng.`)
+            if (!khoHu) {
+                res.status(409).json({
+                    success: false, code: 'KHONG_CO_KHO_HU',
+                    error: chuyenXe ? 'Đang trả trên xe: cứ nhận hàng hư lên xe, lúc đóng chuyến đếm vào ô hàng hư thì máy chuyển sang kho hư hỏng.'
+                        : 'Cửa hàng chưa có kho hư hỏng — tạo kho loại «Hư hỏng» ở trang Kho Hàng rồi làm lại, hoặc bỏ chọn «Hàng hư».',
+                })
+                return
+            }
+        }
 
         const tomTat = {
             tienHang, vatTra, tongHoan: returnTotal,
@@ -2534,6 +2528,7 @@ router.put('/:id/return', authMiddleware, requirePermission('pos.create_order'),
             traToanBo: isFullReturn, trangThaiMoi,
             daTraTruoc: (phieuTraTruoc || []).map((r: any) => r.code),
             trenXe: chuyenXe ? chuyenXe.code : null,
+            coKhoHu: !!khoHu,
         }
 
         if (xemTruoc) {
@@ -2565,21 +2560,24 @@ router.put('/:id/return', authMiddleware, requirePermission('pos.create_order'),
         // làm hỏng cả giao dịch Postgres (adjustSellableStock bên trong chỉ còn đọc ra).
         await getOrCreateDefaultWarehouse(prisma as any, existing.branchId || null)
 
-        const returnItemsJson = itemsToReturn.map((item: any) => {
+        const returnItemsJson = itemsToReturn.flatMap((item: any) => {
             const qty = traDong.get(item.id) || 0
             const { donVi } = donViCuaDong(item, item.product)
-            return {
+            const hu = huDong.get(item.id) || []
+            const mon = {
                 dongId: item.id,
                 productName: item.productName,
                 sku: item.sku,
-                quantity: qty,
+                quantity: qty - hu.reduce((s, h) => s + h.sl, 0),
                 // Đơn giá THỰC TRẢ (đã trừ giảm giá dòng + phần giảm giá đơn, chưa gồm VAT) — bản cũ lưu đơn giá gộp nên
                 // trang Trả hàng nhân ra số lớn hơn tiền hoàn thật.
                 unitPrice: qty > 0 ? Math.round(giaTriDong(item, qty) / qty) : 0,
                 productId: item.productId,
                 donVi,
             }
+            return [...(mon.quantity > 0 ? [mon] : []), ...hu.map(h => ({ ...mon, quantity: h.sl, hu: true, lyDoHu: h.lyDo }))]
         })
+        const soHu = [...huDong.values()].flat().reduce((s, h) => s + h.sl, 0)
         const fmt = (n: number) => Math.round(n || 0).toLocaleString('vi-VN')
         const now = new Date()
         let giaVon = 0
@@ -2614,7 +2612,8 @@ router.put('/:id/return', authMiddleware, requirePermission('pos.create_order'),
                             quantity: i.quantity,
                             unitPrice: i.unitPrice,
                             // Hàng đã về kho (hoặc lên lại xe) ngay lúc trả — trang Trả hàng không mời "Nhập kho lại" nữa.
-                            restocked: true,
+                            restocked: !i.hu,
+                            ...(i.hu ? { disposed: true, condition: DA_VAO_KHO_HU, returnReason: i.lyDoHu } : {}),
                         })),
                     },
                     totalRefund: returnTotal,
@@ -2630,6 +2629,7 @@ router.put('/:id/return', authMiddleware, requirePermission('pos.create_order'),
                         truNo > 0 ? `trừ nợ ${fmt(truNo)}đ` : '',
                         tienChi > 0 ? `chi ${hoanBang === 'bank_transfer' ? 'chuyển khoản' : 'tiền mặt'} ${fmt(tienChi)}đ` : '',
                         vatTra > 0 ? `gồm VAT ${fmt(vatTra)}đ` : '',
+                        soHu > 0 ? `${soHu} hàng hư vào kho hư hỏng` : '',
                         chuyenXe ? `trên xe (chuyến ${chuyenXe.code})` : '',
                     ].filter(Boolean).join(' — '),
                 },
@@ -2639,9 +2639,28 @@ router.put('/:id/return', authMiddleware, requirePermission('pos.create_order'),
             // → theo SL. Đường quầy qua adjustSellableStock (Product.stock + kho chính cùng lúc — bất biến kho).
             for (const item of itemsToReturn as any[]) {
                 const qty = traDong.get(item.id) || 0
-                const baseRestore = item.baseQuantity > 0 && item.quantity > 0
-                    ? Math.round(item.baseQuantity * (qty / item.quantity))
-                    : qty
+                const heSo = item.baseQuantity > 0 && item.quantity > 0 ? item.baseQuantity / item.quantity : 1
+                let slHu = 0
+                for (const h of huDong.get(item.id) || []) {
+                    // Làm tròn theo số cộng dồn: các lô hư cộng phần nguyên vẹn luôn bằng đúng số khách trả
+                    const soLuong = Math.round((slHu + h.sl) * heSo) - Math.round(slHu * heSo)
+                    slHu += h.sl
+                    if (soLuong <= 0) continue
+                    const branchId = existing.branchId || null, userId = req.user!.userId, userName = user?.name || 'Admin'
+                    await nhapHangHuKhachTra(tx, khoHu!, { code: returnCode, originalInvoice: existing.receiptNumber }, {
+                        productId: item.productId, productName: item.productName, sku: item.sku, soLuong, lyDo: h.lyDo, branchId, userId, userName,
+                    })
+                    // Thẻ kho ghi số 0: món có về mà tồn bán được không tăng (báo cáo nhập xuất, tồn đầu kỳ đều cộng cột số lượng của thẻ)
+                    await tx.inventoryTransaction.create({
+                        data: {
+                            type: 'return', productId: item.productId, productName: item.productName, productSku: item.sku, quantity: 0,
+                            reason: `Khách trả ${soLuong} hàng hư, chuyển kho hư hỏng - ${returnCode} (${existing.receiptNumber})`, note: h.lyDo,
+                            referenceId: returnCode, referenceType: 'return_damaged', unitPrice: item.unitPrice || 0, branchId, userId, userName,
+                        },
+                    })
+                }
+                const baseRestore = Math.round(qty * heSo) - Math.round(slHu * heSo)
+                if (baseRestore <= 0) continue
                 const giaVonDv = Number(item.product?.costPrice) || 0
                 giaVon += giaVonDv * baseRestore
                 if (chuyenXe && !maDichVu.has(String(item.productId))) {

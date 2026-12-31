@@ -238,7 +238,10 @@ async function main() {
         phieuSan({ refundMethod: null, channelId: 'kenh1', code: 'XX-GIA-1' }), phieuTra({ code: 'RTN-TT-GIA2', refundMethod: null }),
         phieuTra(), phieuTra({ refundMethod: null }), phieuTra({ status: 'rejected', refundMethod: 'bank_transfer' }),
         phieuTra({ status: 'completed', channelId: 'kenh2' }), phieuKv({ status: 'completed' }),
+        phieuQuay({ status: 'cancelled' }), phieuTra({ status: 'cancelled' }), phieuSan({ status: 'cancelled', transactionId: 't1' }), phieuKv({ status: 'cancelled', transactionId: 't1' }),
     ]
+    dung('nguồn: phiếu ở quầy đã huỷ vẫn là quay (nhận ra nhờ gắn phiếu bán), phiếu nhập tay đã huỷ vẫn là nhap_tay',
+        nguonPhieuTra(phieuQuay({ status: 'cancelled' })) === 'quay' && nguonPhieuTra(phieuTra({ status: 'cancelled' })) === 'nhap_tay')
     const lech: any[] = []
     for (const r of mau) {
         const trung = MOI_NGUON_TRA.filter(n => qua(r, dieuKienNguonTra(n)))
@@ -251,15 +254,18 @@ async function main() {
 
     const vTay = viecPhieuTra(phieuTra())
     dung('việc: phiếu nhập tay chờ ⇒ mọi nút', vTay.duyet && vTay.tu_choi && vTay.hoan_tien && vTay.nhap_kho && vTay.huy_hang && vTay.xoa, vTay)
-    for (const [ten, r] of [['quay', phieuQuay()], ['kiotviet', phieuKv({ status: 'pending' })], ['san', phieuSan()]] as const) {
+    for (const [ten, r] of [['quay đã huỷ', phieuQuay({ status: 'cancelled' })], ['kiotviet', phieuKv({ status: 'pending' })], ['kiotviet đã hoàn', phieuKv()], ['san', phieuSan()], ['san đã hoàn', phieuSan({ status: 'refunded' })]] as const) {
         const v = viecPhieuTra(r)
         dung(`việc: phiếu ${ten} ⇒ KHÔNG nút nào`, Object.values(v).every(x => !x), v)
     }
+    // 31/12/2026: phiếu lập ở Giao dịch / POS chỉ có một việc là huỷ cả phiếu (scripts/check-huy-phieu-tra)
+    const vQuay = viecPhieuTra(phieuQuay())
+    dung('việc: phiếu quay ⇒ chỉ có «Huỷ phiếu trả»', Object.entries(vQuay).every(([k, x]) => x === (k === 'huy_phieu')), vQuay)
     const daNhap = phieuTra({ items: [{ id: 'x1', productId: 'p1', productName: 'A', quantity: 1, unitPrice: 1, restocked: true, disposed: false }, { id: 'x2', productId: 'p2', productName: 'B', quantity: 1, unitPrice: 1, restocked: false, disposed: false }] })
     const vDaNhap = viecPhieuTra(daNhap)
     dung('việc: đã nhập kho một dòng ⇒ không Xoá, không Từ chối; vẫn nhập kho dòng còn lại', !vDaNhap.xoa && !vDaNhap.tu_choi && vDaNhap.nhap_kho && vDaNhap.hoan_tien, vDaNhap)
     const vXong = viecPhieuTra(phieuTra({ status: 'refunded' }))
-    dung('việc: phiếu nhập tay đã hoàn ⇒ không Duyệt / Từ chối / Hoàn / Xoá', !vXong.duyet && !vXong.tu_choi && !vXong.hoan_tien && !vXong.xoa && vXong.nhap_kho, vXong)
+    dung('việc: phiếu nhập tay đã hoàn ⇒ không Duyệt / Từ chối / Hoàn / Xoá, mà Huỷ phiếu', !vXong.duyet && !vXong.tu_choi && !vXong.hoan_tien && !vXong.xoa && vXong.nhap_kho && vXong.huy_phieu && !vTay.huy_phieu, vXong)
     // 03/12/2026: phiếu ĐÃ HUỶ cũng như từ chối — không nhập kho / huỷ hàng (bản trước chỉ loại 'rejected' ⇒ nút hiện, bấm 400)
     for (const st of ['rejected', 'cancelled']) {
         const v = viecPhieuTra(phieuTra({ status: st }))

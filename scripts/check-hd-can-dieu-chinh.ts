@@ -180,6 +180,10 @@ async function main() {
             sql.includes(`COALESCE(NULLIF(ro."totalRefund", 0), ro."refundAmount")`))
         ok('A11. xét từng PHIẾU TRẢ đã có tờ điều chỉnh chưa (4 nhánh phiếu trả), không bỏ cả hoá đơn vì đã điều chỉnh một lần',
             dem(`dc."adjustReturnCode" = ro.code`) === 4 && dem(`"adjustedByInvoiceId" IS NULL`) === 0, [dem(`dc."adjustReturnCode" = ro.code`), dem(`"adjustedByInvoiceId" IS NULL`)])
+        const hoi: string[] = []
+        await hoaDonCanDieuChinh(giaDb([], hoi), ['RT-1'])
+        ok('A13. hỏi riêng vài phiếu trả (tờ khai, bảng kê): mọi nhánh lọc đúng các mã đó, không kèm phiếu bán đã huỷ',
+            (hoi[0]?.match(/ro\.code = ANY\(\$1::text\[\]\)/g) || []).length === 4 && !/t\.status = 'voided'/.test(hoi[0]!) && !/ANY\(\$1/.test(sql))
         ok('A12. bản ghi lặp cùng số không tính là một tờ', dem(`cu."invoiceNumber" = dc."invoiceNumber"`) === 9, dem(`cu."invoiceNumber" = dc."invoiceNumber"`))
     }
 

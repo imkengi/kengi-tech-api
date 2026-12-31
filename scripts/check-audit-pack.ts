@@ -285,6 +285,9 @@ async function main() {
         k.phieuTra[0].createdAt = k.theKho[0].createdAt = new Date('2026-09-02T03:00:00Z')
         const sau = layTl(await boHoSoThanhTra(fakePrisma(k), KY), '09-nhap-xuat-ton')
         ok('khách trả sang tháng sau thì bảng tháng này không có', sau?.dong[0].slKhachTra === 0 && !sau.cot.some(c => c.khoa === 'slKhachTra'), sau?.dong)
+        const thung = khoDayDu()
+        Object.assign(thung.transactionItems[0], { quantity: 5, baseQuantity: 50 })
+        ok('bán theo thùng (5 thùng = 50 cây): số xuất ghi 50, cùng đơn vị với số nhập và số tồn', layTl(await boHoSoThanhTra(fakePrisma(thung), KY), '09-nhap-xuat-ton')?.dong[0].slXuat === 50)
         const hong = await boHoSoThanhTra(fakePrisma({ ...khoDayDu(), traHong: true }), KY)
         ok('không đọc được phiếu trả: bảng nhập xuất tồn vào danh sách thiếu, không in số chưa trừ', !layTl(hong, '09-nhap-xuat-ton') && hong.thieu.some(x => x.ma === '09-nhap-xuat-ton'))
     }

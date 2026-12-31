@@ -31,7 +31,7 @@ const nhom = (ten: string) => console.log(`\n▶ ${ten}\n`)
 type Dong = Record<string, any>
 const giaTri = (v: any) => (v instanceof Date ? v.getTime() : v)
 const LOC: Record<string, (d: any, v: any) => boolean> = {
-    in: (d, v) => v.includes(d), not: (d, v) => d !== v, gt: (d, v) => d > v, startsWith: (d, v) => String(d ?? '').startsWith(v),
+    in: (d, v) => v.includes(d), notIn: (d, v) => !v.includes(d), not: (d, v) => d !== v, gt: (d, v) => d > v, startsWith: (d, v) => String(d ?? '').startsWith(v),
     gte: (d, v) => d != null && giaTri(d) >= giaTri(v), lte: (d, v) => d != null && giaTri(d) <= giaTri(v),
 }
 const hop = (d: Dong, w: Dong = {}): boolean => Object.entries(w).every(([k, v]) => {
@@ -67,7 +67,7 @@ function prismaGia(kho: Kho): any {
                 return data
             },
         },
-        transaction: doc(kho.phieu),
+        transaction: { ...doc(kho.phieu), findUnique: async (o: Dong) => (await doc(kho.phieu).findMany(o))[0] ?? null },
         onlineOrder: doc(kho.donSan),
         returnOrder: doc(kho.tra),
         periodLock: { findFirst: async () => (kho.khoaDen ? { lockDate: kho.khoaDen, periodType: 'month', createdAt: new Date() } : null), findMany: async () => [] },
@@ -320,6 +320,12 @@ async function main() {
         const k2 = kho()
         await dongBo(k2, '8')
         ca('«Đồng bộ bút toán»: cùng bốn phiếu đó', J(daGhiTra(k2)) === J(PHAI_GHI), daGhiTra(k2))
+
+        // Phiếu bán ở quầy khách đã trả hết: ghi bù cả bút bán (ngày bán) lẫn bút trả (ngày trả), sổ mới về 0
+        const k5 = taoKho({ phieu: [phieu('HD0008', 90_000, { status: 'returned' }), phieu('HD0009', 80_000, { status: 'returned' })], tra: [{ ...tra('RT-0008', 'HD0008', 90_000), transactionId: 't-HD0008', refundMethod: 'cash', status: 'completed' }] })
+        await goi(accountingReconcileRouter, '/reconcile/fix', k5, { body: KY })
+        ca('phiếu khách trả hết: ghi bù bút bán rồi bút trả; phiếu trả hết đời cũ không có phiếu trả thì không ghi', tim(k5.so, 'SALE-HD0008')?.amount === 90_000 && tim(k5.so, 'RET-RT-0008')?.amount === 90_000
+            && !tim(k5.so, 'SALE-HD0009'), k5.so.map(b => [b.reference, b.amount]))
 
         const hongDocSo = (w: Dong) => !!w.reference?.in?.includes(`REV-SALE-${san('H1')}`)
         const k3 = { ...kho(), hongDocSo }, { ra: r3 } = await nghe(() => goi(accountingReconcileRouter, '/reconcile/fix', k3, { body: KY }))

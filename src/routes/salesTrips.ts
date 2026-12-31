@@ -232,12 +232,12 @@ function phangChuyen<T>(trip: T): T {
  *  - Tiền mặt của đơn = `tienMat` ghi vào nhật ký LÚC BÁN. Nhật ký cũ chưa có ⇒ tính lại từ thanh toán hiện có của đơn — có
  *    thể lẫn tiền khách trả nợ SAU ở quầy (Payment không có mốc giờ) ⇒ đếm `soDonTinhLai` để ghi chú nói rõ (soát xe #6).
  *  - 'void' trên xe ⇒ đơn ra khỏi danh sách (tài xế không giữ tiền đơn đã huỷ); 'return' trên xe ⇒ trừ phần tài xế hoàn
- *    TIỀN MẶT (cashRefund; nhật ký cũ: hoàn − trừ nợ), kẹp trong tiền mặt của chính đơn.
+ *    TIỀN MẶT (cashRefund; nhật ký cũ: hoàn − trừ nợ), kẹp trong tiền mặt của chính đơn. 'return_cancel' = huỷ phiếu trả đó ⇒ cộng lại.
  *  - Huỷ / trả ở CỬA HÀNG không ghi nhật ký chuyến ⇒ vẫn tính: tài xế đã thu số tiền đó, cửa hàng tự hoàn cho khách.
  *  - «Ghi nhanh số bán» cũ (nhật ký 'sale' không có transactionId): không biết khách trả bằng gì ⇒ KHÔNG cộng, chỉ đếm để báo. */
 async function tienCuaChuyen(client: any, trip: { id: string; totalRevenue?: number | null }) {
     const logs: any[] = await client.salesTripLog.findMany({
-        where: { tripId: trip.id, action: { in: ['sale', 'void', 'return'] } },
+        where: { tripId: trip.id, action: { in: ['sale', 'void', 'return', 'return_cancel'] } },
         select: { action: true, metadata: true, createdAt: true },
         orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     })
@@ -261,12 +261,12 @@ async function tienCuaChuyen(client: any, trip: { id: string; totalRevenue?: num
         if (loai === 'void') {
             if (!huyTrenXe.has(id) && m.capNhatThanh) soCapNhatTrenXe++
             huyTrenXe.add(id)
-        } else if (loai === 'return') {
+        } else if (loai === 'return' || loai === 'return_cancel') {
             const coSoTienMat = m.cashRefund !== undefined && m.cashRefund !== null && Number.isFinite(Number(m.cashRefund))
             const hoan = coSoTienMat
                 ? Math.max(0, Number(m.cashRefund))
                 : Math.max(0, (Number(m.refund) || 0) - (Number(m.debtReduction) || 0))
-            hoanTrenXe.set(id, (hoanTrenXe.get(id) || 0) + hoan)
+            hoanTrenXe.set(id, (hoanTrenXe.get(id) || 0) + (loai === 'return' ? hoan : -hoan))
         } else {
             if (!daCo.has(id)) { daCo.add(id); thuTu.push(id) }
             if (m.tienMat !== undefined && m.tienMat !== null && Number.isFinite(Number(m.tienMat))) {

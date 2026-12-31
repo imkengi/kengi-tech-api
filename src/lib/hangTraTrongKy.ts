@@ -11,6 +11,7 @@
  * ═══════════════════════════════════════════════════════════════════════════════ */
 import { tienGiamGiaPhieu } from './autoJournal'
 import { maDonTuPhieuTra } from './donHoanTienSan'
+import { DA_VAO_KHO_HU, ghiChuLoHu } from './hangHuKhachTra'
 import { CA_CUA_HANG, PhamViBaoCao, whereChiNhanh } from './phamViBaoCao'
 import { TRANG_THAI_TRA_VAO_SO, nguonPhieuTra, nguonThatCuaCacPhieuTra, traHangTheoPhieu } from './traHangPhieu'
 
@@ -53,7 +54,7 @@ export async function hangTraTrongKy(prisma: any, tu: Date, den: Date, pv: PhamV
     const chon = {
         id: true, code: true, originalInvoice: true, transactionId: true, status: true, reason: true, channelId: true, refundMethod: true,
         totalRefund: true, refundAmount: true, createdAt: true, branchId: true, customerName: true,
-        items: { select: { productId: true, sku: true, quantity: true, unitPrice: true, restocked: true } },
+        items: { select: { productId: true, sku: true, quantity: true, unitPrice: true, restocked: true, condition: true } },
     }
     const lapTrongKy: any[] = await prisma.returnOrder.findMany({ where: { ...vaoSo, createdAt: trongKy }, select: chon })
     const maDaDoc = new Set(lapTrongKy.map(r => r.code))
@@ -99,6 +100,11 @@ export async function hangTraTrongKy(prisma: any, tu: Date, den: Date, pv: PhamV
         select: { notes: true },
     }) : []
     const daTruTien = new Set(phieuAm.map(t => t.notes))
+    // Hàng hư trả ở quầy vào thẳng kho hư hỏng, thẻ kho không mang số lượng ⇒ số theo đơn vị gốc lấy ở lô
+    const coHu = duocTinh.filter(r => nguon.get(r.id) === 'quay' && r.items.some((i: any) => i.condition === DA_VAO_KHO_HU))
+    const loHu: any[] = coHu.length ? await prisma.damagedEntry.findMany({
+        where: { loai: 'nhap', ghiChu: { in: coHu.map(r => ghiChuLoHu(r.code, r.originalInvoice)) } }, select: { productId: true, quantity: true, ghiChu: true },
+    }) : []
 
     for (const r of duocTinh) {
         const t = gocCua(r), loai = nguon.get(r.id)
@@ -126,7 +132,8 @@ export async function hangTraTrongKy(prisma: any, tu: Date, den: Date, pv: PhamV
         const theCuaPhieu = theCua.get(r.code) ?? []
         const theNhap = theCuaPhieu.filter(x => x.type === 'return')
         // Phiếu trả ở quầy ghi số theo đơn vị ĐÃ BÁN (1 Thùng = 1) ⇒ số theo đơn vị gốc lấy ở thẻ kho
-        for (const x of loai === 'quay' && theNhap.length ? theNhap : cacMon) ghi(ct, r.createdAt, x.productId, { soLuong: x.quantity })
+        const veQuay = loai === 'quay' ? [...theNhap, ...loHu.filter(l => l.ghiChu === ghiChuLoHu(r.code, r.originalInvoice))] : []
+        for (const x of veQuay.length ? veQuay : cacMon) ghi(ct, r.createdAt, x.productId, { soLuong: x.quantity })
 
         for (const x of theNhap) ghi(ct, x.createdAt, x.productId, { nhapLai: x.quantity })
         const daCoThe = new Set(theNhap.map(x => x.productId))

@@ -164,6 +164,16 @@ async function main() {
         kiemTra('Bắt được phiếu trả hàng chưa vào sổ', co(kq, 'tra-chua-ghi'))
     }
 
+    // ── 2a. Phiếu khách trả hết: doanh thu vẫn phải lên sổ ở ngày bán, phiếu trả mới trừ lại (31/12/2026) ──
+    {
+        const k = khoSach(), het = (so: string) => ({ id: so, receiptNumber: so, total: 400_000, status: 'returned', createdAt: NGAY('2026-08-09') })
+        k.transactions.push(het('HD008'), het('HD009'))
+        k.returns.push({ code: 'RT008', originalInvoice: 'HD008', totalRefund: 400_000, status: 'completed', refundMethod: 'cash', refundAmount: 400_000, createdAt: NGAY('2026-08-10') })
+        k.journal.push({ reference: 'RET-RT008', date: '2026-08-10', debitAccount: '5212', creditAccount: '111', amount: 400_000 })
+        const v = lay(await soatSoSach(fakePrisma(k), KHOANG), 'ban-chua-ghi')
+        kiemTra('Phiếu khách trả hết mà thiếu bút toán bán — bắt được; trả hết đời cũ không có phiếu trả thì không đòi', v?.soLuong === 1 && v.tien === 400_000 && v.viDu.includes('HD008'), JSON.stringify(v))
+    }
+
     // ── 2b. Trả ở quầy ('completed') + phần tiền chi lại khách (RETCHI-) ──
     {
         // Trả ở quầy lưu trạng thái 'completed' — trước đây bộ soát chỉ đọc 'refunded'/'exchanged' nên bỏ lọt

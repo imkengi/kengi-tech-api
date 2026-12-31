@@ -249,7 +249,7 @@ async function main() {
         const xem = (k: any, loi?: any) => doiChieuBaChieu(fakePrisma(k, loi), KY)
 
         const cungKy = await xem({ transactions: [t1, t2], invoices: [...hdBan, to('003', '2026-07-25', t1, 'RT-1')], phieuTra: [tra('RT-1', t1, '2026-07-20')] })
-        ok('trả và điều chỉnh trong tháng ⇒ sổ và hoá đơn cùng giảm 324.000, không báo gì', im(cungKy) && !nhac(cungKy) && cungKy.soSach.tong === 1_256_000 && cungKy.soSach.hangTra === 324_000 && cungKy.hoaDon.tongCoThue === 1_256_000, [cungKy.soSach, cungKy.lech])
+        ok('trả và điều chỉnh trong tháng ⇒ sổ và hoá đơn cùng giảm 324.000, không báo gì', im(cungKy) && !nhac(cungKy) && cungKy.soSach.tong === 1_256_000 && cungKy.soSach.taiQuay === 1_256_000 && cungKy.soSach.hangTra === 324_000 && cungKy.hoaDon.tongCoThue === 1_256_000, [cungKy.soSach, cungKy.lech])
         const thangTra = await xem({ transactions: [t1, t2], invoices: [...hdBan, to('003', '2026-08-03', t1, 'RT-1')], phieuTra: [tra('RT-1', t1, '2026-07-20')] })
         ok('tờ điều chỉnh lập tháng sau ⇒ tháng khách trả KHÔNG bị nói hoá đơn vượt sổ', im(thangTra) && !nhac(thangTra), [thangTra.lech, thangTra.ruiRo.map((x: any) => x.ma)])
         const thangLapTo = await xem({ transactions: [t0, t1, t2], invoices: [hd('000', 1_080_000, { transactionId: 'T0', invoiceDate: '2026-06-20' }), ...hdBan, to('003', '2026-07-02', t0, 'RT-0')], phieuTra: [tra('RT-0', t0, '2026-06-28')] })

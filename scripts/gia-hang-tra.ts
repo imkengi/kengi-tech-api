@@ -71,6 +71,28 @@ export function phieuTraGia(ma: string, ban: any, ngay: Date, tien: number, them
 const TRANG_THAI_CO_DOANH_THU = ['completed', 'partial', 'returned']
 const HOA_DON_CON_HIEU_LUC = ['SENT', 'issued', 'SIGNED']
 const DON_SAN = ['ONLINE-', 'SPE-', 'TIK-', 'LZD-']
+const laHoaDonBan = (h: any) => HOA_DON_CON_HIEU_LUC.includes(h.status) && !['ADJUSTMENT', 'RETURN'].includes(h.invoiceType)
+
+/** Ba câu SQL của các thư viện hàng trả, trả lời từ những dòng đang có. undefined = câu của nơi khác. `hoaDon` undefined = cửa hàng chưa có bảng hoá đơn. */
+export function sqlHangTra(sql: string, ts: any[], o: { phieuBan: any[]; phieuTra: any[]; hoaDon?: any[] }): any[] | undefined {
+    if (sql.includes(`to_regclass('"EInvoice"')`)) return [{ co: !!o.hoaDon }]
+    // lib/doanhThuThue.tongPhieuBan
+    if (sql.includes(' AS san')) {
+        if (!sql.includes(`'returned'`) || !sql.includes('t."transactionDate" >= $1')) throw new Error('tổng phiếu bán phải gồm phiếu khách trả hết và cắt kỳ theo ngày bán')
+        const ds = o.phieuBan.filter(t => TRANG_THAI_CO_DOANH_THU.includes(t.status) && khopWhere({ luc: t.transactionDate ?? t.createdAt }, { luc: { gte: ts[0], lte: ts[1] } }))
+        const tong = (x: any[]) => x.reduce((s, t) => s + (t.total || 0), 0)
+        return [{ tien: tong(ds), san: tong(ds.filter(t => DON_SAN.some(p => t.receiptNumber.startsWith(p)))) }]
+    }
+    // routes/einvoice.hoaDonCanDieuChinh(prisma, các mã phiếu trả): phiếu trả nào chưa có tờ điều chỉnh mang mã của nó (ở cột riêng hoặc trong ghi chú)
+    if (sql.includes('ro.code = ANY($1::text[])')) return o.phieuTra.filter(r => ts[0].includes(r.code)).flatMap(r => {
+        const t = o.phieuBan.find(x => x.id === r.transactionId || x.receiptNumber === r.originalInvoice)
+        const h = t && (o.hoaDon ?? []).find(x => x.transactionId === t.id && laHoaDonBan(x))
+        const cuaPhieu = (x: any) => x.adjustReturnCode === r.code || (!x.adjustReturnCode && String(x.notes || '').split(/[\s,;:()"]+/).includes(r.code))
+        if (!h || o.hoaDon!.some(x => x.transactionId === t.id && x.invoiceType === 'ADJUSTMENT' && cuaPhieu(x))) return []
+        return [{ ...h, nguonDong: 'tra', receiptNumber: t.receiptNumber, txTotal: t.total, returnId: r.id, returnCode: r.code, returnStatus: r.status, refundAmount: r.totalRefund, returnDate: r.createdAt, returnRefundMethod: r.refundMethod, daDieuChinh: 0 }]
+    })
+    return undefined
+}
 
 export function themHangTra<T extends object>(gia: T, o: HangTraGia): T {
     const cu = gia as any
@@ -85,7 +107,6 @@ export function themHangTra<T extends object>(gia: T, o: HangTraGia): T {
     })
     /** Những câu tìm phiếu bán GỐC của phiếu trả, phiếu âm RF-, phiếu trả hết — còn lại là câu đọc phiếu bán của chính nơi đang kiểm. */
     const cuaHangTra = (w: any) => w?.status === 'returned' || w?.receiptNumber?.startsWith === 'RF-' || (Array.isArray(w?.OR) && !!w.OR[0]?.id)
-    const hoaDonBan = (h: any) => HOA_DON_CON_HIEU_LUC.includes(h.status) && !['ADJUSTMENT', 'RETURN'].includes(h.invoiceType)
 
     return {
         ...cu,
@@ -100,22 +121,9 @@ export function themHangTra<T extends object>(gia: T, o: HangTraGia): T {
         product: { ...cu.product, findMany: async (a: any = {}) => !cu.product?.findMany || (a.where?.id?.in && a.select?.costPrice) ? doc(() => o.hang ?? []).findMany(a) : cu.product.findMany(a) },
         eInvoice: { ...cu.eInvoice, findMany: async (a: any = {}) => a.where?.transactionId?.in ? doc(() => o.hoaDon ?? []).findMany(a) : cu.eInvoice.findMany(a) },
         $queryRawUnsafe: async (sql: string, ...ts: any[]) => {
-            if (sql.includes(`to_regclass('"EInvoice"')`)) return [{ co: !!o.hoaDon }]
-            // lib/doanhThuThue.tongPhieuBan
-            if (sql.includes(' AS san')) {
-                if (o.hongBan) throw new Error('The table `Transaction` does not exist')
-                if (!sql.includes(`'returned'`) || !sql.includes('t."transactionDate" >= $1')) throw new Error('tổng phiếu bán phải gồm phiếu khách trả hết và cắt kỳ theo ngày bán')
-                const ds = phieuBan().filter(t => TRANG_THAI_CO_DOANH_THU.includes(t.status) && khopWhere({ luc: t.transactionDate ?? t.createdAt }, { luc: { gte: ts[0], lte: ts[1] } }))
-                const tong = (x: any[]) => x.reduce((s, t) => s + (t.total || 0), 0)
-                return [{ tien: tong(ds), san: tong(ds.filter(t => DON_SAN.some(p => t.receiptNumber.startsWith(p)))) }]
-            }
-            // routes/einvoice.hoaDonCanDieuChinh(prisma, các mã phiếu trả): phiếu trả nào chưa có tờ điều chỉnh mang mã của nó
-            if (sql.includes('ro.code = ANY($1::text[])')) return (o.phieuTra ?? []).filter(r => ts[0].includes(r.code)).flatMap(r => {
-                const t = phieuBan().find(x => x.id === r.transactionId || x.receiptNumber === r.originalInvoice)
-                const h = t && (o.hoaDon ?? []).find(x => x.transactionId === t.id && hoaDonBan(x))
-                if (!h || o.hoaDon!.some(x => x.transactionId === t.id && x.invoiceType === 'ADJUSTMENT' && x.adjustReturnCode === r.code)) return []
-                return [{ ...h, nguonDong: 'tra', receiptNumber: t.receiptNumber, txTotal: t.total, returnId: r.id, returnCode: r.code, returnStatus: r.status, refundAmount: r.totalRefund, returnDate: r.createdAt, returnRefundMethod: r.refundMethod, daDieuChinh: 0 }]
-            })
+            if (o.hongBan && sql.includes(' AS san')) throw new Error('The table `Transaction` does not exist')
+            const kq = sqlHangTra(sql, ts, { phieuBan: phieuBan(), phieuTra: o.phieuTra ?? [], hoaDon: o.hoaDon })
+            if (kq) return kq
             if (!cu.$queryRawUnsafe) throw new Error('SQL lạ trong kho giả: ' + sql.slice(0, 80))
             return cu.$queryRawUnsafe(sql, ...ts)
         },

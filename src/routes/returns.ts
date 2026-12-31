@@ -4,11 +4,16 @@ import { moTaLoi } from '../lib/gomLoi'
 import { authMiddleware, getBranchFilter, AuthRequest, getBranchId, canAccessBranch } from '../middleware/auth'
 import { validate } from '../middleware/validate'
 import { requirePermission } from '../middleware/permissionMiddleware'
+import { cacheDel } from '../lib/cache'
+import { publishEvent } from '../lib/pubsub'
+import { emitEntityEvent, invoicePayload } from '../lib/webhookDispatch'
+import { huyPhieuTraBan, LoiHuyTra } from '../lib/huyPhieuTraBan'
+import { DA_VAO_KHO_HU, nhapHangHuKhachTra } from '../lib/hangHuKhachTra'
 import { CreateReturnSchema, UpdateReturnSchema } from '../schemas'
 import { nextCode } from '../lib/codeGenerator'
-import { adjustSellableStock, getOrCreateDefaultWarehouse } from '../lib/warehouseHelper'
+import { adjustSellableStock, getOrCreateDefaultWarehouse, khoHuHong } from '../lib/warehouseHelper'
 import { postReturnJournal, postReturnRestockCogs, refsOfReturn } from '../lib/autoJournalPurchase'
-import { lyDoChanPhieu, mocNgayVN, ngayVN, gioVN } from '../lib/nguonPhieu'
+import { docDauHuy, lyDoChanPhieu, mocNgayVN, ngayVN, gioVN } from '../lib/nguonPhieu'
 import {
     nguonThatCuaCacPhieuTra, dieuKienNguonTra, viecPhieuTra, lyDoKhoaPhieuTra, NHAN_NGUON_TRA, MOI_NGUON_TRA,
     TRANG_THAI_CHO_XU_LY, type NguonPhieuTra,
@@ -55,7 +60,8 @@ const kemNguon = (r: any, nguon: NguonPhieuTra) => ({
     nguon,
     nhanNguon: NHAN_NGUON_TRA[nguon],
     viec: viecPhieuTra(r, nguon),
-    lyDoKhoa: lyDoKhoaPhieuTra(nguon, r.code),
+    lyDoKhoa: r.status === 'cancelled' ? null : lyDoKhoaPhieuTra(nguon, r.code),
+    dauHuy: r.status === 'cancelled' ? docDauHuy(r.notes) : null,
 })
 
 /** Điều kiện lọc chung cho danh sách + thống kê (chi nhánh, nguồn, ngày VN, trạng thái, lý do, tìm). */
@@ -148,7 +154,7 @@ router.get('/stats', authMiddleware, requirePermission('returns.view'), async (r
         const where = AND.length ? { AND } : {}
         const rows: any[] = await prisma.returnOrder.findMany({
             where,
-            select: { id: true, code: true, status: true, reason: true, refundMethod: true, totalRefund: true, refundAmount: true, createdAt: true, channelId: true },
+            select: { id: true, code: true, status: true, reason: true, refundMethod: true, totalRefund: true, refundAmount: true, createdAt: true, channelId: true, transactionId: true },
             take: 20001,
         })
         const catBot = rows.length > 20000
@@ -338,6 +344,9 @@ router.post('/', authMiddleware, requirePermission('returns.create'), validate(C
         const caiDat = await prisma.storeSettings.findFirst({ select: { autoRestockOnReturn: true } }).catch(() => null)
         const tuNhapKho = !!caiDat?.autoRestockOnReturn
         if (tuNhapKho) await getOrCreateDefaultWarehouse(prisma, branchId)   // tạo trước, NGOÀI giao dịch
+        const laHu = (it: any) => it.productId && (it.condition === 'damaged' || it.condition === 'defective')
+        const khoHu = b.hangHuVaoKho && dong.some(laHu) ? await khoHuHong(prisma, branchId) : null
+        if (b.hangHuVaoKho && dong.some(laHu) && !khoHu) return res.status(409).json({ success: false, error: KHONG_CO_KHO_HU, code: 'KHONG_CO_KHO_HU' })
         const nguoi = await prisma.user.findUnique({ where: { id: req.user!.userId }, select: { name: true } }).catch(() => null)
         const now = new Date()
 
@@ -393,6 +402,12 @@ router.post('/', authMiddleware, requirePermission('returns.create'), validate(C
                         },
                     })
                     nhapLai.push({ id: it.id, productId: it.productId, productName: it.productName, quantity: it.quantity })
+                }
+            }
+            if (khoHu) {
+                for (const it of phieu.items.filter(laHu)) {
+                    await tx.returnItem.update({ where: { id: it.id }, data: { disposed: true } })
+                    await ghiHangKhongVaoTon(tx, phieu, it, khoHu, null, { userId: req.user!.userId, userName: nguoi?.name || 'Trả hàng' })
                 }
             }
             return phieu.id
@@ -601,8 +616,39 @@ router.post('/:id/restock', authMiddleware, requirePermission('returns.edit', 'r
     }
 })
 
+/**
+ * Hàng trả không vào tồn bán được của phiếu nhập tay: huỷ bỏ, hoặc (`khoHu`) thành lô của kho hư hỏng. Gọi TRONG giao dịch.
+ * Dấu thẻ kho theo MÃ PHIẾU TRẢ, số dương, KHÔNG đổi tồn (hàng chưa từng nhập lại kho): bộ cộng kho khi sàn hoàn tiền (services/daoPhieuDonHoanTien ›
+ * dongKhoConAm) cộng thẻ kho phiếu bán + các phiếu trả của đơn — thiếu dấu này là món đã huỷ bị cộng vào tồn bán được.
+ */
+async function ghiHangKhongVaoTon(tx: any, r: { id: string; code: string; originalInvoice: string; branchId?: string | null }, it: any, khoHu: string | null, lyDo: string | null, nguoi: { userId: string; userName: string }) {
+    const maLyDo = [it.returnReason, lyDo].filter(Boolean).join(' — ') || (it.condition === 'defective' ? 'Lỗi' : 'Hư hỏng')
+    if (khoHu) {
+        await tx.returnItem.update({ where: { id: it.id }, data: { condition: DA_VAO_KHO_HU, returnReason: maLyDo.slice(0, 500) } })
+        await nhapHangHuKhachTra(tx, khoHu, r, {
+            productId: it.productId, productName: it.productName || 'Unknown', sku: it.sku, soLuong: it.quantity, lyDo: maLyDo, branchId: r.branchId ?? null, ...nguoi,
+        })
+    }
+    if (it.productId) {
+        await tx.inventoryTransaction.create({
+            data: {
+                type: 'dispose', productId: it.productId, productName: it.productName || 'Unknown', productSku: it.sku || '',
+                quantity: it.quantity,
+                reason: khoHu ? `Hàng trả hư, chuyển kho hư hỏng — phiếu ${r.code} (${maLyDo.slice(0, 120)})`
+                    : `Huỷ hàng trả không dùng lại được — phiếu ${r.code}${lyDo ? ` (${lyDo.slice(0, 120)})` : ''}`,
+                referenceId: r.code, referenceType: 'sale_return_dispose',
+                unitPrice: it.unitPrice || 0,
+                branchId: r.branchId ?? null,
+                ...nguoi,
+            },
+        })
+    }
+}
+
+const KHONG_CO_KHO_HU = 'Cửa hàng chưa có kho hư hỏng — tạo kho loại «Hư hỏng» ở trang Kho Hàng rồi làm lại.'
+
 // ═══════════════════════════════════════════════════════════════════════════════
-//  POST /api/returns/:id/dispose — hàng trả hỏng, KHÔNG nhập kho (phiếu nhập tay)
+//  POST /api/returns/:id/dispose { itemIds, reason, vaoKhoHu } — hàng trả hỏng, KHÔNG nhập kho bán (phiếu nhập tay): bỏ hẳn hoặc đưa vào kho hư hỏng
 //
 //  Hàng chưa từng vào kho nên không trừ tồn, không ghi thẻ kho (bản trước ghi một dòng +SL "Nhập kho" trên thẻ
 //  mà tồn không đổi ⇒ số dư thẻ kho lệch). Ghi dấu trên phiếu: ai, lúc nào, bao nhiêu món, vì sao.
@@ -624,6 +670,12 @@ router.post('/:id/dispose', authMiddleware, requirePermission('returns.edit', 'r
         const canHuy = (r.items as any[]).filter(i => !i.restocked && !i.disposed &&
             (chonIds ? chonIds.includes(i.id) : (i.condition === 'damaged' || i.condition === 'defective')))
         const boQua = chonIds ? (r.items as any[]).filter(i => chonIds.includes(i.id) && i.restocked).length : 0
+        const khoHu = req.body?.vaoKhoHu === true ? await khoHuHong(prisma, r.branchId ?? null) : null
+        if (req.body?.vaoKhoHu === true) {
+            if (!khoHu) return res.status(409).json({ success: false, error: KHONG_CO_KHO_HU, code: 'KHONG_CO_KHO_HU' })
+            const chuaNoi = canHuy.find(i => !i.productId)
+            if (chuaNoi) return res.status(400).json({ success: false, error: `«${chuaNoi.productName}» chưa nối với mã hàng nào trong Kengi nên không đưa vào kho hư hỏng được — chọn «Bỏ hẳn» cho món này.` })
+        }
         const nguoi = await prisma.user.findUnique({ where: { id: req.user!.userId }, select: { name: true } }).catch(() => null)
 
         const daHuy = await prisma.$transaction(async (tx: any) => {
@@ -632,26 +684,11 @@ router.post('/:id/dispose', authMiddleware, requirePermission('returns.edit', 'r
                 const g = await tx.returnItem.updateMany({ where: { id: it.id, restocked: false, disposed: false }, data: { disposed: true } })
                 if (g.count !== 1) continue
                 kq.push(it)
-                /* Dấu thẻ kho theo MÃ PHIẾU TRẢ, số dương, KHÔNG đổi tồn (hàng chưa từng nhập lại kho): bộ cộng kho khi sàn hoàn
-                 * tiền (services/daoPhieuDonHoanTien › dongKhoConAm) cộng thẻ kho phiếu bán + các phiếu trả của đơn — thiếu dấu
-                 * này là món đã huỷ bị cộng vào tồn bán được. */
-                if (it.productId) {
-                    await tx.inventoryTransaction.create({
-                        data: {
-                            type: 'dispose', productId: it.productId, productName: it.productName || 'Unknown', productSku: it.sku || '',
-                            quantity: it.quantity,
-                            reason: `Huỷ hàng trả không dùng lại được — phiếu ${r.code}${reason ? ` (${String(reason).slice(0, 120)})` : ''}`,
-                            referenceId: r.code, referenceType: 'sale_return_dispose',
-                            unitPrice: it.unitPrice || 0,
-                            branchId: r.branchId ?? null,
-                            userId: req.user!.userId, userName: nguoi?.name || 'Trả hàng',
-                        },
-                    })
-                }
+                await ghiHangKhongVaoTon(tx, r, it, khoHu, reason ? String(reason).trim() : null, { userId: req.user!.userId, userName: nguoi?.name || 'Trả hàng' })
             }
             if (kq.length) {
                 const lyDo = reason ? `: ${String(reason).slice(0, 120)}` : ''
-                const dau = `[Huỷ hàng trả ${gioVN(new Date())} — ${nguoi?.name || req.user?.email || 'Người dùng'}: ${kq.map(i => `${i.productName} ×${i.quantity}`).join(', ')}${lyDo}]`
+                const dau = `[${khoHu ? 'Vào kho hư hỏng' : 'Huỷ hàng trả'} ${gioVN(new Date())} — ${nguoi?.name || req.user?.email || 'Người dùng'}: ${kq.map(i => `${i.productName} ×${i.quantity}`).join(', ')}${lyDo}]`
                 await tx.returnOrder.update({ where: { id: r.id }, data: { notes: `${r.notes ? r.notes + '\n' : ''}${dau}`.slice(0, 2000) } })
             }
             return kq
@@ -663,10 +700,39 @@ router.post('/:id/dispose', authMiddleware, requirePermission('returns.edit', 'r
             const sp = it.productId ? await prisma.product.findUnique({ where: { id: it.productId }, select: { costPrice: true } }) : null
             giaTri += (Number(it.quantity) || 0) * (sp ? Number(sp.costPrice) || 0 : Number(it.unitPrice) || 0)
         }
-        res.json({ success: true, data: { disposed: daHuy.length, total: r.items.length, giaTriHuy: Math.round(giaTri), boQuaViDaNhapKho: boQua } })
+        res.json({ success: true, data: { disposed: daHuy.length, total: r.items.length, giaTriHuy: Math.round(giaTri), boQuaViDaNhapKho: boQua, vaoKhoHu: !!khoHu } })
     } catch (err) {
         console.error('Dispose return items error:', moTaLoi(err))
         res.status(500).json({ success: false, error: 'Internal server error' })
+    }
+})
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  PUT /api/returns/:id/cancel { lyDo, dongYAmKho } — huỷ phiếu trả lập nhầm: đảo kho, nợ, tiền, sổ (lib/huyPhieuTraBan)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+router.put('/:id/cancel', authMiddleware, requirePermission('returns.edit', 'returns.delete'), async (req: AuthRequest, res: Response) => {
+    try {
+        const prisma = req.storePrisma! as any
+        const doc = await docPhieuTra(req, res)
+        if (!doc) return
+        const { r, nguon } = doc
+        const nguoi = await prisma.user.findUnique({ where: { id: req.user!.userId }, select: { name: true } }).catch(() => null)
+        const { phieu, ban } = await huyPhieuTraBan(prisma, r, nguon, {
+            userId: req.user!.userId, userName: nguoi?.name || req.user?.email || 'Người dùng', lyDo: req.body?.lyDo, dongYAmKho: req.body?.dongYAmKho === true,
+        })
+
+        const cuaHang = req.user?.storeSchema || 'default'
+        for (const mau of [`${cuaHang}:*:transactions:*`, `${cuaHang}:*:dashboard:*`, `${cuaHang}:dashboard:*`]) cacheDel(mau).catch(() => { })
+        if (ban) {
+            publishEvent(req.user?.storeSchema, 'transaction:return_cancelled', { id: ban.id, receiptNumber: ban.receiptNumber, returnCode: r.code }, getBranchId(req)).catch(() => { })
+            emitEntityEvent(prisma, 'invoice.updated', { ...invoicePayload(ban), changeType: 'return_cancel', returnCode: r.code }, req.user?.storeSchema).catch(() => { })
+        }
+        res.json({ success: true, data: { ...kemNguon(phieu, nguon), phieuBan: ban ? { id: ban.id, receiptNumber: ban.receiptNumber, status: ban.status } : null } })
+    } catch (err) {
+        if (err instanceof LoiHuyTra) return res.status(err.ma).json({ success: false, error: err.message, ...(err.code ? { code: err.code } : {}), ...(err.them || {}) })
+        console.error('Cancel return error:', moTaLoi(err))
+        res.status(500).json({ success: false, error: 'Không huỷ được phiếu trả — chưa có gì thay đổi, thử lại sau.' })
     }
 })
 

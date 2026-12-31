@@ -494,6 +494,8 @@ export const CreateReturnSchema = z.object({
     })).min(1, 'Phải có ít nhất 1 sản phẩm'),
     totalRefund: z.number().min(0).default(0),
     notes: z.string().max(1000).optional().nullable(),
+    /** Món «Hư hỏng» / «Lỗi» vào kho hư hỏng ngay lúc lập phiếu (lib/hangHuKhachTra) */
+    hangHuVaoKho: z.boolean().optional().nullable(),
 })
 
 // 02/12/2026: thêm `status` — thiếu nó thì validate() gọt mất trường, Duyệt / Từ chối báo thành công mà không đổi gì

@@ -105,6 +105,11 @@ async function main() {
         lech.phieuTra = [phieuTraGia('RT-1', t1, new Date('2026-08-20T03:00:00Z'), 44_000_000)]
         const co = (h: any) => h.canCu.some((c: any) => c.ma === 'so-lieu-khong-trung-thuc')
         ok('khách trả 40tr chưa có tờ điều chỉnh, tờ khai giữ đủ 200tr ⇒ không dựng căn cứ ấn định', !co(await moPhongAnDinh(fakePrisma(lech), KY)))
+        const kd = khoSach(), luc = new Date('2026-08-20T03:00:00Z'), p = (id: string, status: string) => ({ id, receiptNumber: id, status, total: 100_000_000, createdAt: new Date('2026-08-06') })
+        kd.transactions = [...kd.transactions, p('t2', 'returned'), p('t3', 'completed')]
+        kd.phieuTra = [phieuTraGia('RT-2', kd.transactions[1], luc, 100_000_000), phieuTraGia('RT-3', kd.transactions[2], luc, 30_000_000)]
+        const thieuHd = (await moPhongAnDinh(fakePrisma(kd), KY)).canCu.find((c: any) => c.ma === 'ban-khong-xuat-hoa-don')
+        ok('phiếu chưa hoá đơn: khách trả hết thì thôi, trả một phần thì chỉ tính 70tr khách còn giữ', /^1 phiếu/.test(thieuHd?.dauHieu || '') && /70\.000\.000/.test(thieuHd!.dauHieu), thieuHd?.dauHieu)
         ok('… tờ khai thiếu thật 100tr ⇒ vẫn dựng', co(await moPhongAnDinh(fakePrisma({ ...lech, declaration: { ...lech.declaration, ct29: 100_000_000 } }), KY)))
     }
 

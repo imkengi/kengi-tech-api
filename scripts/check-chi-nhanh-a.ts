@@ -239,7 +239,7 @@ async function main() {
         && /tonHienTai = Number\(dongTon\?\.quantity \?\? 0\)/.test(the))
     ca('C7 thẻ kho lọc từ ngày: số dư ĐẦU KỲ = tổng các dòng trước ngày bắt đầu, cùng bộ lọc (bỏ điều kiện ngày)',
         /const \{ createdAt: _boNgay, \.\.\.dieuKienKhac \} = where/.test(the)
-        && /where: \{ \.\.\.dieuKienKhac, createdAt: \{ lt: new Date\(startDate as string\) \} \}/.test(the)
+        && /where: \{ \.\.\.dieuKienKhac, type: \{ not: 'dispose' \}, createdAt: \{ lt: new Date\(startDate as string\) \} \}/.test(the)
         && /let runningBalance = dauKy/.test(the) && /openingBalance: dauKy,/.test(the))
     ca('C8 reindex: dòng không gắn chi nhánh = chi nhánh CHÍNH, không phải chi nhánh người bấm',
         /const fallbackBranchId: string \| null = null/.test(inv) && !/const fallbackBranchId = getBranchId\(req\)/.test(inv))

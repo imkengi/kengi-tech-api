@@ -4503,6 +4503,8 @@ router.post('/migrate', async (_req: Request, res: Response) => {
                  * ghi nhan that, tach khoi restocked vi mot mon chi duoc di MOT
                  * trong hai duong. */
                 await (sp as any).$executeRawUnsafe(`ALTER TABLE "ReturnItem" ADD COLUMN IF NOT EXISTS "disposed" BOOLEAN NOT NULL DEFAULT false`)
+                // Dong hang tren phieu ban ma mon tra / mon giam gia thuoc ve (31/12/2026). Phieu cu de trong, suy theo don gia nhu truoc.
+                await (sp as any).$executeRawUnsafe(`ALTER TABLE "ReturnItem" ADD COLUMN IF NOT EXISTS "dongId" TEXT`)
 
                 /* Ban phan tich AI da luu (2026-08-14).
                  * Moi luot chay tro ly ton 30-60 giay cho va ton han muc Gemini

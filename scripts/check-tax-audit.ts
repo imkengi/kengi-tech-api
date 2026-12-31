@@ -324,6 +324,8 @@ async function main() {
         const h = await kiemTraThue(fakePrisma(k), KY)
         const c = lay(h, 'ban-duoi-gia-von')
         kiemTra('Bắt bán dưới giá vốn, đúng 1 dòng lỗ 100k', !!c && c.soLuong === 1 && c.tienRuiRo === 100_000, JSON.stringify(c?.tienRuiRo))
+        k.transactions[0].status = 'returned'
+        kiemTra('… khách trả hết phiếu đó rồi ⇒ không còn dòng nào bán lỗ', !co(await kiemTraThue(fakePrisma(k), KY), 'ban-duoi-gia-von'))
     }
 
     // ── 13. Hồ sơ khai thuế quá hạn ────────────────────────────────────────

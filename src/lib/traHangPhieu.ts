@@ -296,6 +296,7 @@ export interface PhieuTraDeNhan {
     refundMethod?: string | null
     reason?: string | null
     status?: string | null
+    transactionId?: string | null
 }
 
 /** Nguồn của phiếu trả — hàm thuần, chỉ nhìn các trường trên dòng. */
@@ -303,7 +304,8 @@ export function nguonPhieuTra(r: PhieuTraDeNhan): NguonPhieuTra {
     const code = String(r?.code || '')
     if (r?.channelId || r?.refundMethod === 'platform_refund' || code.startsWith('RTN-')) return 'san'
     if (r?.reason === LY_DO_TRA_KIOTVIET) return 'kiotviet'
-    if (r?.status === 'completed') return 'quay'
+    // Phiếu ở quầy đã huỷ (31/12/2026) không còn 'completed': nhận ra nhờ gắn với phiếu bán, phiếu nhập tay thì không gắn phiếu nào
+    if (r?.status === 'completed' || (r?.status === 'cancelled' && r.transactionId)) return 'quay'
     return 'nhap_tay'
 }
 
@@ -334,18 +336,19 @@ export function dieuKienNguonTra(chuoi: unknown): any | null {
             { NOT: { code: { startsWith: 'RTN-' } } },
         ],
     }
+    const taiQuay = { OR: [{ status: 'completed' }, { status: 'cancelled', transactionId: { not: null } }] }
     const mot = (n: NguonPhieuTra): any => {
         switch (n) {
             case 'san': return laSan
             case 'kiotviet': return { AND: [khongSan, { reason: LY_DO_TRA_KIOTVIET }] }
-            case 'quay': return { AND: [khongSan, { NOT: { reason: LY_DO_TRA_KIOTVIET } }, { status: 'completed' }] }
-            case 'nhap_tay': return { AND: [khongSan, { NOT: { reason: LY_DO_TRA_KIOTVIET } }, { NOT: { status: 'completed' } }] }
+            case 'quay': return { AND: [khongSan, { NOT: { reason: LY_DO_TRA_KIOTVIET } }, taiQuay] }
+            case 'nhap_tay': return { AND: [khongSan, { NOT: { reason: LY_DO_TRA_KIOTVIET } }, { NOT: taiQuay }] }
         }
     }
     return ds.length === 1 ? mot(ds[0]) : { OR: ds.map(mot) }
 }
 
-export type ViecPhieuTra = 'duyet' | 'tu_choi' | 'hoan_tien' | 'nhap_kho' | 'huy_hang' | 'xoa'
+export type ViecPhieuTra = 'duyet' | 'tu_choi' | 'hoan_tien' | 'nhap_kho' | 'huy_hang' | 'xoa' | 'huy_phieu'
 export const TRANG_THAI_CHO_XU_LY = ['pending', 'approved', 'processing']
 
 /** Việc bấm được trên phiếu trả — để giao diện chỉ hiện nút làm được (máy chủ vẫn chặn lại lần nữa). */
@@ -369,6 +372,8 @@ export function viecPhieuTra(
         nhap_kho: tay && !PHIEU_TRA_KHONG_TINH.includes(st) && conHang,
         huy_hang: tay && !PHIEU_TRA_KHONG_TINH.includes(st) && conHang,
         xoa: tay && (st === 'pending' || st === 'rejected') && chuaDung,
+        // tiền, kho, sổ đã ghi xong ⇒ không xoá mà huỷ: đảo lại tất cả, phiếu còn nguyên để tra (lib/huyPhieuTraBan)
+        huy_phieu: (n === 'quay' && st === 'completed') || (tay && (st === 'refunded' || st === 'exchanged')),
     }
 }
 
@@ -376,7 +381,7 @@ export function viecPhieuTra(
 export function lyDoKhoaPhieuTra(n: NguonPhieuTra, code?: string | null): string | null {
     const so = code ? `Phiếu ${code}` : 'Phiếu này'
     switch (n) {
-        case 'quay': return `${so} lập từ Trả hàng ở Giao dịch / POS — tiền hoàn, trừ nợ, kho và sổ đã ghi xong lúc trả. Sai thì trả / bán lại ở POS, không sửa ở đây.`
+        case 'quay': return `${so} lập từ Trả hàng ở Giao dịch / POS — tiền hoàn, trừ nợ, kho và sổ đã ghi xong lúc trả nên không sửa từng phần được. Lập nhầm thì bấm «Huỷ phiếu trả» rồi lập lại.`
         case 'kiotviet': return `${so} đồng bộ từ KiotViet — xử lý trên KiotViet, Kengi tự cập nhật theo (KiotViet giữ tồn kho và công nợ).`
         case 'san': return `${so} là vụ trả hàng trên sàn — trạng thái do sàn quyết; hàng hoàn về xử lý ở Bán hàng online › Trả hàng (trạm quay nhận hàng, kho hư hỏng, khiếu nại).`
         default: return null
