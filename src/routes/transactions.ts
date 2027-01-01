@@ -30,6 +30,7 @@ import { emitStockChanged, webhooksActive, emitEntityEvent, invoicePayload } fro
 import { moTaLoi } from '../lib/gomLoi'
 import { docNgayThuPhieuRiengKV } from '../lib/phieuThuKiotViet'
 import { noBiDatLai, noGoDuoc } from '../lib/noCuaPhieu'
+import { chuyenTheoPhieuMoi, donGiaoTheoSang } from '../lib/theoPhieuSua'
 import { traDonGiaoVePhieuGoc } from './shipping'
 import { xemGiaVon, boGiaVonPhieuBan } from '../lib/anTruongTheoQuyen'
 
@@ -813,7 +814,7 @@ router.get('/luot-ban/:ma', authMiddleware, requirePermission('pos.create_order'
             return
         }
         const p = await timPhieuLuot(req.storePrisma!, ma)
-        res.json({ success: true, data: { hoTro: true, phieu: p && duocXemPhieuLuot(req, p) ? tomTatPhieuLuot(p) : null } })
+        res.json({ success: true, data: { hoTro: true, phieu: p && duocXemPhieuLuot(req, p) ? await tomTatPhieuLuot(req.storePrisma, p) : null } })
     } catch (err) {
         console.error('Sale attempt probe error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })
@@ -1092,10 +1093,13 @@ router.post('/', authMiddleware, requirePermission('pos.create_order'), validate
 /** Phiếu của một lượt bán: mã lượt chính là khoá chính của phiếu (lib/luotBan.ts). */
 const timPhieuLuot = (prisma: any, ma: string) => prisma.transaction.findUnique({ where: { id: ma }, include: { items: true, payments: true } })
 const duocXemPhieuLuot = (req: AuthRequest, p: any) => !p.branchId || canAccessBranch(req, p.branchId)
-const tomTatPhieuLuot = (p: any) => ({
+/** Quầy thấy `donGiaoTheo` (kể cả null) là biết bảo hành, đơn giao của phiếu gốc đã theo sang, khỏi gọi POST /:id/revise như với máy chủ cũ */
+const kemDonGiaoTheo = async (prisma: any, p: any) => (p.revisionOfId ? { donGiaoTheo: await donGiaoTheoSang(prisma, p) } : {})
+const tomTatPhieuLuot = async (prisma: any, p: any) => ({
     id: p.id, receiptNumber: p.receiptNumber, total: p.total, amountReceived: p.amountReceived, status: p.status, createdAt: p.createdAt.toISOString(),
     // huỷ vì đã được sửa thành phiếu khác thì hàng vẫn bán rồi: quầy không được mời lập phiếu mới
     thayBang: p.status === 'voided' ? soPhieuSuaThanh(p.notes) : null,
+    ...await kemDonGiaoTheo(prisma, p),
 })
 
 /** Lượt bán này đã vào sổ ở lần gửi trước ⇒ trả lời luôn bằng phiếu đó, không ghi nữa. true = đã trả lời; false = chưa có phiếu nào của lượt này. */
@@ -1110,7 +1114,7 @@ async function traPhieuLuotDaCo(req: AuthRequest, res: Response): Promise<boolea
     }
     if (!(await laLuotDaGhi(req.storePrisma, daCo, req.body))) {
         res.status(409).json({
-            success: false, code: 'LUOT_DA_GHI', data: tomTatPhieuLuot(daCo),
+            success: false, code: 'LUOT_DA_GHI', data: await tomTatPhieuLuot(req.storePrisma, daCo),
             error: `Lần bấm trước đã lưu thành phiếu ${daCo.receiptNumber} (${Math.round(daCo.total).toLocaleString('vi-VN')}đ). Giỏ hàng đã đổi sau đó nên chưa lưu thêm.`,
         })
         return true
@@ -1119,6 +1123,7 @@ async function traPhieuLuotDaCo(req: AuthRequest, res: Response): Promise<boolea
         success: true,
         data: {
             ...boGiaVonPhieuBan(daCo),
+            ...await kemDonGiaoTheo(req.storePrisma, daCo),
             daCo: true,
             createdAt: daCo.createdAt.toISOString(),
             transactionDate: (daCo.transactionDate || daCo.createdAt).toISOString(),
@@ -1127,13 +1132,46 @@ async function traPhieuLuotDaCo(req: AuthRequest, res: Response): Promise<boolea
     return true
 }
 
+/** Phiếu `goc` vừa được thay bằng phiếu `moi`: ghi nhật ký hoạt động, báo các máy đang mở. */
+async function ghiDaThayPhieu(
+    req: AuthRequest, goc: any, moi: { id: string; receiptNumber: string }, theo: { baoHanh: number; phieuTra: number; donGiao: number }, tenNguoi?: string, duongCu = false,
+) {
+    await req.storePrisma!.auditLog.create({
+        data: {
+            userId: req.user!.userId,
+            userName: tenNguoi || 'Admin',
+            action: 'revise',
+            entity: 'Transaction',
+            entityId: goc.id,
+            details: JSON.stringify({
+                oldReceipt: goc.receiptNumber,
+                newReceipt: moi.receiptNumber,
+                newTransactionId: moi.id,
+                warrantiesTransferred: theo.baoHanh,
+                returnOrdersTransferred: theo.phieuTra,
+                shippingOrdersTransferred: theo.donGiao,
+                duongCu,
+            }),
+        },
+    }).catch(() => { })
+    publishEvent(req.user?.storeSchema, 'transaction:revised', {
+        oldId: goc.id, oldReceipt: goc.receiptNumber, newId: moi.id, newReceipt: moi.receiptNumber,
+    }, getBranchId(req)).catch(() => { })
+}
+/** Webhook ra ngoài. Gọi SAU 'invoice.created' của phiếu mới, kẻo nơi nhận thấy «đã sửa» của một phiếu nó chưa biết. */
+const webhookDaThayPhieu = (req: AuthRequest, goc: any, moi: { id: string; receiptNumber: string }) => emitEntityEvent(req.storePrisma!, 'invoice.updated', {
+    id: moi.id, receiptNumber: moi.receiptNumber,
+    previousReceiptNumber: goc.receiptNumber, status: 'revised',
+    changeType: 'revise', branchId: goc.branchId ?? null,
+}, req.user?.storeSchema).catch(() => { })
+
 /** Ghi một phiếu bán (POST / và POST /ngoai-tuyen). Chỉ BanNgoaiTuyenSchema cho qua receiptNumber / transactionDate.
  *  `nguoiLap` = người đứng tên phiếu khi không phải người đang gọi (gửi thay phiếu bán lúc mất mạng); thẻ kho, nợ vẫn ghi người gọi. */
 async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string; name: string } | null) {
     try {
         const prisma = req.storePrisma!
         const branchId = getBranchId(req)
-        const { items, payments, appliedPromotionIds, ...txData } = req.body
+        const { items, payments, appliedPromotionIds, phiGiao, ...txData } = req.body
 
         if (!items || !Array.isArray(items) || items.length === 0) {
             res.status(400).json({ success: false, error: 'Items are required' })
@@ -1463,6 +1501,7 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
         // Lỗi ở bất kỳ bước nào → rollback hết (hết hàng trả 409, không nuốt lỗi).
         // Retry tối đa 5 lần khi số phiếu revision đụng unique (2 revise đồng thời).
         let transaction: any
+        let theoGoc = { baoHanh: 0, phieuTra: 0, donGiao: 0 }
         for (let attempt = 0; ; attempt++) {
             createData.receiptNumber = receiptNumber
             try {
@@ -1808,7 +1847,10 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
 
                     /* Xoá nợ phiếu gốc SAU khi ghi nợ phiếu mới (28/12/2026): có lúc xoá chỉ trừ tới 0. Khách đã trả bằng «Thu nợ» theo khách
                      * thì nợ khách nhỏ hơn nợ còn treo của phiếu gốc ⇒ xoá trước là mất phần đã trả, phiếu mới ghi nợ lại đủ, khách nợ lần hai. */
-                    if (gocXoaNo) await xoaNoPhieuHuy(tx, gocXoaNo, gocChiToi0, gocXoaNo.customerId === txData.customerId ? debtAmount : 0)
+                    if (gocXoaNo) {
+                        await xoaNoPhieuHuy(tx, gocXoaNo, gocChiToi0, gocXoaNo.customerId === txData.customerId ? debtAmount : 0)
+                        theoGoc = await chuyenTheoPhieuMoi(tx, gocXoaNo, created, phiGiao)
+                    }
 
                     // Bút toán tự động (doanh thu/VAT/giá vốn) — cùng transaction khi bật.
                     // Helper tự bỏ qua ref đã tồn tại (idempotent theo SALE-/VAT-/COGS-...).
@@ -1855,6 +1897,7 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
         if (revisionSource) {
             await reverseJournalEntriesForTransaction(prisma, revisionSource.receiptNumber, { branchId: revisionSource.branchId ?? null, userId: req.user!.userId })
                 .catch((e: any) => console.error(`[cap-nhat-phieu] Đảo bút toán HỎNG cho ${revisionSource.receiptNumber} — sổ còn doanh thu của phiếu đã huỷ do cập nhật:`, moTaLoi(e)))
+            await ghiDaThayPhieu(req, revisionSource, transaction, theoGoc, user?.name)
         }
 
         // Increment bundle soldCount for any bundles included in the order (best-effort)
@@ -1935,6 +1978,7 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
             success: true,
             data: {
                 ...boGiaVonPhieuBan(transaction),
+                ...await kemDonGiaoTheo(prisma, transaction),
                 createdAt: transaction.createdAt.toISOString(),
                 transactionDate: transaction.transactionDate?.toISOString() || transaction.createdAt.toISOString(),
             },
@@ -1951,6 +1995,7 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
                     if (cust) invPayload = { ...invPayload, customerCode: cust.code, customerPhone: cust.phone, customerEmail: cust.email }
                 }
                 emitEntityEvent(prisma, 'invoice.created', invPayload, req.user?.storeSchema).catch(() => { })
+                if (revisionSource) webhookDaThayPhieu(req, revisionSource, transaction)
                 // stock.changed — chỉ dòng ĐÃ ĐỔI Product.stock: đơn thường mọi dòng; đơn xe chỉ dòng dịch vụ
                 // (hàng hoá trên xe đã trừ Product.stock lúc chất xe).
                 const dongDoiTon = itemsWithConversion.filter((i: any) => !isVanSale || laDichVu(productMap.get(i.productId)))
@@ -3285,71 +3330,20 @@ router.post('/:id/revise', authMiddleware, requirePermission('pos.create_order')
             console.warn('[Revision] Could not set revisionOfId:', moTaLoi(revLinkErr))
         }
 
-        // 6. Transfer warranties from old transaction to new one
-        let warrantyCount = 0
+        // 6. Bảo hành, phiếu trả hàng, đơn giao của phiếu gốc theo sang phiếu mới. Phiếu lập kèm revisionOfId thì đã theo sang lúc lưu, ở đây không còn gì
+        let theo = { baoHanh: 0, phieuTra: 0, donGiao: 0 }
         try {
-            const result = await prisma.warranty.updateMany({
-                where: { transactionId: sourceId },
-                data: { transactionId: phieuMoi.id },
-            })
-            warrantyCount = result.count
-        } catch (wErr) {
-            console.warn('[Revision] Warranty transfer failed:', moTaLoi(wErr))
+            theo = await chuyenTheoPhieuMoi(prisma, existing, phieuMoi)
+            if (theo.donGiao) theo.donGiao -= await traDonGiaoVePhieuGoc(prisma, phieuMoi.id)
+        } catch (e) {
+            console.error(`[cap-nhat-phieu] không chuyển được bảo hành / đơn giao ${existing.receiptNumber} → ${newReceiptNumber}:`, moTaLoi(e))
         }
 
-        // 6b. Transfer return orders from old transaction to new one
-        let returnOrderCount = 0
-        try {
-            const result = await prisma.returnOrder.updateMany({
-                where: { transactionId: sourceId },
-                data: {
-                    transactionId: phieuMoi.id,
-                    originalInvoice: newReceiptNumber,
-                },
-            })
-            returnOrderCount = result.count
-            if (returnOrderCount > 0) {
-                console.log(`[Revision] ${returnOrderCount} return order(s) re-linked: ${existing.receiptNumber} → ${newReceiptNumber}`)
-            }
-        } catch (roErr) {
-            console.warn('[Revision] Return order transfer failed (non-critical):', moTaLoi(roErr))
+        // 7. Nhật ký + báo ra ngoài: lúc lưu phiếu mới đã báo rồi thì thôi
+        if (!daHuyKhiBan || theo.baoHanh + theo.phieuTra + theo.donGiao > 0) {
+            await ghiDaThayPhieu(req, existing, phieuMoi, theo, user?.name, !daHuyKhiBan)
+            webhookDaThayPhieu(req, existing, phieuMoi)
         }
-
-        // 6c. Đơn giao đang gắn phiếu gốc đi theo phiếu mới — trang Giao hàng đọc số hoá đơn, món hàng, trạng thái qua transactionId;
-        // để lại thì tài xế cầm đơn của một hoá đơn đã huỷ
-        let shippingOrderCount = 0
-        try {
-            const result = await prisma.shippingOrder.updateMany({
-                where: { transactionId: sourceId },
-                data: { transactionId: phieuMoi.id },
-            })
-            shippingOrderCount = result.count
-            if (shippingOrderCount) shippingOrderCount -= await traDonGiaoVePhieuGoc(prisma, phieuMoi.id)
-        } catch (soErr) {
-            console.warn('[Revision] Shipping order transfer failed (non-critical):', moTaLoi(soErr))
-        }
-
-        // 7. Audit log
-        try {
-            await prisma.auditLog.create({
-                data: {
-                    userId: req.user!.userId,
-                    userName: user?.name || 'Admin',
-                    action: 'revise',
-                    entity: 'Transaction',
-                    entityId: sourceId,
-                    details: JSON.stringify({
-                        oldReceipt: existing.receiptNumber,
-                        newReceipt: newReceiptNumber,
-                        newTransactionId: phieuMoi.id,
-                        warrantiesTransferred: warrantyCount,
-                        returnOrdersTransferred: returnOrderCount,
-                        shippingOrdersTransferred: shippingOrderCount,
-                        duongCu: !daHuyKhiBan,
-                    }),
-                },
-            })
-        } catch { }
 
         cacheDel(`${req.user?.storeSchema || 'default'}:*:transactions:*`).catch(() => { })
         // Số liệu tổng quan/báo cáo đọc từ cache dashboard (TTL 300s). Đơn đổi mà
@@ -3357,7 +3351,7 @@ router.post('/:id/revise', authMiddleware, requirePermission('pos.create_order')
         // vì máy chủ vẫn trả bản cache (25/08/2026: "bấm mà không cập nhật data mới").
         cacheDel(`${req.user?.storeSchema || 'default'}:*:dashboard:*`).catch(() => { })
         cacheDel(`${req.user?.storeSchema || 'default'}:dashboard:*`).catch(() => { })
-        console.log(`📝 Transaction ${existing.receiptNumber} revised → ${newReceiptNumber} (${warrantyCount} warranties transferred${daHuyKhiBan ? '' : ', đường cũ: huỷ + hoàn kho tại đây'})`)
+        console.log(`📝 Transaction ${existing.receiptNumber} revised → ${newReceiptNumber} (${theo.baoHanh} warranties transferred${daHuyKhiBan ? '' : ', đường cũ: huỷ + hoàn kho tại đây'})`)
 
         // Đảo bút toán hóa đơn CŨ (#4): revise = hủy đơn cũ + tạo đơn mới. Đơn mới đã
         // post bút toán riêng; đơn cũ phải đảo để GL không cộng dồn 2 lần.
@@ -3367,28 +3361,13 @@ router.post('/:id/revise', authMiddleware, requirePermission('pos.create_order')
              * lên Nhật ký lỗi của trang quản trị mà còn đi sửa (20/08/2026). */
             .catch((e: any) => console.error(`[huy-phieu] Đảo bút toán HỎNG cho ${existing.receiptNumber} — sổ còn doanh thu của phiếu đã huỷ:`, moTaLoi(e)))
 
-        // Publish realtime event
-        publishEvent(req.user?.storeSchema, 'transaction:revised', {
-            oldId: sourceId,
-            oldReceipt: existing.receiptNumber,
-            newId: phieuMoi.id,
-            newReceipt: newReceiptNumber,
-        }, branchId).catch(() => { })
-
-        // Webhook đầu ra: thay đổi hóa đơn (sửa → sinh phiếu mới)
-        emitEntityEvent(prisma, 'invoice.updated', {
-            id: phieuMoi.id, receiptNumber: newReceiptNumber,
-            previousReceiptNumber: existing.receiptNumber, status: 'revised',
-            changeType: 'revise', branchId: existing.branchId ?? null,
-        }, req.user?.storeSchema).catch(() => { })
-
         res.json({
             success: true,
             data: {
                 oldReceiptNumber: existing.receiptNumber,
                 newReceiptNumber,
                 newTransactionId: phieuMoi.id,
-                warrantiesTransferred: warrantyCount,
+                warrantiesTransferred: theo.baoHanh,
             },
         })
     } catch (err) {

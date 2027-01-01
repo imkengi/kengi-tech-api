@@ -306,7 +306,7 @@ function taoPrismaGia(db: Db) {
             findFirst: () => ({ id: 'xe1', code: 'XE01', name: 'Xe tải nhỏ', licensePlate: '51C-12345', status: 'available', branchId: CN }),
             update: () => ({}),
         },
-        returnOrder: { findFirst: () => null },
+        returnOrder: { findFirst: () => null, updateMany: () => ({ count: 0 }) },
         journalEntry: { findMany: () => [] },
         auditLog: { create: () => ({}) },
         webhookEndpoint: { findMany: () => [] },

@@ -94,6 +94,9 @@ export const CreateTransactionSchema = z.object({
     // Cập nhật phiếu: số đã thu + trạng thái của phiếu gốc mà máy bán đang nhìn thấy (28/12/2026). Phiếu gốc trong sổ đã khác ⇒ 409
     // PHIEU_GOC_DA_DOI, không ghi gì. Không gửi ⇒ không so.
     phieuGocThay: z.object({ daThu: z.number(), trangThai: z.string() }).optional().nullable(),
+    // Cập nhật phiếu: phí giao nằm trong phiếu gốc và phiếu mới. Gửi ⇒ đơn giao còn mở theo sang thì đổi phí giao, thu hộ theo phiếu mới
+    // (lib/theoPhieuSua.ts). Không gửi ⇒ để nguyên hai số đó.
+    phiGiao: z.object({ cu: z.number().min(0), moi: z.number().min(0) }).optional().nullable(),
     // Nhân viên được tính doanh số (khác người bấm máy). THIẾU dòng này thì validate() CẮT IM LẶNG trường web/PC
     // gửi lên ⇒ từ 15/08/2026 mọi phiếu đều ghi công cho người bấm máy. Route tự tra lại id trong DB (nhân viên
     // còn làm của cửa hàng) — không tin tên client gửi. Bộ soát: scripts/check-txdata-zod.ts.

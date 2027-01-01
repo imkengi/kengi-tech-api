@@ -93,7 +93,7 @@ function cuaHang(o: Tuy = {}) {
         },
         debtEntry: { create: () => ({}), findMany: () => [], findFirst: () => null },
         journalEntry: { findMany: () => [], create: () => ({}) },
-        returnOrder: { findFirst: () => null, findMany: () => [] },
+        returnOrder: { findFirst: () => null, findMany: () => [], updateMany: () => ({ count: 0 }) },
         payment: { findMany: () => [] },
         kiotVietConfig: { findUnique: () => null, findFirst: () => null },
         onlineOrder: { findFirst: () => null, findMany: () => [] },

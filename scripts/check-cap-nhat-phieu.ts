@@ -16,7 +16,7 @@
  * 28/12/2026: khách trả nợ bằng «Thu nợ» theo khách thì nợ khách giảm mà phiếu vẫn ghi còn nợ ⇒ cập nhật phiếu đó phải giữ nguyên khoản đã trả,
  * ở lại đúng người đã trả. Mục 9 chạy cả chuỗi bán → thu nợ → cập nhật, so nợ khách, sổ nợ, TK 131 và Dòng Tiền. Mục 10 tới 12: cùng luật đó
  * (lib/noCuaPhieu.ts) cho nút Huỷ, Trả hàng, thu tiền trên chính phiếu, giảm giá sau bán; số dư do KiotViet, MISA đặt lại thì chỉ trừ tới 0. Mục 15: nhập Excel
- * khách hàng, nhà cung cấp không được tự đưa nợ về 0.
+ * khách hàng, nhà cung cấp không được tự đưa nợ về 0. Mục 16: bảo hành, đơn giao theo sang phiếu mới ngay lúc lưu, tiền thu hộ đi theo.
  *
  * Không DB: chạy requirePermission + validate + handler THẬT với storePrisma giả (bỏ authMiddleware, gắn sẵn req.user).
  */
@@ -41,6 +41,9 @@ const cacBuoc = (router: any, method: string, duong: string): Function[] =>
     router.stack.find((l: any) => l.route?.path === duong && l.route.methods[method])?.route.stack.map((l: any) => l.handle) || []
 
 type Ghi = { ten: string; a: any }
+
+/** lib/theoPhieuSua.ts hỏi cửa hàng có bảng bảo hành, bảng đơn giao chưa */
+const coBang = (sql: string) => (sql.includes('to_regclass') ? [{ baoHanh: true, donGiao: true }] : [])
 
 /** `where` của Prisma, so thật như Postgres. Phép chưa khai ở đây ⇒ ném lỗi, không đoán. */
 const PHEP: Record<string, (x: any, y: any) => boolean> = {
@@ -116,10 +119,11 @@ function taoPrismaGia(goc: any, o: { huyDuoc?: boolean; traTruoc?: any; khach?: 
         get: (_m, model: string) => {
             if (model === 'then') return undefined
             if (model === '$executeRawUnsafe') return async () => 0
-            if (model === '$queryRawUnsafe' || model === '$queryRaw') return async () => []
+            if (model === '$queryRawUnsafe' || model === '$queryRaw') return async (sql: any) => coBang(String(sql))
             if (model === '$transaction') return async (fn: any) => {
                 ghi.push({ ten: '$transaction', a: null })
-                try { return await fn(new Proxy({}, { get: (_t, m: string) => (m === 'then' ? undefined : moHinh(m)) })) } catch (e) { ghi.push({ ten: 'LÙI', a: null }); throw e }
+                const tx = new Proxy({}, { get: (_t, m: string) => (m === 'then' ? undefined : m === '$queryRawUnsafe' ? async (sql: string) => coBang(sql) : moHinh(m)) })
+                try { return await fn(tx) } catch (e) { ghi.push({ ten: 'LÙI', a: null }); throw e }
             }
             return moHinh(model)
         },
@@ -138,7 +142,7 @@ async function goi(method: 'post' | 'put', duong: string, body: any, goc: any, o
 async function chayRoute(prisma: any, method: 'post' | 'put' | 'delete', duong: string, body: any, id?: string, user: any = {}, router: any = transactionsRouter): Promise<{ ma: number; than: any }> {
     const buoc = cacBuoc(router, method, duong)
     const req: any = {
-        params: { id }, headers: {}, method: 'POST', originalUrl: '/api/transactions', body,
+        params: { id, ma: id }, headers: {}, method: 'POST', originalUrl: '/api/transactions', body,
         storePrisma: prisma, user: { userId: 'u1', email: 'a@b.c', role: 'admin', storeSchema: 'store_thu', ...user },
     }
     const res: any = { ma: 200, than: null as any, status(c: number) { this.ma = c; return this }, json(b: any) { this.than = b; return this } }
@@ -197,6 +201,7 @@ function soTrongBoNho() {
         },
         customer: bang(), debtEntry: bang(), cashReceipt: bang({ status: 'active' }), journalEntry: bang({}, 'reference'), expense: bang(),
         kiotVietConfig: bang(), kiotVietMap: bang(), misaConfig: bang(), kiotVietSyncLog: bang(), misaSyncLog: bang(), supplier: bang(),
+        shippingOrder: bang({ status: 'preparing' }), warranty: bang(), auditLog: bang(),
         payment: {
             create: async ({ data }: any) => {
                 const p = { id: `x${++dem}`, reference: null, ...data }, t = phieu.ds.find((d) => d.id === data.transactionId)
@@ -210,7 +215,7 @@ function soTrongBoNho() {
             },
         },
         returnOrder: { ...phieuTra, create: ({ data }: any) => phieuTra.create({ data: { ...data, items: data.items.create } }) },
-        $queryRawUnsafe: async (sql: string) => (sql.includes('nextval') ? [{ n: ++dem }] : []),
+        $queryRawUnsafe: async (sql: string) => (sql.includes('nextval') ? [{ n: ++dem }] : coBang(sql)),
         storeSettings: { findFirst: async () => ({ allowNegativeStock: true, autoCreateJournalEntries: true }) },
     }
     for (const id of ['A', 'B']) b.customer.ds.push({ id, name: `Khách ${id}`, code: id, phone: null, debt: 0 })
@@ -225,7 +230,7 @@ function soTrongBoNho() {
     /** bán chịu `sl` món 100.000 */
     const ban = async (khach: string, sl: number, them?: any) => ok(await chayRoute(prisma, 'post', '/', than(khach, sl, them)))
     return {
-        b, ban,
+        b, ban, prisma,
         thu: async (khach: string, tien: number) => (await thuNoKhach(prisma, { customerId: khach, soTien: tien })).phieuThu,
         huyThu: (phieuThu: any) => huyPhieuThu(prisma, phieuThu),
         /** huỷ phần tiền thu lúc bán của hoá đơn: phiếu bán còn, khoản đó thành nợ */
@@ -361,7 +366,7 @@ async function main() {
                 findMany: async (a: any) => don.filter((d) => khop(d, a.where)),
                 updateMany: async (a: any) => { const x = don.filter((d) => khop(d, a.where)); x.forEach((d) => Object.assign(d, a.data)); return { count: x.length } },
             },
-            $queryRawUnsafe: async () => [{ n: 2, nextval: 2 }], $executeRawUnsafe: async () => 0,
+            $queryRawUnsafe: async (sql: string) => [{ n: 2, nextval: 2, ...coBang(sql)[0] }], $executeRawUnsafe: async () => 0,
         }
         const rong: any = new Proxy({}, { get: (_t, f) => async () => (f === 'updateMany' ? { count: 0 } : /Many$/.test(String(f)) ? [] : null) })
         const prisma: any = new Proxy({}, { get: (_t, m: string) => (m === 'then' ? undefined : that[m] ?? rong) })
@@ -530,6 +535,8 @@ async function main() {
         ['nợ khách A do KiotViet giữ (đồng bộ vừa ghi đè còn 60k)', (s) => noiKiotViet(s, { enabled: true })],
         ['KiotViet ghi đè còn 60k rồi mới tắt', (s) => noiKiotViet(s, { enabled: false, lastWebhookAt: sauDo() })],
         ['KiotViet đối chiếu nợ đêm còn 60k rồi mới tắt', (s) => tatKiotVietSauLuot(s, { entity: 'doi-chieu-no' })],
+        ['KiotViet kéo phiếu thu theo nhịp 2 giờ, còn 60k rồi mới tắt', (s) => tatKiotVietSauLuot(s, { entity: 'phieu-thu' })],
+        ['quản trị bấm đối chiếu nợ, còn 60k rồi mới tắt KiotViet', (s) => tatKiotVietSauLuot(s, { entity: 'doi-chieu-no-tay' })],
         ['MISA ghi đè công nợ còn 60k', (s) => noiMisa(s, 'partners,debtCustomer')],
     ]
     /** Số dư của A không chứa nợ của phiếu gốc ⇒ chỉ trừ tới 0, không bịa ra khoản trả trước */
@@ -690,7 +697,7 @@ async function main() {
     }
 
     // 15. nhập tệp Excel khách hàng, nhà cung cấp: tệp không có cột «Công nợ» (hoặc để trống ô) thì số đang nợ giữ nguyên
-    for (const [ten, them, phai] of [['không có cột «Công nợ»', {}, 300], ['ô «Công nợ» để trống', { 'Công nợ': '' }, 300], ['«Công nợ» ghi 0', { 'Công nợ': 0 }, 0], ['«Công nợ» ghi 50000', { 'Công nợ': 50000 }, 50]] as [string, any, number][]) {
+    for (const [ten, them, phai] of [['không có cột «Công nợ»', {}, 300], ['ô «Công nợ» để trống', { 'Công nợ': '' }, 300], ['ô «Công nợ» ghi «-»', { 'Công nợ': '-' }, 300], ['«Công nợ» ghi 0', { 'Công nợ': 0 }, 0], ['«Công nợ» ghi 50000', { 'Công nợ': 50000 }, 50]] as [string, any, number][]) {
         const s = soTrongBoNho()
         await s.ban('A', 3)
         await s.nhapExcel('customers', [{ 'Mã KH': 'A', 'Tên khách hàng': 'Khách A', 'Địa chỉ': 'Huế', ...them }])
@@ -700,6 +707,82 @@ async function main() {
         await s.nhapExcel('suppliers', [{ 'Mã NCC': 'N', 'Tên NCC': 'Nhà N', 'Địa chỉ': 'Huế', ...them }])
         const N = s.b.supplier.ds[0]
         dung(`đang nợ nhà cung cấp 300k, nhập Excel ${ten} ⇒ nợ ${phai}k, địa chỉ vẫn được nhập`, N.payable === phai * NGHIN && N.address === 'Huế', N)
+    }
+
+    /* 16. 02/01/2027 — bảo hành, đơn giao của phiếu gốc theo sang NGAY lúc lưu phiếu mới, tiền thu hộ theo phiếu mới khi quầy gửi `phiGiao`
+     * (lib/theoPhieuSua.ts). Trước đây quầy lưu xong mới gọi thêm hai lệnh: rớt mạng giữa chừng là tài xế thu theo số cũ. */
+    const K = NGHIN, truocPhieu = () => new Date(Date.now() - 60_000)
+    /** [tình huống, phiếu gốc, phiếu mới (tổng, đã thu), đơn giao cũ (thu hộ, phí), phí giao trong phiếu cũ → mới, phải ra (thu hộ, phí, ghi tay)] — nghìn đồng */
+    const CA_GIAO: [string, [number, number], [number, number], [number, number], [number, number] | null, [number, number, boolean]][] = [
+        ['thu hộ bằng số nợ ⇒ theo số nợ mới', [300, 0], [500, 0], [300, 0], [0, 0], [500, 0, false]],
+        ['thu hộ dôi đúng phí ship thu ngoài phiếu ⇒ giữ phần dôi', [300, 0], [500, 0], [330, 30], [0, 0], [530, 30, false]],
+        ['phí ship thu ngoài nay ghi vào phiếu ⇒ không thu phí hai lần', [300, 0], [330, 0], [330, 30], [0, 30], [330, 30, false]],
+        ['phí trong phiếu 30k → 50k', [330, 0], [350, 0], [330, 30], [30, 50], [350, 50, false]],
+        ['bỏ phí giao khỏi phiếu', [330, 0], [300, 0], [330, 30], [30, 0], [300, 0, false]],
+        ['sửa thành đã trả đủ ⇒ thôi thu hộ', [300, 0], [300, 300], [300, 0], [0, 0], [0, 0, false]],
+        ['phiếu trả đủ, không thu hộ, sửa thêm hàng còn nợ 100k', [300, 300], [400, 300], [0, 0], [0, 0], [100, 0, false]],
+        ['phiếu ghi đã thu đủ mà tài xế đi thu cả phiếu ⇒ theo tổng mới', [300, 300], [500, 500], [300, 0], [0, 0], [500, 0, false]],
+        ['… sửa thành còn nợ thì không đoán', [300, 300], [500, 100], [300, 0], [0, 0], [300, 0, true]],
+        ['thu hộ là số ghi tay ⇒ để nguyên, báo lại', [300, 0], [500, 0], [200, 30], [0, 0], [200, 30, true]],
+        ['ghi tay mà phí trong phiếu đổi ⇒ chỉ đổi phí', [300, 0], [550, 0], [200, 30], [30, 50], [200, 50, true]],
+        ['app máy tính không gửi phí giao ⇒ để nguyên hai số', [300, 0], [500, 0], [300, 20], null, [300, 20, true]],
+    ]
+    const suaCoGiao = async (goc: [number, number], moi: [number, number], don: any, phi: [number, number] | null, them: any = {}) => {
+        const tien = ([tong, thu]: [number, number]) => ({ total: tong * K, subtotal: tong * K, amountReceived: thu * K, status: thu < tong ? 'partial' : 'completed', payments: [{ type: thu ? 'cash' : 'credit', amount: (thu || tong) * K }] })
+        const s = soTrongBoNho()
+        const g = await s.ban('A', 3, tien(goc))
+        s.b.shippingOrder.ds.push({ id: 's1', code: 'SH-0001', transactionId: g.id, status: 'preparing', createdAt: truocPhieu(), ...don })
+        s.b.warranty.ds.push({ id: 'bh1', transactionId: g.id })
+        const than = { ...tien(moi), revisionOfId: g.id, ...(phi ? { phiGiao: { cu: phi[0] * K, moi: phi[1] * K } } : {}), ...them }
+        const m = await s.ban('A', 5, than)
+        return { s, g, m, than, don: s.b.shippingOrder.ds[0] }
+    }
+    for (const [ten, goc, moi, [cod, phi], phiPhieu, [codMoi, phiMoi, ghiTay]] of CA_GIAO) {
+        const { s, g, m, don } = await suaCoGiao(goc, moi, { cod: cod * K, shippingFee: phi * K }, phiPhieu)
+        const t = m.donGiaoTheo
+        dung(`sửa phiếu có đơn giao: ${ten}`, don.transactionId === m.id && don.cod === codMoi * K && don.shippingFee === phiMoi * K && t?.code === 'SH-0001' && t.cod === don.cod && t.shippingFee === don.shippingFee && t.ghiTay === ghiTay && t.conNo === (moi[0] - moi[1]) * K, { don, t })
+        if (ten !== CA_GIAO[0][0]) continue
+        dung('… bảo hành của phiếu gốc cũng sang phiếu mới, nhật ký ghi một dòng sửa phiếu', s.b.warranty.ds[0].transactionId === m.id && s.b.auditLog.ds.filter((d) => d.action === 'revise').length === 1, s.b.auditLog.ds)
+        // quầy web bản cũ, app máy tính vẫn gọi lệnh nối sau khi lưu
+        const noi = await chayRoute(s.prisma, 'post', '/:id/revise', { newTransactionId: m.id, newReceiptNumber: m.receiptNumber }, g.id)
+        dung('… máy bán bản cũ gọi thêm /revise ⇒ 200, không gì đổi, không thêm dòng nhật ký', noi.ma === 200 && don.cod === codMoi * K && don.transactionId === m.id && s.b.auditLog.ds.length === 1, { noi, don })
+        const lan2 = await s.ban('A', 7, { revisionOfId: m.id, phiGiao: { cu: 0, moi: 0 } })
+        dung('… sửa tiếp lần nữa ⇒ thu hộ theo phiếu cuối cùng', don.transactionId === lan2.id && don.cod === 700 * K && lan2.donGiaoTheo?.cod === 700 * K, don)
+    }
+    const daGiao = await suaCoGiao([300, 0], [500, 0], { cod: 300 * K, shippingFee: 0, status: 'delivered' }, [0, 0])
+    dung('đơn giao đã giao xong ⇒ theo sang phiếu mới, số thu hộ giữ nguyên, quầy không báo gì', daGiao.don.transactionId === daGiao.m.id && daGiao.don.cod === 300 * K && daGiao.m.donGiaoTheo === null, daGiao.don)
+    const haiBuoc = soTrongBoNho()
+    const gocHaiBuoc = await haiBuoc.ban('A', 3)
+    haiBuoc.b.shippingOrder.ds.push({ id: 's1', code: 'SH-0001', transactionId: gocHaiBuoc.id, status: 'preparing', createdAt: truocPhieu(), cod: 300 * K, shippingFee: 0 })
+    const moiHaiBuoc = await haiBuoc.sua(true, gocHaiBuoc, 'A', 5)
+    dung('app Android (lập phiếu rồi mới /revise) ⇒ đơn giao vẫn theo sang, nhật ký một dòng', haiBuoc.b.shippingOrder.ds[0].transactionId === moiHaiBuoc.id && haiBuoc.b.auditLog.ds.filter((d) => d.action === 'revise').length === 1, haiBuoc.b.shippingOrder.ds[0])
+    dung('bán mới ⇒ câu trả lời không có donGiaoTheo', !('donGiaoTheo' in moiHaiBuoc), moiHaiBuoc)
+    // Mất câu trả lời rồi gửi lại, hoặc hỏi lại theo mã lượt: vẫn phải nói được đơn giao đang thu hộ bao nhiêu
+    const maLuotBan = 'cphieusua0000000000000001'
+    const guiLai = await suaCoGiao([300, 0], [500, 0], { cod: 300 * K, shippingFee: 0 }, [0, 0], { maLuotBan })
+    const lan2 = await guiLai.s.ban('A', 5, guiLai.than)
+    dung('gửi lại đúng lượt sửa phiếu ⇒ cùng phiếu, đơn giao không đổi thêm lần nữa', lan2.daCo === true && lan2.id === guiLai.m.id && guiLai.don.cod === 500 * K && lan2.donGiaoTheo?.cod === 500 * K, { lan2, don: guiLai.don })
+    const hoiLai = await chayRoute(guiLai.s.prisma, 'get', '/luot-ban/:ma', {}, maLuotBan)
+    dung('hỏi lại theo mã lượt ⇒ có số đơn giao, thu hộ', hoiLai.than?.data?.phieu?.donGiaoTheo?.code === 'SH-0001' && hoiLai.than.data.phieu.donGiaoTheo.cod === 500 * K, hoiLai.than)
+    const gioKhac = await guiLai.s.ban('A', 6, { ...guiLai.than, total: 600 * K, subtotal: 600 * K }).then(() => null, (e) => String(e))
+    dung('gửi lại với giỏ khác ⇒ 409, tóm tắt phiếu có đơn giao', /LUOT_DA_GHI/.test(gioKhac || '') && /"donGiaoTheo":\{"[^}]*"cod":500000/.test(gioKhac || ''), gioKhac)
+    for (const thieu of ['baoHanh', 'donGiao']) {
+        const s = soTrongBoNho()
+        const g = await s.ban('A', 3)
+        s.b.shippingOrder.ds.push({ id: 's1', code: 'SH-0001', transactionId: g.id, status: 'preparing', createdAt: truocPhieu(), cod: 300 * K, shippingFee: 0 })
+        s.b.warranty.ds.push({ id: 'bh1', transactionId: g.id })
+        s.b.$queryRawUnsafe = async (sql: string) => coBang(sql).map((d) => ({ ...d, [thieu]: false }))
+        const m = await s.ban('A', 5, { revisionOfId: g.id, phiGiao: { cu: 0, moi: 0 } })
+        const [o, conLaiO] = thieu === 'baoHanh' ? [s.b.warranty.ds[0], s.b.shippingOrder.ds[0]] : [s.b.shippingOrder.ds[0], s.b.warranty.ds[0]]
+        dung(`cửa hàng chưa có bảng ${thieu === 'baoHanh' ? 'bảo hành' : 'đơn giao'} ⇒ vẫn sửa được phiếu, không đụng bảng đó`, o.transactionId === g.id && conLaiO.transactionId === m.id, { o, conLaiO })
+    }
+    const hong = taoPrismaGia(phieuGoc())
+    const giaoHong: any = new Proxy({}, { get: (_t, m: string) => (m === '$transaction' ? (lam: any) => hong.prisma.$transaction((tx: any) => lam(new Proxy({}, { get: (_x, k: string) => (k === 'shippingOrder' ? { updateMany: async () => { throw new Error('CSDL chập chờn') } } : tx[k]) }))) : hong.prisma[m]) })
+    const khongLuu = await chayRoute(giaoHong, 'post', '/', banSua(), 'g1')
+    dung('chuyển đơn giao hỏng ⇒ lùi cả phiếu, báo lỗi, không lưu nửa vời', khongLuu.ma >= 500 && hong.ghi.some((x) => x.ten === 'LÙI') && !hong.ghi.some((x) => x.ten === 'auditLog.create'), { ma: khongLuu.ma, ten: hong.ghi.map((x) => x.ten) })
+    for (const phiGiao of [{ cu: -1, moi: 0 }, { cu: '30000', moi: 0 }, { cu: 30000 }]) {
+        const x = await goi('post', '/', banSua({ phiGiao }), phieuGoc())
+        dung(`phiGiao ${JSON.stringify(phiGiao)} ⇒ 400, không lưu`, x.ma === 400 && !x.co('$transaction'), { ma: x.ma, than: x.than })
     }
 
     console.log(`\n${tong - loi}/${tong} ca đạt${loi ? ` — ${loi} HỎNG` : ''}`)
