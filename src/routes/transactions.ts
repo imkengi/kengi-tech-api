@@ -949,7 +949,7 @@ const traPhieuMayDaCo = async (req: AuthRequest, res: Response, daCo: any, chiNh
     res.json({
         success: true,
         data: {
-            ...daCo,
+            ...boGiaVonPhieuBan(daCo),
             daCo: true,
             createdAt: daCo.createdAt.toISOString(),
             transactionDate: (daCo.transactionDate || daCo.createdAt).toISOString(),
@@ -1112,7 +1112,7 @@ async function traPhieuLuotDaCo(req: AuthRequest, res: Response): Promise<boolea
     res.json({
         success: true,
         data: {
-            ...daCo,
+            ...boGiaVonPhieuBan(daCo),
             daCo: true,
             createdAt: daCo.createdAt.toISOString(),
             transactionDate: (daCo.transactionDate || daCo.createdAt).toISOString(),

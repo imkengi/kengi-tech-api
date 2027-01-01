@@ -173,6 +173,7 @@ async function main() {
     dung('phiếu mang GIỜ BÁN của máy, không phải lúc gửi', lan1.than?.data?.transactionDate === p.transactionDate, lan1.than?.data?.transactionDate)
     const lan2 = await gui(a, p)
     dung('gửi lại ⇒ 200 kèm daCo, vẫn đúng phiếu cũ', lan2.ma === 200 && lan2.than?.data?.daCo === true && lan2.than.data.id === lan1.than.data.id, lan2)
+    dung('… câu trả lời không kèm giá vốn, lãi', !/costPrice|"cogs"|"profit"/.test(JSON.stringify(lan2.than)) && lan2.than.data.items.length === 1, lan2.than?.data)
     dung('gửi hai lần: một phiếu, trừ kho một lần', a.phieu.size === 1 && a.ton() === 8, { phieu: a.phieu.size, ton: a.ton() })
     const khac = await gui(a, phieuMay({ total: 150000, subtotal: 150000 }))
     dung('trùng số nhưng khác tiền ⇒ 409 TRUNG_SO, không coi là đã ghi', khac.ma === 409 && khac.than?.code === 'TRUNG_SO' && a.phieu.size === 1, khac)

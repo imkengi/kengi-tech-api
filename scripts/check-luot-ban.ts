@@ -156,6 +156,7 @@ async function main() {
     dung('bán có mã lượt ⇒ 201, phiếu mang đúng mã đó', l1.ma === 201 && l1.than?.data?.id === MA && /^HD\d+$/.test(l1.than.data.receiptNumber), l1)
     const l2 = await ban(a, gio())
     dung('bấm lại cùng mã ⇒ 200 kèm daCo, đúng số phiếu đã lưu', l2.ma === 200 && l2.than?.data?.daCo === true && l2.than.data.receiptNumber === l1.than.data.receiptNumber && !!l2.than.data.createdAt, l2)
+    dung('… câu trả lời không kèm giá vốn, lãi', !/costPrice|"cogs"|"profit"/.test(JSON.stringify(l2.than)) && l2.than.data.items.length === 1, l2.than?.data)
     dung('… một phiếu, trừ kho một lần, ghi nợ một lần', a.kho.phieu.size === 1 && a.kho.ton === 8 && a.kho.no.k1 === 150000, { so: a.kho.phieu.size, ton: a.kho.ton, no: a.kho.no.k1 })
     for (let i = 0; i < 5; i++) await ban(a, gio())
     dung('… bấm thêm năm lần vẫn thế', a.kho.phieu.size === 1 && a.kho.ton === 8 && a.kho.no.k1 === 150000)
