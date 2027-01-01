@@ -106,13 +106,22 @@ function kyHieuCuaTo(vnptTra: string, maCqt: string, dangCauHinh: string): strin
     return nam ? doiNamKyHieu(dangCauHinh, 2000 + Number(nam)) : dangCauHinh
 }
 
+/** Ô chữ đầu tiên đọc ra ký hiệu, tìm cả trong các khối lồng (VNPT hay gói tên trong `{ id, code, name }`). */
+function timKyHieu(r: any, sau = 2): string {
+    const gt = r && typeof r === 'object' ? Object.values(r) : []
+    const thay = gt.find(v => typeof v === 'string' && namTrongKyHieu(v) !== null)
+    if (thay) return String(thay).trim()
+    if (sau > 0) for (const v of gt) { const t = v && typeof v === 'object' ? timKyHieu(v, sau - 1) : ''; if (t) return t }
+    return ''
+}
+
 /** Một dòng của symbol/gets ⇒ một dải. Tài liệu VNPT không kèm phản hồi mẫu nên dò các tên trường có thể có, cuối cùng là ô chữ nào đọc ra ký hiệu. */
 function docDai(r: any): DaiKyHieu | null {
-    const lay = (...ten: string[]): string => { for (const t of ten) if (r?.[t] != null && String(r[t]).trim()) return String(r[t]).trim(); return '' }
-    const kyHieu = lay('symbol', 'khhdon', 'KHHDon', 'kHHDon') || String(Object.values(r || {}).find(v => typeof v === 'string' && namTrongKyHieu(v) !== null) ?? '')
+    const lay = (...ten: string[]): string => { for (const t of ten) if (r?.[t] != null && typeof r[t] !== 'object' && String(r[t]).trim()) return String(r[t]).trim(); return '' }
+    const kyHieu = lay('symbol', 'khhdon', 'KHHDon', 'kHHDon') || timKyHieu(r)
     if (!kyHieu) return null
     const mo = lay('active', 'actived').toLowerCase()
-    return { mauSo: lay('pattern', 'khmshdon', 'KHMSHDon', 'kHMSHDon', 'typeInv'), kyHieu, dangDung: ['1', 'true'].includes(mo) ? true : ['0', 'false'].includes(mo) ? false : null }
+    return { mauSo: lay('pattern', 'khmshdon', 'KHMSHDon', 'kHMSHDon', 'invoiceTemplateOrgKhms', 'typeInv'), kyHieu, dangDung: ['1', 'true'].includes(mo) ? true : ['0', 'false'].includes(mo) ? false : null }
 }
 
 // Nhớ gốc API đăng nhập được theo apiUrl cấu hình (đỡ dò lại mỗi lần phát hành)
@@ -228,7 +237,8 @@ export class VnptProvider implements IEInvoiceProvider {
             // Tra dải ký hiệu MTT để xác nhận tài khoản thấy dải cấu hình
             const sym = await this.posApi(s, 'symbol/gets?page=0&size=20', {})
             const d = sym.json?.data
-            const rows: any[] | null = Array.isArray(d?.content) ? d.content : Array.isArray(d) ? d : null
+            // Danh sách nằm ở `data.datas`, tổng ở `data.total` (đo trên phản hồi thật 01/01/2027); `content` là khuôn phân trang chung, để phòng
+            const rows: any[] | null = [d?.datas, d?.content, d].find(Array.isArray) ?? null
             const dai = (rows || []).map(docDai).filter((x): x is DaiKyHieu => !!x)
             // Có dòng mà không đọc ra ký hiệu nào = Kengi không hiểu phản hồi, đừng nói thành «chưa mở dải nào»
             const docDuoc = !!rows && (!rows.length || dai.length > 0)
@@ -237,7 +247,7 @@ export class VnptProvider implements IEInvoiceProvider {
                 message: 'Kết nối VNPT SAAS (hoá đơn MTT) thành công!',
                 providerInfo: `Gốc: ${s.root} — Dải: ${dai.map(x => `${x.mauSo}/${x.kyHieu}`).join(', ') || '(không liệt kê được)'}`,
                 daiKyHieu: docDuoc ? dai : null,
-                daiChuaHet: docDuoc && (Number(d?.totalElements) > rows!.length || Number(d?.totalPages) > 1) || undefined,
+                daiChuaHet: docDuoc && (Number(d?.total ?? d?.totalElements) > rows!.length || Number(d?.totalPages) > 1) || undefined,
             }
         } catch (err: any) {
             return { success: false, message: `Lỗi kết nối VNPT: ${err.message}` }

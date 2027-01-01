@@ -12043,7 +12043,8 @@ router.get('/vnpt-probe', async (req: Request, res: Response) => {
                     headers: hdrs,
                     body: body === null ? undefined : JSON.stringify(body),
                 })
-                out[name] = { status: r.status, body: (await r.text()).slice(0, 800) }
+                // Dải ký hiệu: một dòng đã dài hơn 800 ký tự, cắt ngắn thì mất đúng ô ký hiệu nằm cuối dòng
+                out[name] = { status: r.status, body: (await r.text()).slice(0, name === 'symbolGets' ? 12_000 : 800) }
             } catch (e: any) { out[name] = { loi: e?.message } }
         }
         res.json({ success: true, data: out })

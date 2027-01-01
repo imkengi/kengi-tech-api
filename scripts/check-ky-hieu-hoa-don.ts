@@ -408,6 +408,14 @@ async function phanF() {
         const r = await thu({ err_code: '0', data: { content: [dong('C26MNH'), dong('C27MNH')], totalElements: 2, totalPages: 1 } })
         ok(`Test kết nối đọc được dải (${ten})`, r.data.connected && r.data.daiKyHieu.map((d: any) => d.kyHieu).join() === 'C26MNH,C27MNH' && r.data.xetDai.every((x: any) => x.dat), r.data)
     }
+    // Khuôn VNPT trả thật (01/01/2027): danh sách ở `datas`, tổng ở `total`, mẫu số ở `invoiceTemplateOrgKhms`. Giá trị dưới đây là bịa
+    const dongThat = (them: any) => ({ id: 'a1', type: { code: '2', name: 'Hóa đơn (giả)', type: 'INVOICE_TYPE' }, invoiceTemplateOrgName: 'MAU', invoiceTemplateOrgKhms: '2/001', used_xslt: false, xlst_file: { createdBy: 'x', id: null }, ...them })
+    for (const [ten, o] of [['ô chữ ở dòng', (k: string) => ({ tenLa: k })], ['ô `symbol`', (k: string) => ({ symbol: k })], ['nằm trong khối lồng', (k: string) => ({ symbol: { id: 'b2', code: k } })]] as const) {
+        const r = await thu({ err_code: '0', message: 'Thành công', data: { pageNumber: 0, total: 2, datas: [dongThat(o('C27MNH')), dongThat(o('C26MNH'))] } }, 'C27MNH', SANG_02_01)
+        ok(`phản hồi thật của VNPT, ký hiệu ở ${ten} ⇒ đọc ra hai dải`, r.data.daiKyHieu?.map((d: any) => `${d.mauSo} ${d.kyHieu}`).join() === '2/001 C27MNH,2/001 C26MNH' && r.data.xetDai.length === 1 && r.data.xetDai[0].dat && /Đã có dải năm 2027: C27MNH/.test(r.data.xetDai[0].chu), r.data)
+    }
+    const datas = await thu({ data: { pageNumber: 0, total: 45, datas: [dongThat({ symbol: 'C26MNH' })] } })
+    ok('VNPT báo `total` nhiều hơn số dòng trả về ⇒ không kết luận «chưa có»', datas.data.xetDai.some((x: any) => /Chưa thấy dải năm 2027/.test(x.chu)) && !datas.data.xetDai.some((x: any) => /Chưa có dải/.test(x.chu)), datas.data.xetDai)
     const chua = await thu({ err_code: '0', data: { content: [{ pattern: 2, symbol: 'C26MNH' }] } })
     ok('VNPT chưa mở dải 2027 ⇒ nói thẳng', chua.data.xetDai.some((x: any) => !x.dat && /Chưa có dải năm 2027/.test(x.chu)), chua.data.xetDai)
     const trong = await thu({ err_code: '0', data: [] })
