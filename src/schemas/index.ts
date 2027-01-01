@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { SO_PHIEU_MAY } from '../lib/banNgoaiTuyen'
+import { MA_LUOT_BAN } from '../lib/luotBan'
 
 // ─── Products ────────────────────────────────────────────────────────────────
 export const CreateProductSchema = z.object({
@@ -101,11 +102,13 @@ export const CreateTransactionSchema = z.object({
     // Optional target warehouse for the per-warehouse stock decrement. When omitted
     // the branch's default warehouse is used (see routes/transactions.ts).
     warehouseId: z.string().optional().nullable(),
+    // Mã lượt bán do quầy đặt: gửi lại cùng mã thì máy chủ trả phiếu đã ghi, không lập phiếu thứ hai (01/01/2027, xem lib/luotBan.ts)
+    maLuotBan: z.string().regex(MA_LUOT_BAN, 'Mã lượt bán không đúng khuôn').optional().nullable(),
 })
 
 /* Phiếu bán lập trên máy lúc mất mạng, gửi lên sau (POST /api/transactions/ngoai-tuyen — xem lib/banNgoaiTuyen.ts). Chỉ ở đây
  * client mới được đặt số phiếu và giờ bán; POST /api/transactions vẫn để zod cắt hai trường đó. */
-export const BanNgoaiTuyenSchema = CreateTransactionSchema.extend({
+export const BanNgoaiTuyenSchema = CreateTransactionSchema.omit({ maLuotBan: true }).extend({
     receiptNumber: z.string().regex(SO_PHIEU_MAY, 'Số phiếu của máy không đúng khuôn HDM<ngày>-<giờ>-<máy>'),
     transactionDate: z.string().datetime({ offset: true, message: 'Giờ bán phải là giờ ISO' }),
     // người bán và chi nhánh lúc bán: người khác gửi thay thì phiếu vẫn đứng tên người bán, không rơi vào ca của người gửi

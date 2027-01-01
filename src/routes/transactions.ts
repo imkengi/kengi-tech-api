@@ -16,6 +16,7 @@ import { chuyenDangMoCuaDon, maChuyenTuHeader, maDichVuTrongDon, traHangLenXe, t
 import { nguonCuaPhieu, nguonThatCuaPhieu, nguonThatCuaCacPhieu, lyDoChanPhieu, lyDoChanTheoNguon, viecDuocLam, dieuKienNguon, NHAN_NGUON, gioVN, docDauHuy, mocNgayVN } from '../lib/nguonPhieu'
 import { ngayButToan } from '../lib/vnTime'
 import { BAN_LUI_TOI_DA_NGAY, SO_PHIEU_MAY, chuBoPhieu, gioBanCuaMay, laPhieuDaGhi } from '../lib/banNgoaiTuyen'
+import { MA_LUOT_BAN, laLuotDaGhi } from '../lib/luotBan'
 import { khoaSoChan } from '../lib/periodLock'
 import {
     traHangTheoPhieu, noConLaiCuaPhieu, phanTruNoCuaPhieuTra, cachHoanPhieuTra, donViCuaDong, giaTriTraCuaDong, chiaSoDaTra, ganDonViMonTra, PHIEU_TRA_KHONG_TINH,
@@ -822,6 +823,23 @@ router.get('/ngoai-tuyen', authMiddleware, requirePermission('pos.create_order')
     }
 })
 
+/* GET /api/transactions/luot-ban/:ma — quầy mất câu trả lời lúc lập phiếu thì hỏi: máy chủ này có nhận mã lượt bán không, lượt đó vào sổ chưa
+ * (01/01/2027, xem lib/luotBan.ts). Máy chủ chưa có đường này trả 404 ⇒ quầy KHÔNG tự gửi lại, vì gửi lại ở đó là ra hai phiếu. */
+router.get('/luot-ban/:ma', authMiddleware, requirePermission('pos.create_order'), async (req: AuthRequest, res: Response) => {
+    try {
+        const ma = String(req.params.ma)
+        if (!MA_LUOT_BAN.test(ma)) {
+            res.status(400).json({ success: false, error: 'Mã lượt bán không đúng khuôn' })
+            return
+        }
+        const p = await timPhieuLuot(req.storePrisma!, ma)
+        res.json({ success: true, data: { hoTro: true, phieu: p && duocXemPhieuLuot(req, p) ? tomTatPhieuLuot(p) : null } })
+    } catch (err) {
+        console.error('Sale attempt probe error:', err)
+        res.status(500).json({ success: false, error: 'Internal server error' })
+    }
+})
+
 // GET /api/transactions/:id
 router.get('/:id', authMiddleware, requirePermission('pos.view'), async (req: AuthRequest, res: Response) => {
     try {
@@ -1079,7 +1097,53 @@ router.post('/ngoai-tuyen/bo', authMiddleware, requirePermission('pos.create_ord
 })
 
 // POST /api/transactions — POS Checkout
-router.post('/', authMiddleware, requirePermission('pos.create_order'), validate(CreateTransactionSchema), (req: AuthRequest, res: Response) => banHang(req, res))
+router.post('/', authMiddleware, requirePermission('pos.create_order'), validate(CreateTransactionSchema), async (req: AuthRequest, res: Response) => {
+    try {
+        if (await traPhieuLuotDaCo(req, res)) return
+    } catch (err) {
+        // chưa biết lượt này đã ghi chưa thì đừng ghi: quầy gửi lại sau
+        console.error('Sale attempt lookup error:', err)
+        res.status(500).json({ success: false, error: 'Internal server error' })
+        return
+    }
+    await banHang(req, res)
+})
+
+/** Phiếu của một lượt bán: mã lượt chính là khoá chính của phiếu (lib/luotBan.ts). */
+const timPhieuLuot = (prisma: any, ma: string) => prisma.transaction.findUnique({ where: { id: ma }, include: { items: true, payments: true } })
+const duocXemPhieuLuot = (req: AuthRequest, p: any) => !p.branchId || canAccessBranch(req, p.branchId)
+const tomTatPhieuLuot = (p: any) => ({
+    id: p.id, receiptNumber: p.receiptNumber, total: p.total, amountReceived: p.amountReceived, status: p.status, createdAt: p.createdAt.toISOString(),
+})
+
+/** Lượt bán này đã vào sổ ở lần gửi trước ⇒ trả lời luôn bằng phiếu đó, không ghi nữa. true = đã trả lời; false = chưa có phiếu nào của lượt này. */
+async function traPhieuLuotDaCo(req: AuthRequest, res: Response): Promise<boolean> {
+    const ma = req.body?.maLuotBan
+    if (!ma) return false
+    const daCo = await timPhieuLuot(req.storePrisma!, String(ma))
+    if (!daCo) return false
+    if (!duocXemPhieuLuot(req, daCo)) {
+        res.status(409).json({ success: false, code: 'TRUNG_LUOT', error: 'Đơn này đã lưu thành phiếu ở chi nhánh khác. Mở chi nhánh đó xem lại trước khi lập thêm.' })
+        return true
+    }
+    if (!(await laLuotDaGhi(req.storePrisma, daCo, req.body))) {
+        res.status(409).json({
+            success: false, code: 'LUOT_DA_GHI', data: tomTatPhieuLuot(daCo),
+            error: `Lần bấm trước đã lưu thành phiếu ${daCo.receiptNumber} (${Math.round(daCo.total).toLocaleString('vi-VN')}đ). Giỏ hàng đã đổi sau đó nên chưa lưu thêm.`,
+        })
+        return true
+    }
+    res.json({
+        success: true,
+        data: {
+            ...daCo,
+            daCo: true,
+            createdAt: daCo.createdAt.toISOString(),
+            transactionDate: (daCo.transactionDate || daCo.createdAt).toISOString(),
+        },
+    })
+    return true
+}
 
 /** Ghi một phiếu bán (POST / và POST /ngoai-tuyen). Chỉ BanNgoaiTuyenSchema cho qua receiptNumber / transactionDate.
  *  `nguoiLap` = người đứng tên phiếu khi không phải người đang gọi (gửi thay phiếu bán lúc mất mạng); thẻ kho, nợ vẫn ghi người gọi. */
@@ -1212,10 +1276,7 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
                 return
             }
             if (gocThay && phieuGocKhac(revisionSource, gocThay)) throw new PhieuGocDaDoi(revisionSource.receiptNumber, revisionSource)
-            if (revisionSource.status === 'voided') {
-                res.status(409).json({ success: false, error: `Phiếu ${revisionSource.receiptNumber} đã bị huỷ hoặc đã được cập nhật ở thao tác khác — tải lại danh sách phiếu.` })
-                return
-            }
+            if (revisionSource.status === 'voided') throw new XungDotSuaPhieu(`Phiếu ${revisionSource.receiptNumber} đã bị huỷ hoặc đã được cập nhật ở thao tác khác — tải lại danh sách phiếu.`)
             if (revisionSource.status === 'returned') {
                 res.status(400).json({ success: false, error: `Phiếu ${revisionSource.receiptNumber} đã trả hàng toàn bộ — không cập nhật được nữa.` })
                 return
@@ -1337,6 +1398,7 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
 
         // Build create data — use undefined to omit optional FK fields
         const createData: any = {
+            ...(txData.maLuotBan ? { id: String(txData.maLuotBan) } : {}),
             receiptNumber,
             subtotal: txData.subtotal || 0,
             discount: txData.discount || 0,
@@ -1780,6 +1842,8 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
                 }, GIAO_DICH)
                 break
             } catch (txErr: any) {
+                // Trùng mã lượt bán = lượt gửi trước của CHÍNH lần bán này vừa ghi xong trong lúc lượt này đang ghi ⇒ trả phiếu đó
+                if (txErr?.code === 'P2002' && await traPhieuLuotDaCo(req, res)) return
                 // Trùng số phiếu (unique receiptNumber) → sinh lại rồi thử lại (tối đa 5 lần).
                 // Xảy ra khi 2 checkout đồng thời cùng đọc count (#14) HOẶC 2 revise đụng suffix.
                 if (txErr?.code === 'P2002' && attempt < 4
@@ -1933,6 +1997,8 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
     } catch (err) {
         // Hết hàng khi trừ kho trong transaction → đã rollback toàn bộ, trả 409
         if (err instanceof StockConflictError) {
+            // Gửi lại một lần CẬP NHẬT PHIẾU: lượt trước ghi xong đúng lúc này thì phiếu gốc đã huỷ — đó là việc của chính lượt này, không phải của máy khác
+            if (await traPhieuLuotDaCo(req, res).catch(() => false)) return
             res.status(409).json({
                 success: false, error: err.message, ...(err instanceof PhieuMayDaBo ? { code: 'DA_BO' } : {}),
                 ...(err instanceof PhieuGocDaDoi ? { code: 'PHIEU_GOC_DA_DOI', data: err.data } : {}),

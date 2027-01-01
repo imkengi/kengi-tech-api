@@ -56,6 +56,7 @@ const ROUTES: Array<{ duong: string; gia: string; vi: string }> = [
     { duong: '/ccdc', gia: '/ccdc/duong-gia-xyz', vi: 'sổ CCDC (phân bổ theo kỳ)' },
     { duong: '/fixed-assets', gia: '/fixed-assets/duong-gia-xyz', vi: 'sổ tài sản (khấu hao theo kỳ)' },
     { duong: '/payroll/periods', gia: '/payroll/duong-gia-xyz', vi: 'kỳ lương' },
+    { duong: '/transactions/luot-ban/duong-gia-xyz', gia: '/transactions/khong-co/duong-gia-xyz', vi: 'quầy hỏi lại đơn đã lưu chưa khi rớt mạng (mất ⇒ bấm lại có thể ra hai phiếu)' },
     { duong: '/webhooks/misa', gia: '/webhooks/duong-gia-xyz', vi: 'địa chỉ khai với MISA để nhận kết quả phiếu đã đẩy (mất ⇒ MISA báo vào chỗ trống, không ai hay)' },
 ]
 
