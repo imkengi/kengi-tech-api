@@ -14,13 +14,13 @@ interface ThuHo { cod: number; shippingFee: number }
 /** Phí giao nằm TRONG phiếu cũ, phiếu mới */
 interface PhiGiao { cu: number; moi: number }
 
-/** Đơn giao còn phải đi: đang mở, hoặc giao hụt (bấm «Giao lại» là đi tiếp với số thu hộ đang ghi). Đơn mới nhất đã giao xong thì đơn hụt trước đó thôi. */
+/** Đơn giao còn phải đi: đơn đang mở; không có thì đơn giao hụt («Giao lại» là đi tiếp với số thu hộ đang ghi), trừ khi sau đó đã có đơn giao xong */
 async function donConGiao(db: any, dieuKien: object): Promise<(ThuHo & { id: string; code: string }) | null> {
-    const don = await db.shippingOrder.findFirst({
+    const ds: (ThuHo & { id: string; code: string; status: string })[] = await db.shippingOrder.findMany({
         where: { ...dieuKien, status: { in: [...GIAO_DANG_MO, 'failed', 'delivered'] } }, orderBy: { createdAt: 'desc' },
         select: { id: true, code: true, cod: true, shippingFee: true, status: true },
     })
-    return don?.status === 'delivered' ? null : don
+    return ds.find(d => GIAO_DANG_MO.includes(d.status)) ?? (ds[0]?.status === 'failed' ? ds[0] : null)
 }
 const bang = (a: number, b: number) => Math.abs(a - b) < 1
 const tienMat = (p: TienPhieu) => Math.round((p.payments ?? []).reduce((s, k) => s + (k.type === 'cash' ? k.amount : 0), 0))
@@ -39,6 +39,9 @@ export function thuHoMoi(d: ThuHo, goc: TienPhieu, moi: TienPhieu, phi: PhiGiao)
     return bang(d.cod, goc.total) && tienMat(goc) >= goc.total - 1 ? Math.min(tienMat(moi), moi.total) : null // thu cả phiếu bằng tiền mặt
 }
 
+/** Số dòng đã chuyển. `giuThuHo` = tài xế vẫn thu số cũ vì không suy ra chắc được số mới */
+export interface TheoPhieuMoi { baoHanh: number; phieuTra: number; donGiao: number; giuThuHo?: boolean }
+
 /**
  * Chuyển mọi thứ gắn phiếu gốc sang phiếu mới. `db` = giao dịch đang ghi phiếu mới, hoặc client thường khi nối lại sau (POST /:id/revise).
  *
@@ -47,7 +50,7 @@ export function thuHoMoi(d: ThuHo, goc: TienPhieu, moi: TienPhieu, phi: PhiGiao)
  */
 export async function chuyenTheoPhieuMoi(
     db: any, goc: TienPhieu & { id: string }, moi: TienPhieu & { id: string; receiptNumber: string }, phiGiao?: PhiGiao | null,
-): Promise<{ baoHanh: number; phieuTra: number; donGiao: number }> {
+): Promise<TheoPhieuMoi> {
     // Hỏi trước vì đụng vào bảng, cột cửa hàng chưa có là Postgres huỷ luôn cả phiếu bán. Bảng bảo hành có trước, cột này thêm sau (05/2026).
     const co: { bang: string }[] = await db.$queryRawUnsafe(`SELECT c.relname::text AS bang FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
         WHERE a.attrelid IN (to_regclass('"Warranty"'), to_regclass('"ShippingOrder"')) AND a.attname = 'transactionId' AND NOT a.attisdropped`)
@@ -69,7 +72,7 @@ export async function chuyenTheoPhieuMoi(
         ...(bang(phiGiao.cu, phiGiao.moi) ? {} : { shippingFee: phiGiao.moi }),   // phí chỉ ghi ở đơn giao, phiếu không có phí ⇒ không đụng
     }
     if (Object.keys(doi).length) await db.shippingOrder.update({ where: { id: don.id }, data: doi })
-    return kq
+    return { ...kq, giuThuHo: cod === null && don.cod >= 1 }
 }
 
 /** `conNo` = phiếu mới khách còn nợ. Khác thu hộ thì quầy nói cả hai số cho thu ngân tự so */

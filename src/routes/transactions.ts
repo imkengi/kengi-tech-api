@@ -30,7 +30,7 @@ import { emitStockChanged, webhooksActive, emitEntityEvent, invoicePayload } fro
 import { moTaLoi } from '../lib/gomLoi'
 import { docNgayThuPhieuRiengKV } from '../lib/phieuThuKiotViet'
 import { noBiDatLai, noGoDuoc } from '../lib/noCuaPhieu'
-import { chuyenTheoPhieuMoi, donGiaoTheoSang } from '../lib/theoPhieuSua'
+import { chuyenTheoPhieuMoi, donGiaoTheoSang, type TheoPhieuMoi } from '../lib/theoPhieuSua'
 import { traDonGiaoVePhieuGoc } from './shipping'
 import { xemGiaVon, boGiaVonPhieuBan } from '../lib/anTruongTheoQuyen'
 
@@ -1100,7 +1100,11 @@ const timPhieuLuot = (prisma: any, ma: string) => prisma.transaction.findUnique(
 const duocXemPhieuLuot = (req: AuthRequest, p: any) => !p.branchId || canAccessBranch(req, p.branchId)
 const PHIEU_CHI_NHANH_KHAC = { success: false, code: 'TRUNG_LUOT', error: 'Đơn này đã lưu thành phiếu ở chi nhánh khác. Mở chi nhánh đó xem lại trước khi lập thêm.' }
 /** Quầy thấy `donGiaoTheo` (kể cả null) là biết bảo hành, đơn giao của phiếu gốc đã theo sang, khỏi gọi POST /:id/revise như với máy chủ cũ */
-const kemDonGiaoTheo = async (prisma: any, p: any) => (p.revisionOfId ? { donGiaoTheo: await donGiaoTheoSang(prisma, p) } : {})
+async function kemDonGiaoTheo(prisma: any, p: any, giuThuHo?: boolean) {
+    if (!p.revisionOfId) return {}
+    const don = await donGiaoTheoSang(prisma, p)
+    return { donGiaoTheo: don && { ...don, giuThuHo } }   // chỉ lượt vừa lưu mới biết, hỏi lại phiếu cũ thì không có trường này
+}
 const tomTatPhieuLuot = async (prisma: any, p: any) => ({
     id: p.id, receiptNumber: p.receiptNumber, total: p.total, amountReceived: p.amountReceived, status: p.status, createdAt: p.createdAt.toISOString(),
     // huỷ vì đã được sửa thành phiếu khác thì hàng vẫn bán rồi: quầy không được mời lập phiếu mới
@@ -1507,7 +1511,7 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
         // Lỗi ở bất kỳ bước nào → rollback hết (hết hàng trả 409, không nuốt lỗi).
         // Retry tối đa 5 lần khi số phiếu revision đụng unique (2 revise đồng thời).
         let transaction: any
-        let theoGoc = { baoHanh: 0, phieuTra: 0, donGiao: 0 }
+        let theoGoc: TheoPhieuMoi = { baoHanh: 0, phieuTra: 0, donGiao: 0 }
         for (let attempt = 0; ; attempt++) {
             createData.receiptNumber = receiptNumber
             try {
@@ -1984,7 +1988,7 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
             success: true,
             data: {
                 ...boGiaVonPhieuBan(transaction),
-                ...await kemDonGiaoTheo(prisma, transaction),
+                ...await kemDonGiaoTheo(prisma, transaction, theoGoc.giuThuHo),
                 createdAt: transaction.createdAt.toISOString(),
                 transactionDate: transaction.transactionDate?.toISOString() || transaction.createdAt.toISOString(),
             },

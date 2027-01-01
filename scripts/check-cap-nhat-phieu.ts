@@ -719,8 +719,8 @@ async function main() {
     const K = NGHIN, truocPhieu = () => new Date(Date.now() - 60_000)
     /** Nghìn đồng: [tổng, đã thu, trong đó không phải tiền mặt] */
     type Tien = [number, number, number?]
-    /** [tình huống, phiếu gốc, phiếu mới, đơn giao cũ (thu hộ, phí), phí giao trong phiếu cũ → mới, phải ra (thu hộ, phí)] */
-    const CA_GIAO: [string, Tien, Tien, [number, number], [number, number] | null, [number, number]][] = [
+    /** [tình huống, phiếu gốc, phiếu mới, đơn giao cũ (thu hộ, phí), phí giao trong phiếu cũ → mới, phải ra (thu hộ, phí), 'giu' = để số cũ vì không suy ra chắc được, quầy phải nhắc thu ngân] */
+    const CA_GIAO: [string, Tien, Tien, [number, number], [number, number] | null, [number, number], 'giu'?][] = [
         ['thu hộ bằng số nợ ⇒ theo số nợ mới', [300, 0], [500, 0], [300, 0], [0, 0], [500, 0]],
         ['phí trong phiếu 30k → 50k', [330, 0], [350, 0], [330, 30], [30, 50], [350, 50]],
         ['bỏ phí giao khỏi phiếu', [330, 0], [300, 0], [330, 30], [30, 0], [300, 0]],
@@ -732,23 +732,26 @@ async function main() {
         ['… sửa thêm món còn nợ 100k ⇒ thu phí và phần nợ', [200, 200], [300, 200], [30, 30], [0, 0], [130, 30]],
         ['phí ship thu ngoài nay ghi vào phiếu nợ ⇒ không thu phí hai lần', [300, 0], [330, 0], [330, 30], [0, 30], [330, 30]],
         ['… ghi vào phiếu và khách trả đủ cả ⇒ thôi thu hộ', [300, 0], [330, 330], [330, 30], [0, 30], [0, 30]],
-        ['… phiếu vốn đã trả đủ ⇒ không biết khách trả phí chưa, để nguyên', [200, 200], [230, 230], [30, 30], [0, 30], [30, 30]],
+        ['… phiếu vốn đã trả đủ ⇒ không biết khách trả phí chưa, để nguyên', [200, 200], [230, 230], [30, 30], [0, 30], [30, 30], 'giu'],
         // phiếu ghi thu đủ, khách trả tiền hàng trước, tài xế chỉ thu phí ship
         ['chỉ thu phí ship, phí 30k → 50k', [230, 230], [250, 250], [30, 30], [30, 50], [50, 50]],
         ['chỉ thu phí ship, phí 30k → 60k', [230, 230], [260, 260], [30, 30], [30, 60], [60, 60]],
         ['chỉ thu phí ship, phí 50k → 30k', [250, 250], [230, 230], [50, 50], [50, 30], [30, 30]],
         ['chỉ thu phí ship, bỏ phí khỏi phiếu', [230, 230], [200, 200], [30, 30], [30, 0], [0, 0]],
         ['chỉ thu phí ship, thêm món trả đủ ⇒ vẫn chỉ thu phí', [230, 230], [330, 330], [30, 30], [30, 30], [30, 30]],
-        ['… nay ghi phần phí là còn nợ ⇒ không cộng phí lần nữa', [230, 230], [230, 200], [30, 30], [30, 30], [30, 30]],
+        ['… nay ghi phần phí là còn nợ ⇒ không cộng phí lần nữa', [230, 230], [230, 200], [30, 30], [30, 30], [30, 30], 'giu'],
+        ['… thêm món ghi nợ đúng bằng phí ⇒ hai số tình cờ bằng nhau, vẫn phải nhắc', [230, 230], [260, 230], [30, 30], [30, 30], [30, 30], 'giu'],
         // phiếu ghi thu đủ mà tài xế đi thu cả phiếu
         ['tài xế thu cả phiếu bằng tiền mặt ⇒ theo tổng mới', [300, 300], [500, 500], [300, 0], [0, 0], [500, 0]],
         ['… phần thêm khách chuyển khoản ⇒ chỉ thu phần tiền mặt', [200, 200], [300, 300, 100], [200, 0], [0, 0], [200, 0]],
         ['… khách đổi sang chuyển khoản hết ⇒ thôi thu hộ', [200, 200], [200, 200, 200], [200, 0], [0, 0], [0, 0]],
-        ['… phiếu cũ vốn là chuyển khoản ⇒ không đoán', [200, 200, 200], [300, 300], [200, 0], [0, 0], [200, 0]],
-        ['… sửa thành còn nợ thì không đoán', [300, 300], [500, 100], [300, 0], [0, 0], [300, 0]],
-        ['thu hộ là số ghi tay ⇒ để nguyên', [300, 0], [500, 0], [200, 30], [0, 0], [200, 30]],
-        ['khách trả trước 30k mà vẫn thu hộ cả phiếu ⇒ không cộng phần thêm vào số ghi tay', [330, 30], [430, 30], [330, 30], [30, 30], [330, 30]],
-        ['ghi tay mà phí trong phiếu đổi ⇒ chỉ đổi phí', [300, 0], [550, 0], [200, 30], [30, 50], [200, 50]],
+        ['… phiếu cũ vốn là chuyển khoản ⇒ không đoán', [200, 200, 200], [300, 300], [200, 0], [0, 0], [200, 0], 'giu'],
+        ['… sửa thành còn nợ thì không đoán', [300, 300], [500, 100], [300, 0], [0, 0], [300, 0], 'giu'],
+        ['… lấy gấp đôi, phần thêm ghi nợ ⇒ hai số tình cờ bằng nhau, vẫn phải nhắc', [100, 100], [200, 100], [100, 0], [0, 0], [100, 0], 'giu'],
+        ['ghi tay «không thu hộ», sửa thành đã trả đủ ⇒ không có gì phải nhắc', [300, 0], [300, 300], [0, 30], [0, 0], [0, 30]],
+        ['thu hộ là số ghi tay ⇒ để nguyên', [300, 0], [500, 0], [200, 30], [0, 0], [200, 30], 'giu'],
+        ['khách trả trước 30k mà vẫn thu hộ cả phiếu ⇒ không cộng phần thêm vào số ghi tay', [330, 30], [430, 30], [330, 30], [30, 30], [330, 30], 'giu'],
+        ['ghi tay mà phí trong phiếu đổi ⇒ chỉ đổi phí', [300, 0], [550, 0], [200, 30], [30, 50], [200, 50], 'giu'],
         ['app máy tính không gửi phí giao ⇒ để nguyên hai số', [300, 0], [500, 0], [300, 20], null, [300, 20]],
     ]
     const suaCoGiao = async (goc: Tien, moi: Tien, don: any, phi: [number, number] | null, them: any = {}) => {
@@ -764,10 +767,10 @@ async function main() {
         const m = await s.ban('A', 5, than)
         return { s, g, m, than, don: s.b.shippingOrder.ds[0] }
     }
-    for (const [ten, goc, moi, [cod, phi], phiPhieu, [codMoi, phiMoi]] of CA_GIAO) {
+    for (const [ten, goc, moi, [cod, phi], phiPhieu, [codMoi, phiMoi], giu] of CA_GIAO) {
         const { s, g, m, don } = await suaCoGiao(goc, moi, { cod: cod * K, shippingFee: phi * K }, phiPhieu)
         const t = m.donGiaoTheo
-        dung(`sửa phiếu có đơn giao: ${ten}`, don.transactionId === m.id && don.cod === codMoi * K && don.shippingFee === phiMoi * K && t?.code === 'SH-0001' && t.cod === don.cod && t.shippingFee === don.shippingFee && t.conNo === (moi[0] - moi[1]) * K, { don, t })
+        dung(`sửa phiếu có đơn giao: ${ten}`, don.transactionId === m.id && don.cod === codMoi * K && don.shippingFee === phiMoi * K && t?.code === 'SH-0001' && !!t.giuThuHo === !!giu && t.cod === don.cod && t.shippingFee === don.shippingFee && t.conNo === (moi[0] - moi[1]) * K, { don, t })
         if (ten !== CA_GIAO[0][0]) continue
         dung('… bảo hành của phiếu gốc cũng sang phiếu mới, nhật ký ghi một dòng sửa phiếu', s.b.warranty.ds[0].transactionId === m.id && s.b.auditLog.ds.filter((d) => d.action === 'revise').length === 1, s.b.auditLog.ds)
         // quầy web bản cũ, app máy tính vẫn gọi lệnh nối sau khi lưu
@@ -780,11 +783,18 @@ async function main() {
     dung('đơn giao đã giao xong ⇒ theo sang phiếu mới, số thu hộ giữ nguyên, quầy không báo gì', daGiao.don.transactionId === daGiao.m.id && daGiao.don.cod === 300 * K && daGiao.m.donGiaoTheo === null, daGiao.don)
     const giaoHut = await suaCoGiao([300, 0], [500, 0], { cod: 300 * K, shippingFee: 0, status: 'failed' }, [0, 0])
     dung('đơn giao hụt, còn bấm «Giao lại» được ⇒ thu hộ theo phiếu mới, quầy có báo', giaoHut.don.transactionId === giaoHut.m.id && giaoHut.don.cod === 500 * K && giaoHut.m.donGiaoTheo?.cod === 500 * K, giaoHut.don)
-    const giaoBu = soTrongBoNho()
-    const gocGiaoBu = await giaoBu.ban('A', 3)
-    for (const [id, status, phut] of [['s1', 'failed', 3], ['s2', 'delivered', 2]] as const) giaoBu.b.shippingOrder.ds.push({ id, code: id, transactionId: gocGiaoBu.id, status, cod: 300 * K, shippingFee: 0, createdAt: new Date(Date.now() - phut * 60_000) })
-    const moiGiaoBu = await giaoBu.ban('A', 5, { revisionOfId: gocGiaoBu.id, phiGiao: { cu: 0, moi: 0 } })
-    dung('đơn đầu giao hụt, đơn sau đã giao xong ⇒ không đổi, không báo theo đơn hụt', giaoBu.b.shippingOrder.ds.every((d) => d.transactionId === moiGiaoBu.id && d.cod === 300 * K) && moiGiaoBu.donGiaoTheo === null, giaoBu.b.shippingOrder.ds)
+    // Phiếu có hai đơn giao (giao hụt rồi lập đơn khác): đổi và báo theo đơn còn phải đi
+    for (const [ten, cu, sau, doi] of [
+        ['đơn đầu giao hụt, đơn sau đã giao xong ⇒ không đổi, không báo theo đơn hụt', 'failed', 'delivered', null],
+        ['đơn đầu «Giao lại» đang đi, đơn sau đã giao xong ⇒ đổi đơn đang đi', 'out_for_delivery', 'delivered', 's1'],
+        ['đơn đầu «Giao lại» đang đi, đơn sau giao hụt ⇒ đổi đơn đang đi', 'out_for_delivery', 'failed', 's1'],
+        ['hai đơn đều giao hụt ⇒ đổi đơn mới nhất', 'failed', 'failed', 's2'],
+    ] as const) {
+        const so = soTrongBoNho(), goc = await so.ban('A', 3), don = so.b.shippingOrder.ds
+        for (const [id, status, phut] of [['s1', cu, 3], ['s2', sau, 2]] as const) don.push({ id, code: id, transactionId: goc.id, status, cod: 300 * K, shippingFee: 0, createdAt: new Date(Date.now() - phut * 60_000) })
+        const moi = await so.ban('A', 5, { revisionOfId: goc.id, phiGiao: { cu: 0, moi: 0 } })
+        dung(ten, don.every((d) => d.transactionId === moi.id && d.cod === (d.id === doi ? 500 : 300) * K) && (moi.donGiaoTheo?.code ?? null) === doi, { don, tra: moi.donGiaoTheo })
+    }
     const haiBuoc = soTrongBoNho()
     const gocHaiBuoc = await haiBuoc.ban('A', 3)
     haiBuoc.b.shippingOrder.ds.push({ id: 's1', code: 'SH-0001', transactionId: gocHaiBuoc.id, status: 'preparing', createdAt: truocPhieu(), cod: 300 * K, shippingFee: 0 })
