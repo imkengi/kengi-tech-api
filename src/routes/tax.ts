@@ -11,6 +11,7 @@ import { createJournalEntriesForTransaction, AUTO_JOURNAL_REF_TYPES, PLATFORM_AR
 import { postImportReceiptJournal, postExpenseJournal, postReturnJournal, postReturnCashOut, postSupplierReturnJournal } from '../lib/autoJournalPurchase'
 import { docHangTraNccTheoKy, docPhieuTraThieuSo, docTruPhieuNhap } from '../lib/traHangNcc'
 import { bangKeMuaVao } from '../lib/bangKeGtgt'
+import { mucTheoNgay } from '../lib/thueSuatGtgt'
 import { TRANG_THAI_TRA_VAO_SO, boPhieuTraDonSanDaHuy, boTraHetKhongPhieu, canButToanChiTien, cachChiTienCuaPhieuTra, giaVonHangTraLai, laPhieuGiamGia } from '../lib/traHangPhieu'
 import { COA_SEED, accountName } from '../lib/chartOfAccounts'
 import { enforcePeriodLock, assertNotLocked } from '../lib/periodLock'
@@ -460,7 +461,7 @@ async function calculate01GTGT(prisma: any, req: any, periodType: string, year: 
         select: { subtotal: true, tax: true, total: true, discount: true, discountType: true },
     })
     const taxConfigs = await prisma.taxConfig.findMany({ where: { ...getBranchFilter(req as any), status: 'active' } })
-    const defaultRate = taxConfigs.find((t: any) => t.isDefault)?.rate ?? 10
+    const defaultRate = mucTheoNgay(taxConfigs.find((t: any) => t.isDefault)?.rate ?? 10, tuNgay)
 
     /* Doanh thu kê khai phải là doanh thu THUẦN — trừ giảm giá.
      *
@@ -932,7 +933,7 @@ router.post('/declarations', authMiddleware, KHAI_GTGT, async (req: AuthRequest,
 
             if (formType === '01_GTGT') {
                 const taxConfigs = await prisma.taxConfig.findMany({ where: { ...getBranchFilter(req as any), status: 'active' } })
-                const defaultRate = taxConfigs.find(t => t.isDefault)?.rate ?? 10
+                const defaultRate = mucTheoNgay(taxConfigs.find(t => t.isDefault)?.rate ?? 10, kyChon.tuNgay)
                 // Doanh thu kê khai là doanh thu THUẦN — trừ giảm giá, và `discount`
                 // có thể là phần trăm tùy `discountType` (xem chú thích ở nhánh cả kỳ)
                 const truHang = tru.reduce((s, x) => s + x.tien - x.vat, 0)

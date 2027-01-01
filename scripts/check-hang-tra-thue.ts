@@ -135,6 +135,19 @@ async function main() {
         const am = (await lapTo(moKho({ loaiHinh: 'company', ban: [du, truoc], tra: [phieuTraGia('RT-T', truoc, luc('12-09'), 220 * k)], hoaDon: [to('h', du, '12-05', 1100 * k)] }))).data
         dung('mọi đơn trong tháng đã có hoá đơn, khách trả đơn tháng trước chưa hoá đơn ⇒ vẫn trừ 200.000đ', Math.round(am.ct27) === 800 * k && Math.round(am.ct28) === 80 * k && /Đã trừ 200\.000đ/.test(am.nguonDoanhThu), am)
     }
+    // ═══ 3b. Mức 8% hết hạn 31/12/2026: cửa hàng cài 8 thì tờ khai từ tháng 01/2027 nằm ở dòng 10% ═══
+    {
+        const nam27 = new Date('2027-01-05T03:00:00Z'), ngay27 = { transactionDate: nam27, createdAt: nam27 }
+        const b26 = ban('b26', '12-05', 1080 * k, { tax: 80 * k }), b27 = ban('b27', '01-05', 1100 * k, { tax: 100 * k, ...ngay27 }), le27 = ban('le27', '01-06', 500 * k, ngay27)
+        const khai = async (than: O, muc = 8, hoaDon: O[] = []) => (await lapTo(moKho({ loaiHinh: 'company', ban: hoaDon.length ? [b26, b27, le27] : [b26, b27], hoaDon,
+            them: { taxConfig: [{ id: 'tc', isDefault: true, rate: muc, status: 'active' }] } }), than)).data
+        const t1 = { year: 2027, month: 1 }, dongThue = (x: O) => [x.ct23, x.ct24, x.ct25, x.ct26, x.ct27, x.ct28].join()
+        dung('cài 8%: tờ khai tháng 12/2026 ở dòng 8%, tháng 01/2027 ở dòng 10%', dongThue(await khai({})) === [0, 0, tr, 80 * k, 0, 0].join() && dongThue(await khai(t1)) === [0, 0, 0, 0, tr, 100 * k].join(), [await khai({}), await khai(t1)])
+        dung('… chọn từng phiếu cũng vậy', dongThue(await khai({ transactionIds: ['b26'] })) === [0, 0, tr, 80 * k, 0, 0].join() && dongThue(await khai({ ...t1, transactionIds: ['b27'] })) === [0, 0, 0, 0, tr, 100 * k].join())
+        dung('… cài 5% thì năm nào cũng ở dòng 5%', dongThue(await khai({}, 5)) === [tr, 80 * k, 0, 0, 0, 0].join() && dongThue(await khai(t1, 5)) === [tr, 100 * k, 0, 0, 0, 0].join())
+        const cd = await khai(t1, 8, [to('h27', b27, '01-05', 1100 * k, { invoiceDate: '2027-01-05', issuedAt: nam27, createdAt: nam27 })])
+        dung('… phần bán năm 2027 chưa xuất hoá đơn tính thêm theo 10% (500.000 ⇒ 50.000)', dongThue(cd) === [0, 0, 0, 0, 1500 * k, 150 * k].join() && /tính theo thuế suất 10%/.test(cd.nguonDoanhThu), cd)
+    }
     // ═══ 4. Tờ khai của hộ kinh doanh ═══
     {
         const t11 = ban('t11', '11-20', 5 * tr)

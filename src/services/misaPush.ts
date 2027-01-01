@@ -33,6 +33,7 @@
 import crypto from 'crypto'
 import { MISA, MisaError, misaTime, type MisaCreds } from './misa'
 import { detectOnlinePlatform, tienGiamGiaPhieu } from '../lib/autoJournal'
+import { mucTheoNgay } from '../lib/thueSuatGtgt'
 
 export const LOAI_DAY = ['vattu', 'doituong', 'banhang', 'muahang'] as const
 export type LoaiDay = typeof LOAI_DAY[number]
@@ -68,6 +69,7 @@ export interface CaiDatDay {
     /** purchase_purpose_id cho dòng mua hàng (mã nhóm HHDV mua vào của MISA) */
     purchasePurposeId: string | null
     /** Thuế suất GTGT (%) ghi lên chứng từ bán khi phiếu Kengi KHÔNG ghi tiền thuế — mẫu MISA của chủ shop 19/10/2026 dùng 8.
+     *  8 đi theo NGÀY PHIẾU: bán tới 31/12/2026 là 8%, từ 01/01/2027 là 10% (lib/thueSuatGtgt).
      *  null = không ghi thuế. Phiếu Kengi có tiền thuế thì luôn theo phiếu. */
     thueSuat: number | null
     /** Giá bán Kengi ĐÃ GỒM thuế ⇒ tách: đơn giá trước thuế = giá / (1 + thuế suất) (mẫu: 480.000 → 444.444,44 + 8%) */
@@ -714,10 +716,11 @@ async function keHoachBanHang(sp: any, caiDat: CaiDatDay, dm: DanhMucMisa, ts: T
         const thueDong = chiaTheoTyLe(thue, items.map((i: any, k: number) => (Number(i.lineTotal) || 0) - giamGiaDong[k]))
         const ts_: ReturnType<typeof thueSuat> = thue ? thueSuat(thue, subtotal - giamGiaPhieu) : {}
         if (ts_.lech) d.canhBao.push(`Thuế: ${ts_.lech}`)
-        const tachThue = !thue && caiDat.thueSuat !== null && caiDat.thueSuat > 0
-        if (!thue && caiDat.thueSuat !== null) {
-            d.canhBao.push(caiDat.thueSuat === 0 ? 'Thuế suất 0%'
-                : caiDat.giaGomThue ? `Tách thuế ${caiDat.thueSuat}% từ giá đã gồm thuế` : `Cộng thêm thuế ${caiDat.thueSuat}% trên giá bán (giá chưa gồm thuế)`)
+        const mucCai = caiDat.thueSuat === null ? null : mucTheoNgay(caiDat.thueSuat, String(d.ngay).slice(0, 10))
+        const tachThue = !thue && mucCai !== null && mucCai > 0
+        if (!thue && mucCai !== null) {
+            d.canhBao.push(mucCai === 0 ? 'Thuế suất 0%'
+                : caiDat.giaGomThue ? `Tách thuế ${mucCai}% từ giá đã gồm thuế` : `Cộng thêm thuế ${mucCai}% trên giá bán (giá chưa gồm thuế)`)
         }
 
         const daThu = (tx.payments || []).reduce((s: number, p: any) => s + (Number(p.amount) || 0), 0) || Number(tx.amountReceived) || 0
@@ -762,16 +765,16 @@ async function keHoachBanHang(sp: any, caiDat: CaiDatDay, dm: DanhMucMisa, ts: T
                 tienThueDong = thueDong[k]
                 vat = { vat_rate: ts_.vat_rate, other_vat_rate: ts_.other_vat_rate }
             } else if (tachThue) {
-                const tyLe = (caiDat.thueSuat as number) / 100
+                const tyLe = (mucCai as number) / 100
                 donGia = sl ? tron2((caiDat.giaGomThue ? sauGiam / (1 + tyLe) : sauGiam) / sl) : 0
                 thanhTien = sl ? tron2(sl * donGia) : tron2(caiDat.giaGomThue ? sauGiam / (1 + tyLe) : sauGiam)
                 tienThueDong = tron2(thanhTien * tyLe)
-                vat = { vat_rate: caiDat.thueSuat as number }
+                vat = { vat_rate: mucCai as number }
             } else {
                 donGia = sl ? tron2(sauGiam / sl) : 0
                 thanhTien = tron2(sauGiam)
                 tienThueDong = 0
-                vat = caiDat.thueSuat === 0 ? { vat_rate: 0 } : {}
+                vat = mucCai === 0 ? { vat_rate: 0 } : {}
             }
             tienHang += thanhTien
             tienThue += tienThueDong

@@ -41,6 +41,7 @@ interface Kho {
     journal?: any[]
     expenses?: any[]
     phieuTra?: any[]
+    loaiHinh?: string
 }
 
 /** Khớp `status` cho cả hai dạng: chuỗi trần và { in: [...] }.
@@ -78,6 +79,7 @@ function fakePrisma(k: Kho, loi?: Record<string, boolean>) {
     const no = (ten: string) => { if (loi?.[ten]) throw new Error(`The table \`${ten}\` does not exist`) }
 
     return themHangTra({
+        storeSettings: { findFirst: async () => { no('storeSettings'); return { businessType: k.loaiHinh ?? 'company' } } },
         transaction: {
             findMany: async ({ where, select }: any) => {
                 no('transaction')
@@ -219,6 +221,24 @@ async function main() {
         !!rThieu?.uocTruyThu && rThieu.uocTruyThu > 0 && rThieu.uocTruyThu < 2_000_000, rThieu?.uocTruyThu)
     ok('… và liệt kê được chứng từ nào còn thiếu',
         thieuHd.chungTuChuaCoHoaDon.length === 2, thieuHd.chungTuChuaCoHoaDon.map(c => c.ma))
+
+    /* Mức phổ thông 8% hết hạn 31/12/2026, từ 01/01/2027 là 10%. 2 triệu đã gồm thuế: 8% ⇒ 148.148đ, 10% ⇒ 181.818đ. */
+    const uocCua = async (ngay: string[], tu: string, den: string, them: any = {}, loi?: any) => {
+        const r = await doiChieuBaChieu(fakePrisma({
+            transactions: [gd(1, 1_000_000, ngay[0]), ...ngay.map((n, i) => gd(i + 2, 2_000_000 / ngay.length, n))],
+            invoices: [hd('001', 1_000_000, { transactionId: 'T1', invoiceDate: ngay[0] })], ...them,
+        }, loi), { from: tu, to: den, start: new Date(`${tu}T00:00:00+07:00`), end: new Date(new Date(`${den}T00:00:00+07:00`).getTime() + 86400_000), nhan: 'kỳ thử' })
+        return { uoc: r.ruiRo.find(x => x.ma === 'chua-xuat-hoa-don')?.uocTruyThu, thieu: r.thieu }
+    }
+    const u26 = await uocCua(['2026-12-31'], '2026-12-01', '2026-12-31'), u27 = await uocCua(['2027-01-01'], '2027-01-01', '2027-01-31')
+    ok('… bán tới 31/12/2026 ước theo 8%', u26.uoc === 148_148, u26)
+    ok('… bán từ 01/01/2027 ước theo 10%', u27.uoc === 181_818, u27)
+    const uVat = await uocCua(['2026-12-31', '2027-01-01'], '2026-12-15', '2027-01-15')
+    ok('… kỳ vắt qua năm mới ⇒ ngày nào theo mức ngày đó (74.074 + 90.909)', uVat.uoc === 164_983, uVat)
+    const uHo = await uocCua(['2027-01-01'], '2027-01-01', '2027-01-31', { loaiHinh: 'individual' })
+    ok('… hộ kinh doanh ước 1% doanh thu, không tính theo 8% hay 10%', uHo.uoc === 20_000, uHo)
+    const uHong = await uocCua(['2027-01-01'], '2027-01-01', '2027-01-31', {}, { storeSettings: true })
+    ok('… không đọc được loại hình ⇒ nói ra ở mục thiếu', uHong.thieu.some(t => t.startsWith('storeSettings')), uHong)
 
     console.log('\n▶ Hoá đơn huỷ / trả hàng — KHÔNG được tính thành xuất khống\n')
 

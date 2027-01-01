@@ -74,6 +74,7 @@ const PHAN_CONG: Record<string, { aiLam: NguoiLam; congSuc: CongSuc }> = {
     'vat-vao-lech': { aiLam: 'ke-toan', congSuc: 'trung-binh' },
     'vat-sai-so-hoc': { aiLam: 'ke-toan', congSuc: 'nhanh' },
     'vat-khong-nhat-quan': { aiLam: 'ke-toan', congSuc: 'trung-binh' },
+    'vat-con-8-phan-tram': { aiLam: 'ke-toan', congSuc: 'nhanh' },
     'vat-vao-ton-dong': { aiLam: 'ke-toan', congSuc: 'nhanh' },
     'thieu-to-khai': { aiLam: 'ke-toan', congSuc: 'nhanh' },
     /* Ghi bù bút toán cho hàng loạt phiếu bán còn thiếu — kế toán làm, và chạy

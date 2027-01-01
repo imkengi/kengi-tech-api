@@ -307,6 +307,33 @@ async function main() {
         && docCaiDat(JSON.stringify({ thueSuat: 7 })).thueSuat === 8 && docCaiDat(JSON.stringify({ thueSuat: 10 })).thueSuat === 10
         && docCaiDat(JSON.stringify({ thueSuat: null })).thueSuat === null)
 
+    /* Chủ shop 01/01/2027: «sửa lại VAT nay 10% full». Mức 8% hết hạn 31/12/2026: cài 8 thì phiếu từ 01/01/2027 ghi 10%, phiếu năm 2026 đẩy muộn
+     * vẫn 8%. Ngày là ngày VN của PHIẾU (transactionDate trước, rồi createdAt), không phải ngày gửi. */
+    const dayNgay = async (them: any, cai: any = {}) => {
+        const k = await lapKeHoach({ ...spMau, transaction: { count: async () => 1, findMany: async () => [{ ...txMau, id: 't-ngay', ...them }] } }, {} as any,
+            docCaiDat(JSON.stringify({ branchId: 'cn1', maKho: 'HH', ...cai })), dmMau, { loai: 'banhang', tu: new Date('2026-12-01'), den: new Date('2027-01-31'), schema: 's' })
+        const p = k.dong[0].payload, d = p?.detail?.[0]
+        return { muc: d?.vat_rate, gia: d?.unit_price, tien: d?.amount, thue: d?.vat_amount, tong: p?.total_amount, ngay: p?.inv_date, cb: k.dong[0].canhBao.join(' | ') }
+    }
+    const cuoi26 = { createdAt: new Date('2026-12-31T16:30:00Z') }, dau27 = { createdAt: new Date('2026-12-31T17:30:00Z') }   // 23:30 và 00:30 giờ VN
+    const n26 = await dayNgay(cuoi26), n27 = await dayNgay(dau27)
+    dung('phiếu 23:30 ngày 31/12/2026 ⇒ vẫn 8% (444.444,44 · 1.777.777,76 · 142.222,22)',
+        n26.ngay === '2026-12-31' && n26.muc === 8 && n26.gia === 444444.44 && n26.tien === 1777777.76 && n26.thue === 142222.22 && n26.cb.includes('Tách thuế 8%'), n26)
+    dung('phiếu 00:30 ngày 01/01/2027 ⇒ 10% (436.363,64 · 1.745.454,56 · 174.545,46), tổng vẫn bằng giá bán, câu báo nói 10%',
+        n27.ngay === '2027-01-01' && n27.muc === 10 && n27.gia === 436363.64 && n27.tien === 1745454.56 && n27.thue === 174545.46
+        && Math.abs((n27.tong || 0) - 1920000) < 1 && n27.cb.includes('Tách thuế 10%') && !n27.cb.includes('8%'), n27)
+    const muon = await dayNgay({ transactionDate: new Date('2026-12-30T03:00:00Z'), createdAt: new Date('2027-01-02T03:00:00Z') })
+    dung('bán 30/12/2026, nhập vào Kengi ngày 02/01/2027 ⇒ theo ngày BÁN: 8%', muon.muc === 8 && muon.ngay === '2026-12-30', muon)
+    const congThem = await dayNgay(dau27, { giaGomThue: false })
+    dung('giá chưa gồm thuế, phiếu năm 2027 ⇒ giữ giá 480.000, cộng thêm 10% (192.000)',
+        congThem.gia === 480000 && congThem.muc === 10 && congThem.thue === 192000 && congThem.cb.includes('Cộng thêm thuế 10%'), congThem)
+    const mucKhac = await Promise.all([0, 5, 10].flatMap(m => [cuoi26, dau27].map(async n => (await dayNgay(n, { thueSuat: m })).muc === m)))
+    dung('cài 0 / 5 / 10 thì năm nào cũng giữ nguyên mức đã cài', mucKhac.length === 6 && mucKhac.every(Boolean), mucKhac)
+    const khongGhi = await dayNgay(dau27, { thueSuat: null })
+    dung('cài «không ghi thuế» ⇒ phiếu năm 2027 vẫn không ghi thuế', khongGhi.muc === undefined && khongGhi.thue === 0 && khongGhi.gia === 480000, khongGhi)
+    const coThue = await dayNgay({ ...dau27, subtotal: 1920000, tax: 153600, total: 2073600 })
+    dung('phiếu đã ghi sẵn tiền thuế ⇒ luôn theo phiếu, không đổi mức', coThue.muc === 8 && coThue.thue === 153600, coThue)
+
     // khách CÓ MST mà MISA chưa có ⇒ tạo đối tượng (mã = MST) trước khi gửi phiếu, phiếu sẵn sàng
     const txMoi = tx('7', '0311111111', 'KH0007')
     txMoi.customer = { ...txMoi.customer, name: 'Cty Mới', invoiceCompanyName: 'CÔNG TY TNHH MỚI', invoiceAddress: '1 Lê Lợi' } as any

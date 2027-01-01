@@ -1099,6 +1099,30 @@ async function main() {
         const h = await kiemTraThue(fakePrisma(k), KY)
         kiemTra('Chênh lệch làm tròn nhỏ không bị báo sai số học',
             !co(h, 'vat-sai-so-hoc'), h.canhBao.map((c: any) => c.code).join(','))
+        kiemTra('Hóa đơn bán năm 2026 ghi 8% là đúng, không nhắc 10%',
+            !co(h, 'vat-con-8-phan-tram'), h.canhBao.map((c: any) => c.code).join(','))
+    }
+    /* Mức 8% hết hạn 31/12/2026: hàng năm 2026 ghi 8%, năm 2027 ghi 10% là đúng; tờ điều chỉnh / thay thế lập năm 2027 cho hàng bán năm 2026 giữ 8%. */
+    {
+        const to = (so: string, ngay: string, mucThue: number, them: any = {}) => ({
+            invoiceDate: ngay, invoiceNumber: so, invoiceSymbol: '1C27TAA', status: 'SIGNED', invoiceType: 'SALE', totalBeforeVat: 1_000_000,
+            createdAt: new Date(`${ngay}T03:00:00.000Z`), items: [{ itemName: 'Sữa tươi', vatRate: mucThue, amount: 1_000_000, vatAmount: mucThue * 10_000 }], ...them,
+        })
+        const soat = async (ds: any[]) => {
+            const k = khoSach()
+            k.invoices = ds
+            return kiemTraThue(fakePrisma(k), { from: '2026-12-01', to: '2027-01-31', start: new Date('2026-11-30T17:00:00.000Z'), end: new Date('2027-01-31T17:00:00.000Z'), maKy: '2027-01', nhan: 'kỳ thử' })
+        }
+        const ma = (h: any) => h.canhBao.map((c: any) => c.code).join(',')
+        const dung27 = await soat([to('1', '2026-12-31', 8), to('2', '2027-01-01', 10),
+            to('3', '2027-01-05', 8, { invoiceType: 'ADJUSTMENT' }), to('4', '2027-01-06', 8, { invoiceType: 'REPLACEMENT' })])
+        kiemTra('Năm 2026 ghi 8%, năm 2027 ghi 10%, tờ điều chỉnh và thay thế cho hàng 2026 giữ 8% ⇒ không kêu gì',
+            !co(dung27, 'vat-khong-nhat-quan') && !co(dung27, 'vat-con-8-phan-tram'), ma(dung27))
+        const sai27 = await soat([to('1', '2026-12-31', 8), to('2', '2027-01-01', 8), to('3', '2027-01-02', 10)])
+        kiemTra('Hóa đơn BÁN năm 2027 còn ghi 8% ⇒ nhắc đúng một dòng, và kêu hai mức trong cùng năm 2027',
+            lay(sai27, 'vat-con-8-phan-tram')?.soLuong === 1 && lay(sai27, 'vat-khong-nhat-quan')?.viDu?.[0] === 'sữa tươi · 8% / 10%', ma(sai27))
+        const daSua = await soat([to('1', '2027-01-01', 8, { status: 'REPLACED' }), to('2', '2027-01-02', 8, { adjustedByInvoiceId: 'x' }), to('3', '2027-01-03', 8, { status: 'CANCELLED' })])
+        kiemTra('Tờ 8% đã thay, đã điều chỉnh hoặc đã hủy ⇒ thôi nhắc', !co(daSua, 'vat-con-8-phan-tram'), ma(daSua))
     }
 
     // ── 36. Hao hụt kho treo trên 1381 ─────────────────────────────────────

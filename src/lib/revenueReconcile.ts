@@ -29,6 +29,8 @@ import { cauChenhMii, docChenhMii, KHONG_CHENH_MII } from './chenhHoaDonMii'
 import { PHIEU_CO_DOANH_THU } from './doanhThuThue'
 import { hangTraTrongKy } from './hangTraTrongKy'
 import { lechKyHangTra } from './hangTraVaHoaDon'
+import { laHoKinhDoanh } from './luatThueHKD'
+import { mucPhoThong } from './thueSuatGtgt'
 
 /** Kỳ đối chiếu. `from`/`to` là YYYY-MM-DD (bao gồm cả ngày `to`). */
 export interface KyDoiChieu {
@@ -46,9 +48,6 @@ export interface KyDoiChieu {
  * 5 triệu — rất nhiều cửa hàng chưa biết và vẫn trả tiền mặt như trước.
  */
 export const NGUONG_TIEN_MAT = 5_000_000
-
-/** Thuế suất GTGT dùng khi ước tính truy thu mà không biết thuế suất thật. */
-export const THUE_SUAT_MAC_DINH = 0.08
 
 export type MucRuiRo = 'cao' | 'vua' | 'thap'
 
@@ -176,11 +175,9 @@ async function thu<T>(ten: string, thieu: string[], fn: () => Promise<T>, macDin
 export async function doiChieuBaChieu(
     prisma: any,
     ky: KyDoiChieu,
-    tuyChon?: { thueSuat?: number },
 ): Promise<KetQuaDoiChieu> {
     const thieu: string[] = []
     const ghiChu: string[] = []
-    const thueSuat = tuyChon?.thueSuat ?? THUE_SUAT_MAC_DINH
 
     /* Các truy vấn chạy TUẦN TỰ, không Promise.all: pool Prisma mỗi cửa hàng chỉ
      * vài kết nối, bắn song song là một lượt xem báo cáo có thể hút cạn pool và
@@ -509,6 +506,15 @@ export async function doiChieuBaChieu(
 
     if (!kyTruocKhiCoHoaDon && hoaDon.duocKetLuan && soSach.duocKetLuan && lech.chuaXuatHoaDon > 0) {
         const tyLe = lech.tyLeXuatHoaDon ?? 0
+        /* Không biết thuế suất thật ⇒ ước theo mức phổ thông. Kỳ chọn tay có thể vắt qua 01/01/2027 (8% → 10%) ⇒ chia theo lệch từng ngày.
+         * Hộ, cá nhân kinh doanh không tính theo thuế suất: bán hàng hoá nộp GTGT 1% trên doanh thu. */
+        const cai = await thu('storeSettings', thieu, () => prisma.storeSettings.findFirst({ select: { businessType: true } }) as Promise<any>, null)
+        const laHo = laHoKinhDoanh(cai?.businessType)
+        const ngayThieu = theoNgay.filter(n => n.lech > 0), tongThieu = ngayThieu.reduce((s, n) => s + n.lech, 0)
+        const thueTrong = (tien: number, ngay: string) => (laHo ? tien / 100 : tien * mucPhoThong(ngay) / (100 + mucPhoThong(ngay)))
+        const uocThue = tongThieu
+            ? ngayThieu.reduce((s, n) => s + thueTrong(lech.chuaXuatHoaDon * n.lech / tongThieu, n.ngay), 0)
+            : thueTrong(lech.chuaXuatHoaDon, ky.to)
         ruiRo.push({
             ma: 'chua-xuat-hoa-don',
             muc: tyLe < 50 ? 'cao' : tyLe < 90 ? 'vua' : 'thap',
@@ -517,7 +523,7 @@ export async function doiChieuBaChieu(
             canCu: 'Điều 90 Luật Quản lý thuế 38/2019 và Điều 4 NĐ 123/2020: người bán phải lập hoá đơn cho mọi lần bán, kể cả bán lẻ giá trị nhỏ. Không lập hoá đơn bị phạt theo Điều 24 NĐ 125/2020, kèm truy thu GTGT phần doanh thu bỏ sót.',
             canLam: 'Xuất bù hoá đơn cho các chứng từ ở danh sách bên dưới, hoặc bật hoá đơn tự động khi bán để kỳ sau không phát sinh tiếp.',
             soTien: lech.chuaXuatHoaDon,
-            uocTruyThu: lam(lech.chuaXuatHoaDon / (1 + thueSuat) * thueSuat),
+            uocTruyThu: lam(uocThue),
         })
     }
 

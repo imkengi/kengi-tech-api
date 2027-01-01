@@ -20,6 +20,7 @@ import { giamTruThangToiDa } from './giamTruGiaCanh'
 import { lechVoiToKhai, tongChenhMii } from './chenhHoaDonMii'
 import { nguongChiuThueHKD, canCuNguongHKD, cachTinhTncnHKD, laHoKinhDoanh as laHoKinhDoanhLoaiHinh } from './luatThueHKD'
 import { docThueSuatTndn, THUE_SUAT_TNDN } from './thueSuatTndn'
+import { NGAY_VE_10 } from './thueSuatGtgt'
 import { docPhieuTraChoHoaDon, docTruPhieuNhap } from './traHangNcc'
 import { doanhThuSauTra, PHIEU_CO_DOANH_THU, SQL_PHIEU_CO_DOANH_THU } from './doanhThuThue'
 import { hangTraTrongKy, type PhieuHangTra } from './hangTraTrongKy'
@@ -277,7 +278,7 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
     const layHoaDonKemDong = nap(() => prisma.eInvoice.findMany({
         where: { invoiceDate: { gte: from, lte: to } },
         select: {
-            invoiceNumber: true, invoiceSymbol: true, status: true,
+            invoiceNumber: true, invoiceSymbol: true, status: true, invoiceDate: true, invoiceType: true, adjustedByInvoiceId: true,
             items: { select: { itemName: true, vatRate: true, vatAmount: true, amount: true } },
         },
     }))
@@ -1064,15 +1065,21 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
      *  - Tiền thuế không khớp với thuế suất ghi trên chính dòng đó (lỗi số học)
      *  - Cùng một mặt hàng lúc áp 8%, lúc 10% giữa các hóa đơn (áp sai thuế suất)
      * Không kết luận thuế suất nào đúng — việc đó tùy mặt hàng — chỉ chỉ ra chỗ
-     * KHÔNG NHẤT QUÁN để kế toán tự đối chiếu biểu thuế. */
+     * KHÔNG NHẤT QUÁN để kế toán tự đối chiếu biểu thuế.
+     *
+     * Từ 01/01/2027 mức 8% về 10% (lib/thueSuatGtgt): hàng năm 2026 ghi 8%, năm 2027 ghi 10% là ĐÚNG ⇒ chỉ so trong cùng một quãng.
+     * Tờ điều chỉnh / thay thế lập năm 2027 cho hàng bán năm 2026 giữ 8% ⇒ không đem so; còn hoá đơn BÁN của năm 2027 mà ghi 8% thì nhắc. */
     try {
         const hdct = (await layHoaDonKemDong()) || []
         const saiSoHoc: string[] = []
         let tienSaiSoHoc = 0
-        const rateTheoTen: Record<string, Set<number>> = {}
+        const rateTheoTen = new Map<string, { ten: string; muc: Set<number> }>()
+        const con8: string[] = []
         for (const h of (hdct || [])) {
             const st = String(h.status || '').toUpperCase()
             if (st === 'DRAFT' || st === 'ERROR' || st === 'CANCELLED') continue
+            const ve10 = String(h.invoiceDate || '') >= NGAY_VE_10
+            const laBan = String(h.invoiceType || 'SALE').toUpperCase() === 'SALE'
             for (const it of (h.items ?? [])) {
                 const tien = Number(it.amount) || 0
                 const rate = Number(it.vatRate) || 0
@@ -1088,7 +1095,12 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
                     }
                 }
                 const ten = String(it.itemName || '').trim().toLowerCase()
-                if (ten) (rateTheoTen[ten] ??= new Set<number>()).add(rate)
+                if (ten && (laBan || !ve10)) {
+                    const o = rateTheoTen.get(`${ve10} ${ten}`) ?? { ten, muc: new Set<number>() }
+                    o.muc.add(rate)
+                    rateTheoTen.set(`${ve10} ${ten}`, o)
+                }
+                if (ve10 && laBan && rate === 8 && st !== 'REPLACED' && !h.adjustedByInvoiceId) con8.push(`${h.invoiceNumber || '(chưa số)'} · ${it.itemName}`)
             }
         }
         if (saiSoHoc.length > 0) canhBao.push({
@@ -1099,7 +1111,15 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
             canLam: 'Kiểm tra lại cấu hình thuế suất của mặt hàng và lập hóa đơn điều chỉnh cho những hóa đơn đã phát hành sai.',
             tienRuiRo: Math.round(tienSaiSoHoc), soLuong: saiSoHoc.length, viDu: saiSoHoc,
         })
-        const khongNhatQuan = Object.entries(rateTheoTen).filter(([, s]) => s.size > 1)
+        if (con8.length > 0) canhBao.push({
+            code: 'vat-con-8-phan-tram', muc: 'vua',
+            tieuDe: `${con8.length} dòng hóa đơn bán năm 2027 còn ghi thuế 8%`,
+            chiTiet: 'Mức giảm còn 8% hết hạn 31/12/2026, hàng giao từ 01/01/2027 chịu thuế 10%. Ghi 8% là nộp thiếu 2% trên giá chưa thuế.',
+            canCu: 'Nghị quyết 204/2025/QH15, Nghị định 174/2025/NĐ-CP — giảm thuế GTGT áp dụng tới hết 31/12/2026.',
+            canLam: 'Hàng giao năm 2027 thì lập hóa đơn điều chỉnh hoặc thay thế cho đúng 10%. Hàng đã giao trong năm 2026 mà lập hóa đơn muộn thì giữ chứng từ giao hàng để giải trình.',
+            tienRuiRo: null, soLuong: con8.length, viDu: con8.slice(0, 5),
+        })
+        const khongNhatQuan = [...rateTheoTen.values()].filter(o => o.muc.size > 1)
         if (khongNhatQuan.length > 0) canhBao.push({
             code: 'vat-khong-nhat-quan', muc: 'vua',
             tieuDe: `${khongNhatQuan.length} mặt hàng bị áp nhiều mức thuế suất khác nhau`,
@@ -1107,7 +1127,7 @@ export async function kiemTraThue(prisma: any, ky: KhoangKy, opts?: { homNay?: s
             canCu: 'Điều 9 Luật Thuế GTGT 48/2024 — thuế suất theo loại hàng hóa, dịch vụ.',
             canLam: 'Đối chiếu biểu thuế cho từng mặt hàng, chốt lại một mức trong danh mục sản phẩm; trường hợp đổi do chính sách thì lưu văn bản làm căn cứ.',
             tienRuiRo: null, soLuong: khongNhatQuan.length,
-            viDu: khongNhatQuan.slice(0, 5).map(([ten, s]) => `${ten} · ${[...s].sort((a, b) => a - b).join('% / ')}%`),
+            viDu: khongNhatQuan.slice(0, 5).map(o => `${o.ten} · ${[...o.muc].sort((a, b) => a - b).join('% / ')}%`),
         })
     } catch { /* chưa có bảng EInvoiceItem — bỏ qua */ }
 
