@@ -135,6 +135,11 @@ export async function keHoachDatHang(
         soNgayChoMacDinh?: number
         chuKyDat?: number
         soMaToiDa?: number
+        /** false = người hỏi không được xem giá vốn: xếp theo sức bán / số tồn. Xếp theo lãi mất, vốn kẹt thì thứ tự dòng (và mã nào lọt
+         *  danh sách) cũng nói ra mã nào vốn nặng. Số tiền trong câu trả lời do route bỏ — boTienKeHoachDatHang ở lib/anTruongTheoQuyen. */
+        xepTheoTien?: boolean
+        /** false = ghi chú không nói số tiền cần bỏ ra. */
+        noiSoTien?: boolean
     },
 ): Promise<KetQuaDatHang> {
     const thieu: string[] = []
@@ -147,6 +152,8 @@ export async function keHoachDatHang(
     const soNgayChoMacDinh = Math.max(1, Math.min(90, tuyChon?.soNgayChoMacDinh ?? 7))
     const chuKyDat = Math.max(1, Math.min(60, tuyChon?.chuKyDat ?? 7))
     const soMaToiDa = Math.max(10, Math.min(500, tuyChon?.soMaToiDa ?? 60))
+    const xepTheoTien = tuyChon?.xepTheoTien !== false
+    const noiSoTien = tuyChon?.noiSoTien !== false
 
     const tuNgay = new Date(Date.now() - soNgayLichSu * 86400_000)
 
@@ -492,9 +499,9 @@ export async function keHoachDatHang(
         })
     }
 
-    const hetHang = tatCa.filter(m => m.co === 'het-hang').sort((a, b) => b.matMoiNgay - a.matMoiNgay)
+    const hetHang = tatCa.filter(m => m.co === 'het-hang').sort((a, b) => xepTheoTien ? b.matMoiNgay - a.matMoiNgay : b.banMoiNgay - a.banMoiNgay)
     const canDat = tatCa.filter(m => m.co === 'can-dat-ngay').sort((a, b) => (a.conBanDuoc ?? 999) - (b.conBanDuoc ?? 999))
-    const tonDong = tatCa.filter(m => m.co === 'ton-dong').sort((a, b) => b.vonKet - a.vonKet)
+    const tonDong = tatCa.filter(m => m.co === 'ton-dong').sort((a, b) => xepTheoTien ? b.vonKet - a.vonKet : b.tonHienTai - a.tonHienTai)
 
     if (!docDuocBan) {
         ghiChu.push('Chưa đọc được lịch sử bán nên KHÔNG kết luận mã nào là hàng đọng vốn — "không đọc được" khác "không bán được".')
@@ -543,7 +550,7 @@ export async function keHoachDatHang(
             const pt = Math.round(tienGiatCuc / tongTien * 100)
             ghiChu.push(
                 `${soGiatCuc} mã trong danh sách có nhu cầu GIẬT CỤC — phần lớn ngày bán rất ít, thỉnh thoảng một đơn sỉ lớn. `
-                + `Chúng chiếm ${pt}% số tiền đề xuất bỏ ra (${Math.round(tienGiatCuc).toLocaleString('vi-VN')} ₫ trên ${Math.round(tongTien).toLocaleString('vi-VN')} ₫). `
+                + (noiSoTien ? `Chúng chiếm ${pt}% số tiền đề xuất bỏ ra (${Math.round(tienGiatCuc).toLocaleString('vi-VN')} ₫ trên ${Math.round(tongTien).toLocaleString('vi-VN')} ₫). ` : '')
                 + `Công thức tồn an toàn giả định bán đều mỗi ngày nên với nhóm này nó đòi trữ quá tay; hệ thống đã chặn bớt, nhưng vẫn nên đặt theo đơn khách đã chốt thay vì theo trung bình.`)
         }
     }

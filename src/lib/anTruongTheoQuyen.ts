@@ -74,6 +74,15 @@ export function boTienDonDat(don: any): any {
     return con
 }
 
+/** Kế hoạch đặt hàng (lib/reorderPlan — tab «Đặt hàng» của trang Kho). `xemTien` (xemTienDatHang): tiền cần bỏ ra = số nên đặt × giá vốn;
+ *  `xemVon` (xemGiaVon): lãi mất mỗi ngày vì hết hàng, vốn kẹt ở hàng không bán được. Số lượng, sức bán, điểm đặt vẫn còn. */
+export function boTienKeHoachDatHang(kq: any, { xemTien = false, xemVon = false } = {}): any {
+    const bo = (o: any, tien: string[], von: string[]) => boTruong(o, ...(xemTien ? [] : tien), ...(xemVon ? [] : von))
+    const con: any = { ...kq, tomTat: bo(kq.tomTat, ['tienCanBoNgay', 'tienCanBoNgayGiatCuc'], ['matMoiNgayDoHetHang', 'vonKetODongHang']) }
+    for (const nhom of ['canDat', 'hetHang', 'tonDong']) con[nhom] = kq[nhom].map((m: any) => bo(m, ['tienCanBo'], ['matMoiNgay', 'vonKet']))
+    return con
+}
+
 /** Id người trong cửa hàng có một trong các quyền — cho nơi không có request (push). Đọc hỏng thì NÉM: thà không gửi còn hơn gửi cho cả cửa hàng. */
 export async function nguoiCoQuyen(prisma: any, quyen: readonly string[]): Promise<string[]> {
     const ds: any[] = await prisma.user.findMany({ select: { id: true, role: true, permissions: true } })

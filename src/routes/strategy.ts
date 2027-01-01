@@ -4,6 +4,7 @@ import { coHoiTangTruong } from '../lib/growthOpportunity'
 import { keHoachDatHang } from '../lib/reorderPlan'
 import { duBaoDongTien } from '../lib/cashForecast'
 import { phamViBaoCao, whereChiNhanh } from '../lib/phamViBaoCao'
+import { boTienKeHoachDatHang, xemGiaVon, xemTienDatHang } from '../lib/anTruongTheoQuyen'
 
 const router = express.Router()
 
@@ -68,20 +69,26 @@ router.get('/opportunity', authMiddleware, async (req: AuthRequest, res: Respons
  *   mucPhucVu        0.8–0.99 muốn bao nhiêu phần lần đặt không bị hụt (mặc định 0.95)
  *   soNgayChoMacDinh 1–90    dùng khi chưa đủ lịch sử của nhà cung cấp (mặc định 7)
  *   chuKyDat         1–60    bao lâu đặt hàng một lần (mặc định 7)
+ *
+ * Ai xem kho cũng xem được số lượng nên đặt; tiền vốn, lãi trong đó thì theo ô phân quyền (01/01/2027).
  */
 router.get('/reorder', authMiddleware, async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const q = req.query as any
         const soHoacUndefined = (v: any) => (v === undefined || v === '' ? undefined : Number(v))
+        const xemVon = await xemGiaVon(req)
+        const xemTien = xemVon || await xemTienDatHang(req)
         const kq = await keHoachDatHang(prisma, {
             soNgayLichSu: soHoacUndefined(q.soNgayLichSu),
             mucPhucVu: soHoacUndefined(q.mucPhucVu),
             soNgayChoMacDinh: soHoacUndefined(q.soNgayChoMacDinh),
             chuKyDat: soHoacUndefined(q.chuKyDat),
             soMaToiDa: soHoacUndefined(q.soMaToiDa),
+            xepTheoTien: xemVon,
+            noiSoTien: xemTien,
         })
-        res.json({ success: true, data: kq })
+        res.json({ success: true, data: boTienKeHoachDatHang(kq, { xemVon, xemTien }) })
     } catch (err) {
         console.error('GET /strategy/reorder error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })

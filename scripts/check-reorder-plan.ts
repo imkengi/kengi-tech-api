@@ -11,6 +11,7 @@
  */
 
 import { keHoachDatHang, HE_SO_Z } from '../src/lib/reorderPlan'
+import { boTienKeHoachDatHang } from '../src/lib/anTruongTheoQuyen'
 
 let dat = 0, hong = 0
 function ok(ten: string, dk: boolean, thucTe?: any) {
@@ -406,6 +407,40 @@ async function main() {
         const m = r.canDat[0] || r.hetHang[0]
         ok('cửa hàng mới mà bán giật cục thật thì vẫn bị bắt',
             !!m && m.nhuCauGiatCuc === true, [m?.banMoiNgay, m?.doDaoDong])
+    }
+
+    console.log('\n▶ Người không được xem giá vốn: không có số tiền, thứ tự và mã lọt danh sách cũng không nói ra\n')
+    {
+        /* Hai cửa hàng giống hệt nhau, chỉ khác giá vốn, và khác tới mức đảo ngược mã nào nặng vốn hơn, mã nào lãi hơn. 12 mã đọng vốn
+         * mà danh sách chỉ nhận 10: chọn 10 mã nào cũng là một cách nói ra giá vốn. */
+        const kho = (bo: 1 | 2) => fakePrisma({
+            ban: { H1: deu(10, N), H2: deu(4, N), G1: Array.from({ length: N }, (_, i) => (i % 9 === 0 ? 60 : 0)) },
+            hang: [
+                hangMau('H2', { stock: 0, sellingPrice: 100_000, costPrice: bo === 1 ? 10_000 : 95_000 }),
+                hangMau('H1', { stock: 0, sellingPrice: 100_000, costPrice: bo === 1 ? 95_000 : 10_000 }),
+                hangMau('G1', { stock: 5, costPrice: bo === 1 ? 50_000 : 70_000 }),
+                ...Array.from({ length: 12 }, (_, i) => hangMau(`T${i + 1}`, { stock: i + 1, costPrice: bo === 1 ? 10_000 : Math.round(1_000_000 / (i + 1) ** 2) })),
+            ],
+        })
+        const ten = (ds: any[]) => ds.map(m => m.productId).join(' ')
+        const co = { soNgayLichSu: N, soMaToiDa: 10 }
+        const chu1 = await keHoachDatHang(kho(1), co), chu2 = await keHoachDatHang(kho(2), co)
+        ok('chủ cửa hàng: xếp theo tiền như cũ — đổi giá vốn là đổi thứ tự, đổi cả mã lọt danh sách',
+            ten(chu1.hetHang) === 'H2 H1' && ten(chu2.hetHang) === 'H1 H2' && ten(chu1.tonDong) === 'T12 T11 T10 T9 T8 T7 T6 T5 T4 T3' && ten(chu2.tonDong) === 'T1 T2 T3 T4 T5 T6 T7 T8 T9 T10',
+            [ten(chu1.hetHang), ten(chu2.hetHang), ten(chu1.tonDong), ten(chu2.tonDong)])
+        ok('chủ cửa hàng: ghi chú giật cục có nói số tiền', chu1.ghiChu.some(g => /GIẬT CỤC[\s\S]*₫/.test(g)), chu1.ghiChu)
+
+        const an = { ...co, xepTheoTien: false, noiSoTien: false }
+        const an1 = boTienKeHoachDatHang(await keHoachDatHang(kho(1), an)), an2 = boTienKeHoachDatHang(await keHoachDatHang(kho(2), an))
+        ok('người không có ô giá vốn: hai cửa hàng khác giá vốn cho ra câu trả lời Y NHƯ NHAU', JSON.stringify(an1) === JSON.stringify(an2))
+        ok('… xếp theo sức bán và số tồn', ten(an1.hetHang) === 'H1 H2' && ten(an1.tonDong) === 'T12 T11 T10 T9 T8 T7 T6 T5 T4 T3', [ten(an1.hetHang), ten(an1.tonDong)])
+        ok('… vẫn đủ số lượng nên đặt, điểm đặt, số mã', an1.hetHang[0].nenDat === chu2.hetHang[0].nenDat && an1.canDat[0]?.diemDatHang > 0 && an1.tomTat.soMaTonDong === 12, [an1.hetHang[0], an1.canDat[0]?.diemDatHang])
+        ok('… không còn trường tiền nào, không câu nào nói số tiền', !/tienCanBo|matMoiNgay|vonKet|₫/.test(JSON.stringify(an1)), JSON.stringify(an1).match(/.{30}(tienCanBo|matMoiNgay|vonKet|₫).{30}/)?.[0])
+        ok('… ghi chú giật cục vẫn còn lời khuyên', an1.ghiChu.some((g: string) => /GIẬT CỤC[\s\S]*đặt theo đơn khách đã chốt/.test(g)), an1.ghiChu)
+
+        const dat1 = boTienKeHoachDatHang(await keHoachDatHang(kho(1), { ...co, xepTheoTien: false }), { xemTien: true })
+        ok('người lập đơn đặt hàng: thấy tiền cần bỏ ra, không thấy lãi mất và vốn kẹt',
+            dat1.canDat[0].tienCanBo === dat1.canDat[0].nenDat * 50_000 && dat1.tomTat.tienCanBoNgay > 0 && !/matMoiNgay|vonKet/.test(JSON.stringify(dat1)), [dat1.canDat[0]?.tienCanBo, dat1.tomTat])
     }
 
     console.log(`\n${dat}/${dat + hong} ca đạt`)

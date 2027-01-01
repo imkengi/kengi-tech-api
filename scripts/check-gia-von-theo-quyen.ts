@@ -36,6 +36,7 @@ import accountingRouter from '../src/routes/accounting'
 import misaDayRouter from '../src/routes/misaDay'
 import returnRouter from '../src/routes/returns'
 import notificationRouter, { sendPushToStore } from '../src/routes/notifications'
+import strategyRouter from '../src/routes/strategy'
 import { authMiddleware } from '../src/middleware/auth'
 import { cacheDel } from '../src/lib/cache'
 import { boGiaVonPhieuBan, cheGiaSan } from '../src/lib/anTruongTheoQuyen'
@@ -208,6 +209,10 @@ const SQL_MAU: Array<[string, RegExp, (v: Von) => Dong[]]> = [
     ['danh sách tồn: tổng', /AS "tongGiaTri" FROM ds/, v => [{ tong: 2, tongTon: 53, tongGiaTri: 47 * v.quat + 6 * v.den }]],
     ['danh sách tồn: dòng', /SELECT \* FROM ds/, v => [{ id: 'sp1', sku: 'QT-1', ten: 'Quạt thử', dvt: 'Cái', maVach: null, danhMucId: 'dm1', danhMuc: 'Quạt', taoLuc: ngay(2), ton: 47, tonToiThieu: 80, giaVon: v.quat, giaBan: GIA_BAN, giaTri: 47 * v.quat }]],
     ['xuất nhập tồn', /AS closing_qty/, v => [{ id: 'sp1', sku: 'QT-1', name: 'Quạt thử', cost_price: v.quat, closing_qty: 47, qty_in: 50, qty_out: -3, net_later: 0 }]],
+    // Kế hoạch đặt hàng: quạt bán đều 10 cái một ngày ⇒ cần đặt; đèn 90 ngày không bán ⇒ đọng vốn
+    ['đặt hàng: sức bán', /AS "tongBinhPhuong"/, () => [{ productId: 'sp1', tong: 900, tongBinhPhuong: 9000, soNgayCoBan: 90, banDauTien: null }]],
+    ['đặt hàng: nguồn nhập', /DISTINCT ON \(iri\."productId"\)/, () => [{ productId: 'sp1', supplierId: 'ncc1' }]],
+    ['đặt hàng: hàng đang về', /FROM "PurchaseOrderItem" poi/, () => [{ productId: 'sp1', q: 5 }]],
     // Báo cáo tài chính
     ['BCTC: doanh thu, giá vốn', /AS total_cogs/, v => [{ total_revenue: 268000, total_discount: 0, total_tax: 0, total_orders: 1, total_cogs: 2 * v.quat + v.den }]],
     ['BCTC: chi phí', /FROM "Expense"[\s\S]*GROUP BY category/, () => [{ category: 'rent', total: 15000 }]],
@@ -378,6 +383,7 @@ type Ca = {
 const TIEN_PHIEU = ['totalCost', 'paidAmount', 'vatAmount', 'shippingFee', 'importTax', 'otherFees', 'totalDiscount'], TIEN_DONG = ['costPrice', 'discount', 'total']
 const TIEN_TRA = ['tienHang', 'giamGiaPhieu', 'tienThue', 'tongTien', 'giaTriKho', 'hoanTien', 'truPhieu', 'truNoChung', 'hdDieuChinhTien', 'hdDieuChinhThue'], DONG_TRA = ['unitPrice', 'total', 'giaTriKho']
 const dau = (goc: string, ds: string[]) => ds.map(x => goc + x)
+const LAI_DAT = [...dau('data.tomTat.', ['matMoiNgayDoHetHang', 'vonKetODongHang']), ...['canDat', 'tonDong'].flatMap(n => dau(`data.${n}[].`, ['matMoiNgay', 'vonKet']))]
 const DUONG: Ca[] = [
     // Hàng hoá
     { d: '/products', mat: ['data.items[].costPrice'], thieu: HANG, du: BA_O },
@@ -393,6 +399,8 @@ const DUONG: Ca[] = [
     { d: '/inventory/ton-kho', mat: ['data.dong[].giaVon', 'data.dong[].giaTri', 'data.tongGiaTri'], thieu: [...VAI_THUONG, 'xemTon', 'nhapHang'], du: BA_O },
     { d: `/inventory/io-report?startDate=${ngayChu(1)}&endDate=${ngayChu(30)}`, mat: ['costPrice', 'openingValue', 'inValue', 'outValue', 'closingValue'].map(x => `data[].${x}`), thieu: [...VAI_THUONG, 'xemTon'], du: BA_O },
     { d: '/inventory/receipts', mat: [...dau('[].', TIEN_PHIEU), ...dau('[].items[].', TIEN_DONG)], thieu: [...VAI_THUONG, 'xemTon', 'xemNcc', 'datHang'], du: [...BA_O, 'nhapHang'] },
+    { d: '/strategy/reorder', mat: [...LAI_DAT, 'data.tomTat.tienCanBoNgay', 'data.tomTat.tienCanBoNgayGiatCuc', 'data.canDat[].tienCanBo', 'data.tonDong[].tienCanBo'], thieu: [...VAI_THUONG, 'xemTon', 'quanLyKhongVon'], du: [...BA_O, 'quanLy'] },
+    { d: '/strategy/reorder?', mat: LAI_DAT, thieu: ['nhapHang', 'datHang', 'quanLyDatHang'], du: ['quanLy'], conTien: true }, // lập đơn đặt hàng ⇒ thấy tiền cần bỏ ra, không thấy lãi
     { d: '/damaged-warehouse/ton', mat: ['data.items[].giaVonHienTai'], thieu: ['xemTon'], du: ['quanLy'] },
     { d: '/damaged-warehouse/chi-tiet', mat: ['data.hang[].giaVon', 'data.tong.giaVon'], thieu: ['xemTon'], du: ['quanLy'] },
     { d: '/damaged-warehouse/nhat-ky?ngay=180', mat: ['data.items[].giaVonMoi'], thieu: ['xemTon'], du: ['quanLy'] },
@@ -437,6 +445,7 @@ async function main() {
         ['products', productRouter], ['categories', categoryRouter], ['inventory', inventoryRouter], ['transactions', transactionRouter], ['suppliers', supplierRouter], ['purchase-orders', purchaseOrderRouter], ['supplier-returns', supplierReturnRouter],
         ['import-receipts', importReceiptRouter], ['import-data', importDataRouter], ['bundles', bundleRouter], ['damaged-warehouse', damagedRouter], ['customers', customerRouter], ['online-orders', onlineOrderRouter],
         ['kiem-kho', kiemKhoRouter], ['reports/financial', financialReportRouter], ['accounting', accountingRouter], ['misa-day', misaDayRouter], ['notifications', notificationRouter], ['returns', returnRouter],
+        ['strategy', strategyRouter],
     ]
     let kho = taoPrisma(VON_1)
     const app = express()
