@@ -287,7 +287,8 @@ async function main() {
         && guiLaiCu.ma === 409 && guiLaiCu.than.data?.thayBang === moi.than.data.receiptNumber && sua.kho.phieu.size === 2, { cuDaSua, guiLaiCu })
     dung('… phiếu huỷ tay, phiếu còn hiệu lực ⇒ không có số nào', (await hoi(huy, MA)).than?.data?.phieu?.thayBang === null && daGhi.than.data.phieu.thayBang === null)
     dung('hỏi mã sai khuôn ⇒ 400', (await hoi(a, 'abc')).ma === 400)
-    dung('hỏi lượt của chi nhánh khác ⇒ phieu null', (await hoi(cn, MA, nvCN1)).than?.data?.phieu === null)
+    const hoiCn = await hoi(cn, MA, nvCN1)
+    dung('hỏi lượt của chi nhánh khác ⇒ 409, không lộ phiếu, không nói là chưa có phiếu', hoiCn.ma === 409 && hoiCn.than?.code === 'TRUNG_LUOT' && !hoiCn.than.data && !/HD-LUOT-KIA/.test(JSON.stringify(hoiCn.than)), hoiCn)
     const khongQuyen = { user: { role: 'driver' } }
     dung('không có quyền bán ⇒ 403 cả hai đường', (await hoi(a, MA, khongQuyen)).ma === 403 && (await ban(a, gio(), khongQuyen)).ma === 403)
     const duongGet = (transactionsRouter as any).stack.filter((l: any) => l.route?.methods.get).map((l: any) => l.route.path)

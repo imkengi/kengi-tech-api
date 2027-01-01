@@ -9,30 +9,34 @@
 import { GIAO_DANG_MO } from '../routes/shipping'
 import { noConLaiCuaPhieu } from './traHangPhieu'
 
-interface TienPhieu { total: number; status?: string | null; amountReceived?: number | null }
+interface TienPhieu { total: number; status?: string | null; amountReceived?: number | null; payments?: { type: string; amount: number }[] }
 interface ThuHo { cod: number; shippingFee: number }
+/** Phí giao nằm TRONG phiếu cũ, phiếu mới */
+interface PhiGiao { cu: number; moi: number }
 
-const bang = (a: number, b: number) => Math.abs(a - b) < 1
-
-/** Thu hộ dôi ra bao nhiêu so với số khách còn nợ: 0 = thu đúng số nợ; không quá phí giao = phí ship thu ngoài phiếu; null = không phải hai kiểu đó */
-function thuNgoaiNo({ cod, shippingFee }: ThuHo, p: TienPhieu): number | null {
-    const doi = cod - noConLaiCuaPhieu(p)
-    if (Math.abs(doi) < 1) return 0
-    return doi > 0 && doi <= shippingFee + 0.5 ? doi : null
+/** Đơn giao còn phải đi: đang mở, hoặc giao hụt (bấm «Giao lại» là đi tiếp với số thu hộ đang ghi). Đơn mới nhất đã giao xong thì đơn hụt trước đó thôi. */
+async function donConGiao(db: any, dieuKien: object): Promise<(ThuHo & { id: string; code: string }) | null> {
+    const don = await db.shippingOrder.findFirst({
+        where: { ...dieuKien, status: { in: [...GIAO_DANG_MO, 'failed', 'delivered'] } }, orderBy: { createdAt: 'desc' },
+        select: { id: true, code: true, cod: true, shippingFee: true, status: true },
+    })
+    return don?.status === 'delivered' ? null : don
 }
+const bang = (a: number, b: number) => Math.abs(a - b) < 1
+const tienMat = (p: TienPhieu) => Math.round((p.payments ?? []).reduce((s, k) => s + (k.type === 'cash' ? k.amount : 0), 0))
 
-/** Phiếu ghi thu đủ mà tài xế đi thu cả phiếu: thu ngân chọn «Tiền mặt» rồi gõ ô COD bằng tổng phiếu */
-const thuCaPhieu = ({ cod }: ThuHo, p: TienPhieu) => noConLaiCuaPhieu(p) < 1 && bang(cod, p.total)
-
-/** Số thu hộ không suy ra được từ phiếu, tức là thu ngân ghi tay */
-export const laGhiTay = (d: ThuHo, p: TienPhieu): boolean => thuNgoaiNo(d, p) === null && !thuCaPhieu(d, p)
-
-/** Tiền thu hộ theo phiếu mới. null = đang là số ghi tay ⇒ để nguyên. `phiThem` = phí giao TRONG phiếu tăng bao nhiêu. */
-export function thuHoMoi(d: ThuHo, goc: TienPhieu, moi: TienPhieu, phiThem: number): number | null {
-    const ngoai = thuNgoaiNo(d, goc)
-    // Phí ship trước thu ngoài phiếu, nay ghi vào phiếu thì khách nợ luôn phần đó: cộng nữa là tài xế thu phí hai lần
-    if (ngoai !== null) return Math.round(noConLaiCuaPhieu(moi) + Math.max(0, ngoai - Math.max(0, phiThem)))
-    return thuCaPhieu(d, goc) && noConLaiCuaPhieu(moi) < 1 ? Math.round(moi.total) : null
+/** Tiền thu hộ theo phiếu mới. null = không suy ra chắc được từ phiếu cũ (thu ngân ghi tay) ⇒ để nguyên, quầy nói ra cho thu ngân tự so. */
+export function thuHoMoi(d: ThuHo, goc: TienPhieu, moi: TienPhieu, phi: PhiGiao): number | null {
+    const no = noConLaiCuaPhieu(goc), noMoi = noConLaiCuaPhieu(moi), doi = d.cod - no, coNo = no >= 1 || noMoi >= 1
+    if (bang(doi, 0)) return noMoi
+    if (doi > 0 && doi <= d.shippingFee - phi.cu + 0.5) { // phí ship không ghi vào phiếu, tài xế thu thêm
+        if (bang(phi.cu, phi.moi)) return Math.round(noMoi + doi)
+        if (coNo) return noMoi // nay phiếu ghi phí rồi thì khách nợ luôn phần đó: cộng nữa là thu phí hai lần
+    }
+    // Còn lại là phiếu ghi thu đủ mà tài xế vẫn đi thu. Có nợ xen vào thì không biết tài xế thu phần nào
+    if (coNo) return null
+    if (phi.cu >= 1 && bang(d.cod, phi.cu)) return phi.moi // khách trả tiền hàng trước, tài xế chỉ thu phí ship
+    return bang(d.cod, goc.total) && tienMat(goc) >= goc.total - 1 ? Math.min(tienMat(moi), moi.total) : null // thu cả phiếu bằng tiền mặt
 }
 
 /**
@@ -42,24 +46,24 @@ export function thuHoMoi(d: ThuHo, goc: TienPhieu, moi: TienPhieu, phiThem: numb
  * phiếu ở đó không hiện hai số này. App máy tính hiện và tự gửi PUT /shipping/:id ⇒ không gửi trường này, máy chủ không đoán hộ.
  */
 export async function chuyenTheoPhieuMoi(
-    db: any, goc: TienPhieu & { id: string }, moi: TienPhieu & { id: string; receiptNumber: string }, phiGiao?: { cu: number; moi: number } | null,
+    db: any, goc: TienPhieu & { id: string }, moi: TienPhieu & { id: string; receiptNumber: string }, phiGiao?: PhiGiao | null,
 ): Promise<{ baoHanh: number; phieuTra: number; donGiao: number }> {
-    // Hỏi trước vì đụng vào một bảng cửa hàng chưa có là Postgres huỷ luôn cả phiếu bán
-    const co = (await db.$queryRawUnsafe(`SELECT to_regclass('"Warranty"') IS NOT NULL AS "baoHanh", to_regclass('"ShippingOrder"') IS NOT NULL AS "donGiao"`))?.[0]
+    // Hỏi trước vì đụng vào bảng, cột cửa hàng chưa có là Postgres huỷ luôn cả phiếu bán. Bảng bảo hành có trước, cột này thêm sau (05/2026).
+    const co: { bang: string }[] = await db.$queryRawUnsafe(`SELECT c.relname::text AS bang FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+        WHERE a.attrelid IN (to_regclass('"Warranty"'), to_regclass('"ShippingOrder"')) AND a.attname = 'transactionId' AND NOT a.attisdropped`)
+    const coBang = (ten: string) => co.some(x => x.bang === ten)
     const cuaGoc = { transactionId: goc.id }, sangMoi = { transactionId: moi.id }
     const kq = {
-        baoHanh: co?.baoHanh ? (await db.warranty.updateMany({ where: cuaGoc, data: sangMoi })).count : 0,
+        baoHanh: coBang('Warranty') ? (await db.warranty.updateMany({ where: cuaGoc, data: sangMoi })).count : 0,
         phieuTra: (await db.returnOrder.updateMany({ where: cuaGoc, data: { ...sangMoi, originalInvoice: moi.receiptNumber } })).count,
-        donGiao: co?.donGiao ? (await db.shippingOrder.updateMany({ where: cuaGoc, data: sangMoi })).count : 0,
+        donGiao: coBang('ShippingOrder') ? (await db.shippingOrder.updateMany({ where: cuaGoc, data: sangMoi })).count : 0,
     }
     if (!kq.donGiao || !phiGiao) return kq
 
     // Lệnh trên giữ khoá các đơn giao này tới hết giao dịch ⇒ không ai sửa xen vào giữa lúc đọc và lúc ghi
-    const don = await db.shippingOrder.findFirst({
-        where: { ...sangMoi, status: { in: GIAO_DANG_MO } }, orderBy: { createdAt: 'desc' }, select: { id: true, cod: true, shippingFee: true },
-    })
+    const don = await donConGiao(db, sangMoi)
     if (!don) return kq
-    const cod = thuHoMoi(don, goc, moi, phiGiao.moi - phiGiao.cu)
+    const cod = thuHoMoi(don, goc, moi, phiGiao)
     const doi = {
         ...(cod === null ? {} : { cod }),
         ...(bang(phiGiao.cu, phiGiao.moi) ? {} : { shippingFee: phiGiao.moi }),   // phí chỉ ghi ở đơn giao, phiếu không có phí ⇒ không đụng
@@ -68,18 +72,15 @@ export async function chuyenTheoPhieuMoi(
     return kq
 }
 
-/** `conNo` = phiếu mới khách còn nợ: thu hộ là số ghi tay thì quầy nói cả hai số cho thu ngân tự so */
-export interface DonGiaoTheo { code: string; cod: number; shippingFee: number; ghiTay: boolean; conNo: number }
+/** `conNo` = phiếu mới khách còn nợ. Khác thu hộ thì quầy nói cả hai số cho thu ngân tự so */
+export interface DonGiaoTheo { code: string; cod: number; shippingFee: number; conNo: number }
 
-/** Đơn giao còn mở mà phiếu này nhận từ phiếu gốc (lập trước phiếu), để quầy nhắn tài xế số thu hộ. null = không có, hoặc không đọc được. */
+/** Đơn giao còn phải đi mà phiếu này nhận từ phiếu gốc (lập trước phiếu), để quầy nhắn tài xế số thu hộ. null = không có, hoặc không đọc được. */
 export async function donGiaoTheoSang(prisma: any, p: TienPhieu & { id: string; createdAt: Date; revisionOfId?: string | null }): Promise<DonGiaoTheo | null> {
     if (!p.revisionOfId) return null
     try {
-        const don = await prisma.shippingOrder.findFirst({
-            where: { transactionId: p.id, status: { in: GIAO_DANG_MO }, createdAt: { lt: p.createdAt } },
-            orderBy: { createdAt: 'desc' }, select: { code: true, cod: true, shippingFee: true },
-        })
-        return don && { ...don, ghiTay: laGhiTay(don, p), conNo: noConLaiCuaPhieu(p) }
+        const don = await donConGiao(prisma, { transactionId: p.id, createdAt: { lt: p.createdAt } })
+        return don && { code: don.code, cod: don.cod, shippingFee: don.shippingFee, conNo: noConLaiCuaPhieu(p) }
     } catch (e) {
         console.error('[cap-nhat-phieu] không đọc được đơn giao theo sang phiếu mới:', e)
         return null

@@ -814,7 +814,12 @@ router.get('/luot-ban/:ma', authMiddleware, requirePermission('pos.create_order'
             return
         }
         const p = await timPhieuLuot(req.storePrisma!, ma)
-        res.json({ success: true, data: { hoTro: true, phieu: p && duocXemPhieuLuot(req, p) ? await tomTatPhieuLuot(req.storePrisma, p) : null } })
+        // Có phiếu mà không được xem thì đừng trả null: quầy hiểu là chưa lưu
+        if (p && !duocXemPhieuLuot(req, p)) {
+            res.status(409).json(PHIEU_CHI_NHANH_KHAC)
+            return
+        }
+        res.json({ success: true, data: { hoTro: true, phieu: p && await tomTatPhieuLuot(req.storePrisma, p) } })
     } catch (err) {
         console.error('Sale attempt probe error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })
@@ -1093,6 +1098,7 @@ router.post('/', authMiddleware, requirePermission('pos.create_order'), validate
 /** Phiếu của một lượt bán: mã lượt chính là khoá chính của phiếu (lib/luotBan.ts). */
 const timPhieuLuot = (prisma: any, ma: string) => prisma.transaction.findUnique({ where: { id: ma }, include: { items: true, payments: true } })
 const duocXemPhieuLuot = (req: AuthRequest, p: any) => !p.branchId || canAccessBranch(req, p.branchId)
+const PHIEU_CHI_NHANH_KHAC = { success: false, code: 'TRUNG_LUOT', error: 'Đơn này đã lưu thành phiếu ở chi nhánh khác. Mở chi nhánh đó xem lại trước khi lập thêm.' }
 /** Quầy thấy `donGiaoTheo` (kể cả null) là biết bảo hành, đơn giao của phiếu gốc đã theo sang, khỏi gọi POST /:id/revise như với máy chủ cũ */
 const kemDonGiaoTheo = async (prisma: any, p: any) => (p.revisionOfId ? { donGiaoTheo: await donGiaoTheoSang(prisma, p) } : {})
 const tomTatPhieuLuot = async (prisma: any, p: any) => ({
@@ -1109,7 +1115,7 @@ async function traPhieuLuotDaCo(req: AuthRequest, res: Response): Promise<boolea
     const daCo = await timPhieuLuot(req.storePrisma!, String(ma))
     if (!daCo) return false
     if (!duocXemPhieuLuot(req, daCo)) {
-        res.status(409).json({ success: false, code: 'TRUNG_LUOT', error: 'Đơn này đã lưu thành phiếu ở chi nhánh khác. Mở chi nhánh đó xem lại trước khi lập thêm.' })
+        res.status(409).json(PHIEU_CHI_NHANH_KHAC)
         return true
     }
     if (!(await laLuotDaGhi(req.storePrisma, daCo, req.body))) {
@@ -1256,7 +1262,7 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
             try {
                 const sourceTransaction = await prisma.transaction.findUnique({
                     where: { id: txData.revisionOfId },
-                    include: { items: true },
+                    include: { items: true, payments: true },
                 })
                 if (sourceTransaction) {
                     revisionSource = sourceTransaction
