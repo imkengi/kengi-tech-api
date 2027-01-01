@@ -417,6 +417,30 @@ export function dieuKienNguonTra(chuoi: unknown): any | null {
 export type ViecPhieuTra = 'duyet' | 'tu_choi' | 'hoan_tien' | 'nhap_kho' | 'huy_hang' | 'xoa' | 'huy_phieu'
 export const TRANG_THAI_CHO_XU_LY = ['pending', 'approved', 'processing']
 
+/* «ĐÃ DUYỆT» CỦA HAI SÀN LÀ HAI CHUYỆN (01/01/2027), services/returnSync lưu chung một chữ 'approved':
+ *  - Shopee ACCEPTED: khách đã được hoàn tiền. Vụ dừng ở đó, không có lượt đồng bộ nào đổi tiếp sang 'refunded'.
+ *  - TikTok AWAITING_BUYER_SHIP, BUYER_SHIPPED_ITEM: mới nhận yêu cầu, chờ khách gửi hàng về. Khách không gửi thì vụ tự huỷ; hoàn xong mới thành 'refunded'.
+ * Trước đó phiếu Shopee đã hoàn vẫn đếm là «chờ xử lý», còn phiếu TikTok chưa hoàn thì bị nhắc lập hoá đơn điều chỉnh. */
+const DAU_MA_SHOPEE = 'RTN-SH-'
+/** Khách đã nhận lại tiền hoặc đã đổi hàng. */
+export const daHoanChoKhach = (r: PhieuTraDeNhan): boolean =>
+    TRANG_THAI_TRA_VAO_SO.includes(String(r.status)) || (r.status === 'approved' && String(r.code).startsWith(DAU_MA_SHOPEE))
+export const conChoXuLy = (r: PhieuTraDeNhan): boolean => TRANG_THAI_CHO_XU_LY.includes(String(r.status)) && !daHoanChoKhach(r)
+/** Nhóm trạng thái ở bộ lọc trang Trả hàng, cùng luật với hai hàm trên. Không nhận ra nhóm ⇒ null. */
+export function dieuKienNhomTrangThai(nhom: unknown): any | null {
+    const shopeeDaHoan = { status: 'approved', code: { startsWith: DAU_MA_SHOPEE } }
+    switch (nhom) {
+        case 'cho': return { status: { in: TRANG_THAI_CHO_XU_LY }, NOT: shopeeDaHoan }
+        case 'xong': return { OR: [{ status: { in: TRANG_THAI_TRA_VAO_SO } }, shopeeDaHoan] }
+        case 'tu_choi': return { status: { in: PHIEU_TRA_KHONG_TINH } }
+        default: return null
+    }
+}
+/** TikTok đã duyệt mà chưa hoàn tiền ⇒ chưa tới lúc lập hoá đơn điều chỉnh. Phiếu gõ tay (RTN-TT-M…) không có lượt đồng bộ nào đổi tiếp nên tin trạng thái người nhập chọn. */
+export const tiktokChuaHoan = (r: PhieuTraDeNhan): boolean => r.status === 'approved' && /^RTN-TT-\d/.test(String(r.code))
+/** Cùng điều kiện, cho câu SQL thuần; `ro` = bí danh của bảng ReturnOrder. */
+export const sqlTiktokChuaHoan = (ro: string): string => `(${ro}.status = 'approved' AND ${ro}.code ~ '^RTN-TT-[0-9]')`
+
 /** Việc bấm được trên phiếu trả — để giao diện chỉ hiện nút làm được (máy chủ vẫn chặn lại lần nữa). */
 export function viecPhieuTra(
     r: PhieuTraDeNhan & { items?: Array<{ productId?: string | null; restocked?: boolean | null; disposed?: boolean | null }> },

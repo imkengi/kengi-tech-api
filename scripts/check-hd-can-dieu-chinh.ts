@@ -90,7 +90,7 @@ async function khoTra(ban: Ban[], o: TuyChon) {
     const kho = [...ban.map(b => b[0]), ...(o.hang || [])], sqls: string[] = [], ghi: string[] = [], to: any[] = []
     const goc: any = { id: 'hd1', transactionId: 't1', status: 'SENT', items: [] }
     const db: any = {
-        goc, sqls, ghi, to, lapTra,
+        goc, sqls, ghi, to, lapTra, phieuTra,
         $executeRawUnsafe: async () => 0,
         $queryRawUnsafe: async (sql: string) => { sqls.push(sql); return [] },
         eInvoiceConfig: { findFirst: async () => ({ provider: 'vnpt', companyName: 'Cửa hàng thử', apiUrl: 'https://gia.example.test', apiKey: 'gia', apiSecret: 'gia', templateId: '2', serialNo: 'C26MGI' }) },
@@ -104,7 +104,8 @@ async function khoTra(ban: Ban[], o: TuyChon) {
         },
         eInvoiceItem: { findMany: async (a: any) => (to.find(h => h.id === a.where.eInvoiceId) || goc).items },
         transaction: { findUnique: async () => { if (o.hongDoc && goc.items.length) throw new Error('mất kết nối'); return phieu } },
-        returnOrder: { findFirst: async (a: any) => phieuTra.find(p => p.code === a.where.code) || null, findMany: async (a: any) => phieuTra.filter(p => a.where.OR ? a.where.OR.some((x: any) => x.transactionId === 't1') : a.where.code.in.includes(p.code)) },
+        returnOrder: { findFirst: async (a: any) => phieuTra.find(p => p.code === a.where.code) || null, findMany: async (a: any) => phieuTra.filter(p => a.where.OR ? a.where.OR.some((x: any) => x.transactionId === 't1') : a.where.code.in.includes(p.code))
+            .map(p => a.select ? Object.fromEntries(Object.keys(a.select).map(k => [k, p[k]])) : p) },
         product: { findUnique: async (a: any) => kho.find(h => h.id === a.where.id) || null },
         bundle: { findUnique: async (a: any) => o.combo?.find(c => c.id === a.where.id) || null },
         skuMapping: { findMany: async () => o.anhXa || [] },
@@ -189,6 +190,8 @@ async function main() {
         const cauBan = String(hoiBan[0]?.[0])
         ok('A14. hỏi riêng vài phiếu bán (trang Trả Hàng, chi tiết phiếu): cả 5 nhánh lọc đúng các phiếu đó, KỂ CẢ phiếu đã huỷ, trần đủ chỗ cho phiếu trả nhiều lần',
             cauBan.split('e."transactionId" = ANY($1::text[])').length - 1 === 5 && /t\.status = 'voided'/.test(cauBan) && hoiBan[0]?.[1]?.length === 40 && cauBan.split('LIMIT 400').length - 1 === 5, [hoiBan[0]?.[1]?.length, cauBan.match(/LIMIT \d+/g)])
+        ok('A15. TikTok mới duyệt thì chưa hoàn tiền ⇒ cả 4 nhánh phiếu trả đều bỏ ra; phiếu Shopee đã duyệt (đã hoàn) vẫn tính', dem(`AND NOT (ro.status = 'approved' AND ro.code ~ '^RTN-TT-[0-9]')`) === 4
+            && dem(`IN ('approved','refunded','processing','completed')`) === 4 && !/RTN-SH/.test(sql))
         ok('A12. bản ghi lặp cùng số không tính là một tờ', dem(`cu."invoiceNumber" = dc."invoiceNumber"`) === 9, dem(`cu."invoiceNumber" = dc."invoiceNumber"`))
     }
 
@@ -499,6 +502,17 @@ async function main() {
         }
         await dung('J5. phiếu trả đã có tờ ⇒ 409 kèm số tờ, không gửi gì', lap(db, nhuWeb('RT-1', 1)), 409, /RT-1 đã có hoá đơn điều chỉnh số 1001/)
         await dung('J6. … xem trước cũng báo', goiDuong(db, 'get', '/:id/adjust-preview', { params: { id: 'hd1' }, query: { returnCode: 'RT-10' } }), 409, /số 1002/)
+        // Khách không gửi hàng về thì vụ TikTok tự huỷ, mà tờ đã phát hành thì không rút lại được
+        db.lapTra('RTN-TT-77', { quay: [[0, 1]] })
+        const tiktok = db.phieuTra.at(-1)
+        tiktok.status = 'approved'
+        await dung('J21. TikTok mới duyệt, chưa hoàn tiền ⇒ 409 nói rõ phiếu nào, không gửi gì', lap(db, { returnCode: 'RTN-TT-77' }), 409, /TikTok chưa hoàn tiền cho khách ở phiếu trả RTN-TT-77/)
+        await dung('J22. … mã phiếu chỉ nằm trong lý do (như màn «Cần điều chỉnh» gửi) cũng bị chặn', lap(db, nhuWeb('RTN-TT-77', 1)), 409, /TikTok chưa hoàn tiền/)
+        await dung('J23. … xem trước cũng báo', goiDuong(db, 'get', '/:id/adjust-preview', { params: { id: 'hd1' }, query: { returnCode: 'RTN-TT-77' } }), 409, /TikTok chưa hoàn tiền/)
+        const xemTruoc = async (ma: string, status: string) => { tiktok.code = ma; tiktok.status = status; return (await goiDuong(db, 'get', '/:id/adjust-preview', { params: { id: 'hd1' }, query: { returnCode: ma } })).ma }
+        const lapDuoc = [await xemTruoc('RTN-TT-77', 'refunded'), await xemTruoc('RTN-SH-77', 'approved'), await xemTruoc('RTN-TT-M77', 'approved')]
+        ok('J24. TikTok hoàn xong, Shopee đã duyệt, phiếu gõ tay đã duyệt ⇒ lập được', lapDuoc.join() === '200,200,200', lapDuoc)
+        db.phieuTra.pop()
         await dung('J7. bấm trên tờ điều chỉnh ⇒ 400, chỉ về hoá đơn gốc', lap(db, nhuWeb('RT-3', 1), db.to[0]?.id), 400, /lập điều chỉnh trên hoá đơn bán gốc/)
         await dung('J8. giảm quá phần còn lại (đã giảm 300.000đ trên 500.000đ) ⇒ 400 nêu số tiền', lap(db, nhuWeb('RT-3', 3)), 400, /đã điều chỉnh giảm 300\.000đ \(số 1001, 1002\), chỉ còn 200\.000đ/)
         db.lapTra('RT-3', { quay: [[0, 3]] })

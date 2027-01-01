@@ -17,7 +17,7 @@ import { postReturnJournal, postReturnRestockCogs, refsOfReturn } from '../lib/a
 import { docDauHuy, lyDoChanPhieu, mocNgayVN, ngayVN, gioVN } from '../lib/nguonPhieu'
 import {
     nguonThatCuaCacPhieuTra, dieuKienNguonTra, viecPhieuTra, lyDoKhoaPhieuTra, NHAN_NGUON_TRA, MOI_NHOM_TRA, nhomPhieuTra, laPhieuGiamGia,
-    DAU_MA_GIAM_GIA, TRANG_THAI_CHO_XU_LY, type NguonPhieuTra,
+    DAU_MA_GIAM_GIA, TRANG_THAI_CHO_XU_LY, conChoXuLy, daHoanChoKhach, dieuKienNhomTrangThai, type NguonPhieuTra,
 } from '../lib/traHangPhieu'
 
 const router = Router()
@@ -62,6 +62,7 @@ const kemNguon = (r: any, nguon: NguonPhieuTra) => ({
     loai: laPhieuGiamGia(r.code) ? 'giam_gia' : 'tra_hang',
     nguon,
     nhanNguon: NHAN_NGUON_TRA[nhomPhieuTra(r.code, nguon)],
+    daHoan: daHoanChoKhach(r),
     viec: viecPhieuTra(r, nguon),
     lyDoKhoa: r.status === 'cancelled' ? null : lyDoKhoaPhieuTra(nguon, r.code),
     dauHuy: r.status === 'cancelled' ? docDauHuy(r.notes) : null,
@@ -74,6 +75,8 @@ function dieuKienLocPhieuTra(req: AuthRequest, q: any, o: { macDinh30Ngay?: bool
     // Bản trước lọc cứng branchId ⇒ thu ngân chi nhánh thấy thẻ thống kê 0 dù danh sách đầy phiếu.
     const bf = getBranchFilter(req)
     if (bf.branchId) AND.push({ OR: [{ branchId: bf.branchId }, { branchId: null }] })
+    const nhom = dieuKienNhomTrangThai(q.nhom)
+    if (nhom) AND.push(nhom)
     if (q.status && q.status !== 'all') AND.push({ status: { in: String(q.status).split(',').map((s: string) => s.trim()).filter(Boolean) } })
     if (q.reason && q.reason !== 'all') AND.push({ reason: String(q.reason) })
     const dkNguon = dieuKienNguonTra(q.nguon)
@@ -109,7 +112,7 @@ function dungNguonLoc(q: any, r: any, n: NguonPhieuTra): boolean {
 const nhomDangLoc = (q: any): string[] => String(q?.nguon || '').split(',').map((s: string) => s.trim()).filter((s: string) => (MOI_NHOM_TRA as string[]).includes(s))
 
 // ═══════════════════════════════════════════════════════════════════════════════
-//  GET /api/returns — ?nguon=quay,nhap_tay,kiotviet,san,giam_gia &status= &search= &startDate= &endDate= (ngày VN) &page &limit
+//  GET /api/returns — ?nguon=quay,nhap_tay,kiotviet,san,giam_gia &nhom=cho|xong|tu_choi &status= &search= &startDate= &endDate= (ngày VN) &page &limit
 //  &kemHoaDon=1 (chỉ khi có limit): mỗi phiếu kèm tình trạng hoá đơn của đơn gốc; `hoaDon` null = không đọc được
 // ═══════════════════════════════════════════════════════════════════════════════
 
@@ -166,8 +169,6 @@ router.get('/:id/chung-tu', authMiddleware, requirePermission('returns.view'), a
 //  GET /api/returns/stats — cùng bộ lọc với danh sách; mặc định 30 ngày gần nhất theo giờ VN (?all=1 ⇒ mọi lúc)
 // ═══════════════════════════════════════════════════════════════════════════════
 
-const XONG = ['refunded', 'exchanged', 'completed']
-
 router.get('/stats', authMiddleware, requirePermission('returns.view'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma! as any
@@ -188,6 +189,7 @@ router.get('/stats', authMiddleware, requirePermission('returns.view'), async (r
         const dem = (st: string) => ds.filter(r => r.status === st).length
         const cong = (loc: (r: any) => boolean, truong: 'totalRefund' | 'refundAmount' = 'totalRefund') =>
             Math.round(ds.filter(loc).reduce((s, r) => s + (Number(r[truong]) || 0), 0))
+        const laSan = (r: any) => nguonMap.get(r.id) === 'san'
         const hieuLuc = (r: any) => r.status !== 'rejected' && r.status !== 'cancelled'
 
         const byReason: Record<string, { count: number; amount: number }> = {}
@@ -197,7 +199,7 @@ router.get('/stats', authMiddleware, requirePermission('returns.view'), async (r
         for (const r of tatCa) {
             const n = nhomPhieuTra(r.code, nguonMap.get(r.id)!)
             if (hieuLuc(r)) { theoNguon[n].soPhieu++; theoNguon[n].tien += Number(r.totalRefund) || 0 }
-            if (TRANG_THAI_CHO_XU_LY.includes(r.status)) theoNguon[n].choXuLy++
+            if (conChoXuLy(r)) theoNguon[n].choXuLy++
         }
         for (const r of ds) {
             if (hieuLuc(r)) {
@@ -239,11 +241,12 @@ router.get('/stats', authMiddleware, requirePermission('returns.view'), async (r
                 pending: dem('pending'), approved: dem('approved'), processing: dem('processing'),
                 refunded: dem('refunded'), rejected: dem('rejected'), exchanged: dem('exchanged'), completed: dem('completed'),
                 // Giá trị hàng trả ĐÃ xử lý xong (gồm phiếu trả ở Giao dịch 'completed' — bản cũ bỏ sót)
-                totalRefund: cong(r => XONG.includes(r.status)),
-                // Tiền THẬT đã đưa lại khách (phần trừ nợ không tính)
-                tienChiRa: cong(r => XONG.includes(r.status), 'refundAmount'),
-                pendingRefund: cong(r => TRANG_THAI_CHO_XU_LY.includes(r.status)),
-                choXuLy: ds.filter(r => TRANG_THAI_CHO_XU_LY.includes(r.status)).length,
+                totalRefund: cong(daHoanChoKhach),
+                // Tiền THẬT cửa hàng đã đưa lại khách (phần trừ nợ không tính); đơn online thì sàn hoàn, không qua quỹ cửa hàng
+                tienChiRa: cong(r => daHoanChoKhach(r) && !laSan(r), 'refundAmount'),
+                tienSanHoan: cong(r => daHoanChoKhach(r) && laSan(r)),
+                pendingRefund: cong(conChoXuLy),
+                choXuLy: ds.filter(conChoXuLy).length,
                 byReason: Object.entries(byReason).map(([reason, v]) => ({ reason, count: v.count, amount: Math.round(v.amount) })).sort((a, b) => b.count - a.count),
                 byMethod: Object.entries(byMethod).map(([method, count]) => ({ method, count })),
                 theoNguon: MOI_NHOM_TRA.map(n => ({ nguon: n, nhan: NHAN_NGUON_TRA[n], ...theoNguon[n], tien: Math.round(theoNguon[n].tien) })),

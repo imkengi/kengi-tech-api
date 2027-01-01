@@ -74,6 +74,8 @@ const TRANG_THAI_CO_DOANH_THU = ['completed', 'partial', 'returned']
 const HOA_DON_CON_HIEU_LUC = ['SENT', 'issued', 'SIGNED']
 const DON_SAN = ['ONLINE-', 'SPE-', 'TIK-', 'LZD-']
 const laHoaDonBan = (h: any) => HOA_DON_CON_HIEU_LUC.includes(h.status) && !['ADJUSTMENT', 'RETURN'].includes(h.invoiceType)
+/** Phiếu TikTok mới duyệt, chưa hoàn tiền: câu SQL có loại ra thì kho giả mới loại. */
+const biLoaiChuaHoan = (sql: string, r: any) => sql.includes(`AND NOT (ro.status = 'approved' AND ro.code ~ '^RTN-TT-[0-9]')`) && r.status === 'approved' && /^RTN-TT-[0-9]/.test(r.code)
 
 /** Ba câu SQL của các thư viện hàng trả, trả lời từ những dòng đang có. undefined = câu của nơi khác. `hoaDon` undefined = cửa hàng chưa có bảng hoá đơn. */
 export function sqlHangTra(sql: string, ts: any[], o: { phieuBan: any[]; phieuTra: any[]; hoaDon?: any[] }): any[] | undefined {
@@ -86,7 +88,7 @@ export function sqlHangTra(sql: string, ts: any[], o: { phieuBan: any[]; phieuTr
         return [{ tien: tong(ds), san: tong(ds.filter(t => DON_SAN.some(p => t.receiptNumber.startsWith(p)))) }]
     }
     // routes/einvoice.hoaDonCanDieuChinh(prisma, các mã phiếu trả): phiếu trả nào chưa có tờ điều chỉnh mang mã của nó (ở cột riêng hoặc trong ghi chú)
-    if (sql.includes('ro.code = ANY($1::text[])')) return o.phieuTra.filter(r => ts[0].includes(r.code)).flatMap(r => {
+    if (sql.includes('ro.code = ANY($1::text[])')) return o.phieuTra.filter(r => ts[0].includes(r.code) && !biLoaiChuaHoan(sql, r)).flatMap(r => {
         const t = o.phieuBan.find(x => x.id === r.transactionId || x.receiptNumber === r.originalInvoice)
         const h = t && (o.hoaDon ?? []).find(x => x.transactionId === t.id && laHoaDonBan(x))
         const cuaPhieu = (x: any) => x.adjustReturnCode === r.code || (!x.adjustReturnCode && tachTu(x.notes).includes(r.code))
@@ -106,7 +108,7 @@ export function sqlHangTra(sql: string, ts: any[], o: { phieuBan: any[]; phieuTr
             : tachTu(x.notes).includes(r.code) || (x.createdAt >= r.createdAt && !o.phieuTra.some(k => tachTu(x.notes).includes(k.code)))
         return o.phieuTra
             .filter(r => ['approved', 'refunded', 'processing', 'completed'].includes(r.status) && (r.transactionId === t.id || r.originalInvoice === t.receiptNumber || (don && (don === r.originalInvoice || don.endsWith(`-${r.originalInvoice}`)))))
-            .filter(r => !to.some(x => cuaPhieu(x, r)))
+            .filter(r => !to.some(x => cuaPhieu(x, r)) && !biLoaiChuaHoan(sql, r))
             .map(r => ({ ...chung, nguonDong: 'tra', returnId: r.id, returnCode: r.code, returnStatus: r.status, refundAmount: r.totalRefund, returnDate: r.createdAt, returnRefundMethod: r.refundMethod }))
     })
     return undefined

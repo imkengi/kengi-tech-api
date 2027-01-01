@@ -344,6 +344,28 @@ async function main() {
         dung('stats ?all=1 ⇒ mọi lúc (6 phiếu)', b.than?.data?.total === 6, b.than?.data?.total)
     }
     {
+        // «Đã duyệt»: Shopee là đã hoàn xong, TikTok là mới nhận yêu cầu, phiếu nhập tay là chờ đưa tiền
+        const db = taoCoSo({
+            phieu: [
+                phieuSan({ code: 'RTN-SH-1', status: 'approved', totalRefund: 80000, refundAmount: 80000 }), phieuSan({ code: 'RTN-SH-2', status: 'pending', totalRefund: 50000, refundAmount: 50000 }),
+                phieuSan({ code: 'RTN-TT-3', status: 'approved', totalRefund: 60000, refundAmount: 60000 }), phieuSan({ code: 'RTN-TT-4', status: 'refunded', totalRefund: 40000, refundAmount: 40000 }),
+                phieuSan({ code: 'RTN-SH-5', status: 'rejected', totalRefund: 7000 }), phieuTra({ code: 'RT-6', status: 'approved', totalRefund: 90000 }), phieuTra({ code: 'RT-7', status: 'processing', totalRefund: 1000 }),
+                phieuQuay({ code: 'RT-8', totalRefund: 300000, refundAmount: 100000 }), phieuTra({ code: 'RT-9', status: 'exchanged', totalRefund: 20000, refundAmount: 0 }), phieuQuay({ code: 'RT-10', status: 'cancelled' }),
+            ],
+        })
+        const ma = (x: any) => (x.than?.data || []).map((r: any) => r.code).sort().join(), hoi = (query: any) => goi(db, 'get', '/', { query })
+        const [cho, xong, tuChoi, het, la, cu] = [await hoi({ nhom: 'cho' }), await hoi({ nhom: 'xong' }), await hoi({ nhom: 'tu_choi' }), await hoi({}), await hoi({ nhom: 'la' }), await hoi({ status: 'approved' })]
+        dung('lọc «chờ xử lý»: có TikTok đã duyệt và phiếu nhập tay đã duyệt, không có Shopee đã duyệt', ma(cho) === 'RT-6,RT-7,RTN-SH-2,RTN-TT-3', ma(cho))
+        dung('lọc «đã xong»: có Shopee đã duyệt', ma(xong) === 'RT-8,RT-9,RTN-SH-1,RTN-TT-4', ma(xong))
+        dung('lọc «từ chối, huỷ»; ba nhóm cộng lại đủ mọi phiếu', ma(tuChoi) === 'RT-10,RTN-SH-5' && [cho, xong, tuChoi].reduce((s, x) => s + x.than.data.length, 0) === het.than.data.length, ma(tuChoi))
+        dung('nhóm lạ ⇒ không lọc; ?status= của app cũ vẫn như trước', ma(la) === ma(het) && ma(cu) === 'RT-6,RTN-SH-1,RTN-TT-3', [ma(la), ma(cu)])
+        dung('mỗi phiếu nói khách đã được hoàn chưa, khớp với bộ lọc', het.than.data.every((r: any) => r.daHoan === ma(xong).split(',').includes(r.code)), het.than.data.map((r: any) => [r.code, r.daHoan]))
+        const d = (await goi(db, 'get', '/stats')).than.data, tn = Object.fromEntries(d.theoNguon.map((x: any) => [x.nguon, x.choXuLy]))
+        dung('stats: chờ xử lý không đếm Shopee đã hoàn (4 phiếu, 201.000)', d.choXuLy === 4 && d.pendingRefund === 201000 && tn.san === 2 && tn.nhap_tay === 2, [d.choXuLy, d.pendingRefund, tn])
+        dung('stats: đã hoàn 440.000, trong đó sàn hoàn 120.000', d.totalRefund === 440000 && d.tienSanHoan === 120000, [d.totalRefund, d.tienSanHoan])
+        dung('stats: tiền cửa hàng chi chỉ gồm phiếu ở quầy, không gồm tiền sàn hoàn', d.tienChiRa === 100000, d.tienChiRa)
+    }
+    {
         const db = taoCoSo({
             phieu: [
                 phieuTra({ status: 'refunded', totalRefund: 10000, createdAt: new Date('2026-11-10T18:30:00Z') }),   // 11/11 01:30 VN

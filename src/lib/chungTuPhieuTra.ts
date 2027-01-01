@@ -15,7 +15,7 @@ import { ghiChuLoHu } from './hangHuKhachTra'
 import { soPhieuBan } from './hangTraTrongKy'
 import { coBangHoaDon, HIEU_LUC } from './hangTraVaHoaDon'
 import { tienHoanKhach } from './tienHoanKhach'
-import { PHIEU_TRA_KHONG_TINH, type NguonPhieuTra } from './traHangPhieu'
+import { daHoanChoKhach, PHIEU_TRA_KHONG_TINH, tiktokChuaHoan, type NguonPhieuTra } from './traHangPhieu'
 
 /* ───────────────────────────── 1. HOÁ ĐƠN CỦA PHIẾU BÁN ───────────────────────────── */
 
@@ -74,7 +74,7 @@ export async function hoaDonCuaPhieuBan(prisma: any, idBan: Array<string | null 
  * khong_hoa_don   — phiếu bán chưa có hoá đơn điện tử trong máy (cửa hàng xuất hoá đơn ở phần mềm khác cũng rơi vào đây)
  * cho_dieu_chinh  — đang nằm ở trang Cần điều chỉnh
  * da_dieu_chinh   — đã có tờ điều chỉnh cho lần trả này, hoặc các tờ của lần trước đã giảm hết hoá đơn
- * chua_toi_luc    — phiếu trả còn chờ duyệt
+ * chua_toi_luc    — phiếu trả còn chờ duyệt, hoặc TikTok đã duyệt mà chưa hoàn tiền
  * khong_can       — phiếu trả bị từ chối / đã huỷ, hoá đơn giữ nguyên
  * chua_co_to      — còn lại: có hoá đơn, chưa thấy tờ nào mà trang Cần điều chỉnh cũng không nêu (phiếu đổi hàng)
  */
@@ -94,7 +94,7 @@ export function trangThaiHoaDon(p: PhieuXet, coPhieuBan: boolean, hd: HoaDonCuaB
     if (choCuaPhieu(p, hd)) return 'cho_dieu_chinh'
     if (toCuaPhieu(p, hd).length || daGiamHet(hd)) return 'da_dieu_chinh'
     if (PHIEU_TRA_KHONG_TINH.includes(p.status)) return 'khong_can'
-    return p.status === 'pending' ? 'chua_toi_luc' : 'chua_co_to'
+    return p.status === 'pending' || tiktokChuaHoan(p) ? 'chua_toi_luc' : 'chua_co_to'
 }
 
 /** Phiếu bán gốc của từng phiếu trả, theo id phiếu trả. Đọc hỏng thì NÉM. */
@@ -201,6 +201,8 @@ export async function chungTuPhieuTra(prisma: any, r: any, nguon: NguonPhieuTra,
 
     return {
         phieuBan: ban && { id: ban.id, so: ban.receiptNumber, trangThai: ban.status, tien: ban.total, luc: ban.transactionDate ?? ban.createdAt },
+        /** Sàn đã hoàn tiền cho khách chưa; null = phiếu này không phải của sàn */
+        sanDaHoan: nguon === 'san' ? daHoanChoKhach(r) : null,
         donSan, hoaDon, tienHoan, butToan, theKho, khoHu, xemButToan: quyen.butToan, khongDocDuoc,
     }
 }
@@ -242,7 +244,7 @@ export async function chungTuPhieuTraNcc(prisma: any, p: any, quyen: { butToan: 
 /* ───────────────────────────── 5. NHÌN TỪ HOÁ ĐƠN VÀ TỪ PHIẾU BÁN ───────────────────────────── */
 
 const CHON_PHIEU_TRA = { id: true, code: true, status: true, totalRefund: true, refundAmount: true, createdAt: true }
-const gonPhieuTra = (r: any) => ({ id: r.id, code: r.code, status: r.status, tien: Number(r.totalRefund) || Number(r.refundAmount) || 0, luc: r.createdAt })
+const gonPhieuTra = (r: any) => ({ id: r.id, code: r.code, status: r.status, daHoan: daHoanChoKhach(r), tien: Number(r.totalRefund) || Number(r.refundAmount) || 0, luc: r.createdAt })
 
 /** Chứng từ quanh MỘT hoá đơn: phiếu bán, hoá đơn gốc của tờ điều chỉnh, các tờ điều chỉnh, các phiếu trả. Đọc hỏng thì NÉM. */
 export async function lienQuanHoaDon(prisma: any, inv: any) {

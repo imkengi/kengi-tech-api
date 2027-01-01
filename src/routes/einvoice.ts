@@ -45,7 +45,7 @@ import { lienQuanHoaDon } from '../lib/chungTuPhieuTra'
 import { hoaDonCuaKhach, mstHopLe } from '../lib/hoaDonKhach'
 import { traMst } from '../lib/traMst'
 import { docDauHuy } from '../lib/nguonPhieu'
-import { dongSauGiam, laPhieuGiamGia, nguonPhieuTra, phanGiamKhiTra, PHIEU_TRA_KHONG_TINH } from '../lib/traHangPhieu'
+import { dongSauGiam, laPhieuGiamGia, nguonPhieuTra, phanGiamKhiTra, PHIEU_TRA_KHONG_TINH, sqlTiktokChuaHoan, tiktokChuaHoan } from '../lib/traHangPhieu'
 import { coTenTrenHoaDon, daGiamTruoc, dongDieuChinh, dongGiamGia, tenSoSanh, type MonTra } from '../lib/dongDieuChinh'
 import { tienGiamGiaPhieu } from '../lib/autoJournal'
 import { DAU_DAO_HOAN_TIEN, laLoiKetNoiCsdl } from '../lib/donHoanTienSan'
@@ -2574,7 +2574,8 @@ router.put('/buyer/by-order/:orderNumber', einvoiceAuth, requirePermission('einv
 })
 
 /** Phiếu trả TÍNH là đã trả thật: sàn 'approved'/'refunded' (+ 'processing' cũ), trả ở quầy 'completed'
- *  (transactions /:id/return), nhập tay + KiotViet 'refunded'. 'pending' (chờ sàn duyệt) / 'rejected' / 'cancelled' thì chưa. */
+ *  (transactions /:id/return), nhập tay + KiotViet 'refunded'. 'pending' (chờ sàn duyệt) / 'rejected' / 'cancelled' thì chưa.
+ *  TikTok 'approved' cũng chưa (sqlTiktokChuaHoan): sàn mới nhận yêu cầu, khách chưa được hoàn đồng nào. */
 const TRANG_THAI_PHIEU_TRA_DA_TRA = `'approved','refunded','processing','completed'`
 
 /** Hoá đơn còn không quá chừng này (đồng) thì coi như đã giảm hết: phần lẻ do làm tròn từng dòng, từng tờ. */
@@ -2686,7 +2687,7 @@ export async function hoaDonCanDieuChinh(prisma: any, chiMa?: string[], chiBan?:
         ${TU}
         JOIN "ReturnOrder" ro ON ${noi}
         WHERE ${CON_HIEU_LUC}
-          AND LOWER(ro.status) IN (${TRANG_THAI_PHIEU_TRA_DA_TRA})
+          AND LOWER(ro.status) IN (${TRANG_THAI_PHIEU_TRA_DA_TRA}) AND NOT ${sqlTiktokChuaHoan('ro')}
           AND ${CHUA_CO_TO}${chiMa ? '\n          AND ro.code = ANY($1::text[])' : ''}${CUA_BAN}
         ORDER BY ro."createdAt" DESC
         LIMIT ${TRAN})`
@@ -3944,6 +3945,12 @@ const loiDaCoTo = (truoc: any[], maPhieu: string[]): string | null => {
     const to = truoc.find(d => (d.adjustReturnCode ? [d.adjustReturnCode] : tachTu(d.notes)).some((m: string) => maPhieu.includes(m)))
     return to ? `Phiếu trả ${maPhieu.join(', ')} đã có hoá đơn điều chỉnh số ${to.invoiceNumber || '(chưa có số)'}, không lập thêm tờ nữa` : null
 }
+/** Khách không gửi hàng về thì vụ trả TikTok tự huỷ, mà tờ điều chỉnh đã phát hành thì không rút lại được ⇒ sàn hoàn xong mới cho lập. */
+async function loiTiktokChuaHoan(prisma: any, maPhieu: string[]): Promise<string | null> {
+    const ds: any[] = maPhieu.length ? await prisma.returnOrder.findMany({ where: { code: { in: maPhieu } }, select: { code: true, status: true } }) : []
+    const cho = ds.filter(tiktokChuaHoan).map(r => r.code)
+    return cho.length ? `TikTok chưa hoàn tiền cho khách ở phiếu trả ${cho.join(', ')}, chờ sàn hoàn xong rồi mới lập hoá đơn điều chỉnh. Khách không gửi hàng về thì vụ trả tự huỷ.` : null
+}
 /** Mã mọi phiếu trả của một phiếu bán, nối bằng đúng các cách của hoaDonCanDieuChinh. Đọc hỏng thì NÉM. */
 export async function maPhieuTraCua(prisma: any, transactionId: string): Promise<string[]> {
     const so = String((await prisma.transaction.findUnique({ where: { id: transactionId }, select: { receiptNumber: true } }))?.receiptNumber || '')
@@ -4093,8 +4100,8 @@ router.get('/:id/adjust-preview', einvoiceAuth, requirePermission('einvoice.view
         if (!returnCode && !toanBo) return res.status(400).json({ success: false, error: 'Thiếu returnCode (hoặc toanBo=1 để điều chỉnh giảm toàn bộ hoá đơn)' })
         if (original.invoiceType === 'ADJUSTMENT') return res.status(400).json({ success: false, error: LOI_TREN_TO_DIEU_CHINH })
         const truoc = await cacToDieuChinh(prisma, original)
-        const daCoTo = toanBo ? null : loiDaCoTo(truoc, [returnCode])
-        if (daCoTo) return res.status(409).json({ success: false, error: daCoTo })
+        const chuaLapDuoc = toanBo ? null : loiDaCoTo(truoc, [returnCode]) ?? await loiTiktokChuaHoan(prisma, [returnCode])
+        if (chuaLapDuoc) return res.status(409).json({ success: false, error: chuaLapDuoc })
         const kq: any = toanBo ? dungDongDieuChinhToanBo(original, truoc) : await dungDongDieuChinh(prisma, original, returnCode, truoc)
         if (kq.loi) return res.status(toanBo ? 400 : 404).json({ success: false, error: kq.loi })
         return res.json({
@@ -4150,8 +4157,8 @@ router.post('/:id/adjust', einvoiceAuth, requireRole('admin', 'manager'), async 
         const maPhieu: string[] = tuKhoa.length
             ? (await prisma.returnOrder.findMany({ where: { code: { in: tuKhoa } }, select: { code: true }, orderBy: { code: 'asc' } })).map((r: any) => r.code) : []
         if (bStr(b.returnCode) && !maPhieu.length) return res.status(404).json({ success: false, error: `Không tìm thấy phiếu trả ${bStr(b.returnCode)}` })
-        const daCoTo = loiDaCoTo(truoc, maPhieu)
-        if (daCoTo) return res.status(409).json({ success: false, error: daCoTo })
+        const chuaLapDuoc = loiDaCoTo(truoc, maPhieu) ?? await loiTiktokChuaHoan(prisma, maPhieu)
+        if (chuaLapDuoc) return res.status(409).json({ success: false, error: chuaLapDuoc })
         // Dòng điều chỉnh: FE truyền thẳng items, HOẶC truyền returnCode để dựng
         // từ phiếu trả (màn needs-adjust chỉ có mã phiếu, không có dòng hàng).
         let rawItems: any[] | null = Array.isArray(b.items) && b.items.length ? b.items : null

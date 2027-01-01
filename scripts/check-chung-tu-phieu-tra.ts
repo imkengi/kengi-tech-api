@@ -185,6 +185,23 @@ async function chay() {
     dung('đơn không có phiếu bán ⇒ vẫn chỉ ra mã đơn, không gán nhầm đơn A1 hay A2', v9.phieuBan === null && v9.donSan === 'SPE-A99' && v9.hoaDon.trangThai === 'khong_phieu_ban', v9)
     dung('sàn hoàn cho khách, cửa hàng không chi tiền', v1.tienHoan === null)
 
+    dung('sàn hoàn xong hay chưa: Shopee duyệt là đã hoàn, bị từ chối thì không; phiếu ở quầy không có câu này', v1.sanDaHoan === true && v3.sanDaHoan === false && (await chungTu(san, 'RT-TAY')).sanDaHoan === null, [v1.sanDaHoan, v3.sanDaHoan])
+
+    console.log('── 5b. TikTok duyệt mà chưa hoàn tiền')
+    const s5 = ban('s5', { receiptNumber: 'ONLINE-TIK-B5' }), s6 = ban('s6', { receiptNumber: 'ONLINE-TIK-B6' }), hs5 = to('hs5', s5, 1100 * k), hs6 = to('hs6', s6, 1100 * k)
+    const tiktok = moKho({ transaction: [s5, s6], returnOrder: [traSan('RTN-TT-55', 'TIK-B5'), traSan('RTN-TT-M6', 'TIK-B6')], eInvoice: [hs5, hs6], eInvoiceItem: [{ id: 'd5', eInvoiceId: 'hs5', itemNumber: 1 }] })
+    const nhin = async () => {
+        const c = await chungTu(tiktok, 'RTN-TT-55'), hdon = (await goi(einvoiceRouter, tiktok, '/:id', { id: 'hs5' })).d.lienQuan, pb = (await goi(transactionsRouter, tiktok, '/:id', { id: 's5' })).d
+        const dsach = (await hoaDonCuaDanhSach(tiktok.prisma, tiktok.bang('returnOrder'))).get('id-RTN-TT-55')
+        return [c.hoaDon.trangThai, c.sanDaHoan, dsach?.trangThai, hdon.cho.length, hdon.phieuTra[0].daHoan, pb.hoaDonDienTu.cho.length, pb.phieuTraSan[0].daHoan].join()
+    }
+    const truocHoan = await nhin()
+    dung('mới duyệt ⇒ chưa tới lúc lập tờ; nhìn từ danh sách, hoá đơn, phiếu bán đều không nhắc', truocHoan === 'chua_toi_luc,false,chua_toi_luc,0,false,0,false', truocHoan)
+    tiktok.bang('returnOrder').find((r: O) => r.code === 'RTN-TT-55')!.status = 'refunded'
+    const sauHoan = await nhin()
+    dung('sàn hoàn xong ⇒ cả bốn nơi cùng nhắc', sauHoan === 'cho_dieu_chinh,true,cho_dieu_chinh,1,true,1,true', sauHoan)
+    dung('phiếu gõ tay đã duyệt: không ai đổi trạng thái tiếp nên vẫn nhắc', (await chungTu(tiktok, 'RTN-TT-M6')).hoaDon.trangThai === 'cho_dieu_chinh')
+
     console.log('── 6. Nhìn từ phiếu bán')
     const ctBan = async (db: any, id: string) => (await goi(transactionsRouter, db, '/:id', { id })).d
     const p1 = await ctBan(hoaDon, '1'), ps2 = await ctBan(san, 's2'), p3 = await ctBan(hoaDon, '3')
