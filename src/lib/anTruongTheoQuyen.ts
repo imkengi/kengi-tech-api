@@ -8,6 +8,13 @@
 import type { AuthRequest } from '../middleware/auth'
 import { coQuyen } from '../middleware/permissionMiddleware'
 
+/**
+ * Bốn ô được xem giá vốn, có một là đủ (29/12/2026 — chủ shop: «theo phân quyền chứ»): «Giá vốn» ở Sản phẩm hoặc Giao dịch, «Lợi
+ * nhuận» ở Giao dịch hoặc Báo cáo tổng hợp. Vai trò mặc định: chủ và quản lý có; thu ngân, nhân viên, bảo hành, tài xế không — mở
+ * cho ai thì tích ô ở Cài đặt › Phân quyền. Web quầy bán chép danh sách này (open-retail: src/features/pos/giaVonGio.ts).
+ */
+export const QUYEN_GIA_VON = ['products.view_cost', 'transactions.view_cost', 'transactions.view_profit', 'reports.view_profit'] as const
+
 /** Ô «Giá vốn» hoặc «Lợi nhuận» — đúng cặp sơ đồ mua hàng (routes/customers.ts) và Pilot (lib/quyenXemPilot.ts) đang dùng. */
 export const xemGiaVon = (req: AuthRequest) => coQuyen(req, 'products.view_cost', 'transactions.view_profit')
 

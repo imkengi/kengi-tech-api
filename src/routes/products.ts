@@ -10,6 +10,7 @@ import { emitProductEvent } from '../lib/webhookDispatch'
 import { adjustSellableStock } from '../lib/warehouseHelper'
 import { apLocTon, lapBaoCaoTonKho } from '../lib/tonKho'
 import { loiGhiSanPham, loiXoaMaConTon } from '../lib/loiSanPham'
+import { QUYEN_GIA_VON } from '../lib/anTruongTheoQuyen'
 
 const router = Router()
 
@@ -368,6 +369,26 @@ router.get('/bao-cao-ton-kho', authMiddleware, requirePermission('products.view'
     } catch (err) {
         console.error('Bao cao ton kho error:', err)
         res.status(500).json({ success: false, error: 'Không lập được báo cáo tồn kho' })
+    }
+})
+
+/* GIÁ VỐN CHO GIỎ HÀNG Ở QUẦY (01/01/2027 — chủ shop: «hiện 1 nút xem giá vốn nhưng mà ai có thẩm quyền mới có nút đó»).
+ * Web chỉ ẩn nút; chặn là ở đây, đúng bốn ô của QUYEN_GIA_VON. Hỏi theo mã hàng vì giỏ có món không nằm trong danh sách quầy đang
+ * hiện (quét mã, đơn giữ, chép từ phiếu cũ).
+ * ?ids=a,b ⇒ { giaVon: { a: 85000, b: null } }, giá của 1 ĐƠN VỊ GỐC. null = chưa ghi giá vốn (cột mặc định 0): trả 0 thì quầy
+ * hiểu là hàng không tốn vốn. Mã không còn thì không có khoá. Phải đứng TRÊN '/:id'. */
+const TRAN_MA_GIA_VON = 200
+router.get('/gia-von', authMiddleware, requirePermission(...QUYEN_GIA_VON), async (req: AuthRequest, res: Response) => {
+    const ids = Array.from(new Set(String(req.query.ids ?? '').split(',').map(s => s.trim()).filter(Boolean)))
+    if (!ids.length || ids.length > TRAN_MA_GIA_VON) {
+        return res.status(400).json({ success: false, error: `Mỗi lần hỏi giá vốn của 1 đến ${TRAN_MA_GIA_VON} mã hàng` })
+    }
+    try {
+        const ds = await req.storePrisma!.product.findMany({ where: { id: { in: ids } }, select: { id: true, costPrice: true } })
+        res.json({ success: true, data: { giaVon: Object.fromEntries(ds.map(p => [p.id, p.costPrice > 0 ? p.costPrice : null])) } })
+    } catch (err) {
+        console.error('Gia von gio hang error:', err)
+        res.status(500).json({ success: false, error: 'Không đọc được giá vốn' })
     }
 })
 
