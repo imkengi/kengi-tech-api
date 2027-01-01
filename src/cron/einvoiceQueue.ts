@@ -99,6 +99,7 @@ export async function runQueueForStore(schema: string, storeName: string, prisma
 
     let issued = 0, failed = 0, mii = 0
     let quaHanLienTiep = 0, hongLienTiep = 0, soDongPhieuCham = 0, deLaiVuaHong = 0
+    let loiKyHieu = ''      // năm trong ký hiệu sai: phiếu nào cũng không gửi được, chờ người đổi cấu hình
     const hongDemNay = o.hongDemNay ?? new Set<string>()
     const errors: string[] = [], lyDoMii: string[] = []
     /* Lỗi KHÔNG phải thiếu tồn (VNPT, mạng…) — dạng chữ, để bản gộp đếm "N lỗi khác". Thiếu tồn kho thuế thì
@@ -118,6 +119,7 @@ export async function runQueueForStore(schema: string, storeName: string, prisma
         docChoDuyet: ids => lam('đọc cờ chờ duyệt', () => docPhieuChoDuyet(prisma, ids)),
         khiChoDuyetHong: 'de-lai',
         dungSom: () => theo.daGo ? `lượt đã bị gỡ: ${theo.lyDoGo}`
+            : loiKyHieu ? loiKyHieu
             : quaHanLienTiep >= QUA_HAN_LIEN_TIEP_TOI_DA ? `${quaHanLienTiep} phiếu liền không xong trong hạn (VNPT hoặc cơ sở dữ liệu không trả lời)`
             : hongLienTiep >= HONG_LIEN_TIEP_TOI_DA ? `${hongLienTiep} phiếu liền bị lỗi`
             : null,
@@ -151,6 +153,8 @@ export async function runQueueForStore(schema: string, storeName: string, prisma
                 }
                 // Nhà cung cấp có trả lời (kể cả từ chối) là đường còn sống ⇒ đếm lại từ đầu
                 if (rs.quaHan) { quaHanLienTiep++; hongLienTiep++; hongDemNay.add(String(r.id)) } else { quaHanLienTiep = 0; hongLienTiep = 0 }
+                // Ký hiệu sai năm: chưa gửi, chưa ghi gì. Không đếm là phiếu hỏng; dungSom dừng cả lượt ngay sau phiếu này
+                if (rs.kyHieuSaiNam) { loiKyHieu = rs.error || 'ký hiệu hoá đơn sai năm'; return { goiNcc: false, daPhatHanh: false } }
                 // Đã có số (vừa có người xuất tay) ⇒ không gọi NCC
                 if (rs.success && rs.skipped) return { goiNcc: false, daPhatHanh: false, daCoSo: true }
                 if (rs.success) {
@@ -219,6 +223,14 @@ export async function runQueueForStore(schema: string, storeName: string, prisma
     }
     const soChoDuyetThat = luot.soChoDuyet - luot.soDeLaiDocCoHong
     if (soChoDuyetThat > 0) console.log(`[EInvoiceQueue] ${storeName}: để lại ${soChoDuyetThat} phiếu thông tin HĐ có MST gửi qua kengi.vn/hoadon — chờ nhân viên duyệt`)
+    if (loiKyHieu) {
+        // Chạy lại trong đêm cũng vậy nên không xin chạy lại (chayLai): phải có người đổi ký hiệu
+        const con = luot.soChuaToiLuot + 1
+        console.warn(`[EInvoiceQueue] ${storeName}: DỪNG CẢ LƯỢT, xuất ${issued}, lỗi ${failed}, còn ${con} phiếu · ${giay}s | ${loiKyHieu}`)
+        await theo.lam('tạo tin ký hiệu sai năm', han.guiTinMs, () => baoKyHieuSaiNam(prisma, loiKyHieu, issued, con), anHan).catch(e =>
+            console.warn(`[EInvoiceQueue] ${storeName}: chưa tạo được tin ký hiệu sai năm — ${moTaLoi(e)}`))
+        return { ghiChu: 'ký hiệu hoá đơn sai năm, dừng cả lượt' }
+    }
     const cauTran = moTaChamTran(luot)
     const chayLai = luot.dungSom
     if (dem.kiem === 0) {
@@ -303,6 +315,25 @@ async function soatHoaDonDaXuat(prisma: any, storeName: string): Promise<void> {
         const { sendPushToStore } = await import('../routes/notifications')
         sendPushToStore(prisma, tin.title, tin.message, { id: tin.id, type: 'einvoice' }).catch(() => { })
     }
+}
+
+/** Lượt đêm dừng vì năm trong ký hiệu sai: MỘT tin cho cả đêm. Máy khởi động lại trong đêm thì lượt chạy bù cũng dừng ở đây (cờ «đêm nay đã chạy» nằm trong
+ *  RAM), nên dò tin cùng tiêu đề đã có trong 12 giờ qua trước khi tạo thêm. Tối hôm sau chưa đổi thì báo lại. */
+const TIN_KY_HIEU_SAI_NAM = '⚠️ Chưa xuất hoá đơn: ký hiệu sai năm'
+async function baoKyHieuSaiNam(prisma: any, loi: string, daXuat: number, con: number): Promise<void> {
+    const daBao = await prisma.notification.findFirst({
+        where: { type: 'einvoice', title: TIN_KY_HIEU_SAI_NAM, createdAt: { gte: new Date(Date.now() - 12 * 3600_000) } }, select: { id: true },
+    }).catch(() => null)      // đọc hỏng: thà báo thừa một tin còn hơn không báo
+    if (daBao) return
+    const tin = await prisma.notification.create({
+        data: {
+            type: 'einvoice', title: TIN_KY_HIEU_SAI_NAM,
+            message: (`Lượt tự xuất đêm nay đã dừng${daXuat ? ` sau khi xuất ${daXuat} hoá đơn` : ''}, còn ${con} phiếu. ${loi} `
+                + 'Đổi xong, các phiếu này xuất ở Hàng đợi hoặc để 20:30 tối mai tự xuất.').slice(0, 500),
+        },
+    })
+    const { sendPushToStore } = await import('../routes/notifications')
+    sendPushToStore(prisma, tin.title, tin.message, { id: tin.id, type: 'einvoice' }).catch(() => { })
 }
 
 /** Hết số lần chạy lại trong đêm mà vẫn chưa xong: báo chủ shop — log thì không ai mở ra xem. */

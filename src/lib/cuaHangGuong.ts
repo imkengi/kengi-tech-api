@@ -12,6 +12,7 @@
  */
 import { refsOfImport } from './autoJournalPurchase'
 import { khoaSoChan } from './periodLock'
+import { namVN } from './kyHieuHoaDon'
 
 export const TIEN_TO_MISA = 'MISA-'
 export const laChungTuMisa = (ma: string | null | undefined) => String(ma || '').startsWith(TIEN_TO_MISA)
@@ -57,8 +58,16 @@ export function khopPhieuThu(don: DonCanKhop[], phieuThu: PhieuThuKhop[]): Map<s
     const lay = (d: DonCanKhop, t: PhieuThuKhop) => { if (!daDung.has(t)) { daDung.add(t); bangChung.get(d.soChungTu)!.push(t) } }
 
     for (const d of dsDon) for (const t of theoRef.get(TIEN_TO_MISA + d.soChungTu) || []) lay(d, t)
+    /* Số hoá đơn đếm lại từ 1 mỗi năm: hai năm cùng có số đó thì phiếu thu thuộc tờ lập gần nhất trước ngày thu, không phải tờ cũ nhất */
+    const donTheoSo = new Map<string, DonCanKhop[]>()
+    for (const d of dsDon) { const so = boSo0(String(d.soHoaDon || '')); donTheoSo.set(so, [...(donTheoSo.get(so) || []), d]) }
+    const dungNam = (so: string, d: DonCanKhop, t: PhieuThuKhop): boolean => {
+        const cung = donTheoSo.get(so) || [d]
+        const gan = cung.filter(x => x.ngay.getTime() <= new Date(t.date).getTime()).pop() || cung[0]!
+        return namVN(gan.ngay) === namVN(d.ngay)
+    }
     for (const d of dsDon) {
-        for (const so of [boSo0(String(d.soHoaDon || '')), d.soChungTu]) if (so) for (const t of theoSo.get(so) || []) lay(d, t)
+        for (const so of [boSo0(String(d.soHoaDon || '')), d.soChungTu]) if (so) for (const t of theoSo.get(so) || []) if (dungNam(so, d, t)) lay(d, t)
     }
     for (const d of dsDon) {
         if (bangChung.get(d.soChungTu)!.length) continue

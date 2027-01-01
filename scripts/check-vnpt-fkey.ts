@@ -20,6 +20,10 @@
  */
 
 import { VnptProvider, fkeyCuaBanGhi, khoaDieuChinh } from '../src/services/einvoice/vnpt'
+import { doiNamKyHieu, namVN } from '../src/lib/kyHieuHoaDon'
+
+/** Ký hiệu của năm đang chạy. Ký hiệu lệch năm thì đường xuất dừng (lib/kyHieuHoaDon), để cứng một năm là sang năm sau bộ này tự đỏ. */
+const KY_HIEU = doiNamKyHieu('C26MNH', namVN(new Date()))
 
 let dat = 0, hong = 0
 function ok(ten: string, dk: boolean, thucTe?: any) {
@@ -28,7 +32,7 @@ function ok(ten: string, dk: boolean, thucTe?: any) {
 }
 
 const CONFIG: any = {
-    templateId: '2', serialNo: 'C26MNH',
+    templateId: '2', serialNo: KY_HIEU,
     extra: JSON.stringify({ typeCert: 'HSM', serialNumber: 'ABC123' }),
 }
 const DATA: any = {

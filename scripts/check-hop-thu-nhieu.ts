@@ -277,15 +277,15 @@ function datMayGia() {
 
 /** Sổ chi giả gắn vào prisma giả: Expense + ba câu hỏi chống trùng (Expense / ImportReceipt / hàng đợi XML). */
 function ganSoChi(prisma: any) {
-    const so = { chi: [] as any[], docHong: false, hangDoi: [] as string[] }
+    const so = { chi: [] as any[], nhap: [] as any[], docHong: false, hangDoi: [] as { khoa: string; kyHieu?: string; invoiceDate?: Date }[] }
     const goc = prisma.$queryRawUnsafe
     prisma.$queryRawUnsafe = async (sql: string, ...a: any[]) => {
         if (/FROM "Expense"/.test(sql)) {
             if (so.docHong) throw new Error('mất kết nối CSDL (giả)')
             return so.chi.filter(e => e.status !== 'cancelled' && e.supplierTaxCode === a[0] && String(e.invoiceNo).replace(/^0+/, '') === a[1])
         }
-        if (/FROM "ImportReceipt"/.test(sql)) return []
-        if (/SELECT 1 FROM "HoaDonEmailXml"/.test(sql)) return so.hangDoi.includes(`${a[0]}|${a[1]}`) ? [{ '?column?': 1 }] : []
+        if (/FROM "ImportReceipt"/.test(sql)) return so.nhap.filter(r => String(r.vatInvoiceNo).replace(/^0+/, '') === a[0])
+        if (/SELECT "kyHieu", "invoiceDate" FROM "HoaDonEmailXml"/.test(sql)) return so.hangDoi.filter(h => h.khoa === `${a[0]}|${a[1]}`)
         return goc(sql, ...a)
     }
     prisma.expense = {
@@ -610,7 +610,20 @@ async function phanG() {
     kq = await quetHoaDonThanThu(prisma, hop, { ...khoang, ghi: true, chi: [khoa('101')] })
     ca('G6 đã vào sổ bằng đường khác (cùng MST + số) ⇒ không tạo, nói rõ nằm ở đâu', so.chi.length === 2 && kq.dong.find(d => d.so === '101')?.ketQua === 'da-co'
         && /phiếu chi/.test(String(kq.dong.find(d => d.so === '101')?.chiTiet)), kq.dong)
-    so.hangDoi.push('0100000001|103')
+    // Số đếm lại từ 1 mỗi năm: tờ 101 của năm khác đang nằm trong sổ KHÔNG được che mất tờ 101 của năm nay
+    const nua = async (sua: () => void) => {
+        so.chi = []; so.nhap = []; so.hangDoi = []; sua()
+        return (await quetHoaDonThanThu(prisma, hop, { ...khoang, ghi: false })).dong.find(d => d.so === '101')?.ketQua
+    }
+    const chi = (them: any) => so.chi.push({ status: 'active', supplierTaxCode: '0100000001', invoiceNo: '101', sourceRef: null, ...them })
+    const nhap = (transactionDate: string) => so.nhap.push({ id: 'pn', code: 'PN-1', vatInvoiceNo: '00000101', mst: '0100000001', transactionDate: new Date(transactionDate) })
+    const doi = (invoiceDate: string, kyHieu?: string) => so.hangDoi.push({ khoa: '0100000001|101', invoiceDate: new Date(invoiceDate), kyHieu })
+    ca('G6b tờ 101 năm trước ở phiếu chi / phiếu nhập / hàng đợi XML ⇒ tờ năm nay vẫn là tờ mới', await nua(() => chi({ date: new Date('2025-02-10') })) === 'moi' && await nua(() => chi({ invoiceSymbol: '1C25MAU', date: new Date('2026-02-10') })) === 'moi'
+        && await nua(() => nhap('2025-02-10')) === 'moi' && await nua(() => doi('2025-02-10')) === 'moi' && await nua(() => doi('2025-02-10', 'C25MAU')) === 'moi')
+    ca('G6c cùng năm, hoặc ghi sổ trễ / hàng về sớm quanh giao thừa ⇒ vẫn nhận ra là đã có', await nua(() => chi({ date: new Date('2026-05-10') })) === 'da-co'
+        && await nua(() => nhap('2026-02-05')) === 'da-co' && await nua(() => nhap('2025-12-28')) === 'da-co' && await nua(() => doi('2026-02-03', 'C26MAU')) === 'da-co')
+    so.chi = [{ sourceRef: null }, { sourceRef: null }]; so.nhap = []; so.hangDoi = []
+    so.hangDoi.push({ khoa: '0100000001|103' })
     kq = await quetHoaDonThanThu(prisma, hop, { tu: new Date('2026-05-01T00:00:00+07:00'), den: new Date('2026-06-01T00:00:00+07:00'), ghi: true, chi: [khoa('103')] })
     ca('G7 đang nằm trong hàng đợi XML ⇒ không tạo', so.chi.length === 2 && kq.dong[0]?.ketQua === 'da-co' && /hàng đợi/.test(String(kq.dong[0]?.chiTiet)), kq.dong)
     MAY['than@gmail.com'].thu = Array.from({ length: TOI_DA_THU_HOA_DON + 5 }, (_, i) => thuHoaDon(i + 1, String(500 + i), '2026-03-05T03:00:00Z', '10.000'))

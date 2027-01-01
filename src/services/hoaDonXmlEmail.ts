@@ -29,6 +29,7 @@ import {
     parseVnEInvoiceXml, laXmlHoaDon, khopSanPhamHoaDon, hoaDonDaCo, mstCuaHang,
     chuanMst, chuanSoHoaDon, type HoaDonXml, type ParsedInvoiceItem,
 } from '../lib/hoaDonDauVao'
+import { laCungTo, type LanGhiHoaDon } from '../lib/cungToHoaDon'
 import { layXmlTrongZip } from '../lib/giaiNenZip'
 import { moTaLoi } from '../lib/gomLoi'
 import { khongDau } from '../lib/dvvc'
@@ -410,7 +411,7 @@ export async function quetHoaDonXmlEmail(prisma: any, opts: { cheDo: CheDoQuet; 
                 const ngay = ngayHd(hd.invoiceDate)
                 const trongSo = await hoaDonDaCo(prisma, {
                     mst: mstBan, so: hd.invoiceNumber, kyHieu: hd.kyHieu,
-                    tenNcc: hd.sellerName, nam: ngay ? ngay.getFullYear() : null,
+                    tenNcc: hd.sellerName, ngay,
                 })
 
                 // Khớp mã hàng trên BẢN SAO dòng — dữ liệu gốc của hoá đơn giữ nguyên trong XML
@@ -523,8 +524,7 @@ export async function danhSachHoaDonXml(prisma: any): Promise<{ cho: any[]; chiP
     const cho: any[] = await prisma.$queryRawUnsafe(`SELECT ${COT_DS} FROM ${BANG} WHERE "trangThai" = 'cho' ORDER BY "invoiceDate" DESC NULLS LAST LIMIT 200`)
     const conLai: any[] = []
     for (const r of cho) {
-        const ngay = r.invoiceDate ? new Date(r.invoiceDate) : null
-        const trongSo = await hoaDonDaCo(prisma, { mst: r.sellerTaxCode || '', so: r.invoiceNo, kyHieu: r.kyHieu, tenNcc: r.sellerName, nam: ngay ? ngay.getFullYear() : null })
+        const trongSo = await hoaDonDaCo(prisma, { mst: r.sellerTaxCode || '', so: r.invoiceNo, kyHieu: r.kyHieu, tenNcc: r.sellerName, ngay: r.invoiceDate })
         if (trongSo) {
             await prisma.$executeRawUnsafe(
                 `UPDATE ${BANG} SET "trangThai" = 'da-co', "daCoO" = $2, "updatedAt" = now() WHERE "id" = $1 AND "trangThai" = 'cho'`,
@@ -575,8 +575,7 @@ export async function chuyenThanhChiPhi(prisma: any, id: string): Promise<{ expe
         }
     }
     const hd = parseVnEInvoiceXml(String(r.xml || ''))
-    const ngay = ngayHd(hd.invoiceDate)
-    const trongSo = await hoaDonDaCo(prisma, { mst: chuanMst(hd.sellerTaxCode), so: hd.invoiceNumber, kyHieu: hd.kyHieu, tenNcc: hd.sellerName, nam: ngay ? ngay.getFullYear() : null })
+    const trongSo = await hoaDonDaCo(prisma, { mst: chuanMst(hd.sellerTaxCode), so: hd.invoiceNumber, kyHieu: hd.kyHieu, tenNcc: hd.sellerName, ngay: ngayHd(hd.invoiceDate) })
     if (trongSo) throw Object.assign(new Error(`Hoá đơn đã có trong sổ (${trongSo.ma}) — không tạo thêm phiếu chi`), { status: 409 })
     const expenseId = await taoPhieuChiCho(prisma, hd, r.khoa)
     await prisma.$executeRawUnsafe(
@@ -612,12 +611,12 @@ export async function veNhapHang(prisma: any, id: string): Promise<void> {
 }
 
 /** Quét thân thư (scan-invoices) hỏi: hoá đơn này đã nằm trong hàng đợi XML chưa? */
-export async function trongHangDoiXml(prisma: any, mst: string, so: string): Promise<boolean> {
+export async function trongHangDoiXml(prisma: any, mst: string, so: string, to: LanGhiHoaDon): Promise<boolean> {
     if (!(await coBang(prisma))) return false
     const r: any[] = await prisma.$queryRawUnsafe(
-        `SELECT 1 FROM ${BANG} WHERE "trangThai" IN ('cho', 'da-nhap', 'da-chi-phi')
+        `SELECT "kyHieu", "invoiceDate" FROM ${BANG} WHERE "trangThai" IN ('cho', 'da-nhap', 'da-chi-phi')
             AND COALESCE("sellerTaxCode", '') = $1
-            AND regexp_replace(regexp_replace(COALESCE("invoiceNo", ''), '\\D', '', 'g'), '^0+', '') = $2 LIMIT 1`,
+            AND regexp_replace(regexp_replace(COALESCE("invoiceNo", ''), '\\D', '', 'g'), '^0+', '') = $2 LIMIT 20`,
         chuanMst(mst), chuanSoHoaDon(so))
-    return r.length > 0
+    return r.some(x => laCungTo(to, { kyHieu: x.kyHieu, ngay: x.invoiceDate }))
 }

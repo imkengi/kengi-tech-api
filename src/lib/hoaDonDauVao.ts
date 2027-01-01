@@ -14,6 +14,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { giaiConTroGop } from './quyDoiMaGop'
+import { laCungTo, tachKyHieuVaSo } from './cungToHoaDon'
 
 export type ParsedInvoiceItem = {
     name: string; unit: string; quantity: number; unitPrice: number; amount: number
@@ -193,44 +194,42 @@ export async function khopSanPhamHoaDon(prisma: any, items: ParsedInvoiceItem[],
 
 /**
  * Hoá đơn này ĐÃ nằm trong sổ chưa (phiếu nhập / phiếu chi, trừ phiếu đã huỷ)?
- * Khoá so: MST người bán + số hoá đơn (bỏ số 0 đầu). Ký hiệu chỉ dùng để LOẠI khi
- * cả hai bên đều có mà khác nhau (cùng NCC, cùng số, khác năm/ký hiệu là hai HĐ).
+ * Khoá so: MST người bán + số hoá đơn (bỏ số 0 đầu). Cùng số mà khác ký hiệu hay là tờ
+ * của năm khác thì là hai HĐ (lib/cungToHoaDon).
  * Dùng chung cho quét XML email và quét thân thư — một hoá đơn không được vào sổ hai lần.
  */
 export async function hoaDonDaCo(prisma: any, p: {
-    mst: string; so: string; kyHieu?: string | null; tenNcc?: string | null; nam?: number | null
+    mst: string; so: string; kyHieu?: string | null; tenNcc?: string | null; ngay?: Date | string | null
 }): Promise<{ loai: 'phieu-nhap' | 'phieu-chi'; id: string; ma: string } | null> {
     const so = chuanSoHoaDon(p.so)
     const mst = chuanMst(p.mst)
     if (!so) return null
-    const kh = String(p.kyHieu || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase()
 
     if (mst) {
         const chi: any[] = await prisma.$queryRawUnsafe(
-            `SELECT id, "invoiceSymbol", status FROM "Expense"
+            `SELECT id, "invoiceSymbol", "invoiceDate", date, status FROM "Expense"
               WHERE status <> 'cancelled'
                 AND regexp_replace(COALESCE("supplierTaxCode", ''), '[^0-9-]', '', 'g') = $1
                 AND regexp_replace(regexp_replace(COALESCE("invoiceNo", ''), '\\D', '', 'g'), '^0+', '') = $2
-              LIMIT 5`, mst, so)
+              LIMIT 20`, mst, so)
         for (const e of chi) {
-            const ek = String(e.invoiceSymbol || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase()
-            if (kh && ek && !ek.endsWith(kh) && !kh.endsWith(ek)) continue
+            if (!laCungTo(p, { kyHieu: e.invoiceSymbol, ngay: e.invoiceDate || e.date })) continue
             return { loai: 'phieu-chi', id: e.id, ma: `phiếu chi ${e.status === 'pending' ? 'chờ duyệt' : 'đã duyệt'}` }
         }
     }
 
+    // Ô số ở phiếu nhập có thể gõ kèm ký hiệu («C27TAA 123») ⇒ bỏ ký hiệu trước khi lấy chữ số
     const nhap: any[] = await prisma.$queryRawUnsafe(
-        `SELECT r.id, r.code, r."transactionDate", r."createdAt", s."taxCode" AS mst, r."supplierName"
+        `SELECT r.id, r.code, r."vatInvoiceNo", r."transactionDate", r."createdAt", s."taxCode" AS mst, r."supplierName"
            FROM "ImportReceipt" r LEFT JOIN "Supplier" s ON s.id = r."supplierId"
           WHERE r.status <> 'cancelled'
-            AND regexp_replace(regexp_replace(COALESCE(r."vatInvoiceNo", ''), '\\D', '', 'g'), '^0+', '') = $1
+            AND regexp_replace(regexp_replace(regexp_replace(COALESCE(r."vatInvoiceNo", ''), '^\\s*\\d?[CK]\\d{2}[A-Z][A-Z0-9]{2}', '', 'i'), '\\D', '', 'g'), '^0+', '') = $1
           LIMIT 20`, so)
     const ten = String(p.tenNcc || '').trim().toLowerCase()
     for (const r of nhap) {
         const cungNcc = (mst && chuanMst(r.mst) === mst) || (!!ten && String(r.supplierName || '').trim().toLowerCase() === ten)
         if (!cungNcc) continue
-        const ngay = r.transactionDate || r.createdAt
-        if (p.nam && ngay && new Date(ngay).getFullYear() !== p.nam) continue
+        if (!laCungTo(p, { kyHieu: tachKyHieuVaSo(r.vatInvoiceNo)?.kyHieu, ngay: r.transactionDate || r.createdAt })) continue
         return { loai: 'phieu-nhap', id: r.id, ma: `phiếu nhập ${r.code}` }
     }
     return null

@@ -21,6 +21,7 @@ import { TIEN_TO_BUT_TOAN_PHIEU } from './donHoanTienSan'
 import { coBangTraNcc, docHangTraNccTheoKy, docHoaDonTraNcc, docTruPhieuNhap } from './traHangNcc'
 import { PHIEU_CO_DOANH_THU, traTheoMatHang } from './doanhThuThue'
 import { hangTraTrongKy } from './hangTraTrongKy'
+import { cungKyHieu, laCungTo, tachKyHieuVaSo } from './cungToHoaDon'
 
 export type KieuCot = 'tien' | 'so' | 'ngay' | 'chu'
 
@@ -897,12 +898,23 @@ export async function truyVetChungTu(prisma: any, maTim: string): Promise<KetQua
     }).catch(() => null)
 
     if (!gd) {
-        // Thử theo số hóa đơn điện tử → nhảy về giao dịch gốc
-        const hd = await prisma.eInvoice.findFirst({
-            where: { invoiceNumber: ma },
-            select: { transactionId: true },
-        }).catch(() => null)
-        if (hd?.transactionId) {
+        /* Thử theo số hóa đơn điện tử → nhảy về giao dịch gốc. Số đếm lại từ 1 mỗi năm nên một số có thể là hai tờ:
+         * nhận cả «C27MNH 123», còn gõ mỗi số mà ra hai tờ của hai phiếu bán thì hỏi lại, không chọn bừa. */
+        const go = tachKyHieuVaSo(ma)
+        const cachGhi = [...new Set([ma, ...(go ? [go.so, go.so.padStart(7, '0'), go.so.padStart(8, '0')] : [])])]
+        const cungSo: any[] = (await prisma.eInvoice.findMany({
+            where: { invoiceNumber: { in: cachGhi } },
+            select: { transactionId: true, invoiceSymbol: true, invoiceDate: true },
+            orderBy: { createdAt: 'desc' }, take: 50,
+        }).catch(() => [])).filter((h: any) => h.transactionId && (!go?.kyHieu || cungKyHieu(h.invoiceSymbol, go.kyHieu)))
+        const hd = cungSo[0]
+        const cacTo = cungSo.filter((h, i) => !cungSo.slice(0, i).some(x => x.transactionId === h.transactionId
+            || laCungTo({ kyHieu: x.invoiceSymbol, ngay: x.invoiceDate }, { kyHieu: h.invoiceSymbol, ngay: h.invoiceDate })))
+        if (go && !go.kyHieu && cacTo.length > 1) {
+            return ket('khong-ro', `Có ${cacTo.length} hóa đơn cùng số ${go.so}: ${cacTo.map(h => `${h.invoiceSymbol || 'không ghi ký hiệu'} ngày ${h.invoiceDate || '?'}`).join(', ')}. `
+                + `Gõ kèm ký hiệu để chọn đúng tờ, ví dụ "${cacTo.find(h => h.invoiceSymbol)?.invoiceSymbol || 'C26TAA'} ${go.so}".`)
+        }
+        if (hd) {
             gd = await prisma.transaction.findFirst({
                 where: { id: hd.transactionId },
                 select: {
@@ -931,7 +943,7 @@ export async function truyVetChungTu(prisma: any, maTim: string): Promise<KetQua
     if (nhap) return truyVetNhapHang(prisma, nhap, moc, canhBao, ma)
 
     return ket('khong-ro',
-        `Không tìm thấy chứng từ "${ma}". Nhập số phiếu bán (vd HD000123), mã phiếu nhập, hoặc số hóa đơn điện tử.`)
+        `Không tìm thấy chứng từ "${ma}". Nhập số phiếu bán (vd HD000123), mã phiếu nhập, hoặc số hóa đơn điện tử (gõ kèm ký hiệu cũng được, vd C26TAA 123).`)
 }
 
 /** Câu về bút toán đảo ở mốc bút toán — phiếu bán bình thường ⇒ chuỗi rỗng. Chỉ nêu SỰ VIỆC: giá vốn chưa đảo có thể do

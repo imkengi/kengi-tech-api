@@ -70,7 +70,7 @@ function fakePrisma(k: Kho) {
                 chuoi(e.date, where?.date) && trong(e.reference, where?.reference)),
         },
         eInvoice: {
-            findMany: async ({ where }: any = {}) => k.invoices.filter(i => chuoi(i.invoiceDate, where?.invoiceDate)),
+            findMany: async ({ where }: any = {}) => k.invoices.filter(i => chuoi(i.invoiceDate, where?.invoiceDate) && trong(i.invoiceNumber, where?.invoiceNumber)),
             findFirst: async ({ where }: any = {}) => k.invoices.find(i =>
                 (where?.invoiceNumber === undefined || i.invoiceNumber === where.invoiceNumber) &&
                 (where?.transactionId === undefined || i.transactionId === where.transactionId)) ?? null,
@@ -352,6 +352,22 @@ async function main() {
     console.log('▸ Tìm bằng số hóa đơn điện tử')
     const v2 = await truyVetChungTu(px, '0000001')
     ok('số hóa đơn dẫn ngược về phiếu bán', v2.timThay && v2.tieuDe.includes('HD001'), v2.tieuDe)
+    ok('gõ số không có số 0 đứng đầu, hoặc kèm ký hiệu, cũng ra', (await Promise.all(['1', '1C26TAA 0000001', 'c26taa-1'].map(m => truyVetChungTu(px, m)))).every(v => v.tieuDe.includes('HD001')))
+
+    console.log('▸ Hai năm cùng một số hóa đơn (số đếm lại từ 1 mỗi năm)')
+    const kHaiNam = khoDayDu()
+    const ngay2027 = new Date('2027-01-09T03:00:00Z')
+    kHaiNam.transactions.push({ ...kHaiNam.transactions[0], id: 't-2027', receiptNumber: 'HD900', transactionDate: ngay2027, createdAt: ngay2027 })
+    kHaiNam.invoices.unshift({ ...kHaiNam.invoices[0], invoiceNumber: '1', invoiceSymbol: '1C27TAA', invoiceDate: '2027-01-09', transactionId: 't-2027' })
+    const pHaiNam = fakePrisma(kHaiNam)
+    const h1 = await truyVetChungTu(pHaiNam, '0000001')
+    ok('gõ mỗi số → KHÔNG chọn bừa một tờ, kể cả hai tờ và bảo gõ kèm ký hiệu', !h1.timThay && ['Có 2 hóa đơn', '1C26TAA', '1C27TAA', '2027-01-09', 'kèm ký hiệu'].every(x => h1.tieuDe.includes(x)), h1.tieuDe)
+    const [h26, h27, h28] = await Promise.all(['1C26TAA 1', '1C27TAA 0000001', 'C28TAA 1'].map(m => truyVetChungTu(pHaiNam, m)))
+    ok('gõ kèm ký hiệu → đúng phiếu của năm đó', h26!.tieuDe.includes('HD001') && h27!.tieuDe.includes('HD900'), [h26!.tieuDe, h27!.tieuDe])
+    ok('ký hiệu không có tờ nào mang số đó → nói không tìm thấy, không đưa tờ năm khác', !h28!.timThay && h28!.tieuDe.includes('Không tìm thấy'), h28!.tieuDe)
+    kHaiNam.invoices[0].transactionId = 't1'
+    const h3 = await truyVetChungTu(pHaiNam, '1')
+    ok('hai tờ cùng số của CÙNG phiếu bán (tờ gốc và tờ điều chỉnh năm sau) → vẫn về phiếu đó', h3.timThay && h3.tieuDe.includes('HD001'), h3.tieuDe)
 
     console.log('▸ Phiếu bán KHÔNG hóa đơn, KHÔNG ghi sổ')
     const kThieu = khoDayDu()

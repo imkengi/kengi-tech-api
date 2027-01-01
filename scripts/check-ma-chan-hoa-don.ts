@@ -40,6 +40,10 @@ import {
     boPhieuCoTraHang, chayLuotDem, moTaChamTran, TRAN_GOI_NCC_MOI_DEM, TRAN_QUET_MOI_DEM,
 } from '../src/lib/maChanHoaDon'
 import type { NguonLuotDem, PhieuMoPhong, TonThue, KetQuaXuatThat } from '../src/lib/maChanHoaDon'
+import { doiNamKyHieu, namVN } from '../src/lib/kyHieuHoaDon'
+
+/** Ký hiệu của năm đang chạy. Ký hiệu lệch năm thì đường xuất dừng (lib/kyHieuHoaDon), để cứng một năm là sang năm sau bộ này tự đỏ. */
+const KY_HIEU = doiNamKyHieu('C26TTT', namVN(new Date()))
 
 let dat = 0, hongCa = 0
 const ok = (ten: string, dk: boolean, thucTe?: unknown) => {
@@ -95,7 +99,7 @@ function dbMoi(cauHinh: { provider?: string; extra?: any } | null): Db {
         config: cauHinh ? {
             id: 'cfg-test', active: true, provider: cauHinh.provider ?? 'vnpt',
             extra: JSON.stringify(cauHinh.extra || {}), companyName: 'Cửa hàng thử', taxCode: '',
-            companyAddress: '', serialNo: 'C26TTT', templateId: '1',
+            companyAddress: '', serialNo: KY_HIEU, templateId: '1',
         } : null,
         sanPham: {}, combo: {}, phieu: {}, nhap: [], traLai: [], hoaDon: [], thongBao: [],
     }

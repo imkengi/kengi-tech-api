@@ -24,6 +24,10 @@ import type { CuaHangDem, KetQuaCuaHang, CauHinhLichDem } from '../src/lib/lichL
 import { runQueueForStore, denGioXuatDem, HAN_LUOT_DEM } from '../src/cron/einvoiceQueue'
 import { getProvider } from '../src/services/einvoice'
 import { VnptProvider, HAN_VNPT } from '../src/services/einvoice/vnpt'
+import { doiNamKyHieu, namVN } from '../src/lib/kyHieuHoaDon'
+
+/** Ký hiệu của năm đang chạy. Ký hiệu lệch năm thì đường xuất dừng (lib/kyHieuHoaDon), để cứng một năm là sang năm sau bộ này tự đỏ. */
+const KY_HIEU = doiNamKyHieu('C26TTT', namVN(new Date()))
 
 let dat = 0, hong = 0
 const ok = (ten: string, dk: boolean, thucTe?: unknown) => {
@@ -331,7 +335,7 @@ function csdlGia(n: number, khi: Khi = () => { }, o: { combo?: boolean; cauHinh?
             async findFirst() {
                 await khi('cấu hình', '')
                 return o.cauHinh === undefined ? {
-                    id: 'cfg', active: true, provider: 'vnpt', companyName: 'Cửa hàng thử', serialNo: 'C26TTT', templateId: '1',
+                    id: 'cfg', active: true, provider: 'vnpt', companyName: 'Cửa hàng thử', serialNo: KY_HIEU, templateId: '1',
                     extra: JSON.stringify({ autoIssueOnDelivery: true, autoIssueSince: new Date(Date.now() - 30 * 86400_000).toISOString() }),
                 } : o.cauHinh
             },
@@ -480,7 +484,7 @@ async function phanC() {
 }
 
 // ═══ D. VNPT GIẢ KHÔNG TRẢ LỜI ═══
-const CAU_HINH: any = { apiUrl: 'https://goc-a.test', apiKey: 'TEST_admin', apiSecret: 'x', templateId: '2', serialNo: 'C26TTT', extra: '{}' }
+const CAU_HINH: any = { apiUrl: 'https://goc-a.test', apiKey: 'TEST_admin', apiSecret: 'x', templateId: '2', serialNo: KY_HIEU, extra: '{}' }
 const HOA_DON: any = { transactionId: 'tx-thu-1', total: 11000, vatAmount: 1000, vatRate: 10, buyerName: 'Khách thử', items: [{ name: 'Hàng thử', quantity: 1, unitPrice: 10000, amount: 10000 }] }
 
 type TraLoi = any | 'TREO' | 'TREO_THAN' | 'DUT'

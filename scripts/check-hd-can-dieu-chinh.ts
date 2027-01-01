@@ -19,6 +19,10 @@
  */
 import einvoiceRouter, { hoaDonCanDieuChinh, dungDongDieuChinh, dungDongDieuChinhToanBo, issueInvoiceForTransaction } from '../src/routes/einvoice'
 import { giaTriTraCuaDong } from '../src/lib/traHangPhieu'
+import { doiNamKyHieu, namVN } from '../src/lib/kyHieuHoaDon'
+
+/** Ký hiệu của năm đang chạy. Ký hiệu lệch năm thì đường xuất dừng (lib/kyHieuHoaDon), để cứng một năm là sang năm sau bộ này tự đỏ. */
+const KY_HIEU = doiNamKyHieu('C26MGI', namVN(new Date()))
 
 let dat = 0, hong = 0
 function ok(ten: string, dk: boolean, thucTe?: any) {
@@ -93,7 +97,7 @@ async function khoTra(ban: Ban[], o: TuyChon) {
         goc, sqls, ghi, to, lapTra, phieuTra,
         $executeRawUnsafe: async () => 0,
         $queryRawUnsafe: async (sql: string) => { sqls.push(sql); return [] },
-        eInvoiceConfig: { findFirst: async () => ({ provider: 'vnpt', companyName: 'Cửa hàng thử', apiUrl: 'https://gia.example.test', apiKey: 'gia', apiSecret: 'gia', templateId: '2', serialNo: 'C26MGI' }) },
+        eInvoiceConfig: { findFirst: async () => ({ provider: 'vnpt', companyName: 'Cửa hàng thử', apiUrl: 'https://gia.example.test', apiKey: 'gia', apiSecret: 'gia', templateId: '2', serialNo: KY_HIEU }) },
         eInvoice: {
             findFirst: async () => null, findMany: async (a: any) => to.filter(t => !a.where.status || a.where.status.in.includes(t.status)), findUnique: async (a: any) => [goc, ...to].find(h => h.id === a.where.id) || null,
             create: async ({ data: { items, ...h } }: any) => {

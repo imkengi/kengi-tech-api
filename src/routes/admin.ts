@@ -34,6 +34,7 @@ import { SQL_CHI_MUC_FLASH_SALE } from './flashSales'
 import { CHON_NHAN_VIEN_AN_TOAN } from '../lib/nhanVienAnToan'
 import { docThongTinPhapLy, luuThongTinPhapLy, chuanHoaThongTin } from '../lib/thongTinPhapLy'
 import { laLoiTikTokGioiHan } from '../lib/congTaiChinhTikTok'
+import { gomPhieuNhapTrung } from '../lib/cungToHoaDon'
 
 const router = Router()
 
@@ -14125,7 +14126,6 @@ router.get('/dup-invoice-sweep', async (req: Request, res: Response) => {
     try {
         const thang = Math.max(1, Math.min(36, Number((req.query as any)?.months) || 12))
         const tu = new Date(Date.now() - thang * 30 * 86400_000)
-        const chuan = (v: any) => String(v || '').replace(/\s+/g, '').toLowerCase()
 
         const stores = await registryPrisma.store.findMany({ select: { name: true, schema: true, code: true } }) as any[]
         const bang: any[] = []
@@ -14141,27 +14141,13 @@ router.get('/dup-invoice-sweep', async (req: Request, res: Response) => {
                     },
                     select: {
                         id: true, code: true, vatInvoiceNo: true, supplierId: true, supplierName: true,
-                        totalCost: true, vatAmount: true, createdAt: true,
+                        totalCost: true, vatAmount: true, createdAt: true, transactionDate: true,
                     },
                     orderBy: { createdAt: 'asc' },
                     take: 5000,
                 })
 
-                /* Khoá gom = nhà cung cấp + số hoá đơn đã chuẩn hoá. Dùng
-                 * supplierId nếu có, không thì tên — hai phiếu cùng tên NCC mà
-                 * một cái chưa gắn mã vẫn phải gom chung. */
-                const nhom = new Map<string, any[]>()
-                for (const r of ds) {
-                    const so = chuan(r.vatInvoiceNo)
-                    if (!so) continue
-                    const ncc = r.supplierId || chuan(r.supplierName)
-                    if (!ncc) continue
-                    const k = `${ncc}|${so}`
-                    if (!nhom.has(k)) nhom.set(k, [])
-                    nhom.get(k)!.push(r)
-                }
-
-                const trung = Array.from(nhom.values()).filter(v => v.length > 1)
+                const trung = gomPhieuNhapTrung(ds)
                 bang.push({
                     cuaHang: store.name, ma: store.code,
                     soPhieuXet: ds.length,

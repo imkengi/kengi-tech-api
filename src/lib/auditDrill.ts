@@ -17,6 +17,7 @@
 
 import { giamTruThangToiDa } from './giamTruGiaCanh'
 import { lechVoiToKhai, tongChenhMii } from './chenhHoaDonMii'
+import { gomCungTo } from './cungToHoaDon'
 import { laHoKinhDoanh } from './luatThueHKD'
 import { docThueSuatTndn, THUE_SUAT_TNDN } from './thueSuatTndn'
 
@@ -112,7 +113,7 @@ export async function moPhongThanhTra(
     const phieuChi: any[] = await an(() => prisma.expense.findMany({
         where: { date: { gte: start, lte: end } },
         select: {
-            description: true, amount: true, vatAmount: true, invoiceNo: true, category: true,
+            description: true, amount: true, vatAmount: true, invoiceNo: true, invoiceSymbol: true, invoiceDate: true, date: true, category: true,
             supplierName: true, supplierTaxCode: true, paidBy: true, bankAccountId: true, status: true,
         },
     }), [])
@@ -307,13 +308,9 @@ export async function moPhongThanhTra(
         soLieu: { lechNgay },
     })
 
-    const nhapTrung = new Map<string, number>()
-    for (const c of phieuChi) {
-        if (!c.invoiceNo || c.status === 'cancelled') continue
-        const k = `${c.supplierTaxCode || c.supplierName || ''}|${c.invoiceNo}`
-        nhapTrung.set(k, (nhapTrung.get(k) || 0) + 1)
-    }
-    const soTrung = [...nhapTrung.values()].filter(v => v > 1).length
+    const soTrung = gomCungTo(phieuChi,
+        c => c.invoiceNo && c.status !== 'cancelled' ? `${c.supplierTaxCode || c.supplierName || ''}|${c.invoiceNo}` : '',
+        c => ({ kyHieu: c.invoiceSymbol, ngay: c.invoiceDate || c.date, tien: c.amount })).length
     them({
         ma: 'hd-vao-trung',
         nhom: NHOM_HD,

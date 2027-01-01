@@ -145,12 +145,21 @@ export const OPS_TOOLS: Tool[] = [
             required: ['vat_invoice_no'],
         },
         run: async (a, { prisma }) => {
-            const trung = await timPhieuTrungSoHoaDon(prisma, {
+            const tim = {
                 vatInvoiceNo: String(a.vat_invoice_no),
                 supplierId: a.supplier_id ? String(a.supplier_id) : null,
                 supplierName: a.supplier_name ? String(a.supplier_name) : null,
-            })
-            if (!trung) return { trung: false, ketLuan: 'Chưa có phiếu nhập nào dùng số hoá đơn này — nhập được.' }
+            }
+            const trung = await timPhieuTrungSoHoaDon(prisma, { ...tim, ngay: new Date() })
+            if (!trung) {
+                const namKhac = await timPhieuTrungSoHoaDon(prisma, tim)
+                return {
+                    trung: false,
+                    ketLuan: namKhac
+                        ? `Số này đã có ở phiếu ${namKhac.code} của năm khác. Số hoá đơn đếm lại từ 1 mỗi năm: tờ đang cầm là của năm nay thì nhập được, còn đúng là tờ cũ thì KHÔNG nhập lại.`
+                        : 'Chưa có phiếu nhập nào dùng số hoá đơn này — nhập được.',
+                }
+            }
             return {
                 trung: true,
                 phieuTrung: trung.code,
@@ -199,6 +208,8 @@ export const OPS_TOOLS: Tool[] = [
                     vatInvoiceNo: String(a.vat_invoice_no),
                     supplierId: a.supplier_id ? String(a.supplier_id) : null,
                     supplierName: a.supplier_name ? String(a.supplier_name) : null,
+                    ngay: new Date(),
+                    tien: dong.reduce((s, d) => s + num(d.quantity, 0) * num(d.cost_price, 0), 0),
                 })
                 if (trung) {
                     throw new ToolError(

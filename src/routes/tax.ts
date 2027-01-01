@@ -49,6 +49,7 @@ import { cauChuaTru, hangTraKhiKhai, hoaDonDieuChinhCua, xepTheoHoaDon, type Kho
 import { tienHoanKhach } from '../lib/tienHoanKhach'
 import { chiNhanhKiem, chotPhieu, docDongDem, ghiSoDem, LoiKiemKho, GIAO_DICH_KIEM_KHO } from '../lib/kiemKho'
 import { docLichNghiaVu, soDuThuePhaiNop } from '../lib/lichNghiaVuThue'
+import { laCungTo } from '../lib/cungToHoaDon'
 
 const router = Router()
 
@@ -1656,7 +1657,7 @@ router.post('/platform-fee-invoice', authMiddleware, TAO_BUT_TOAN, enforcePeriod
         const b = req.body || {}
         const platformKey = platformKeyOf(b.platform)
         const ar = PLATFORM_AR[platformKey]!
-        const key = String(b.invoiceNo || b.period || '').trim()
+        let key = String(b.invoiceNo || b.period || '').trim()
         const date = String(b.date || '').trim()
         if (!key) return res.status(400).json({ success: false, error: 'Thiếu kỳ (period) hoặc số hoá đơn (invoiceNo)' })
         if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return res.status(400).json({ success: false, error: 'Ngày hoá đơn (date) không hợp lệ, cần YYYY-MM-DD' })
@@ -1669,13 +1670,22 @@ router.post('/platform-fee-invoice', authMiddleware, TAO_BUT_TOAN, enforcePeriod
         const feeExVat = includesVat ? Math.round(total / (1 + taxRate / 100)) : Math.round(total)
         const vat = includesVat ? total - feeExVat : Math.round(total * taxRate / 100)
 
-        const { feeRef, vatRef } = feeInvoiceRefs(platformKey, key)
         const branchId = (req as any).branchId || null
         const createdBy = (req as any).userId || null
         const label = `Phí sàn ${ar.label} kỳ ${key}${b.invoiceNo ? ` - HĐ ${b.invoiceNo}` : ''}`
 
+        /* Số hoá đơn đếm lại từ 1 mỗi năm: cùng số mà là tờ của năm khác thì ghi dưới khoá kèm năm, không đè bút toán năm cũ */
+        const ghiDe: string[] = []
+        if (b.invoiceNo) {
+            const kemNam = `${key}-${date.slice(0, 4)}`, cu = feeInvoiceRefs(platformKey, key)
+            const btCu = await prisma.journalEntry.findFirst({ where: { reference: { in: [cu.feeRef, cu.vatRef] } }, select: { date: true } })
+            ghiDe.push(...Object.values(feeInvoiceRefs(platformKey, kemNam)))
+            if (btCu && !laCungTo({ ngay: btCu.date }, { ngay: date })) key = kemNam
+        }
+        const { feeRef, vatRef } = feeInvoiceRefs(platformKey, key)
+
         // Idempotent: ghi đè bản nhập trước của cùng platform+key
-        await prisma.journalEntry.deleteMany({ where: { reference: { in: [feeRef, vatRef] } } })
+        await prisma.journalEntry.deleteMany({ where: { reference: { in: [...new Set([feeRef, vatRef, ...ghiDe])] } } })
 
         const created: any[] = []
         created.push(await prisma.journalEntry.create({

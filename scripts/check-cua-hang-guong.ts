@@ -110,6 +110,15 @@ async function main() {
         if (chuKy(khopPhieuThu(tron(don), tron(thu))) !== chuKy(k)) giong = false
     }
     ok('1f. Trộn thứ tự dòng 40 kiểu ⇒ cùng một kết quả', giong)
+    // Số hoá đơn đếm lại từ 1 mỗi năm: hai năm đều có tờ 101
+    const haiNam = khopPhieuThu([
+        { soChungTu: 'BH00001', soHoaDon: '00000101', ngay: D('2026-03-02'), tien: 1_000 },
+        { soChungTu: 'BH00901', soHoaDon: '00000101', ngay: D('2027-03-05'), tien: 1_500 },
+    ], [
+        { reference: 'MISA-NT1', amount: 1_000, date: D('2026-04-01'), description: 'Thu tiền HĐ 00000101' },
+        { reference: 'MISA-NT2', amount: 1_500, date: D('2027-03-20'), description: 'Thu tiền HĐ 00000101' },
+    ])
+    ok('1g. Phiếu thu nhắc số mà hai năm cùng có ⇒ về tờ lập gần nhất trước ngày thu', haiNam.get('BH00001')!.daThu === 1_000 && haiNam.get('BH00901')!.daThu === 1_500, [...haiNam])
 
     console.log('\n2. Tồn đầu kỳ')
     const giao = (id: string, productId: string, quantity: number, referenceType: string, ngay: string, them: any = {}) =>

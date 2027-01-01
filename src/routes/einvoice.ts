@@ -58,6 +58,7 @@ import {
     khoaMa, khoaMaCuaDong, thieuTonThue, gomMaChan, demKetQua,
 } from '../lib/maChanHoaDon'
 import type { TonThue, PhieuMoPhong, KetQuaPhieu, MaChan, ThieuMotMa } from '../lib/maChanHoaDon'
+import { loiKyHieuSaiNam, nhacKyHieu, xetDaiKyHieu } from '../lib/kyHieuHoaDon'
 
 const router = Router()
 
@@ -302,6 +303,8 @@ function normalizeConfig(c: any) {
         username: uname,
         templateCode: tmpl,
         serial,
+        // Việc phải làm với ký hiệu (sắp sang năm, hoặc đang lệch năm nên hoá đơn bị giữ lại); null = không có gì phải làm
+        nhacKyHieu: nhacKyHieu(c.serialNo || serial, new Date(), c.provider),
         sellerName: c.companyName || '',
         sellerAddress: c.companyAddress || '',
         sellerEmail: ex.sellerEmail || '',
@@ -691,6 +694,9 @@ router.post('/config/test', einvoiceAuth, requireRole('admin', 'manager', 'super
                 provider: raw.provider,
                 message: result.message,
                 providerInfo: result.providerInfo,
+                // Dải ký hiệu đã mở, để biết nhà cung cấp mở dải năm sau chưa. Bỏ trống = nhà cung cấp này không liệt kê
+                daiKyHieu: result.daiKyHieu,
+                xetDai: result.daiKyHieu === undefined ? undefined : xetDaiKyHieu(result.daiKyHieu, raw.serialNo, new Date(), raw.provider, result.daiChuaHet),
                 testedAt: new Date().toISOString(),
             },
         })
@@ -841,6 +847,8 @@ export async function issueInvoiceForTransaction(
     goiNcc?: boolean
     /** Hỏng vì nhà cung cấp không trả lời trong hạn (IssueResult.quaHan). */
     quaHan?: boolean
+    /** Năm trong ký hiệu đang cấu hình khác năm nay ⇒ chưa gửi, chưa ghi gì. Phiếu nào cũng vậy: lô xuất gặp là dừng cả lô, không tính thành phiếu lỗi. */
+    kyHieuSaiNam?: boolean
     /** opts.xemThu: nội dung hoá đơn sẽ gửi nhà cung cấp — chưa gửi. */
     xemThu?: EInvoiceData
 }> {
@@ -873,6 +881,10 @@ export async function issueInvoiceForTransaction(
         },
     })
     if (existing) return { success: true, skipped: true, invoiceNumber: existing.invoiceNumber, error: `Đã xuất HĐ số ${existing.invoiceNumber}` }
+
+    // Ký hiệu sai năm: dừng TRƯỚC mọi bước đọc, gọi, ghi. Nhà cung cấp VNPT còn soát lại lần cuối ngay trước khi gửi
+    const saiNam = loiKyHieuSaiNam(config.serialNo, new Date(), config.provider)
+    if (saiNam) return { success: false, kyHieuSaiNam: true, error: saiNam }
 
     buoc('đọc phiếu')
     let tx = await prisma.transaction.findUnique({
@@ -1043,6 +1055,7 @@ export async function issueInvoiceForTransaction(
             totalInWords: docTienBangChu(Math.round(tx.total || 0)),
             transactionId: tx.id,
             receiptNumber: tx.receiptNumber || '',
+            coTuLuc: tx.createdAt,
         }
 
     if (opts.xemThu) return { success: true, xemThu: invoiceData }
@@ -1052,6 +1065,7 @@ export async function issueInvoiceForTransaction(
     if (opts.conCan && !opts.conCan()) throw new Error('Lượt đêm đã bỏ phiếu này vì quá hạn — dừng trước khi gọi nhà cung cấp')
     buoc('gọi nhà cung cấp')
     const result = await provider.issueInvoice(config as EInvoiceProviderConfig, invoiceData)
+    if (result.kyHieuSaiNam) return { success: false, kyHieuSaiNam: true, error: result.errorMessage }   // qua giao thừa giữa chừng: chưa gửi gì nên không ghi gì
     // Dòng hàng lưu kèm bản ghi HĐ — trước đây KHÔNG tạo EInvoiceItem nên màn chi
     // tiết hiện "Không có dòng hàng". Thuế phân bổ theo tx.tax thật (đơn online
     // thường 0), KHÔNG áp 10% cứng để tổng dòng khớp tổng HĐ.
@@ -1077,8 +1091,8 @@ export async function issueInvoiceForTransaction(
         invoiceDate: new Date().toISOString().slice(0, 10),
         provider: config.provider,
         invoiceNumber: result.invoiceNumber || null,
-        // Ký hiệu/mẫu số theo cấu hình — trước đây bỏ trống nên chi tiết hiện "—"
-        invoiceSymbol: config.serialNo || config.invoiceSerial || null,
+        // Ký hiệu ĐÃ GỬI (tờ tra lại được thì ký hiệu của chính tờ đó); nhà cung cấp không báo thì theo cấu hình
+        invoiceSymbol: result.invoiceSymbol || config.serialNo || config.invoiceSerial || null,
         lookupCode: result.lookupCode || null,
         pdfUrl: result.pdfUrl || null,
         xmlData: result.xmlData || null,
@@ -3032,12 +3046,14 @@ router.post('/queue/run', einvoiceAuth, requireRole('admin', 'manager'), async (
                 + `${choDuyetBoQua.slice(0, 5).join(', ')}${choDuyetBoQua.length > 5 ? '…' : ''}`)
         }
         const stockDetails: string[] = []
+        let loiKyHieu = ''
         for (const r of rows) {
             try {
                 const rs: any = await issueInvoiceForTransaction(prisma, r.id, buyerBody,
                     (req as any).storeId || req.user?.branchSchema || req.user?.storeSchema,
                     { thongBaoLe: rows.length === 1, chapNhanChuaDoiSoat })
                 if (rs.success && !rs.skipped) issued++
+                else if (rs.kyHieuSaiNam) { loiKyHieu = rs.error || 'Ký hiệu hoá đơn sai năm'; break }   // lỗi cấu hình, các phiếu sau cũng vậy
                 else if (!rs.success) {
                     // ĐƠN SHOPEE MII chưa đủ điều kiện → CHỪA lại, chạy tiếp (không bản ghi lỗi, không đếm failed) — xem phieuThuocDonMii.
                     // THIẾU TỒN KHO THUẾ → CHỪA phiếu đó lại (vẫn nằm trong hàng
@@ -3059,11 +3075,13 @@ router.post('/queue/run', einvoiceAuth, requireRole('admin', 'manager'), async (
                 failed++; if (errors.length < 5) errors.push(`${r.receiptNumber}: ${e?.message || e}`)
             }
         }
+        if (loiKyHieu && !issued) return res.status(400).json({ success: false, kyHieuSaiNam: true, error: loiKyHieu })
+        if (loiKyHieu) errors.unshift(`Dừng giữa chừng. ${loiKyHieu}`)
         // Một dòng giải thích trong errors (như dòng chờ duyệt) để web bản cũ — chỉ đọc errors[0] — vẫn nói lý do
         if (miiBoQua.length) {
             errors.push(`Để lại ${miiBoQua.length} phiếu Shopee MII chưa xuất được — ${miiLyDo.slice(0, 5).join(' | ')}${miiLyDo.length > 5 ? ' …' : ''}`)
         }
-        res.json({ success: true, data: { candidates: rows.length, issued, failed, stockSkipped, stockDetails, miiSkipped: miiBoQua.length, miiBoQua, miiLyDo: miiLyDo.slice(0, 20), miiChuaDoiSoat: miiChuaDoiSoat.slice(0, 20), errors, choDuyetBoQua } })
+        res.json({ success: true, data: { candidates: rows.length, issued, failed, kyHieuSaiNam: !!loiKyHieu, stockSkipped, stockDetails, miiSkipped: miiBoQua.length, miiBoQua, miiLyDo: miiLyDo.slice(0, 20), miiChuaDoiSoat: miiChuaDoiSoat.slice(0, 20), errors, choDuyetBoQua } })
     } catch (err: any) {
         console.error('[EInvoiceQueue route]', err?.message || err)
         res.status(500).json({ success: false, error: errMsg(err) })
@@ -3746,6 +3764,7 @@ router.post('/:id/replace', einvoiceAuth, requireRole('admin', 'manager'), async
                 // trùng Fkey với hoá đơn bị thay.
                 transactionId: `${original.id}R`,
                 receiptNumber: '',
+                coTuLuc: original.createdAt,
             }
             // Thay thế MỘT HOÁ ĐƠN THAY THẾ: Fkey bên VNPT của nó là "<id gốc>R"
             // (đặt lúc phát hành thay thế), không phải transactionId.
@@ -3753,6 +3772,7 @@ router.post('/:id/replace', einvoiceAuth, requireRole('admin', 'manager'), async
                 ? vnptFkey(`${original.replacesInvoiceId}R`)
                 : vnptFkey(original.transactionId)
             const result = await vnpt.replaceInvoice(cfgRow, originalFkey, replData as any)
+            if (result.kyHieuSaiNam) return res.status(400).json({ success: false, kyHieuSaiNam: true, error: result.errorMessage })
             if (!result.success) {
                 return res.status(502).json({ success: false, error: result.errorMessage || 'Thay thế bên VNPT thất bại' })
             }
@@ -3764,7 +3784,8 @@ router.post('/:id/replace', einvoiceAuth, requireRole('admin', 'manager'), async
                     status: 'SENT',
                     invoiceDate: todayISO(),
                     invoiceNumber: result.invoiceNumber || null,
-                    invoiceSymbol: original.invoiceSymbol,
+                    // Ký hiệu của tờ THAY THẾ (đã gửi VNPT). Hoá đơn gốc có thể mang ký hiệu năm trước, nằm ở notes
+                    invoiceSymbol: result.invoiceSymbol || null,
                     lookupCode: result.lookupCode || null,
                     issuedAt: new Date(), sentAt: new Date(),
                     sellerName: replData.sellerName, sellerTaxCode: replData.sellerTaxCode, sellerAddress: replData.sellerAddress,
@@ -4268,6 +4289,7 @@ router.post('/:id/adjust', einvoiceAuth, requireRole('admin', 'manager'), async 
             totalInWords: docTienBangChu(Math.round(totalAmount)),
             transactionId: khoa,
             receiptNumber: '',
+            coTuLuc: original.createdAt,
         }
         let result: any = toTruoc.found ? { success: true, ...toTruoc } : await vnpt.adjustInvoice(cfgRow, fkeyCuaBanGhi(original), adjData as any)
         if (!result.success) {
@@ -4275,6 +4297,7 @@ router.post('/:id/adjust', einvoiceAuth, requireRole('admin', 'manager'), async 
             // hoá đơn có thật bên thuế, phát hành lại bị chặn vì trùng Fkey.
             // Tra theo Fkey của bản điều chỉnh; có thật thì đi tiếp để ghi bản ghi.
             const daCo = await vnpt.findByFkey(cfgRow, khoa)
+            if (!daCo.found && result.kyHieuSaiNam) return res.status(400).json({ success: false, kyHieuSaiNam: true, error: result.errorMessage })
             if (!daCo.found) return loiVnpt(result.errorMessage)
             result = { success: true, ...daCo }
             console.warn(`[adjust] HĐ điều chỉnh đã tồn tại bên VNPT (số ${daCo.invoiceNumber}) — ghi bản ghi bù thay vì phát hành lại`)
@@ -4289,7 +4312,8 @@ router.post('/:id/adjust', einvoiceAuth, requireRole('admin', 'manager'), async 
                 status: 'SENT',
                 invoiceDate: todayISO(),
                 invoiceNumber: result.invoiceNumber || null,
-                invoiceSymbol: original.invoiceSymbol,
+                // Ký hiệu của tờ ĐIỀU CHỈNH (đã gửi, hoặc của tờ tra lại được). Hoá đơn gốc có thể mang ký hiệu năm trước, nằm ở notes
+                invoiceSymbol: result.invoiceSymbol || null,
                 lookupCode: result.lookupCode || null,
                 issuedAt: new Date(), sentAt: new Date(),
                 sellerName: adjData.sellerName, sellerTaxCode: adjData.sellerTaxCode, sellerAddress: adjData.sellerAddress,

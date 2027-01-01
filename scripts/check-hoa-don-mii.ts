@@ -20,6 +20,10 @@ import { xuatHoaDonMii } from '../src/services/hoaDonMii'
 import { findInvoiceQueue, invoiceQueueStats, issueInvoiceForTransaction, luuHoaDonDaPhatHanh, miiChoXuatTheoNgay } from '../src/routes/einvoice'
 import { luuGiaKhachMon } from '../src/services/giaKhachMii'
 import { getProvider } from '../src/services/einvoice'
+import { doiNamKyHieu, namVN } from '../src/lib/kyHieuHoaDon'
+
+/** Ký hiệu của năm đang chạy. Ký hiệu lệch năm thì đường xuất dừng (lib/kyHieuHoaDon), để cứng một năm là sang năm sau bộ này tự đỏ. */
+const KY_HIEU = doiNamKyHieu('C26TTT', namVN(new Date()))
 
 let dat = 0, hong = 0
 const ca = (ten: string, dk: boolean, thucTe?: unknown) => {
@@ -97,7 +101,7 @@ function csdl(k: KichBan = {}) {
             if (sql.includes(`adj."invoiceType" = 'ADJUSTMENT'`)) return []
             throw new Error(`SQL lạ: ${sql.slice(0, 80)}`)
         },
-        eInvoiceConfig: { findFirst: async () => ({ id: 'cfg', active: true, provider: 'vnpt', extra: '{}', companyName: 'Cửa hàng thử', taxCode: '', templateId: '2/001', serialNo: 'C26TTT' }) },
+        eInvoiceConfig: { findFirst: async () => ({ id: 'cfg', active: true, provider: 'vnpt', extra: '{}', companyName: 'Cửa hàng thử', taxCode: '', templateId: '2/001', serialNo: KY_HIEU }) },
         eInvoice: {
             findFirst: async (a: any) => hoaDon.find(h => h.transactionId === a.where.transactionId && a.where.status.in.includes(h.status) && h.invoiceNumber) || null,
             create: async (a: any) => { ghi.push('eInvoice.create'); const r = { id: `hd-${hoaDon.length + 1}`, ...a.data }; hoaDon.push(r); return r },

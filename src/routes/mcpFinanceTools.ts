@@ -861,7 +861,7 @@ export const FINANCE_TOOLS: Tool[] = [
         inputSchema: {
             type: 'object',
             properties: {
-                ma: { type: 'string', description: 'Số phiếu bán (vd HD000123), mã phiếu nhập, hoặc số hóa đơn điện tử' },
+                ma: { type: 'string', description: 'Số phiếu bán (vd HD000123), mã phiếu nhập, hoặc số hóa đơn điện tử (gõ kèm ký hiệu được, vd C26TAA 123)' },
             },
             required: ['ma'],
             additionalProperties: false,

@@ -103,7 +103,8 @@ function fake(k: Kho, loi?: Record<string, boolean>) {
             },
         },
         bankAccount: { findMany: async () => { no('bankAccount'); return k.taiKhoan ?? [] } },
-        importReceipt: { findMany: async () => { no('importReceipt'); return k.phieuNhap ?? [] } },
+        // Chỉ trả cột đã xin, như Prisma thật: quên xin ngày thì ca «hai năm cùng số» phải đỏ
+        importReceipt: { findMany: async ({ select }: any) => { no('importReceipt'); return (k.phieuNhap ?? []).map(r => Object.fromEntries(Object.keys(select).map(c => [c, r[c]]))) } },
         storeSettings: { findFirst: async () => { no('storeSettings'); return { allowNegativeStock: k.choBanAm ?? false } } },
         kiotVietSyncLog: { findMany: async () => { no('kiotVietSyncLog'); return k.dongBoKV ?? [] } },
     }
@@ -351,6 +352,19 @@ async function main() {
     }), KY)
     ok('cùng số nhưng khác nhà cung cấp → KHÔNG báo trùng',
         lay(khacNcc, 'phieu-nhap-trung').muc === 'on', lay(khacNcc, 'phieu-nhap-trung').so)
+
+    /* Số hoá đơn đếm lại từ 1 mỗi năm: báo trùng ở đây kèm lời khuyên HUỶ phiếu nhập sau, tức là huỷ phiếu đúng. */
+    const haiNam = (ngay2: string, tien2: number) => sucKhoeDuLieu(fake({
+        ...SACH,
+        phieuNhap: [
+            { code: 'NH-001', vatInvoiceNo: '000057', supplierId: 'ncc1', supplierName: 'A', totalCost: 1_000_000, transactionDate: null, createdAt: new Date('2026-02-03T03:00:00Z') },
+            { code: 'NH-002', vatInvoiceNo: '000057', supplierId: 'ncc1', supplierName: 'A', totalCost: tien2, transactionDate: null, createdAt: new Date(ngay2) },
+        ],
+    }), KY).then(r => lay(r, 'phieu-nhap-trung'))
+    const namSau = await haiNam('2027-01-19T03:00:00Z', 1_000_000)
+    ok('cùng số của HAI NĂM → KHÔNG báo trùng, kể cả cùng tiền', namSau.muc === 'on', namSau.so)
+    const cungNam = await haiNam('2026-02-20T03:00:00Z', 900_000)
+    ok('cùng số trong một năm → vẫn báo, dù tiền khác', cungNam.muc === 'nang', cungNam.so)
 
     console.log('\n▶ Số dư ngân hàng\n')
 

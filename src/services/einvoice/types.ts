@@ -1,4 +1,5 @@
 // E-Invoice Provider Interface & Types
+import type { DaiKyHieu } from '../../lib/kyHieuHoaDon'
 
 export interface EInvoiceData {
     // Seller info
@@ -38,6 +39,8 @@ export interface EInvoiceData {
     // References
     transactionId: string
     receiptNumber: string
+    /** Lúc có phiếu bán (tờ điều chỉnh, thay thế: lúc có hoá đơn gốc). Có từ năm trước thì hỏi VNPT trước khi gửi, xem VnptProvider.daGuiNamTruoc. */
+    coTuLuc?: Date | string | null
 }
 
 export interface EInvoiceItem {
@@ -54,12 +57,16 @@ export interface EInvoiceItem {
 export interface IssueResult {
     success: boolean
     invoiceNumber?: string
+    /** Ký hiệu ĐÃ GỬI (hoặc của tờ tra lại được), để ghi vào sổ. */
+    invoiceSymbol?: string
     lookupCode?: string
     pdfUrl?: string
     xmlData?: string
     errorMessage?: string
     /** Hỏng vì nhà cung cấp KHÔNG TRẢ LỜI trong hạn (không phải họ từ chối) — lượt tự xuất đêm đếm để dừng sớm. */
     quaHan?: boolean
+    /** Năm trong ký hiệu khác năm của ngày lập ⇒ CHƯA gửi gì (lib/kyHieuHoaDon). Lỗi cấu hình, phiếu nào cũng vậy: đừng ghi thành phiếu xuất lỗi. */
+    kyHieuSaiNam?: boolean
 }
 
 export interface CancelResult {
@@ -71,6 +78,10 @@ export interface ConnectionTestResult {
     success: boolean
     message: string
     providerInfo?: string
+    /** Các dải ký hiệu đã mở. null = hỏi rồi mà không đọc được câu trả lời (khác với mảng rỗng: chưa mở dải nào). Bỏ trống = nhà cung cấp này không liệt kê. */
+    daiKyHieu?: DaiKyHieu[] | null
+    /** Nhà cung cấp còn dải chưa liệt kê hết ở `daiKyHieu`. */
+    daiChuaHet?: boolean
 }
 
 export interface EInvoiceProviderConfig {

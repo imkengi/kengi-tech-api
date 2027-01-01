@@ -56,7 +56,7 @@ function fakePrisma(k: Kho) {
         journalEntry: { findMany: async ({ where }: any = {}) => k.journal.filter(e => chuoi(e.date, where?.date)) },
         eInvoice: { findMany: async ({ where, select }: any = {}) => chonCot(k.invoices.filter(i => chuoi(i.invoiceDate, where?.invoiceDate)), select) },
         transaction: { findMany: async ({ where, select }: any = {}) => chonCot(k.transactions.filter(t => ngay(t.createdAt, where?.createdAt) && khopPhieu(t, where)), select) },
-        expense: { findMany: async ({ where }: any = {}) => k.expenses.filter(e => ngay(e.date, where?.date)) },
+        expense: { findMany: async ({ where, select }: any = {}) => chonCot(k.expenses.filter(e => ngay(e.date, where?.date)), select) },
         importReceipt: { findMany: async ({ where }: any = {}) => k.imports.filter(i => ngay(i.createdAt, where?.createdAt)) },
         product: {
             findMany: async ({ where }: any = {}) => where?.stock?.lt !== undefined
@@ -207,6 +207,18 @@ async function main() {
     kDuoiNguong.expenses = [{ ...kTienMat.expenses[0], amount: 4_000_000 }]
     const duoiNguong = await moPhongThanhTra(fakePrisma(kDuoiNguong), KY)
     ok('dưới 5 triệu trả tiền mặt thì im', tim(duoiNguong.cauHoi, 'cp-tien-mat-5tr').muc === 'an-toan')
+
+    console.log('\n▸ Hóa đơn đầu vào nhập trùng')
+    const trungTrong = async (...ds: any[]) => {
+        const k = khoSach()
+        k.expenses = ds.map(d => ({ ...k.expenses[0], ...d, date: new Date(d.date) }))
+        const caNam = { ...KY, from: '2026-07-01', to: '2027-06-30', start: new Date('2026-06-30T17:00:00Z'), end: new Date('2027-06-30T17:00:00Z') }
+        return tim((await moPhongThanhTra(fakePrisma(k), caNam)).cauHoi, 'hd-vao-trung').soLieu?.soTrung
+    }
+    ok('cùng nhà cung cấp, cùng số, cùng năm → báo', await trungTrong({ date: '2026-08-10' }, { date: '2026-09-02' }) === 1)
+    ok('cùng số nhưng của hai năm (số đếm lại từ 1) → KHÔNG báo', await trungTrong({ date: '2026-07-10' }, { date: '2027-03-10' }) === 0)
+    ok('khác ký hiệu → hai tờ, KHÔNG báo', await trungTrong({ date: '2026-12-30', invoiceSymbol: '1C26TAA' }, { date: '2027-01-04', invoiceSymbol: '1C27TAA' }) === 0)
+    ok('tờ tháng 12 nhập lại vào tháng 1, cùng tiền → vẫn báo', await trungTrong({ date: '2026-12-30' }, { date: '2027-01-04' }) === 1)
 
     console.log('\n▸ Chi không hóa đơn')
     const kKhongHd = khoSach()

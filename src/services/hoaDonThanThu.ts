@@ -111,9 +111,9 @@ export async function quetHoaDonThanThu(prisma: any, hop: HopThu[], o: {
              * khác — nhập hàng từ tệp XML (phiếu nhập), hàng đợi XML tự đọc cuối ngày (26/09/2026). */
             const trongSo = await hoaDonDaCo(prisma, {
                 mst: chuanMst(inv.sellerTaxCode), so: inv.invoiceNo, kyHieu: inv.invoiceSymbol, tenNcc: inv.sellerName,
-                nam: inv.invoiceDate ? new Date(inv.invoiceDate).getFullYear() : null,
+                ngay: inv.invoiceDate,
             })
-            const hangDoi = trongSo ? false : await trongHangDoiXml(prisma, inv.sellerTaxCode || '', inv.invoiceNo)
+            const hangDoi = trongSo ? false : await trongHangDoiXml(prisma, inv.sellerTaxCode || '', inv.invoiceNo, { kyHieu: inv.invoiceSymbol, ngay: inv.invoiceDate })
             if (trongSo || hangDoi) {
                 kq.duplicate++
                 dong.ketQua = 'da-co'

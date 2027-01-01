@@ -21,6 +21,7 @@
  */
 
 import { DIEU_KIEN_CHI_PHI_HIEU_LUC } from './luatThueHKD'
+import { gomPhieuNhapTrung } from './cungToHoaDon'
 
 export type MucDo = 'nang' | 'vua' | 'on'
 
@@ -326,24 +327,14 @@ export async function sucKhoeDuLieu(
      * trước, số tiền giống hệt tới từng đồng.
      *
      * Chỉ gom theo nhà cung cấp: trùng số ở HAI nhà cung cấp khác nhau là bình
-     * thường vì mỗi bên có dải số riêng. */
+     * thường vì mỗi bên có dải số riêng; cùng số của hai năm cũng vậy (lib/cungToHoaDon). */
     const phieuNhap: any[] = await thu('phieuNhapTrung', thieu, () => prisma.importReceipt.findMany({
         where: { createdAt: { gte: ky.start, lt: ky.end }, status: { not: 'cancelled' }, vatInvoiceNo: { not: null } },
-        select: { code: true, vatInvoiceNo: true, supplierId: true, supplierName: true, totalCost: true },
+        select: { code: true, vatInvoiceNo: true, supplierId: true, supplierName: true, totalCost: true, transactionDate: true, createdAt: true },
         take: 3000,
     }), [])
     if (phieuNhap.length > 0 || !thieu.some(t => t.startsWith('phieuNhapTrung'))) {
-        const chuan = (v: any) => String(v || '').replace(/\s+/g, '').toLowerCase()
-        const nhom = new Map<string, any[]>()
-        for (const r of phieuNhap) {
-            const so = chuan(r.vatInvoiceNo)
-            const ncc = r.supplierId || chuan(r.supplierName)
-            if (!so || !ncc) continue
-            const k = `${ncc}|${so}`
-            if (!nhom.has(k)) nhom.set(k, [])
-            nhom.get(k)!.push(r)
-        }
-        const trung = Array.from(nhom.values()).filter(v => v.length > 1)
+        const trung = gomPhieuNhapTrung(phieuNhap)
         // Tiền ghi thừa = các phiếu SAU trong mỗi nhóm; phiếu đầu mới là phiếu thật.
         const tienThua = trung.reduce((s, v) => s + v.slice(1).reduce((s2: number, r: any) => s2 + (Number(r.totalCost) || 0), 0), 0)
         muc.push({

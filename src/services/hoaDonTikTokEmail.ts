@@ -165,7 +165,7 @@ export async function quetHoaDonTikTokEmail(
                 select: { id: true, status: true },
             })
             const trongSo = cu ? null : await hoaDonDaCo(prisma, {
-                mst: hd.mstBan, so: hd.soHoaDon, kyHieu: '', tenNcc: TEN_NCC_TIKTOK, nam: Number(hd.ngay.slice(0, 4)),
+                mst: hd.mstBan, so: hd.soHoaDon, kyHieu: '', tenNcc: TEN_NCC_TIKTOK, ngay: hd.ngay,
             })
             if (cu || trongSo) {
                 kq.daCo++

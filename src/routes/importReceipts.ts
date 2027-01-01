@@ -19,6 +19,9 @@ import { quyDoiDongMaGop, ghiChuQuyDoi, LoiQuyDoiMaGop, type DaQuyDoi } from '..
 import { ngayVN, mocNgayLoc, ngayButToan } from '../lib/vnTime'
 import { docTruPhieuNhap, thanhTienDongNhap } from '../lib/traHangNcc'
 import { donDemNcc, huyTraCu, lichSuTraCu, traTheoPhieuCu } from './supplierReturns'
+import { chuanSoPhieuNhap, gomPhieuNhapTrung, laCungTo, lanGhiPhieuNhap } from '../lib/cungToHoaDon'
+import { doiNamKyHieu, namVN } from '../lib/kyHieuHoaDon'
+import { cacheDel } from '../lib/cache'
 
 /* ─── PHỤ TRỢ CHUNG CHO TẠO / XÁC NHẬN / HUỶ / XOÁ PHIẾU (03/12/2026) ─────────────────────────── */
 
@@ -258,12 +261,15 @@ async function chanDaoPhieu(prisma: any, receipt: any, viec: 'huỷ' | 'xoá'): 
  *
  * So sánh sau khi chuẩn hoá: bỏ khoảng trắng và không phân biệt hoa thường —
  * "HD 001" và "hd001" là cùng một tờ, chặn được thì mới có tác dụng thật.
+ *
+ * Số đếm lại từ 1 mỗi năm: gửi kèm `ngay` (và `tien` = tổng tiền hàng) thì tờ cùng số của năm khác không
+ * bị chặn (lib/cungToHoaDon). Không gửi thì cứ trùng số là báo.
  */
 export async function timPhieuTrungSoHoaDon(
     prisma: any,
-    args: { vatInvoiceNo?: string | null; supplierId?: string | null; supplierName?: string | null; boQuaId?: string },
+    args: { vatInvoiceNo?: string | null; supplierId?: string | null; supplierName?: string | null; boQuaId?: string; ngay?: Date | string | null; tien?: number | null },
 ): Promise<{ code: string; createdAt: any; supplierName?: string | null; cungNcc: boolean } | null> {
-    const so = String(args.vatInvoiceNo || '').replace(/\s+/g, '').toLowerCase()
+    const so = chuanSoPhieuNhap(args.vatInvoiceNo)
     if (!so) return null
 
     /* Lọc theo nhà cung cấp ở tầng DB, còn so số hoá đơn thì làm ở Node: Prisma
@@ -287,12 +293,12 @@ export async function timPhieuTrungSoHoaDon(
             vatInvoiceNo: { not: null },
             ...(args.boQuaId ? { id: { not: args.boQuaId } } : {}),
         },
-        select: { id: true, code: true, vatInvoiceNo: true, supplierId: true, supplierName: true, createdAt: true },
+        select: { id: true, code: true, vatInvoiceNo: true, supplierId: true, supplierName: true, createdAt: true, transactionDate: true, totalCost: true },
         orderBy: { createdAt: 'desc' },
         take: dieuKien ? 500 : 2000,
     }).catch(() => [])
 
-    const trung = ds.find((r: any) => String(r.vatInvoiceNo || '').replace(/\s+/g, '').toLowerCase() === so)
+    const trung = ds.find((r: any) => chuanSoPhieuNhap(r.vatInvoiceNo) === so && laCungTo(args, lanGhiPhieuNhap(r)))
     if (!trung) return null
     return {
         code: trung.code,
@@ -301,7 +307,8 @@ export async function timPhieuTrungSoHoaDon(
         cungNcc: Boolean(dieuKien),
     }
 }
-
+/** Lối ra khi hai tờ thật của một nhà cung cấp trùng số: phần mềm chỉ lưu số, ghi thêm ký hiệu là phân biệt được */
+const cachGhiHaiTo = (so: unknown) => `Nếu là hai tờ khác ký hiệu thì ghi cả ký hiệu trước số, ví dụ "${doiNamKyHieu('C26TAA', namVN(new Date()))} ${so}".`
 
 // Payload phiếu nhập cho webhook (kèm thông tin NCC + chi tiết mặt hàng)
 const importPayload = (r: any) => ({
@@ -337,7 +344,6 @@ router.get('/duplicates', authMiddleware, requirePermission('import.view', 'inve
         const prisma = req.storePrisma!
         const thang = Math.max(1, Math.min(36, Number((req.query as any)?.months) || 12))
         const tu = new Date(Date.now() - thang * 30 * 86400_000)
-        const chuan = (v: any) => String(v || '').replace(/\s+/g, '').toLowerCase()
 
         const TRAN_DS = 5000
         const ds: any[] = await prisma.importReceipt.findMany({
@@ -353,18 +359,7 @@ router.get('/duplicates', authMiddleware, requirePermission('import.view', 'inve
          * đừng để câu trấn an đứng trên một phép soi dở dang (20/08/2026). */
         const catDs = ds.length >= TRAN_DS
 
-        const nhom = new Map<string, any[]>()
-        for (const r of ds) {
-            const so = chuan(r.vatInvoiceNo)
-            const ncc = r.supplierId || chuan(r.supplierName)
-            if (!so || !ncc) continue
-            const k = `${ncc}|${so}`
-            if (!nhom.has(k)) nhom.set(k, [])
-            nhom.get(k)!.push(r)
-        }
-
-        const cap = Array.from(nhom.values())
-            .filter(v => v.length > 1)
+        const cap = gomPhieuNhapTrung(ds)
             .map(v => ({
                 nhaCungCap: v[0].supplierName || null,
                 soHoaDon: v[0].vatInvoiceNo,
@@ -1291,6 +1286,8 @@ router.post('/', authMiddleware, requirePermission('import.create'), async (req:
             vatInvoiceNo: receiptData?.vatInvoiceNo,
             supplierId: receiptData?.supplierId,
             supplierName: receiptData?.supplierName,
+            ngay: receiptData?.importDate || receiptData?.transactionDate || new Date(),
+            tien: items.reduce((s: number, i: any) => s + thanhTienDong(i), 0),
         })
         if (trung) {
             const oDau = trung.cungNcc
@@ -1301,7 +1298,7 @@ router.post('/', authMiddleware, requirePermission('import.create'), async (req:
                 error: `Số hoá đơn "${receiptData.vatInvoiceNo}" ${oDau} — phiếu ${trung.code}. `
                     + 'Nhập trùng số hoá đơn là khai trùng thuế GTGT được khấu trừ và trùng chi phí được trừ — cơ quan thuế đối chiếu ra ngay vì bên bán chỉ phát hành một tờ. '
                     + (trung.cungNcc
-                        ? 'Kiểm tra lại số trên hoá đơn, hoặc mở phiếu cũ nếu đây là cùng một lần nhập.'
+                        ? `Kiểm tra lại số trên hoá đơn, hoặc mở phiếu cũ nếu đây là cùng một lần nhập. ${cachGhiHaiTo(receiptData.vatInvoiceNo)}`
                         : 'Nếu đây là hoá đơn của một nhà cung cấp KHÁC trùng số, hãy chọn nhà cung cấp cho phiếu này rồi lưu lại.'),
                 code: 'TRUNG_SO_HOA_DON',
                 phieuTrung: trung.code,
@@ -1649,19 +1646,20 @@ router.put('/:id/vat-invoice', authMiddleware, requirePermission('import.edit'),
         if (has && String(req.body?.vatInvoiceNo || '').trim()) {
             const hienTai = await prisma.importReceipt.findUnique({
                 where: { id: String(req.params.id) },
-                select: { supplierId: true, supplierName: true },
+                select: { supplierId: true, supplierName: true, transactionDate: true, createdAt: true, totalCost: true },
             }).catch(() => null)
             const trung = await timPhieuTrungSoHoaDon(prisma, {
                 vatInvoiceNo: req.body.vatInvoiceNo,
                 supplierId: hienTai?.supplierId,
                 supplierName: hienTai?.supplierName,
                 boQuaId: String(req.params.id),
+                ...(hienTai && lanGhiPhieuNhap(hienTai)),
             })
             if (trung) {
                 return res.status(400).json({
                     success: false,
                     error: `Số hoá đơn "${req.body.vatInvoiceNo}" đã dùng cho nhà cung cấp này ở phiếu ${trung.code}. `
-                        + 'Nhập trùng là khai trùng thuế GTGT được khấu trừ và trùng chi phí được trừ.',
+                        + `Nhập trùng là khai trùng thuế GTGT được khấu trừ và trùng chi phí được trừ. ${cachGhiHaiTo(req.body.vatInvoiceNo)}`,
                     code: 'TRUNG_SO_HOA_DON',
                     phieuTrung: trung.code,
                 })

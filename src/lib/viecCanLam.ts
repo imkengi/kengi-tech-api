@@ -23,6 +23,7 @@ import {
 } from './demHoaDonDienTu'
 import { ngayVN } from './vnTime'
 import { docPhieuTraChoHoaDon } from './traHangNcc'
+import { gomPhieuNhapTrung } from './cungToHoaDon'
 
 export type MucDo = 'khan' | 'canhBao' | 'nhac'
 
@@ -417,19 +418,10 @@ export async function tinhViecCanLam(prisma: any, opts?: { branchFilter?: any })
         const tu = new Date(Date.now() - 12 * 30 * 86400_000)
         const ds = await prisma.importReceipt.findMany({
             where: { createdAt: { gte: tu }, status: { not: 'cancelled' }, vatInvoiceNo: { not: null } },
-            select: { vatInvoiceNo: true, supplierId: true, supplierName: true },
+            select: { vatInvoiceNo: true, supplierId: true, supplierName: true, totalCost: true, transactionDate: true, createdAt: true },
             take: 5000,
         })
-        const chuan = (v: any) => String(v || '').replace(/\s+/g, '').toLowerCase()
-        const dem = new Map<string, number>()
-        for (const r of ds) {
-            const so = chuan(r.vatInvoiceNo)
-            const ncc = r.supplierId || chuan(r.supplierName)
-            if (!so || !ncc) continue
-            const k = `${ncc}|${so}`
-            dem.set(k, (dem.get(k) || 0) + 1)
-        }
-        return [...dem.values()].filter(n => n > 1).length
+        return gomPhieuNhapTrung(ds).length
     }, hong)
     if (trungHD && trungHD > 0) {
         items.push({
