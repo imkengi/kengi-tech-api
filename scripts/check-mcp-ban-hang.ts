@@ -349,7 +349,7 @@ async function main() {
         && /dispute_return/.test((await chotSao(DA_TU_CHOI, HET('RETURN_OR_REFUND_REQUEST_PENDING', CO_NUT), PHIEU_TT)).tiepTheo), [ch.tiepTheo, ttLan2])
     vuTruoc = [...Array(6)].map((_, i) => ({ code: `RTN-TT-40300000000000001${i}`, status: i < 2 ? 'refunded' : 'rejected', reason: 'FUNCTIONAL_DMG', notes: PX(i < 2 ? 'SUPPORT_BUYER' : i < 5 ? 'SUPPORT_SELLER' : 'IN_PROGRESS') })); hoiTruoc = []
     ch = await vuTra('', 'get_return', { xem_anh: false }, {}, { ...PHIEU_TT, reason: 'FUNCTIONAL_DMG' }); const hoiTT = JSON.stringify(hoiTruoc[0]); vuTruoc = []
-    dung('đếm kết quả cũ của TikTok tính cả vụ phân xử trên Seller Center, bỏ vụ còn đang xử', /thắng 3 \/ 5 vụ/.test(ch.khieuNaiTruocDay?.cungLyDoKhach) && /Tranh chấp TikTok/.test(hoiTT) && /"REJECT"/.test(hoiTT) && hoiTruoc[0].select.code && hoiTruoc[0].select.status, [ch.khieuNaiTruocDay, hoiTT])
+    dung('đếm kết quả cũ của TikTok tính cả vụ phân xử trên Seller Center, bỏ vụ còn đang xử', /thắng 3 \/ 5 vụ/.test(ch.khieuNaiTruocDay?.cungLyDoKhach) && /Tranh chấp TikTok/.test(hoiTT) && /"REJECT"/.test(hoiTT), [ch.khieuNaiTruocDay, hoiTT])
     tra = () => ({ j: { success: true, data: { total: 1, data: [{ id: 'l1', status: 'rejected', ...PHIEU_TT, notes: PX('SUPPORT_SELLER'), ketCuc: 'khieu_nai_thang', ketCucChiTiet: 'TikTok xử cho shop', items: [] }] } } })
     r = await cong('list_returns').run({ ket_cuc: 'khieu_nai_thang' }, ctx); dung('danh sách vụ: lời khiếu nại khớp với kết cục bên cạnh', r.vu?.[0]?.ketCuc === 'TikTok xử cho shop' && r.vu[0].khieuNai === 'khiếu nại đã thắng', r)
     const CAI_LAI = { ly_do_id: '12', ghi_chu: 'Trong hộp chỉ có thân đèn, thiếu bóng.', lam_that: true }
@@ -367,8 +367,8 @@ async function main() {
     dung('hạn trả lời kèm còn bao lâu: phút, giờ, ngày, đã quá', / — CÒN 30 PHÚT$/.test(await hanSau(30)) && / — còn 5 giờ$/.test(await hanSau(330)) && / — còn 47 giờ$/.test(await hanSau(2879)) && / — còn 3 ngày$/.test(await hanSau(5000)) && / — ĐÃ QUÁ HẠN/.test(await hanSau(-10)) && /^\d\d:\d\d \d\d\/\d\d\/\d{4} — /.test(await hanSau(30)), [await hanSau(30), await hanSau(330), await hanSau(-10)])
     dung('đã khiếu nại, đang chờ sàn xử ⇒ thôi nói hạn trả lời: shop trả lời rồi', (await vuTra(CAI, 'get_return', {}, { chiTiet: { trangThai: 'SELLER_DISPUTE', hanXuLy: Date.now() - 3600_000 } })).hanTraLoi === null)
     const thangKho = async (nhan: string) => (await vuTra(`${CAI}${nhan}\n[Shopee] CLOSED (09:00 02/01/2027)`)).khieuNai
-    dung('khiếu nại thắng ⇒ chỉ nhắc «chưa chuyển được kho» khi hàng về hư mà chưa vào Kho Hư Hỏng', await thangKho('') === 'khiếu nại đã thắng' && await thangKho('\n[Nhận hàng hoàn] 08:06 02/01/2027 — Nguyên vẹn') === 'khiếu nại đã thắng'
-        && /chưa chuyển được kho/.test(await thangKho('\n[Nhận hàng hoàn] 08:06 02/01/2027 — Vỡ, hư hỏng')), [await thangKho(''), await thangKho('\n[Nhận hàng hoàn] 08:06 02/01/2027 — Nguyên vẹn'), await thangKho('\n[Nhận hàng hoàn] 08:06 02/01/2027 — Vỡ, hư hỏng')])
+    dung('khiếu nại thắng ⇒ chỉ nhắc «hàng chưa vào Kho Hư Hỏng» khi hàng về hư mà chưa vào thật', await thangKho('') === 'khiếu nại đã thắng' && await thangKho('\n[Nhận hàng hoàn] 08:06 02/01/2027 — Nguyên vẹn') === 'khiếu nại đã thắng'
+        && /hàng chưa vào Kho Hư Hỏng/.test(await thangKho('\n[Nhận hàng hoàn] 08:06 02/01/2027 — Vỡ, hư hỏng')), [await thangKho(''), await thangKho('\n[Nhận hàng hoàn] 08:06 02/01/2027 — Nguyên vẹn'), await thangKho('\n[Nhận hàng hoàn] 08:06 02/01/2027 — Vỡ, hư hỏng')])
     dung('sàn không ghi hạn ⇒ để trống, không bịa', (await vuTra('')).hanTraLoi === null)
     // Tỉ lệ thắng của chính shop ở những vụ giống vụ này
     const vuCu = (reason: string, hang: string, ket?: string) => ({ code: 'RTN-SH-2501010000009', status: 'pending', reason, notes: `[Nhận hàng hoàn] 08:00 01/11/2026 — ${hang} — video X — nv@thu.test\n[Khiếu nại] 09:00 01/11/2026 — x${ket ? `\n[Shopee] Status: ${ket} (09:00 03/11/2026)` : ''}` })

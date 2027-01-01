@@ -10,7 +10,7 @@ import { PLATFORM_AR } from '../lib/autoJournal'
 import { thuGhiSo, sanCuaDon } from '../lib/ghiSoDongBo'
 import { soatTienHoanShopeeTheoLich, daoPhieuTikTokDaHoan, daoDonSanDaHoanTien } from './daoPhieuDonHoanTien'
 import { dichLyDoTraHang } from '../lib/lyDoTraHang'
-import { vongKhieuNai, ketQuaKhieuNai } from '../lib/viecVuTra'
+import { vongKhieuNai, ketQuaKhieuNai, ketCucVuaDoi, type VongKhieuNai } from '../lib/viecVuTra'
 import { choKhieuNaiThang } from '../lib/nhanHangHoan'
 import { chuyenHangHoanVaoKhoHu, baoHangHoanHu } from '../lib/hangHoanHu'
 import { tranhChapCuoi, dongTranhChap } from '../lib/bangChungTikTok'
@@ -38,6 +38,18 @@ export interface ReturnsSyncResult {
  * khi nào vụ mở cho shop, nhưng không báo «khiếu nại thắng / bị từ chối» vì shop chưa khiếu nại. */
 const MA_DANG_KHIEU_NAI = /^(SELLER_DISPUTE|JUDGING)$/
 
+/* TIKTOK (02/01/2027): shop từ chối hoặc bị khách kiện ngay trên Seller Center ⇒ kết quả có khi chỉ tới bằng dòng
+ * "[Tranh chấp TikTok]", mã trạng thái đứng yên ở REJECT. Luật đọc: lib/viecVuTra.vongTikTok. Vụ cũ vì thế bỗng đọc ra
+ * thắng / thua hàng loạt, nên báo và chuyển kho chỉ khi kết cục ĐỔI trong chính lượt đồng bộ đó (ketCucVuaDoi) VÀ vụ vừa
+ * có chuyển động trên TikTok: kéo tay một khoảng dài gặp vụ đóng từ tháng trước thì chỉ ghi lại, không báo muộn, không đụng kho. */
+const KET_QUA_CON_MOI_MS = 7 * 86400_000
+
+interface KetQuaVuTra {
+    ma: string; don: string; khach: string; tien: number; moi: string; goc: string; lan?: number; hangHu?: string
+    /** TikTok: kết cục đọc từ ghi chú — mã trạng thái không nói được thắng thua (REJECT mà sàn đã xử cho khách) */
+    vong?: VongKhieuNai
+}
+
 /** Trạng thái GỐC cuối cùng đã ghi trong ghi chú ("[Shopee] Status: X" lúc tạo,
  *  "[Shopee] X (giờ)" mỗi lần đổi). */
 export function trangThaiGocCuoi(notes: string | null | undefined, san: string): string {
@@ -53,12 +65,18 @@ export function laQuyetDinh(trangThaiMoi: string, goc: string): boolean {
     return trangThaiMoi !== 'pending' || /REJECT|CANCEL|CLOS|COMPLETE|SUCCESS|REFUND/i.test(goc)
 }
 
-/* Nói theo NGÔN NGỮ NGƯỜI BÁN, khớp Seller Center (09/10/2026): vụ 2610050TDH4QPSJ Shopee
+/* Nói theo NGÔN NGỮ NGƯỜI BÁN, khớp Seller Center (09/10/2026): có vụ Shopee
  * ghi "Khiếu nại của bạn bị từ chối" mà tin cũ lại viết "sàn chấp nhận yêu cầu trả hàng" — chủ
  * shop đọc ra là "không có thông báo". Sau khi khiếu nại, sàn chấp nhận trả / hoàn tiền = shop
  * THUA; vụ đóng / huỷ / từ chối = shop THẮNG. Không đoán "khách sẽ gửi hàng về" (vụ đó hàng
  * đã về shop từ trước). */
-export function moTaKetQua(trangThaiMoi: string, goc: string): { tieuDe: string; viec: string } {
+export function moTaKetQua(trangThaiMoi: string, goc: string, vong?: VongKhieuNai): { tieuDe: string; viec: string } {
+    if (vong) return {
+        tieuDe: `Khiếu nại ${vong.nhan.charAt(0).toLowerCase()}${vong.nhan.slice(1)}`,
+        viec: vong.loai === 'thang' ? 'không cần làm gì thêm'
+            : trangThaiMoi === 'refunded' ? 'xem lại hàng trả về ở mục Trả hàng'
+                : 'xem lại hàng trả về; muốn phản đối tiếp thì làm trên Seller Center nếu sàn còn cho',
+    }
     if (trangThaiMoi === 'refunded' || /REFUND_PAID|SUCCESS|COMPLETE/i.test(goc))
         return { tieuDe: 'Khiếu nại bị từ chối — sàn đã hoàn tiền cho khách', viec: 'xem lại hàng trả về ở mục Trả hàng' }
     if (trangThaiMoi === 'rejected' || /REJECT|CANCEL|CLOS/i.test(goc))
@@ -73,7 +91,7 @@ const tienVnd = (n: number) => `${Math.round(n || 0).toLocaleString('vi-VN')}đ`
 async function baoThongBaoVuTra(
     prisma: any, channel: any, san: string,
     vuMoi: { don: string; lyDo: string; daHoan: boolean }[],
-    ketQua: { ma: string; don: string; khach: string; tien: number; moi: string; goc: string; lan?: number; hangHu?: string }[],
+    ketQua: KetQuaVuTra[],
 ): Promise<void> {
     const { sendPushToStore } = await import('../routes/notifications')
     if (vuMoi.length) {
@@ -88,11 +106,11 @@ async function baoThongBaoVuTra(
         await sendPushToStore(prisma, tieuDe, noiDung.slice(0, 300), { id: tin?.id, type: 'return_request', route: 'returns' })
     }
     for (const k of ketQua.slice(0, 10)) {
-        const { tieuDe, viec } = moTaKetQua(k.moi, k.goc)
+        const { tieuDe, viec } = moTaKetQua(k.moi, k.goc, k.vong)
         // Lượt thứ mấy — khiếu nại lại trên Seller Center cũng tính (09/10/2026)
         const tieuDeDu = `⚖️ ${k.lan && k.lan > 1 ? `Lần ${k.lan}: ` : ''}${tieuDe}`
         // Hàng hoàn đã về KHÔNG nguyên vẹn mà vẫn thua → nhắc khiếu nại lại (09/10/2026); thắng thì có tin "đã vào kho hư hỏng" riêng
-        const thua = !/REJECT|CANCEL|CLOS/i.test(k.goc) && k.moi !== 'rejected'
+        const thua = k.vong ? k.vong.loai === 'thua' : !/REJECT|CANCEL|CLOS/i.test(k.goc) && k.moi !== 'rejected'
         const nhacHu = k.hangHu && thua ? ` Hàng hoàn về "${k.hangHu}" — khiếu nại lại (đã có trong Việc cần làm).` : ''
         const noiDung = `Vụ ${k.ma} · đơn ${k.don} · ${k.khach}${k.tien ? ` · ${tienVnd(k.tien)}` : ''} — ${viec}.${nhacHu} (${san}: ${k.goc || k.moi})`
         const tin = await prisma.notification.create({ data: { type: 'dispute_result', title: tieuDeDu, message: noiDung.slice(0, 500) } }).catch(() => null)
@@ -178,11 +196,13 @@ export async function syncChannelReturns(prisma: any, channel: any, since: Date,
     }
 
     const vuMoi: { don: string; lyDo: string; daHoan: boolean }[] = []
-    const ketQua: { ma: string; don: string; khach: string; tien: number; moi: string; goc: string; lan?: number; hangHu?: string }[] = []
+    const ketQua: KetQuaVuTra[] = []
 
     for (const ret of platformReturns) {
         try {
             const nativeStatus = (ret as any).platformStatus || (ret as any).shopeeStatus || ''
+            const tranhChap = isTikTok ? String((ret as any).arbitrationStatus || '') : ''
+            const sanCapNhat = ret.updateTime instanceof Date && !isNaN(ret.updateTime.getTime()) ? ret.updateTime : new Date()
             // Check if already synced
             const existingReturn = await prisma.returnOrder.findFirst({
                 where: { code: `${codePrefix}${ret.returnSn}` },
@@ -229,22 +249,25 @@ export async function syncChannelReturns(prisma: any, channel: any, since: Date,
                  * CHỨNG trong 24 giờ (cron nhacBangChungTikTok nhắc mỗi giờ). Ghi mỗi lần arbitration_status
                  * ĐỔI, mốc = update_time của vụ (lúc khách đưa lên, không phải lúc mình thấy). Dòng KHÔNG mở
                  * đầu "[TikTok]" — bộ đọc mã trạng thái gốc (trangThaiGocCuoi, maGocCuoi) khỏi hiểu nhầm. */
-                const tranhChap = String((ret as any).arbitrationStatus || '')
-                if (isTikTok && tranhChap && tranhChap !== tranhChapCuoi(notesMoi)) {
-                    const moc = ret.updateTime instanceof Date && !isNaN(ret.updateTime.getTime()) ? ret.updateTime : new Date()
-                    notesMoi = `${notesMoi}\n${dongTranhChap(tranhChap, moc)}`
+                const doiTranhChap = !!tranhChap && tranhChap !== tranhChapCuoi(notesMoi)
+                if (doiTranhChap) {
+                    notesMoi = `${notesMoi}\n${dongTranhChap(tranhChap, sanCapNhat)}`
                     notesDoi = true
                 }
                 const daKhieuNai = vongKhieuNai(existingReturn.notes).length > 0
                 const gocCu = trangThaiGocCuoi(existingReturn.notes, platformLabel)
                 // Sàn vừa sang SELLER_DISPUTE / JUDGING (khiếu nại trên Seller Center) cũng phải ghi lại
                 // dù trạng thái quy đổi vẫn 'pending' — không thì hệ thống không hề biết vụ đã khiếu nại.
-                const doiGoc = (daKhieuNai || MA_DANG_KHIEU_NAI.test(gocCu) || MA_DANG_KHIEU_NAI.test(nativeStatus || '')) && !!nativeStatus && !!gocCu && gocCu !== nativeStatus
+                // TikTok từ chối bằng tên mới (REQUEST_REJECTED…) cũng quy đổi thành 'pending' ⇒ bắt theo mã gốc.
+                const doiGoc = (daKhieuNai || MA_DANG_KHIEU_NAI.test(gocCu) || MA_DANG_KHIEU_NAI.test(nativeStatus || '') || (isTikTok && /REJECT/.test(nativeStatus)))
+                    && !!nativeStatus && !!gocCu && gocCu !== nativeStatus
                 const doiTrangThai = existingReturn.status !== ret.status
-                if (doiTrangThai || doiGoc) {
+                const doiTrenSan = doiTrangThai || doiGoc
+                // notesDoi một mình: sàn vừa cấp mã vận đơn trả, hoặc TikTok vừa đổi dòng tranh chấp mà mã trạng thái đứng yên
+                if (doiTrenSan || notesDoi) {
                     // Chốt bằng trạng thái + ghi chú CŨ: cron và webhook TikTok có thể chạy
                     // chồng — lượt về sau thấy count=0 thì không ghi đè, không báo lần hai.
-                    const notesSau = `${notesMoi}\n[${platformLabel}] ${nativeStatus} (${new Date().toLocaleString('vi-VN')})`
+                    const notesSau = doiTrenSan ? `${notesMoi}\n[${platformLabel}] ${nativeStatus} (${new Date().toLocaleString('vi-VN')})` : notesMoi
                     const doi = await prisma.returnOrder.updateMany({
                         where: { id: existingReturn.id, status: existingReturn.status, notes: existingReturn.notes },
                         data: {
@@ -253,18 +276,21 @@ export async function syncChannelReturns(prisma: any, channel: any, since: Date,
                             ...(doiTrangThai && ret.status === 'refunded' ? { refundedAt: new Date(), processedAt: new Date() } : {}),
                         },
                     })
-                    // Trạng thái quy đổi KHÔNG đổi (vd TikTok AWAITING_BUYER_SHIP → BUYER_SHIPPED_ITEM,
-                    // cùng 'approved') thì chỉ báo khi trạng thái gốc là quyết định thật.
-                    const baoKetQua = doiTrangThai
-                        ? laQuyetDinh(ret.status, nativeStatus)
-                        : /REJECT|CANCEL|CLOS|COMPLETE|SUCCESS|REFUND/i.test(nativeStatus)
-                    if (doi.count === 1 && daKhieuNai && baoKetQua) {
+                    // TikTok: kết cục phải vừa ĐỔI trong chính lượt này. Shopee: trạng thái quy đổi KHÔNG đổi thì chỉ báo
+                    // khi trạng thái gốc là quyết định thật.
+                    const ketCucTikTok = isTikTok && Date.now() - sanCapNhat.getTime() < KET_QUA_CON_MOI_MS ? ketCucVuaDoi(existingReturn.notes, notesSau) : null
+                    const baoKetQua = isTikTok ? !!ketCucTikTok
+                        : doiTrenSan && daKhieuNai && (doiTrangThai
+                            ? laQuyetDinh(ret.status, nativeStatus)
+                            : /REJECT|CANCEL|CLOS|COMPLETE|SUCCESS|REFUND/i.test(nativeStatus))
+                    if (doi.count === 1 && baoKetQua) {
                         ketQua.push({
                             ma: ret.returnSn, don: existingReturn.originalInvoice || ret.orderSn,
                             khach: existingReturn.customerName || '', tien: existingReturn.refundAmount || 0,
-                            moi: ret.status, goc: nativeStatus,
+                            moi: ret.status, goc: doiTranhChap ? tranhChap : nativeStatus,
                             lan: vongKhieuNai(notesSau).length,
                             hangHu: choKhieuNaiThang(notesSau)?.tinhTrang,
+                            vong: ketCucTikTok ?? undefined,
                         })
                     }
 
@@ -272,7 +298,7 @@ export async function syncChannelReturns(prisma: any, channel: any, since: Date,
                      * (chủ shop 09/10/2026). Hàng về SAU khi thắng thì trạm quay tự chuyển. Hỏng ở đây
                      * không được làm hỏng lượt sync — vụ vẫn nằm trong Việc cần làm để xem tay. */
                     if (doi.count === 1 && choKhieuNaiThang(notesSau)) {
-                        const kqVong = ketQuaKhieuNai(notesSau)
+                        const kqVong = isTikTok ? ketCucTikTok : doiTrenSan ? ketQuaKhieuNai(notesSau) : null
                         if (kqVong?.loai === 'thang') {
                             const maPhieu = existingReturn.code || `${codePrefix}${ret.returnSn}`
                             try {
@@ -314,13 +340,6 @@ export async function syncChannelReturns(prisma: any, channel: any, since: Date,
                                 .catch((e: any) => console.error(`[Sync Returns] đảo phiếu đơn đã dọn ${ret.orderSn}:`, e?.message || e))
                         }
                     }
-                } else if (notesDoi) {
-                    // Trạng thái không đổi nhưng sàn vừa cấp mã vận đơn trả → vẫn
-                    // phải ghi, không thì dòng Tracking mới chỉ nằm trong bộ nhớ.
-                    await prisma.returnOrder.update({
-                        where: { id: existingReturn.id },
-                        data: { notes: notesMoi },
-                    }).catch(() => { })
                 }
                 skipped++
                 continue
@@ -379,7 +398,9 @@ export async function syncChannelReturns(prisma: any, channel: any, since: Date,
                     refundMethod: 'platform_refund',
                     refundAmount,
                     totalRefund: refundAmount,
-                    notes: `[${platformLabel}] Status: ${nativeStatus}\nReturn SN: ${ret.returnSn}\nTracking: ${ret.trackingNumber || 'N/A'}\nNeed return: ${ret.needReturn ? 'Có' : 'Không'}`,
+                    // Tranh chấp có sẵn từ đầu thì ghi ngay — để lượt sau mới ghi là lượt sau tưởng kết cục vừa đổi
+                    notes: `[${platformLabel}] Status: ${nativeStatus}\nReturn SN: ${ret.returnSn}\nTracking: ${ret.trackingNumber || 'N/A'}\nNeed return: ${ret.needReturn ? 'Có' : 'Không'}`
+                        + (tranhChap ? `\n${dongTranhChap(tranhChap, sanCapNhat)}` : ''),
                     staffName: `${platformLabel} Auto-Sync`,
                     status: ret.status,
                     ...(ret.status === 'refunded' ? { refundedAt: ret.updateTime, processedAt: ret.updateTime } : {}),

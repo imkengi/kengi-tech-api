@@ -50,8 +50,7 @@ const DONG_SAN = /^\[(?:Shopee|TikTok)\]\s*(?:Status:\s*)?([A-Z_]+)/
 
 /** Shopee tự xét yêu cầu của KHÁCH trước khi mở vụ cho shop: JUDGING là dòng trạng thái ĐẦU TIÊN, shop chưa khiếu nại gì.
  *  Đo 29/12/2026 trên mọi vụ Shopee đã lưu: JUDGING chưa lần nào đến SAU khiếu nại của shop (lúc đó sàn ghi SELLER_DISPUTE).
- *  Bản cũ gọi đó là «đang khiếu nại» ⇒ Shopee xét xong, mở vụ (PROCESSING) mà không ai được nhắc, AI thì bị chặn khiếu nại.
- *  Bản sao web: ChiTietVuTra.tsx. */
+ *  Bản cũ gọi đó là «đang khiếu nại» ⇒ Shopee xét xong, mở vụ (PROCESSING) mà không ai được nhắc, AI thì bị chặn khiếu nại. */
 export const laSanXetYeuCau = (ma: string, daCoDongTruoc: boolean): boolean => ma === 'JUDGING' && !daCoDongTruoc
 
 interface DienBien {
@@ -103,7 +102,8 @@ function docDienBien(notes?: string | null): DienBien {
         if (/REJECT/.test(ma)) { kq.tungTuChoi = true; kq.tungKhieuNai = true }
         if (/AWAITING_BUYER_SHIP/.test(ma)) kq.tungChoGuiHang = true
         kq.cuoiKhiDangXet = kq.dangXet
-        if (MA_PHAN_QUYET.test(ma)) kq.dangXet = false
+        // returnSync ghi dòng tranh chấp TRƯỚC dòng «[TikTok]» cùng lượt: REJECT lúc khách đang kiện chỉ là lần shop từ chối, không phải phán quyết
+        if (MA_PHAN_QUYET.test(ma) && !(kq.tranhChap === 'IN_PROGRESS' && /REJECT/.test(ma))) kq.dangXet = false
         kq.goc = ma
     }
     return kq
@@ -124,7 +124,8 @@ export function ketCucVuTra(p: PhieuTraKetCuc): KetQuaKetCuc {
     }
     // 2. Sàn đã phân xử tranh chấp (TikTok)
     if (tranhChap === 'SUPPORT_SELLER') return { ketCuc: 'khieu_nai_thang', chiTiet: `${san} xử cho shop` }
-    if (tranhChap === 'SUPPORT_BUYER') return { ketCuc: 'khieu_nai_thua', chiTiet: `${san} xử cho khách` }
+    // Xử cho khách mà vụ vẫn bị HUỶ (khách không gửi hàng về) thì khách không được hoàn ⇒ xuống luật 5
+    if (tranhChap === 'SUPPORT_BUYER' && !/CANCEL/.test(goc)) return { ketCuc: 'khieu_nai_thua', chiTiet: `${san} xử cho khách` }
     // 3. Đang có lượt khiếu nại / tranh chấp chưa phân xử
     if (db.dangXet) {
         return {

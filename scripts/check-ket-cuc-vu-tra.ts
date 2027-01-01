@@ -7,14 +7,17 @@
  * "khiếu nại thắng", khiếu nại thua thành "chấp nhận hoàn"…), nên mỗi chuỗi trạng thái ĐO ĐƯỢC
  * trên KENGISTORE 22/10 có một ca, kèm các ca biên (tên TikTok mới, phiếu nhập tay, ghi chú
  * rỗng, CRLF) và soát route đã nối đúng hàm.
+ * 02/01/2027: thêm từng LƯỢT khiếu nại của TikTok (từ chối / bị kiện ngay trên Seller Center), lượt đồng bộ chỉ báo và chuyển
+ * kho khi kết cục vừa đổi, và trạm quay nhận hàng hư của vụ TikTok đã xử xong.
  */
 import fs from 'fs'
 import path from 'path'
 import { ketCucVuTra, demTheoKetCuc, trangTheoKetCuc, laKetCucVuTra, KET_CUC_VU_TRA } from '../src/lib/ketCucVuTra'
 import { dongTranhChap } from '../src/lib/bangChungTikTok'
-import { ketQuaKhieuNai, phanLoaiVuTra } from '../src/lib/viecVuTra'
+import { ketCucVuaDoi, ketQuaKhieuNai, moTaKhieuNai, phanLoaiVuTra, vongKhieuNai } from '../src/lib/viecVuTra'
 import { syncChannelReturns } from '../src/services/returnSync'
 import { ShopeeService } from '../src/services/platforms/shopee'
+import { TikTokService } from '../src/services/platforms/tiktok'
 
 let dat = 0, hong = 0
 function ok(ten: string, dk: boolean, thucTe?: any) {
@@ -30,8 +33,8 @@ const doi = (san: 'Shopee' | 'TikTok', ma: string) => `[${san}] ${ma} (${GIO})`
 const KN = '[Khiếu nại] 14:23 11/9/2026 — Hàng trả về bị hư hại — 2 ảnh — chờ Shopee phân xử'
 const TC_TT = '[Từ chối TikTok] 19:35 06/10/2026 — Từ chối hoàn tiền — Thiếu bằng chứng — 1 ảnh'
 const tc = (ma: string) => dongTranhChap(ma, new Date('2026-10-06T12:35:00Z'))
-const sh = (status: string, ...dong: string[]) => ({ code: 'RTN-SH-2609100NK6HF2CC', status, notes: dong.join('\n') })
-const tt = (status: string, ...dong: string[]) => ({ code: 'RTN-TT-4042133758982260303', status, notes: dong.join('\n') })
+const sh = (status: string, ...dong: string[]) => ({ code: 'RTN-SH-2601010000THU01', status, notes: dong.join('\n') })
+const tt = (status: string, ...dong: string[]) => ({ code: 'RTN-TT-4000000000000000001', status, notes: dong.join('\n') })
 
 function la(ten: string, p: { code: string; status: string; notes?: string | null }, ketCuc: string, chua?: string) {
     const kq = ketCucVuTra(p)
@@ -132,6 +135,63 @@ la('2t. shop từ chối mà khách VẪN được hoàn (REJECT → COMPLETE, k
     tt('refunded', tao('TikTok', 'RETURN_OR_REFUND_REQUEST_PENDING'), doi('TikTok', 'REFUND_OR_RETURN_REQUEST_REJECT'), doi('TikTok', 'RETURN_OR_REFUND_REQUEST_COMPLETE')), 'khieu_nai_thua')
 la('2u. shop từ chối rồi vụ quay về chờ khách gửi hàng (bị lật) → khiếu nại thua',
     tt('approved', tao('TikTok', 'RETURN_OR_REFUND_REQUEST_PENDING'), doi('TikTok', 'REFUND_OR_RETURN_REQUEST_REJECT'), doi('TikTok', 'AWAITING_BUYER_SHIP')), 'khieu_nai_thua')
+la('2v. khách đang kiện mà dòng REJECT mới ghi (cùng lượt sync: dòng tranh chấp ghi TRƯỚC) → vẫn đang khiếu nại, chưa thắng',
+    tt('rejected', tao('TikTok', 'AWAITING_BUYER_SHIP'), tc('IN_PROGRESS'), doi('TikTok', 'REJECT_RECEIVE_PACKAGE')), 'dang_khieu_nai', 'kiện lên TikTok')
+la('2w. sàn xử cho khách trả hàng mà khách không gửi, vụ bị huỷ → khách không được hoàn ⇒ không gọi là thua',
+    tt('rejected', tao('TikTok', 'RETURN_OR_REFUND_REQUEST_PENDING'), doi('TikTok', 'REFUND_OR_RETURN_REQUEST_REJECT'), tc('IN_PROGRESS'), tc('SUPPORT_BUYER'), doi('TikTok', 'AWAITING_BUYER_SHIP'), doi('TikTok', 'RETURN_OR_REFUND_REQUEST_CANCEL')),
+    'khieu_nai_thang', 'yêu cầu đã huỷ')
+
+/* 2′ — TikTok: TỪNG LƯỢT khiếu nại (lib/viecVuTra.vongTikTok). Shop từ chối, hoặc bị kiện, ngay trên Seller Center thì ghi chú không có
+ * dòng «[Khiếu nại]» / «[Từ chối TikTok]» nào: bản cũ coi như chưa khiếu nại ⇒ thắng không ai báo, hàng hư kẹt ngoài kho. */
+const MA_TT = (ma: string) => doi('TikTok', ma)
+const AWAIT = tao('TikTok', 'AWAITING_BUYER_SHIP'), CHO_DUYET = tao('TikTok', 'RETURN_OR_REFUND_REQUEST_PENDING')
+const KHONG_NHAN = MA_TT('REJECT_RECEIVE_PACKAGE'), KHONG_DUYET = MA_TT('REFUND_OR_RETURN_REQUEST_REJECT')
+const HUY = MA_TT('RETURN_OR_REFUND_REQUEST_CANCEL'), HOAN = MA_TT('RETURN_OR_REFUND_REQUEST_SUCCESS'), XONG = MA_TT('RETURN_OR_REFUND_REQUEST_COMPLETE')
+const KIEN = tc('IN_PROGRESS'), XU_SHOP = tc('SUPPORT_SELLER'), XU_KHACH = tc('SUPPORT_BUYER')
+const HANG_HU = '[Nhận hàng hoàn] 08:00 01/01/2027 — Vỡ, hư hỏng — video X'
+{
+    const gon = (...d: string[]) => vongKhieuNai(d.join('\n')).map(v => v.shopTuChoi ? 'từ chối' : v.loai).join(' → ')
+    const kq = (...d: string[]) => ketQuaKhieuNai(d.join('\n'))!
+    ok('2′a. shop từ chối ngay trên Seller Center (cả hai kiểu, cả tên mới) ⇒ là đã khiếu nại, nhưng CHƯA thắng: khách còn kiện được',
+        [KHONG_NHAN, KHONG_DUYET, MA_TT('REQUEST_REJECTED'), MA_TT('RECEIVE_REJECTED')].every(x => gon(AWAIT, x) === 'từ chối' && kq(AWAIT, x).loai === 'cho')
+        && kq(AWAIT, KHONG_NHAN).nguon === 'seller_center' && moTaKhieuNai([AWAIT, KHONG_NHAN].join('\n')) === 'shop đã từ chối, khách chưa kiện lên sàn', kq(AWAIT, KHONG_NHAN))
+    ok('2′b. khách không kiện, TikTok tự huỷ vụ ⇒ lúc đó mới là thắng', gon(AWAIT, KHONG_NHAN, HUY) === 'thang' && /khách không được hoàn/.test(kq(AWAIT, KHONG_NHAN, HUY).nhan))
+    ok('2′c. khách kiện ⇒ đang chờ sàn; xử cho shop ⇒ thắng, xử cho khách ⇒ thua; từ đầu tới cuối vẫn một lượt',
+        gon(AWAIT, KHONG_NHAN, KIEN) === 'cho' && moTaKhieuNai([AWAIT, KHONG_NHAN, KIEN].join('\n')) === 'đang chờ sàn phân xử'
+        && gon(AWAIT, KHONG_NHAN, KIEN, XU_SHOP) === 'thang' && gon(AWAIT, KHONG_NHAN, KIEN, XU_KHACH) === 'thua' && gon(AWAIT, KHONG_NHAN, XU_KHACH) === 'thua')
+    ok('2′d. cùng lượt sync, dòng tranh chấp ghi TRƯỚC dòng REJECT ⇒ không mở lượt mới, không lật kết quả',
+        gon(AWAIT, KIEN, KHONG_NHAN) === 'cho' && gon(AWAIT, XU_SHOP, KHONG_NHAN) === 'thang' && gon(AWAIT, XU_KHACH, KHONG_NHAN) === 'thua' && gon(AWAIT, KIEN, KHONG_NHAN, XU_SHOP) === 'thang')
+    ok('2′e. sàn xử xong, vụ đi tiếp ⇒ giữ kết quả lẫn giờ phân xử', gon(AWAIT, KHONG_NHAN, KIEN, XU_SHOP, HUY) === 'thang' && kq(AWAIT, KHONG_NHAN, KIEN, XU_SHOP, HUY).luc === '19:35 06/10/2026'
+        && kq(AWAIT, KHONG_NHAN, KIEN, XU_SHOP, HUY).nhan === 'Thắng — sàn xử cho shop' && gon(AWAIT, KHONG_NHAN, KIEN, XU_KHACH, HOAN, XONG) === 'thua', kq(AWAIT, KHONG_NHAN, KIEN, XU_SHOP, HUY))
+    ok('2′f. dòng phán quyết tới sau cả COMPLETE ⇒ thuộc lượt vừa xong, không đẻ lượt hai', gon(CHO_DUYET, KHONG_DUYET, XONG, XU_KHACH) === 'thua' && /hoàn tiền/.test(kq(CHO_DUYET, KHONG_DUYET, XONG, XU_KHACH).nhan))
+    ok('2′g. tiền đã về khách ⇒ thua, kể cả khi sàn từng xử cho shop hoặc không báo phán quyết', [[KHONG_NHAN, XONG], [KHONG_NHAN, KIEN, HOAN], [KHONG_NHAN, KIEN, XU_SHOP, HOAN]].every(d => gon(AWAIT, ...d) === 'thua'))
+    ok('2′h. từ chối QUA APP ⇒ một lượt với dòng REJECT / tranh chấp theo sau; REJECT vẫn chưa phải thắng',
+        gon(AWAIT, TC_TT) === 'cho' && gon(AWAIT, TC_TT, KHONG_NHAN) === 'từ chối' && gon(AWAIT, KHONG_NHAN, TC_TT) === 'từ chối' && gon(AWAIT, TC_TT, KIEN, KHONG_NHAN) === 'cho'
+        && gon(AWAIT, TC_TT, KIEN, KHONG_NHAN, XU_KHACH, HOAN) === 'thua' && kq(AWAIT, TC_TT, KHONG_NHAN).nguon === 'app')
+    const LUOT1 = [CHO_DUYET, KHONG_DUYET, KIEN, XU_KHACH]
+    ok('2′i. thua lượt một, khách gửi hàng về, shop lại từ chối nhận ⇒ lượt hai có kết quả riêng — kể cả khi sync sót khúc giữa',
+        gon(...LUOT1, MA_TT('AWAITING_BUYER_SHIP'), MA_TT('BUYER_SHIPPED_ITEM'), KHONG_NHAN) === 'thua → từ chối' && gon(...LUOT1, MA_TT('BUYER_SHIPPED_ITEM'), KHONG_NHAN, KIEN, XU_SHOP) === 'thua → thang'
+        && gon(...LUOT1, KHONG_NHAN) === 'thua → từ chối', gon(...LUOT1, KHONG_NHAN))
+    ok('2′k. shop từ chối rồi khách yêu cầu lại từ đầu ⇒ lại là vụ CHƯA khiếu nại', gon(CHO_DUYET, KHONG_DUYET, MA_TT('RETURN_OR_REFUND_REQUEST_PENDING')) === '')
+    ok('2′l. shop chưa từ chối, khách chưa kiện ⇒ không có lượt nào, vụ kết thúc kiểu gì cũng vậy', [[HUY], [HOAN], [XONG], [MA_TT('BUYER_SHIPPED_ITEM'), HOAN, XONG], [tc('CLOSED'), HUY]].every(d => gon(AWAIT, ...d) === ''))
+    ok('2′m. tranh chấp đóng mà không xử cho ai, hoặc vụ đi tiếp mà không thấy phán quyết ⇒ theo mã trạng thái', gon(AWAIT, KHONG_NHAN, KIEN, tc('CLOSED')) === 'từ chối' && gon(AWAIT, KHONG_NHAN, KIEN, tc('CLOSED'), HUY) === 'thang'
+        && gon(CHO_DUYET, KHONG_DUYET, KIEN, MA_TT('AWAITING_BUYER_SHIP')) === 'thua')
+    ok('2′n. ghi chú CRLF, dòng trạm quay xen giữa ⇒ đọc y như thường', JSON.stringify(vongKhieuNai([AWAIT, HANG_HU, KHONG_NHAN, KIEN, XU_SHOP].join('\n').replace(/\n/g, '\r\n'))) === JSON.stringify(vongKhieuNai([AWAIT, KHONG_NHAN, KIEN, XU_SHOP].join('\n'))))
+
+    const viec = (status: string, ...d: string[]) => { const r = phanLoaiVuTra([{ ...tt(status, ...d), reason: 'USED', totalRefund: 1000, createdAt: new Date(), updatedAt: new Date() }]); return Object.entries(r).filter(([, v]) => v.length).map(([k, v]: any) => `${k}:${v[0].moTa ?? ''} | ${v[0].nut?.xacNhan ?? ''}`).join() }
+    ok('2′o. Việc cần làm: hàng về hư, TikTok đã xử cho shop ⇒ nói đã thắng mà hàng chưa vào kho; bị xử thua hay còn chờ thì nói đúng như vậy',
+        /^hangHuChoKhieuNai:.*khiếu nại đã thắng — hàng chưa vào Kho Hư Hỏng.*\| Khiếu nại đã thắng — đưa hàng/.test(viec('rejected', AWAIT, HANG_HU, KHONG_NHAN, KIEN, XU_SHOP)) && /bị từ chối — sàn đã hoàn tiền/.test(viec('refunded', AWAIT, HANG_HU, KHONG_NHAN, KIEN, XU_KHACH, HOAN))
+        && /khách chưa kiện.*không chờ khiếu nại thắng nữa/.test(viec('rejected', AWAIT, HANG_HU, KHONG_NHAN)) && /CHƯA khiếu nại/.test(viec('approved', AWAIT, HANG_HU)), viec('rejected', AWAIT, HANG_HU, KHONG_NHAN, KIEN, XU_SHOP))
+    ok('2′p. Việc cần làm: khách vừa yêu cầu thì nhắc khiếu nại; shop từ chối rồi (kể cả tên mới còn «pending») thì thôi nhắc',
+        viec('pending', CHO_DUYET).startsWith('chuaKhieuNai:') && viec('pending', CHO_DUYET, MA_TT('REQUEST_REJECTED')) === '' && viec('pending', CHO_DUYET, KHONG_DUYET, MA_TT('RETURN_OR_REFUND_REQUEST_PENDING')).startsWith('chuaKhieuNai:'))
+
+    const vua = (cu: string[], them: string[]) => ketCucVuaDoi(cu.join('\n'), [...cu, ...them].join('\n'))?.loai ?? null
+    ok('2′q. «vừa đổi kết cục» chỉ đúng ở lượt ghi ra thắng / thua; vụ cũ đã có sẵn kết cục thì mọi dòng thêm sau đều là không đổi',
+        vua([AWAIT, KHONG_NHAN, KIEN], [XU_SHOP]) === 'thang' && vua([AWAIT, KHONG_NHAN], [HUY]) === 'thang' && vua([AWAIT, KHONG_NHAN, KIEN], [XU_KHACH, HOAN]) === 'thua'
+        && vua([AWAIT, KHONG_NHAN, KIEN, XU_SHOP], [HUY]) === null && vua([AWAIT, KHONG_NHAN, XU_KHACH, HOAN], [XONG]) === null && vua([AWAIT], [KHONG_NHAN]) === null && vua([AWAIT, KHONG_NHAN], [KIEN]) === null)
+    ok('2′r. thua lượt một rồi thua tiếp lượt hai ⇒ vẫn là kết cục mới; lượt hai bị bỏ (khách yêu cầu lại) ⇒ không lôi kết cục lượt một ra báo lại',
+        vua([...LUOT1, MA_TT('BUYER_SHIPPED_ITEM'), KHONG_NHAN, KIEN], [XU_KHACH]) === 'thua' && vua([...LUOT1, MA_TT('BUYER_SHIPPED_ITEM'), KHONG_NHAN], [MA_TT('RETURN_OR_REFUND_REQUEST_PENDING')]) === null)
+}
 
 /* 3 — phiếu nhập tay / không có mã sàn: theo trạng thái app */
 la('3a. RTN-SH-M pending không ghi chú → chờ xử lý (chờ duyệt)', { code: 'RTN-SH-M260703PVMJ7K94', status: 'pending', notes: null }, 'cho_xu_ly', 'chờ duyệt')
@@ -186,23 +246,36 @@ ok('4e. laKetCucVuTra chỉ nhận đúng 6 mã — mã của bản đầu (san_
     ok('6a. onlineOrders nhập lib/ketCucVuTra', /from '\.\.\/lib\/ketCucVuTra'/.test(nguon))
     ok('6b. /returns/list nhận ?ketCuc= qua laKetCucVuTra và cắt trang bằng trangTheoKetCuc',
         ds.includes('laKetCucVuTra(req.query.ketCuc)') && ds.includes('trangTheoKetCuc('))
-    ok('6c. /returns/list trả ketCuc + ketCucChiTiet cho từng phiếu', ds.includes('ketCuc: kc.ketCuc') && ds.includes('ketCucChiTiet: kc.chiTiet'))
+    ok('6c. /returns/list trả ketCuc + ketCucChiTiet + từng lượt khiếu nại cho từng phiếu — web chỉ hiện, không có bản luật riêng',
+        ds.includes('ketCuc: kc.ketCuc') && ds.includes('ketCucChiTiet: kc.chiTiet') && ds.includes('vongKhieuNai: vongKhieuNai(r.notes)'))
     ok('6d. /returns/stats trả theoKetCuc từ demTheoKetCuc (cùng luật với bộ lọc)', tk.includes('theoKetCuc: demTheoKetCuc('))
     ok('6e. /returns/stats lấy ghi chú bằng select gọn (không include items)', /findMany\(\{ where: onlineCode, select: \{ code: true, status: true, notes: true, totalRefund: true \} \}\)/.test(tk))
 }
 
+/** Cửa hàng giả có một phiếu trả: giữ thông báo, đếm số lần ghi Kho Hư Hỏng (chuyenHangHoanVaoKhoHu luôn mở $transaction). Ghi có điều kiện
+ *  như CSDL thật: trạng thái + ghi chú cũ không khớp thì count 0. `chenNgang`: người khác ghi vào phiếu ngay sau khi lượt này đọc xong. */
+function cuaHangGia(phieu: any, chenNgang?: string) {
+    const tin: any[] = [], dem = { chuyenKho: 0 }
+    const bang = (o: any = {}) => new Proxy(o, { get: (t, k: string) => t[k] ?? (async () => k === 'findMany' ? [] : k === 'updateMany' ? { count: 0 } : null) })
+    const prisma: any = new Proxy({
+        returnOrder: bang({
+            findFirst: async () => { if (!phieu.code) return null; const doc = { ...phieu }; if (chenNgang) phieu.notes += `\n${chenNgang}`; return doc },
+            updateMany: async ({ where, data }: any) => { if (['status', 'notes'].some(k => k in where && where[k] !== phieu[k])) return { count: 0 }; Object.assign(phieu, data); return { count: 1 } },
+            update: async ({ data }: any) => Object.assign(phieu, data), create: async ({ data }: any) => Object.assign(phieu, { ...data, id: 'p' }),
+        }),
+        notification: bang({ create: async (q: any) => { tin.push(q.data); return { id: 't' } } }), $queryRawUnsafe: async () => [], $executeRawUnsafe: async () => 0,
+        $transaction: async () => { dem.chuyenKho++; return { ok: true, daChuyen: [{ sl: 1, sku: 'SP-THU', ten: 'Món thử', nguon: 'ngoai' }], boQua: [] } },
+    } as any, { get: (t, k: string) => t[k] ?? bang() })
+    return { prisma, dem, tinKhieuNai: () => tin.filter(t => t.type === 'dispute_result') }
+}
+
 /* 7 — lượt đồng bộ: Shopee xét yêu cầu của khách rồi mở vụ ⇒ phải ghi lại; sàn chốt mà shop chưa khiếu nại ⇒ không báo «kết quả khiếu nại» */
 async function dongBo() {
-    const chay = async (status: string, dong: string[], stMoi: string, maMoi: string) => {
-        const phieu: any = { id: 'p', ...sh(status, ...dong), channelId: 'k', createdAt: new Date(), originalInvoice: 'SPE-1', customerName: 'Khách Thử', refundAmount: 1000 }, tin: any[] = []
-        ;(ShopeeService.prototype as any).fetchReturns = async () => [{ returnSn: '2609100NK6HF2CC', orderSn: '1', status: stMoi, platformStatus: maMoi, items: [], needReturn: false, refundAmount: 1000, reason: 'USED' }]
-        const bang = (o: any = {}) => new Proxy(o, { get: (t, k: string) => t[k] ?? (async () => k === 'findMany' ? [] : k === 'updateMany' ? { count: 0 } : null) })
-        const prisma: any = new Proxy({
-            returnOrder: bang({ findFirst: async () => phieu, updateMany: async (q: any) => { Object.assign(phieu, q.data); return { count: 1 } } }),
-            notification: bang({ create: async (q: any) => { tin.push(q.data); return { id: 't' } } }), $queryRawUnsafe: async () => [], $executeRawUnsafe: async () => 0,
-        } as any, { get: (t, k: string) => t[k] ?? bang() })
-        const kq = await syncChannelReturns(prisma, { id: 'k', name: 'Gian Thử', platform: 'shopee', shopId: '1' }, new Date(Date.now() - 86400_000))
-        return { cuoi: String(phieu.notes).split('\n').pop()!, status: phieu.status, tin: tin.filter(t => t.type === 'dispute_result').map(t => t.title), loi: kq.errors }
+    const chay = async (status: string, dong: string[], stMoi: string, maMoi: string, trackingNumber = '') => {
+        const phieu: any = { id: 'p', ...sh(status, ...dong), channelId: 'k', createdAt: new Date(), originalInvoice: 'SPE-1', customerName: 'Khách Thử', refundAmount: 1000 }, ch = cuaHangGia(phieu)
+        ;(ShopeeService.prototype as any).fetchReturns = async () => [{ returnSn: '2601010000THU01', orderSn: '1', status: stMoi, platformStatus: maMoi, items: [], needReturn: false, refundAmount: 1000, reason: 'USED', trackingNumber }]
+        const kq = await syncChannelReturns(ch.prisma, { id: 'k', name: 'Gian Thử', platform: 'shopee', shopId: '1' }, new Date(Date.now() - 86400_000))
+        return { cuoi: String(phieu.notes).split('\n').pop()!, notes: String(phieu.notes), status: phieu.status, tin: ch.tinKhieuNai().map(t => t.title), chuyenKho: ch.dem.chuyenKho, loi: kq.errors }
     }
     const J = tao('Shopee', 'JUDGING'), P = doi('Shopee', 'PROCESSING')
     let r = await chay('pending', [J], 'pending', 'PROCESSING')
@@ -221,9 +294,84 @@ async function dongBo() {
     ok('7g. không đổi gì ⇒ không thêm dòng nào', r.cuoi === 'Need return: Có', r)
     r = await chay('pending', [tao('Shopee', 'PROCESSING'), KN, 'dòng cuối'], 'pending', 'PROCESSING')
     ok('7h. đã khiếu nại mà sàn chưa đổi gì ⇒ cũng không thêm dòng nào', r.cuoi === 'dòng cuối', r)
+    r = await chay('pending', [P, KN, HANG_HU], 'rejected', 'CLOSED')
+    ok('7i. khiếu nại thắng mà hàng đã về hư ⇒ báo thắng, chuyển vào Kho Hư Hỏng đúng một lần', r.chuyenKho === 1 && r.tin.length === 2 && /Khiếu nại thắng/.test(r.tin[1]) && /đã vào Kho Hư Hỏng/.test(r.tin[0]), r)
+    r = await chay('rejected', [tao('Shopee', 'PROCESSING'), KN, HANG_HU, doi('Shopee', 'CLOSED')], 'rejected', 'CLOSED', 'SPXVN0000009')
+    ok('7k. vụ đã xong từ trước, sàn chỉ vừa cấp mã vận đơn trả ⇒ ghi mã, không báo, không chuyển kho', /Tracking: SPXVN0000009/.test(r.notes) && !r.tin.length && r.chuyenKho === 0 && !r.loi.length, r)
 }
 
-dongBo().catch(e => ok(`7. đồng bộ nổ: ${e?.stack || e}`, false)).finally(() => {
+/* 8 — lượt đồng bộ TikTok: báo và chuyển kho CHỈ khi kết cục đổi trong chính lượt đó. Luật đọc đổi làm vụ cũ bỗng đọc ra thắng / thua
+ * hàng loạt: thiếu chốt này là tràn thông báo muộn và kho tự nhúc nhích cho vụ từ tháng trước. */
+async function dongBoTikTok() {
+    const NGAY = 86400_000, VUA_XONG = new Date(Date.now() - 600_000)
+    const chay = async (status: string, dong: string[], stMoi: string, maMoi: string, tranhChap: string | null = null, o: { capNhat?: Date; chenNgang?: string; lanHai?: [string, string, string | null] } = {}) => {
+        const phieu: any = dong.length ? { id: 'p', ...tt(status, ...dong), channelId: 'k', createdAt: new Date(), originalInvoice: 'TIK-1', customerName: 'Khách Thử', refundAmount: 1000 } : {}, ch = cuaHangGia(phieu, o.chenNgang)
+        let cuaSan: [string, string, string | null] = [stMoi, maMoi, tranhChap]
+        ;(TikTokService.prototype as any).fetchReturns = async () => [{
+            returnSn: '4000000000000000001', orderSn: '1', status: cuaSan[0], platformStatus: cuaSan[1], arbitrationStatus: cuaSan[2], items: [], needReturn: true, refundAmount: 1000, reason: 'USED',
+            createTime: new Date(), updateTime: o.capNhat || VUA_XONG,
+        }]
+        const mot = () => syncChannelReturns(ch.prisma, { id: 'k', name: 'Gian Thử', platform: 'tiktok', shopId: '1' }, new Date(Date.now() - 30 * NGAY))
+        const loi = [...(await mot()).errors]
+        if (o.lanHai) { cuaSan = o.lanHai; loi.push(...(await mot()).errors) }
+        const tin = ch.tinKhieuNai(), notes = String(phieu.notes)
+        return { them: notes.slice(dong.join('\n').length).trim().split('\n').filter(Boolean), notes, status: phieu.status, tin: tin.map(t => t.title), noiDung: tin.map(t => t.message).join(' | '), chuyenKho: ch.dem.chuyenKho, loi }
+    }
+    const CHO_XU = [AWAIT, HANG_HU, KHONG_NHAN, KIEN], HUY_TT = 'RETURN_OR_REFUND_REQUEST_CANCEL', HOAN_TT = 'RETURN_OR_REFUND_REQUEST_SUCCESS', KN_TT = 'REJECT_RECEIVE_PACKAGE'
+    let r = await chay('rejected', CHO_XU, 'rejected', KN_TT, 'SUPPORT_SELLER')
+    ok('8a. TikTok xử cho shop mà mã trạng thái đứng yên ở REJECT ⇒ ghi dòng phán quyết, báo thắng, hàng hư vào Kho Hư Hỏng đúng một lần',
+        r.them.length === 1 && r.them[0]!.startsWith('[Tranh chấp TikTok] SUPPORT_SELLER') && r.chuyenKho === 1 && r.tin.length === 2 && /đã vào Kho Hư Hỏng/.test(r.tin[0]!) && r.tin[1] === '⚖️ Khiếu nại thắng — sàn xử cho shop' && /TikTok: SUPPORT_SELLER/.test(r.noiDung) && !r.loi.length, r)
+    r = await chay('rejected', CHO_XU, 'rejected', KN_TT, 'SUPPORT_SELLER', { lanHai: ['rejected', HUY_TT, 'SUPPORT_SELLER'] })
+    ok('8b. hôm sau TikTok mới huỷ vụ ⇒ ghi lại, không báo thắng lần hai, không chuyển kho lần hai', r.them.length === 2 && /REQUEST_CANCEL/.test(r.them[1]!) && r.tin.length === 2 && r.chuyenKho === 1, r)
+    r = await chay('rejected', [...CHO_XU, XU_SHOP], 'rejected', HUY_TT, 'SUPPORT_SELLER')
+    ok('8c. VỤ CŨ đã có dòng xử cho shop, hàng hư còn kẹt ⇒ lượt này chỉ ghi lại việc huỷ: 0 thông báo, 0 lần chuyển kho', r.them.length === 1 && /REQUEST_CANCEL/.test(r.them[0]!) && !r.tin.length && r.chuyenKho === 0 && !r.loi.length, r)
+    r = await chay('rejected', [AWAIT, HANG_HU, KHONG_NHAN], 'rejected', HUY_TT, null, { capNhat: new Date(Date.now() - 60 * NGAY) })
+    ok('8d. kéo tay khoảng dài gặp vụ đã đóng từ hai tháng trước ⇒ ghi lại, không báo muộn, không đụng kho', r.them.length === 1 && !r.tin.length && r.chuyenKho === 0, r)
+    r = await chay('rejected', [AWAIT, HANG_HU, KHONG_NHAN], 'rejected', HUY_TT)
+    ok('8e. shop từ chối, khách không kiện, TikTok vừa huỷ vụ ⇒ giờ mới báo thắng và chuyển kho', r.chuyenKho === 1 && r.tin.length === 2 && r.tin[1] === '⚖️ Khiếu nại thắng — vụ đã đóng, khách không được hoàn tiền', r)
+    for (const [ten, dong] of [['trên Seller Center', [AWAIT, HANG_HU]], ['qua app', [AWAIT, HANG_HU, TC_TT]]] as const) {
+        r = await chay('approved', [...dong], 'rejected', KN_TT)
+        ok(`8f. shop vừa từ chối nhận hàng (${ten}) ⇒ CHƯA phải thắng: không báo, không chuyển kho, khách còn kiện được`, r.status === 'rejected' && r.them.length === 1 && !r.tin.length && r.chuyenKho === 0, r)
+    }
+    r = await chay('rejected', CHO_XU, 'refunded', HOAN_TT, 'SUPPORT_BUYER')
+    ok('8g. TikTok xử cho khách và hoàn tiền luôn ⇒ báo thua một lần, nhắc hàng hư, không chuyển kho', r.status === 'refunded' && r.tin.length === 1 && /bị từ chối — sàn đã hoàn tiền/.test(r.tin[0]!) && /Vỡ, hư hỏng/.test(r.noiDung) && r.chuyenKho === 0, r)
+    r = await chay('rejected', CHO_XU, 'rejected', KN_TT, 'SUPPORT_BUYER')
+    ok('8h. xử cho khách mà mã còn đứng ở REJECT ⇒ báo THUA, không đọc mã REJECT ra thành thắng', r.tin.length === 1 && r.tin[0] === '⚖️ Khiếu nại bị từ chối — sàn xử cho khách' && /khiếu nại lại/.test(r.noiDung) && r.chuyenKho === 0, r)
+    r = await chay('refunded', [...CHO_XU, XU_KHACH, HOAN], 'refunded', 'RETURN_OR_REFUND_REQUEST_COMPLETE', 'SUPPORT_BUYER')
+    ok('8i. vụ thua đã hoàn tiền, TikTok chỉ chốt nốt COMPLETE ⇒ ghi lại, không báo nữa', r.them.length === 1 && !r.tin.length && r.chuyenKho === 0, r)
+    r = await chay('rejected', CHO_XU, 'rejected', KN_TT, 'SUPPORT_SELLER', { chenNgang: '[Nhận hàng hoàn] 09:00 01/01/2027 — Nguyên vẹn' })
+    ok('8k. trạm quay vừa ghi vào phiếu giữa lúc đồng bộ ⇒ không đè mất dòng của trạm, không báo, không chuyển kho; lượt sau làm', r.them.length === 1 && /Nguyên vẹn/.test(r.them[0]!) && !r.tin.length && r.chuyenKho === 0, r)
+    r = await chay('', [], 'rejected', KN_TT, 'SUPPORT_SELLER', { lanHai: ['rejected', HUY_TT, 'SUPPORT_SELLER'] })
+    ok('8l. vụ mới thấy lần đầu đã xử xong ⇒ ghi sẵn phán quyết lúc tạo; lượt sau không tưởng là kết cục vừa đổi', /\n\[Tranh chấp TikTok\] SUPPORT_SELLER/.test(r.notes) && /REQUEST_CANCEL/.test(r.notes) && !r.tin.length && !r.loi.length, r)
+    r = await chay('pending', [CHO_DUYET], 'pending', 'REQUEST_REJECTED')
+    ok('8m. shop từ chối, TikTok báo bằng tên mới (quy đổi vẫn «pending») ⇒ vẫn ghi lại', r.them.length === 1 && /REQUEST_REJECTED/.test(r.them[0]!) && !r.tin.length, r)
+    r = await chay('approved', [AWAIT], 'approved', 'BUYER_SHIPPED_ITEM')
+    ok('8n. vụ chưa ai khiếu nại đổi bước trung gian ⇒ như cũ, không thêm dòng', !r.them.length && !r.tin.length, r)
+}
+
+/* 9 — trạm quay nhận hàng hoàn KHÔNG nguyên vẹn: TikTok đã xử cho shop thì vào Kho Hư Hỏng ngay, chưa thì báo đúng tình trạng khiếu nại */
+async function tramQuay() {
+    const { default: router } = await import('../src/routes/onlineOrders')
+    const xuLy = (router as any).stack.find((l: any) => l.route?.path === '/returns/nhan-hang-hoan' && l.route.methods.post).route.stack.slice(-1)[0].handle
+    const nhan = async (tinhTrang: string, ...dong: string[]) => {
+        const phieu: any = { id: 'p', ...tt('rejected', ...dong), originalInvoice: 'TIK-1', items: [] }, ch = cuaHangGia(phieu)
+        let ra: any = null
+        await xuLy({ storePrisma: ch.prisma, body: { ma: 'SPXVN0000009', tinhTrang }, user: {}, query: {} }, { status() { return this }, json: (x: any) => { ra = x } })
+        return { ok: ra?.success, choKhieuNai: ra?.data?.choKhieuNai, chuyenKho: ch.dem.chuyenKho, tin: ch.tinKhieuNai().map(t => `${t.title} · ${t.message}`).join(' | '), cuoi: String(phieu.notes).split('\n').pop(), loi: ra?.error }
+    }
+    let r = await nhan('vo_hu_hong', AWAIT, KHONG_NHAN, KIEN, XU_SHOP)
+    ok('9a. hàng về SAU khi TikTok xử cho shop ⇒ vào Kho Hư Hỏng ngay, không giục khiếu nại', r.ok && r.chuyenKho === 1 && r.choKhieuNai === false && /đã vào Kho Hư Hỏng/.test(r.tin) && /\[Nhận hàng hoàn\].*Vỡ, hư hỏng/.test(r.cuoi!), r)
+    for (const [ten, dong, cau] of [['mới từ chối', [KHONG_NHAN], 'khách chưa kiện lên sàn'], ['khách đang kiện', [KHONG_NHAN, KIEN], 'đang chờ sàn phân xử']] as const) {
+        r = await nhan('vo_hu_hong', AWAIT, ...dong)
+        ok(`9b. hàng về lúc ${ten} ⇒ chưa vào kho; nói đang chờ kết quả, không giục «khiếu nại ngay»`, r.ok && r.chuyenKho === 0 && r.choKhieuNai === true && /Chờ kết quả khiếu nại/.test(r.tin) && r.tin.includes(cau) && !/khiếu nại ngay|CHƯA khiếu nại/.test(r.tin), r)
+    }
+    r = await nhan('vo_hu_hong', AWAIT)
+    ok('9c. chưa từ chối, chưa ai kiện ⇒ giục khiếu nại như cũ', r.chuyenKho === 0 && r.choKhieuNai === true && /Cần khiếu nại/.test(r.tin) && /CHƯA khiếu nại/.test(r.tin) && /khiếu nại ngay kèm video/.test(r.tin), r)
+    r = await nhan('nguyen_ven', AWAIT, KHONG_NHAN, KIEN, XU_SHOP)
+    ok('9d. hàng nguyên vẹn ⇒ không vào Kho Hư Hỏng dù khiếu nại thắng', r.ok && r.chuyenKho === 0 && !r.tin, r)
+}
+
+dongBo().then(dongBoTikTok).then(tramQuay).catch(e => ok(`7–9. nổ: ${e?.stack || e}`, false)).finally(() => {
     console.log(`\n${hong === 0 ? '✅' : '❌'} ${dat} đạt, ${hong} hỏng\n`)
     process.exit(hong > 0 ? 1 : 0)
 })

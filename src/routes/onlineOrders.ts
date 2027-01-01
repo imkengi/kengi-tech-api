@@ -24,6 +24,7 @@ import { lyDoSanXacDinhLai } from '../lib/lyDoTraHang'
 import { coHan } from '../lib/coHan'
 import { anBiMatKenh, anBiMatKenhCuaDon } from '../lib/kenhAnToan'
 import { ketCucVuTra, demTheoKetCuc, trangTheoKetCuc, laKetCucVuTra } from '../lib/ketCucVuTra'
+import { vongKhieuNai } from '../lib/viecVuTra'
 import { laLoiTikTokGioiHan } from '../lib/congTaiChinhTikTok'
 import { NEN_TANG_MII as M_MII, maTepTuLink as maTepTuLinkMii } from '../lib/miiShopee'
 
@@ -4804,6 +4805,7 @@ router.get('/returns/list', authMiddleware, requirePermission('online_orders.vie
                 order: orderMap.get(r.originalInvoice) || null,
                 ketCuc: kc.ketCuc,
                 ketCucChiTiet: kc.chiTiet,
+                vongKhieuNai: vongKhieuNai(r.notes),   // từng lượt khiếu nại — web hiện y nguyên, không tự đọc ghi chú
             }
         })
 
@@ -5212,8 +5214,9 @@ router.post('/returns/nhan-hang-hoan', authMiddleware, requirePermission('packin
                     }
                 } else {
                     choKhieuNai = true
-                    await baoHangHoanHu(prisma, `⚖️ Cần khiếu nại: hàng hoàn ${nhanTT} — ${phieu.code}`,
-                        `Đơn ${phieu.originalInvoice} · ${moTaKhieuNai(notesMoi, phieu.status === 'refunded')}. Hàng chỉ vào Kho Hư Hỏng khi khiếu nại thắng — khiếu nại ngay kèm video mở hàng${tenVideo ? ` ${tenVideo}` : ''}. Đã đưa vào Việc cần làm.`)
+                    const daCai = kq?.loai === 'cho'   // đang chờ kết quả rồi thì đừng giục «khiếu nại ngay»
+                    await baoHangHoanHu(prisma, `⚖️ ${daCai ? 'Chờ kết quả khiếu nại' : 'Cần khiếu nại'}: hàng hoàn ${nhanTT} — ${phieu.code}`,
+                        `Đơn ${phieu.originalInvoice} · ${moTaKhieuNai(notesMoi, phieu.status === 'refunded')}. Hàng chỉ vào Kho Hư Hỏng khi khiếu nại thắng — ${daCai ? 'giữ' : 'khiếu nại ngay kèm'} video mở hàng${tenVideo ? ` ${tenVideo}` : ''}${daCai ? ' làm bằng chứng' : ''}. Đã đưa vào Việc cần làm.`)
                 }
             }
             res.json({ success: true, data: { ghiVao: 'phieu', ma: phieu.code, tinhTrang: nhanTT, choKhieuNai, khoHu, khoHoan } })
