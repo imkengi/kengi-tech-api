@@ -214,7 +214,7 @@ export async function goiGeminiTaiLieu(key: string, parts: any[]): Promise<{ tex
         }
         if (res.status === 429 || res.status >= 500) tamThoi = true
         // Key sai thì đổi model cũng vô ích
-        if (res.status === 400 && /api key/i.test(String(data?.error?.message || ''))) throw new LoiAiTaiLieu('Key Gemini của cửa hàng không hợp lệ — vào Hệ Thống → Cài Đặt, tab Trợ lý AI để sửa', false, true)
+        if (res.status === 400 && /api key/i.test(String(data?.error?.message || ''))) throw new LoiAiTaiLieu('Key Gemini của cửa hàng không hợp lệ — vào Hệ Thống → Cài Đặt, mục AI để sửa', false, true)
         vet.push(`${model}: ${res.status} ${String(data?.error?.message || '').slice(0, 100)}`)
     }
     throw new LoiAiTaiLieu(`Gemini không đọc được tài liệu: ${vet.join('; ')}`, tamThoi)
@@ -225,7 +225,7 @@ export async function goiGeminiTaiLieu(key: string, parts: any[]): Promise<{ tex
  * Ném LoiAiTaiLieu khi không đọc được (thiếu key, loại không hỗ trợ, Gemini hỏng).
  */
 export async function docTaiLieuAi(key: string, buf: Buffer, mime: string, ten: string, ghiChu: string): Promise<KetQuaAi & { chu: string }> {
-    if (!key) throw new LoiAiTaiLieu('Cửa hàng chưa có key Gemini — vào Hệ Thống → Cài Đặt, tab Trợ lý AI để nhập (miễn phí ở aistudio.google.com/apikey)', false, true)
+    if (!key) throw new LoiAiTaiLieu('Cửa hàng chưa có key Gemini — vào Hệ Thống → Cài Đặt, mục AI để nhập (miễn phí ở aistudio.google.com/apikey)', false, true)
     const cach = cachGuiAi(mime, ten, buf.length)
     if (!cach.kieu) throw new LoiAiTaiLieu(cach.lyDo || 'Không đọc được loại tệp này')
     let nguon = ''

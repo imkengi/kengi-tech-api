@@ -103,7 +103,7 @@ router.post('/chat', authMiddleware, async (req: AuthRequest, res: Response) => 
     const key = await layKeyAi(prisma)
     const apiKey = key.gemini
     if (!apiKey && !key.deepseek) {
-        res.status(503).json({ success: false, error: 'Trợ lý AI chưa cấu hình — vào Cài đặt → Trợ lý AI để nhập Gemini API Key (chỉ admin)' })
+        res.status(503).json({ success: false, error: 'Trợ lý AI chưa cấu hình — vào Cài đặt › AI để nhập Gemini API Key (chỉ admin)' })
         return
     }
 

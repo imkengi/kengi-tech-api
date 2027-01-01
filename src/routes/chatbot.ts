@@ -188,7 +188,7 @@ export function loiAiChoNguoiDung(e: any): string {
     if (e instanceof LoiGeminiHetTien) return LoiGeminiHetTien.CAU
     if (e instanceof LoiGeminiTamThoi) return 'AI đang quá tải / hết hạn mức — thử lại sau ít phút'
     const s = String(e?.message || e)
-    if (/\b(401|403)\b|API key not valid|PERMISSION_DENIED/i.test(s)) return 'Key AI của cửa hàng sai hoặc đã bị khoá — kiểm tra ở Cài đặt › Trợ lý AI'
+    if (/\b(401|403)\b|API key not valid|PERMISSION_DENIED/i.test(s)) return 'Key AI của cửa hàng sai hoặc đã bị khoá — kiểm tra ở Cài đặt › AI'
     return `AI lỗi: ${s.slice(0, 200)}`
 }
 
@@ -216,7 +216,7 @@ async function xuLyTin(prisma: any, schema: string, storeCode: string, shop: Don
     const kenh = await kenhCuaShop(prisma, shop)
     const key = await layKeyAi(prisma)
     if (!key.gemini && !key.deepseek) {
-        return { ...nen, traLoi: TRA_LOI_DU_PHONG, canNhanVien: true, sanPham, congCu: [], loi: 'Cửa hàng chưa cài key AI — admin vào Cài đặt → Trợ lý AI nhập Gemini API Key' }
+        return { ...nen, traLoi: TRA_LOI_DU_PHONG, canNhanVien: true, sanPham, congCu: [], loi: 'Cửa hàng chưa cài key AI — admin vào Cài đặt › AI nhập Gemini API Key' }
     }
     let kq: Awaited<ReturnType<typeof chayAgent>>
     try {

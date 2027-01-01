@@ -289,7 +289,7 @@ async function main() {
     // từ chối TRƯỚC khi mở lượt
     const soLuotTruoc = kho._luot.length
     const eKey = await nem(() => chayNhanVienAi({}, 'ke-toan', { ...chung, layKey: async () => ({ gemini: '', deepseek: '' }), chay: chayGia({ goi: [], reply: '' }) }))
-    dung('[7] chưa có key ⇒ 503, không mở lượt', eKey instanceof LoiNhanVienAi && eKey.status === 503 && /Cài đặt › Trợ lý AI/.test(eKey.message) && kho._luot.length === soLuotTruoc)
+    dung('[7] chưa có key ⇒ 503, không mở lượt', eKey instanceof LoiNhanVienAi && eKey.status === 503 && /Cài đặt › AI nhập/.test(eKey.message) && kho._luot.length === soLuotTruoc)
     const eQuyen = await nem(() => chayNhanVienAi({}, 'thu-kho', { ...chung, tools: [congCuGia('reorder_plan', {})], biChan: new Set(['reorder_plan']), chay: chayGia({ goi: [], reply: '' }) }))
     dung('[7] không còn công cụ nào ⇒ 403, không mở lượt', eQuyen instanceof LoiNhanVienAi && eQuyen.status === 403 && kho._luot.length === soLuotTruoc)
     const eMa = await nem(() => chayNhanVienAi({}, 'giam-doc', { ...chung, chay: chayGia({ goi: [], reply: '' }) }))

@@ -1205,7 +1205,7 @@ export async function chayNhanVienAi(prisma: any, ma: string, o: TuyChonChay): P
     const kho = o.kho ?? khoSql(prisma)
     const key = await (o.layKey ?? layKeyAi)(prisma)
     if (!key.gemini && !key.deepseek) {
-        throw new LoiNhanVienAi(503, 'Chưa cấu hình key AI — chủ cửa hàng vào Cài đặt › Trợ lý AI nhập key Gemini.')
+        throw new LoiNhanVienAi(503, 'Chưa cấu hình key AI — chủ cửa hàng vào Cài đặt › AI nhập key Gemini.')
     }
     const tienIch = o.tienIch ?? await tienIchCuaHang(o.storeCode).catch(() => [] as string[])
     const goc = boCongCuNhanVien(nv, { biChan: o.biChan, tienIch, tools: o.tools })

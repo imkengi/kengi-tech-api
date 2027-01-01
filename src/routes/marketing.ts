@@ -504,13 +504,13 @@ router.post('/generate', authMiddleware, requireRole(...QUAN_LY), async (req: Au
             return res.status(401).json({ success: false, error: 'Token Facebook hết hạn — kết nối lại fanpage trước khi lên content.', code: 'FB_TOKEN_EXPIRED' })
         }
 
-        // Key Gemini riêng từng cửa hàng (Cài đặt → Trợ lý AI) → fallback env; DeepSeek dự phòng
+        // Key Gemini riêng từng cửa hàng (Cài đặt › AI) → fallback env; DeepSeek dự phòng
         const key = await layKeyAi(prisma)
         const apiKey = key.gemini
         if (!apiKey && !key.deepseek) {
             return res.status(503).json({
                 success: false,
-                error: 'Chưa cấu hình Gemini API Key — vào kengi.vn → Cài đặt → Trợ lý AI để nhập (chỉ admin).',
+                error: 'Chưa cấu hình Gemini API Key — vào kengi.vn → Cài đặt → AI để nhập (chỉ admin).',
             })
         }
 

@@ -39,9 +39,8 @@ export class LoiGeminiTamThoi extends Error {
  *  chuyển sang DeepSeek y như hết hạn mức ("hết hạn mức thì đổi qua DeepSeek"), nhưng KHÔNG tự khỏi: chờ / thử lại vô ích,
  *  phải nạp tiền hoặc đổi key ⇒ cron không hẹn chạy lại, chỗ hiện lỗi phải xét lớp này TRƯỚC LoiGeminiTamThoi. */
 export class LoiGeminiHetTien extends LoiGeminiTamThoi {
-    /** Câu cho người dùng, không kèm chi tiết kỹ thuật. Key DeepSeek chỉ nhập được ở Marketing Studio (tab Trợ lý AI của
-     *  trang Cài đặt chỉ có ô Gemini). */
-    static readonly CAU = 'Key Gemini của cửa hàng đã HẾT TIỀN (Google báo hết tín dụng trả trước) — nạp thêm ở AI Studio (ai.studio/projects), đổi key Gemini khác ở Cài đặt › Trợ lý AI, hoặc thêm key DeepSeek dự phòng ở mục AI & MCP (Marketing Studio)'
+    /** Câu cho người dùng, không kèm chi tiết kỹ thuật. Cả hai khoá nhập ở Cài đặt › AI (gom 01/01/2027). */
+    static readonly CAU = 'Key Gemini của cửa hàng đã HẾT TIỀN (Google báo hết tín dụng trả trước) — nạp thêm ở AI Studio (ai.studio/projects), đổi key Gemini khác hoặc thêm key DeepSeek dự phòng ở Cài đặt › AI'
     constructor(chiTiet: string) { super(`${LoiGeminiHetTien.CAU}. (${chiTiet})`) }
 }
 /* Google báo hết tiền / chưa bật thanh toán. Thường là HTTP 402 ("Your prepayment credits are depleted…"); dò thêm chữ cho
@@ -220,7 +219,7 @@ async function callGemini(contents: any[], apiKey: string, systemPrompt: string,
     }
     const chiTiet = vet.slice(-8).join('; ')
     if (hetNgay && !hetKhac)
-        throw new LoiGeminiTamThoi(`Key Gemini đã dùng hết hạn mức NGÀY (gói miễn phí) — Google làm mới khoảng 14:00 giờ VN. Thêm key DeepSeek dự phòng (mục AI & MCP) để tác vụ vẫn chạy, hoặc bật thanh toán cho key Gemini. (${chiTiet})`)
+        throw new LoiGeminiTamThoi(`Key Gemini đã dùng hết hạn mức NGÀY (gói miễn phí) — Google làm mới khoảng 14:00 giờ VN. Thêm key DeepSeek dự phòng (Cài đặt › AI) để tác vụ vẫn chạy, hoặc bật thanh toán cho key Gemini. (${chiTiet})`)
     if (coTamThoi) throw new LoiGeminiTamThoi(`Gemini đang quá tải hoặc hết hạn mức ở mọi model đã thử — lỗi TẠM THỜI, thử lại sau ít phút. (${chiTiet})`)
     throw new Error(`Không model Gemini nào dùng được với key này. (${chiTiet})`)
 }

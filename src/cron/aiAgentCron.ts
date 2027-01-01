@@ -76,7 +76,7 @@ export async function chayMotJob(
 
     try {
         const key = await layKeyAi(storePrisma)
-        if (!key.gemini && !key.deepseek) throw new Error('Chưa cấu hình key AI — nhập key Gemini (và key DeepSeek dự phòng) ở mục AI & MCP')
+        if (!key.gemini && !key.deepseek) throw new Error('Chưa cấu hình key AI — nhập key Gemini (và key DeepSeek dự phòng) ở Cài đặt › AI')
 
         const actor = await layActor(storePrisma)
         const ctx: ToolCtx = {

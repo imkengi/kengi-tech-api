@@ -2217,7 +2217,7 @@ export async function vietLoiBaiFb(ctx: NgCanhFb, b: { sku: string }): Promise<a
     let model = ''
     const goiAi: GoiAi = ctx.goiAi || (async (deBai, huongDan) => {
         const key = (await layKeyAi(ctx.prisma)).gemini
-        if (!key) throw new ToolError('Cửa hàng chưa có key AI (Gemini) — quản trị nhập ở Hệ Thống → Cài Đặt, tab «Trợ lý AI» rồi thử lại.')
+        if (!key) throw new ToolError('Cửa hàng chưa có key AI (Gemini) — quản trị nhập ở Hệ Thống → Cài Đặt, mục «AI» rồi thử lại.')
         const r = await goiGemini(key, deBai, huongDan)
         model = r.model
         return r.text

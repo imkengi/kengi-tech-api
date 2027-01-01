@@ -266,7 +266,7 @@ Chỉ trả về MỘT đối tượng JSON đúng khuôn, không giải thích:
 async function goiAiCuaHang(prisma: any): Promise<GoiAi> {
     const key = await layKeyAi(prisma)
     if (!key.gemini && !key.deepseek) {
-        throw new LoiDacDiem(400, 'Cửa hàng chưa có key AI — admin vào Hệ Thống → Cài Đặt, tab Trợ lý AI nhập key Gemini (lấy miễn phí ở aistudio.google.com/apikey)', true)
+        throw new LoiDacDiem(400, 'Cửa hàng chưa có key AI — admin vào Hệ Thống → Cài Đặt, mục AI nhập key Gemini (lấy miễn phí ở aistudio.google.com/apikey)', true)
     }
     return async (deBai, huongDan) => {
         let loiGemini: any = null

@@ -185,8 +185,8 @@ async function main() {
     try { await chay('K12') } catch (e) { loi = e }
     kiem('402 ⇒ LoiGeminiHetTien, vẫn là LoiGeminiTamThoi (để chayAgent chuyển được DeepSeek)', loi instanceof LoiGeminiHetTien && loi instanceof LoiGeminiTamThoi && loi.tamThoi === true, loi?.message)
     kiem('402 ⇒ đúng 1 lần gọi: không thử lại, không đổi model (thanh toán tính theo project)', daGoi.length === 1, daGoi.map(g => g.model))
-    kiem('câu báo: HẾT TIỀN, nạp ở AI Studio, đổi key ở Cài đặt › Trợ lý AI, key DeepSeek ở mục AI & MCP — KHÔNG "thử lại sau"',
-        /HẾT TIỀN/.test(loi?.message) && /AI Studio/.test(loi?.message) && /Cài đặt › Trợ lý AI/.test(loi?.message) && /DeepSeek dự phòng ở mục AI & MCP/.test(loi?.message) && !/thử lại sau/.test(loi?.message), loi?.message)
+    kiem('câu báo: HẾT TIỀN, nạp ở AI Studio, đổi key hoặc thêm DeepSeek ở Cài đặt › AI — KHÔNG "thử lại sau"',
+        /HẾT TIỀN/.test(loi?.message) && /AI Studio/.test(loi?.message) && /DeepSeek dự phòng ở Cài đặt › AI/.test(loi?.message) && !/thử lại sau/.test(loi?.message), loi?.message)
     kiem('câu cho người dùng (LoiGeminiHetTien.CAU) không lẫn chữ Anh của Google; câu đầy đủ giữ chi tiết để soi', /HẾT TIỀN/.test(LoiGeminiHetTien.CAU) && !/prepayment|billing/i.test(LoiGeminiHetTien.CAU) && /HTTP 402 — Your prepayment credits/.test(loi?.message))
     daGoi.length = 0
     kichBan = () => traLoi('đã nạp tiền')

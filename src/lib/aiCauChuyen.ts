@@ -181,7 +181,7 @@ export async function vietCauChuyen(prisma: any, sp: SanPhamTruyen, nd: NoiDungS
 export async function vietTruyenAi(prisma: any, sp: SanPhamTruyen, nd: NoiDungSoat | null, cu: Truyen[] = [], nhatKy?: string[]) {
     const moTa = String(sp.moTa || '').slice(0, 8000)
     const key = await layKeyAi(prisma)
-    if (!key.gemini && !key.deepseek) throw new LoiAiSoat('Chưa có key AI — vào Hệ Thống → Cài Đặt, tab Trợ lý AI nhập key Gemini (miễn phí ở aistudio.google.com/apikey).', false, true)
+    if (!key.gemini && !key.deepseek) throw new LoiAiSoat('Chưa có key AI — vào Hệ Thống → Cài Đặt, mục AI nhập key Gemini (miễn phí ở aistudio.google.com/apikey).', false, true)
     const deBai = [
         `Tên sản phẩm: ${sp.ten}`, `Mã (SKU): ${sp.sku || '—'}`,
         sp.thuongHieu ? `Hãng: ${sp.thuongHieu}` : '', sp.nhom ? `Nhóm hàng: ${sp.nhom}` : '',

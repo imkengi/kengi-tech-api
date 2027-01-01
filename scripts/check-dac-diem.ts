@@ -241,7 +241,7 @@ async function main() {
         const cuGem = process.env.GEMINI_API_KEY, cuDs = process.env.DEEPSEEK_API_KEY
         delete process.env.GEMINI_API_KEY; delete process.env.DEEPSEEK_API_KEY
         const e = await nem(() => rutDacDiemBangAi(prismaGia(), sp))
-        dung('D13 cửa hàng chưa có key AI ⇒ 400 + cờ khongCoKey, chỉ đường Cài đặt', e instanceof LoiDacDiem && e.status === 400 && e.khongCoKey && /Trợ lý AI/.test(e.message), e?.message)
+        dung('D13 cửa hàng chưa có key AI ⇒ 400 + cờ khongCoKey, chỉ đường Cài đặt', e instanceof LoiDacDiem && e.status === 400 && e.khongCoKey && /Cài Đặt, mục AI nhập/.test(e.message), e?.message)
         if (cuGem !== undefined) process.env.GEMINI_API_KEY = cuGem
         if (cuDs !== undefined) process.env.DEEPSEEK_API_KEY = cuDs
 
