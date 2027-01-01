@@ -134,8 +134,8 @@ export function auditLoggerMiddleware(req: AuthRequest, res: Response, next: Nex
     // Capture original res.json to log after success
     const originalJson = res.json.bind(res)
     res.json = function (body: any) {
-        // Only log successful operations
-        if (res.statusCode >= 200 && res.statusCode < 400) {
+        // Only log successful operations. `daCo` = quầy gửi lại một phiếu bán đã ghi, máy chủ chỉ trả lại phiếu đó: không có gì mới
+        if (res.statusCode >= 200 && res.statusCode < 400 && body?.data?.daCo !== true) {
             const prisma = req.storePrisma
             if (prisma) {
                 const action = getAction(req.method)

@@ -54,7 +54,7 @@ export function chuBoPhieu(b: { receiptNumber: string; luc: string; boLuc: strin
 interface PhieuDeSo {
     total?: number | null
     customerId?: string | null
-    items?: { productId?: string | null; quantity?: number | null; unitPrice?: number | null }[]
+    items?: { productId?: string | null; quantity?: number | null; unitPrice?: number | null; lineTotal?: number | null }[]
 }
 
 /**
@@ -65,21 +65,22 @@ interface PhieuDeSo {
  *
  * Nhầm chiều ngược lại còn hại hơn: phiếu GỬI LẠI mà bảo là phiếu khác thì máy lấy số mới ⇒ ghi HAI phiếu. Nên chỉ so thứ đường bán hàng
  * lưu y như máy gửi và về sau không ai sửa. KHÔNG so: giờ bán (máy chủ kéo giờ tương lai về giờ của nó), trạng thái, đã thu, tên khách,
- * ghi chú, số lượng theo đơn vị gốc. `doi` = thứ đã đổi SAU khi ghi, không tính là khác — xem laPhieuDaGhi.
+ * ghi chú, số lượng theo đơn vị gốc. `doi` = thứ đã đổi SAU khi ghi, không tính là khác — xem laPhieuDaGhi; `tienDong` = so thêm thành tiền
+ * từng dòng (lib/luotBan.ts).
  */
-export function cungMotPhieu(daCo: PhieuDeSo, gui: PhieuDeSo, doi: { khachMat?: boolean; gop?: Map<string, string> } = {}): boolean {
+export function cungMotPhieu(daCo: PhieuDeSo, gui: PhieuDeSo, doi: { khachMat?: boolean; gop?: Map<string, string>; tienDong?: boolean } = {}): boolean {
     const gop = doi.gop ?? new Map<string, string>()
     const maDich = new Set(gop.values())
     const cacDong = (p: PhieuDeSo) => (p.items ?? []).map((i) => {
         const ma = gop.get(String(i.productId)) ?? String(i.productId)
         // gộp mã nhân số lượng, chia đơn giá của dòng đã ghi ⇒ mã dính tới gộp thì chỉ so mã
-        return maDich.has(ma) ? { ma, sl: 0, gia: 0 } : { ma, sl: Number(i.quantity), gia: Number(i.unitPrice) }
-    }).sort((x, y) => (x.ma === y.ma ? x.sl - y.sl || x.gia - y.gia : x.ma < y.ma ? -1 : 1))
+        return maDich.has(ma) ? { ma, sl: 0, gia: 0, tien: 0 } : { ma, sl: Number(i.quantity), gia: Number(i.unitPrice), tien: doi.tienDong ? Number(i.lineTotal) || 0 : 0 }
+    }).sort((x, y) => (x.ma === y.ma ? x.sl - y.sl || x.gia - y.gia || x.tien - y.tien : x.ma < y.ma ? -1 : 1))
     const a = cacDong(daCo), b = cacDong(gui)
     return Math.abs((Number(daCo.total) || 0) - (Number(gui.total) || 0)) < 1
         && (!!doi.khachMat || (daCo.customerId || null) === (gui.customerId || null))
         && a.length === b.length
-        && a.every((x, i) => x.ma === b[i].ma && x.sl === b[i].sl && Math.abs(x.gia - b[i].gia) < 1)
+        && a.every((x, i) => x.ma === b[i].ma && x.sl === b[i].sl && Math.abs(x.gia - b[i].gia) < 1 && Math.abs(x.tien - b[i].tien) < 1)
 }
 
 /**
@@ -88,8 +89,8 @@ export function cungMotPhieu(daCo: PhieuDeSo, gui: PhieuDeSo, doi: { khachMat?: 
  *   - khách trên phiếu không còn (xoá, dọn trùng): khoá ngoại SET NULL ⇒ phiếu đã ghi mất khách.
  * Đọc hỏng thì ném — chưa biết thì đừng kết luận, máy gửi lại sau.
  */
-export async function laPhieuDaGhi(prisma: any, daCo: PhieuDeSo, gui: PhieuDeSo): Promise<boolean> {
-    if (cungMotPhieu(daCo, gui)) return true
+export async function laPhieuDaGhi(prisma: any, daCo: PhieuDeSo, gui: PhieuDeSo, tienDong = false): Promise<boolean> {
+    if (cungMotPhieu(daCo, gui, { tienDong })) return true
     const khachMat = !!gui.customerId && gui.customerId !== daCo.customerId
         && !(await prisma.customer.findUnique({ where: { id: gui.customerId }, select: { id: true } }))
     const ma = [...(daCo.items ?? []), ...(gui.items ?? [])].map((i) => String(i.productId))
@@ -101,5 +102,5 @@ export async function laPhieuDaGhi(prisma: any, daCo: PhieuDeSo, gui: PhieuDeSo)
         // con trỏ gộp vòng tròn / đứt ⇒ không lần ra mã nào thành mã nào: coi mọi mã như nhau, chỉ còn so số dòng
         gop = new Map(ma.map((id) => [id, '']))
     }
-    return cungMotPhieu(daCo, gui, { khachMat, gop })
+    return cungMotPhieu(daCo, gui, { khachMat, gop, tienDong })
 }

@@ -44,7 +44,7 @@ import { moTaLoi } from '../lib/gomLoi'
 import { lienQuanHoaDon } from '../lib/chungTuPhieuTra'
 import { hoaDonCuaKhach, mstHopLe } from '../lib/hoaDonKhach'
 import { traMst } from '../lib/traMst'
-import { docDauHuy } from '../lib/nguonPhieu'
+import { docDauHuy, soPhieuSuaThanh } from '../lib/nguonPhieu'
 import { dongSauGiam, laPhieuGiamGia, nguonPhieuTra, phanGiamKhiTra, PHIEU_TRA_KHONG_TINH, sqlTiktokChuaHoan, tiktokChuaHoan } from '../lib/traHangPhieu'
 import { coTenTrenHoaDon, daGiamTruoc, dongDieuChinh, dongGiamGia, tenSoSanh, type MonTra } from '../lib/dongDieuChinh'
 import { tienGiamGiaPhieu } from '../lib/autoJournal'
@@ -2657,12 +2657,6 @@ function lucTuDauHuy(s: string | null | undefined): Date | null {
     if (!m) return null
     const d = new Date(Date.UTC(+m[5], +m[4] - 1, +m[3], +m[1] - 7, +m[2]))
     return isNaN(d.getTime()) ? null : d
-}
-
-/** Số phiếu MỚI khi phiếu bị huỷ vì "Cập nhật phiếu" (ghi chú `[Cập nhật] → <số mới>`, transactions.ts). Không có ⇒ null. */
-function soPhieuSuaThanh(notes: string | null | undefined): string | null {
-    const ds = [...String(notes || '').matchAll(/\[Cập nhật\] → (\S+)/g)]
-    return ds.length ? ds[ds.length - 1][1] : null
 }
 
 /** VÌ SAO phiếu bán bị huỷ — đọc dấu các đường huỷ để lại trên ghi chú phiếu:

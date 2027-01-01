@@ -2,7 +2,7 @@ import { Router, Request, Response } from 'express'
 import { authMiddleware, AuthRequest, getBranchId } from '../middleware/auth'
 import { requireRole } from '../middleware/roleMiddleware'
 import { thuNoKhach, huyDongThuNo, loiThuNoChoHttp, RX_DONG_PHIEU_THU } from '../lib/thuNoKhach'
-import { khachNoTheoKiotViet } from '../lib/noKhachKiotViet'
+import { khachNoTheoKiotViet, noTheoKiotViet } from '../lib/noKhachKiotViet'
 import { maTuDongTraNoKV } from '../lib/phieuThuKiotViet'
 
 const router = Router()
@@ -350,6 +350,8 @@ router.delete('/:id', authMiddleware, requireRole('admin', 'manager', 'superadmi
             }
         }
 
+        // Số dư do KiotViet đặt lại sau khi ghi dòng này thì không còn chứa nó: chỉ trừ tới 0, đừng bịa ra khoản trả trước
+        const chiToi0 = await noTheoKiotViet(prisma, entry.customerId, entry.createdAt)
         await prisma.$transaction(async (tx) => {
             await tx.debtEntry.delete({ where: { id: entry.id } })
             const customer = await tx.customer.findUnique({
@@ -357,8 +359,8 @@ router.delete('/:id', authMiddleware, requireRole('admin', 'manager', 'superadmi
                 select: { debt: true },
             })
             if (!customer) return // customer already deleted — nothing to adjust
-            /* Xoá dòng 'debt' thì bớt nợ, xoá 'payment'/'return' thì trả nợ lại. Dùng cộng/trừ
-             * nguyên tử rồi kẹp ≥ 0 — cùng lý do với đường tạo dòng ở trên. */
+            /* Xoá dòng 'debt' thì bớt nợ, xoá 'payment'/'return' thì trả nợ lại. Cộng/trừ nguyên tử, âm = khách trả trước
+             * như đường tạo dòng ở trên: kẹp về 0 là mất phần khách đã trả (01/01/2027). */
             const sau = await tx.customer.update({
                 where: { id: entry.customerId },
                 data: entry.type === 'debt'
@@ -366,7 +368,7 @@ router.delete('/:id', authMiddleware, requireRole('admin', 'manager', 'superadmi
                     : { debt: { increment: entry.amount } },
                 select: { debt: true },
             })
-            if ((Number(sau?.debt) || 0) < 0) {
+            if (chiToi0 && (Number(sau?.debt) || 0) < 0) {
                 await tx.customer.update({ where: { id: entry.customerId }, data: { debt: 0 } })
             }
         })

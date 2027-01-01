@@ -181,6 +181,12 @@ export function docDauHuy(notes: string | null | undefined): { luc: string; nguo
     return m ? { luc: m[1], nguoi: m[2].trim(), lyDo: (m[3] || '').trim() } : null
 }
 
+/** Số phiếu MỚI khi phiếu bị huỷ vì "Cập nhật phiếu" (ghi chú `[Cập nhật] → <số mới>`, transactions.ts). Không có ⇒ null. */
+export function soPhieuSuaThanh(notes: string | null | undefined): string | null {
+    const ds = [...String(notes || '').matchAll(/\[Cập nhật\] → (\S+)/g)]
+    return ds.length ? ds[ds.length - 1][1] : null
+}
+
 /**
  * Điều kiện Prisma lọc theo một hoặc nhiều nguồn (chuỗi 'quay,kiotviet'). Không nhận ra nguồn nào ⇒ null (không lọc).
  * ⚠ `createdByName` có NULL: `NOT {createdByName: x}` của Prisma loại luôn dòng NULL ⇒ phải OR với `null`.

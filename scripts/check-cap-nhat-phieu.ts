@@ -14,12 +14,14 @@
  * trạng thái nó đang thấy); lệch — kể cả lệch ngay trước lúc giành phiếu gốc — ⇒ 409 PHIEU_GOC_DA_DOI, không ghi gì.
  *
  * 28/12/2026: khách trả nợ bằng «Thu nợ» theo khách thì nợ khách giảm mà phiếu vẫn ghi còn nợ ⇒ cập nhật phiếu đó phải giữ nguyên khoản đã trả,
- * ở lại đúng người đã trả. Mục 9 chạy cả chuỗi bán → thu nợ → cập nhật, so nợ khách, sổ nợ, TK 131 và Dòng Tiền.
+ * ở lại đúng người đã trả. Mục 9 chạy cả chuỗi bán → thu nợ → cập nhật, so nợ khách, sổ nợ, TK 131 và Dòng Tiền. Mục 10 tới 12: cùng luật đó
+ * (lib/noCuaPhieu.ts) cho nút Huỷ, Trả hàng, thu tiền trên chính phiếu, giảm giá sau bán; số dư do KiotViet, MISA đặt lại thì chỉ trừ tới 0.
  *
  * Không DB: chạy requirePermission + validate + handler THẬT với storePrisma giả (bỏ authMiddleware, gắn sẵn req.user).
  */
 import transactionsRouter from '../src/routes/transactions'
 import shippingRouter from '../src/routes/shipping'
+import debtsRouter from '../src/routes/debts'
 import { thuNoKhach, huyPhieuThu } from '../src/lib/thuNoKhach'
 import { docDongTien } from '../src/lib/dongTien'
 import { ngayVN } from '../src/lib/vnTime'
@@ -129,8 +131,8 @@ async function goi(method: 'post' | 'put', duong: string, body: any, goc: any, o
     return { ma: res.ma, than: res.than, ghi, co, ten: ghi.map((g) => g.ten) }
 }
 
-async function chayRoute(prisma: any, method: 'post' | 'put', duong: string, body: any, id?: string, user: any = {}): Promise<{ ma: number; than: any }> {
-    const buoc = cacBuoc(transactionsRouter, method, duong)
+async function chayRoute(prisma: any, method: 'post' | 'put' | 'delete', duong: string, body: any, id?: string, user: any = {}, router: any = transactionsRouter): Promise<{ ma: number; than: any }> {
+    const buoc = cacBuoc(router, method, duong)
     const req: any = {
         params: { id }, headers: {}, method: 'POST', originalUrl: '/api/transactions', body,
         storePrisma: prisma, user: { userId: 'u1', email: 'a@b.c', role: 'admin', storeSchema: 'store_thu', ...user },
@@ -190,7 +192,7 @@ function soTrongBoNho() {
             }),
         },
         customer: bang(), debtEntry: bang(), cashReceipt: bang({ status: 'active' }), journalEntry: bang({}, 'reference'), expense: bang(),
-        kiotVietConfig: bang(), kiotVietMap: bang(),
+        kiotVietConfig: bang(), kiotVietMap: bang(), misaConfig: bang(),
         payment: {
             create: async ({ data }: any) => {
                 const p = { id: `x${++dem}`, reference: null, ...data }, t = phieu.ds.find((d) => d.id === data.transactionId)
@@ -228,6 +230,11 @@ function soTrongBoNho() {
         thuTrenPhieu: async (goc: any, tien: number) => ok(await chayRoute(prisma, 'put', '/:id/pay-debt', { amount: tien, paymentType: 'cash' }, goc.id)),
         /** nút Huỷ phiếu */
         huy: async (goc: any) => ok(await chayRoute(prisma, 'put', '/:id/void', { reason: 'thử' }, goc.id)),
+        /** trang Công Nợ: ghi nợ tay, xoá dòng nợ */
+        ghiNoTay: async (khach: string, tien: number) => ok(await chayRoute(prisma, 'post', '/', { customerId: khach, type: 'debt', amount: tien }, undefined, {}, debtsRouter)),
+        xoaDongNo: async (dong: any) => { const r = await chayRoute(prisma, 'delete', '/:id', {}, dong.id, {}, debtsRouter); if (r.ma >= 300) throw new Error(JSON.stringify(r.than)) },
+        /** giảm giá sau bán, khách vẫn giữ hàng */
+        giam: async (goc: any, tien: number) => ok(await chayRoute(prisma, 'put', '/:id/giam-gia', { tongGiam: tien, lyDo: 'giao trễ' }, goc.id)),
         /** nút Trả hàng, `sl` món */
         tra: async (goc: any, sl: number) => ok(await chayRoute(prisma, 'put', '/:id/return', { returnItems: [{ productId: 'p1', quantity: sl }], reason: 'thử' }, goc.id)),
         chot: async () => {
@@ -487,13 +494,17 @@ async function main() {
         if (khac) await s.ban('A', khac)
         return { goc, phieuThu: await s.thu('A', tien) }
     }
+    const noiKiotViet = (s: So, cfg: any) => {
+        s.b.kiotVietConfig.ds.push({ id: 'default', syncCustomers: true, ...cfg })
+        s.b.kiotVietMap.ds.push({ entity: 'customer', localId: 'A' })
+    }
+    const sauDo = () => new Date(Date.now() + 1000), truocDo = () => new Date(Date.now() - 1000)
     /** Số dư của A không chứa nợ của phiếu gốc ⇒ chỉ trừ tới 0, không bịa ra khoản trả trước */
     const keVe0 = async (cach: string, noB: number, lam: (s: So, goc: any) => Promise<any>) => {
         for (const [ten, truoc] of [
-            ['nợ khách A do KiotViet giữ (đồng bộ vừa ghi đè còn 60k)', (s: So) => {
-                s.b.kiotVietConfig.ds.push({ id: 'default', enabled: true, syncCustomers: true })
-                s.b.kiotVietMap.ds.push({ entity: 'customer', localId: 'A' })
-            }],
+            ['nợ khách A do KiotViet giữ (đồng bộ vừa ghi đè còn 60k)', (s: So) => noiKiotViet(s, { enabled: true })],
+            ['KiotViet ghi đè còn 60k rồi mới tắt', (s: So) => noiKiotViet(s, { enabled: false, updatedAt: sauDo() })],
+            ['MISA ghi đè công nợ còn 60k', (s: So) => { s.b.misaConfig.ds.push({ id: 'default', overwriteDebt: true, lastSyncAt: sauDo() }) }],
             ['phiếu gốc không có dòng sổ nợ, khách A nợ 60k', (s: So) => { s.b.debtEntry.ds.length = 0 }],
         ] as [string, (s: So) => void][]) {
             const s = soTrongBoNho(), g = await s.ban('A', 3)
@@ -567,6 +578,53 @@ async function main() {
         await s.thu('A', 200000)
         await s.tra(goc, 3)
         dung('… phần chi lại khách đúng 100k, phần trừ nợ đúng 200k', s.b.returnOrder.ds.length === 1 && s.b.returnOrder.ds[0].refundAmount === 100000 && s.b.returnOrder.ds[0].totalRefund === 300000, s.b.returnOrder.ds)
+    })
+
+    /* 11. 01/01/2027 — thu tiền ngay trên phiếu cho khách đang trả trước: trước đây trừ tới 0 rồi thôi, khoản trả trước biến mất. */
+    const caThu = caCua('thu trên phiếu')
+    /** A trả trước 300k: trả chung đủ một phiếu rồi huỷ phiếu đó */
+    const traTruoc300 = async (s: So) => s.huy((await daThu(s, 300000)).goc)
+    await caThu('chưa trả đồng nào, thu đủ', { A: 0, tien: 300 }, async (s) => s.thuTrenPhieu(await s.ban('A', 3), 300000))
+    await caThu('chưa trả đồng nào, thu 100k', { A: 200, tien: 100 }, async (s) => s.thuTrenPhieu(await s.ban('A', 3), 100000))
+    await caThu('đang trả trước 300k, mua chịu 300k, thu đủ', { A: -300, tien: 600 }, async (s) => {
+        await traTruoc300(s)
+        await s.thuTrenPhieu(await s.ban('A', 3), 300000)
+    })
+    await caThu('đang trả trước 300k, mua chịu 200k, thu 50k', { A: -150, tien: 350 }, async (s) => {
+        await traTruoc300(s)
+        await s.thuTrenPhieu(await s.ban('A', 2), 50000)
+    })
+    await caThu('đã trả chung đủ, lại đưa thêm 300k trên phiếu', { A: -300, tien: 600 }, async (s) => s.thuTrenPhieu((await daThu(s, 300000)).goc, 300000))
+    await caThu('… rồi huỷ phiếu: tiền thu trên phiếu đi theo phiếu, tiền trả chung ở lại', { A: -300, tien: 300 }, async (s) => {
+        const { goc } = await daThu(s, 300000)
+        await s.thuTrenPhieu(goc, 200000)
+        await s.thuTrenPhieu(goc, 100000)
+        await s.huy(goc)
+    })
+    await keVe0('thu trên phiếu', 0, (s, g) => s.thuTrenPhieu(g, 300000))
+
+    /* 12. 01/01/2027 — giảm giá sau bán cho khách đã trả chung: cùng luật. */
+    const caGiam = caCua('giảm giá sau bán')
+    await caGiam('chưa trả đồng nào, giảm 100k', { A: 200, tien: 0 }, async (s) => s.giam(await s.ban('A', 3), 100000))
+    await caGiam('đã trả chung đủ, giảm 100k', { A: -100, tien: 300 }, async (s) => s.giam((await daThu(s, 300000)).goc, 100000))
+    await caGiam('đã trả chung 250k, giảm 100k', { A: -50, tien: 250 }, async (s) => s.giam((await daThu(s, 250000)).goc, 100000))
+    await keVe0('giảm giá sau bán', 0, (s, g) => s.giam(g, 100000))
+
+    // 13. xoá một dòng nợ ghi tay không được kéo luôn khoản khách trả trước về 0
+    for (const [ten, cfg, phai] of [['cửa hàng không nối KiotViet', null, -300], ['KiotViet đang giữ nợ', { enabled: true }, 0]] as [string, any, number][]) {
+        const s = soTrongBoNho()
+        await traTruoc300(s)
+        const dong = await s.ghiNoTay('A', 50000)
+        if (cfg) noiKiotViet(s, cfg)
+        await s.xoaDongNo(dong)
+        dung(`khách trả trước 300k, ghi nợ tay 50k rồi xoá dòng đó (${ten}) ⇒ ${phai}k`, (await s.chot()).no.A === phai * NGHIN, (await s.chot()).no)
+    }
+
+    // 14. KiotViet tắt từ TRƯỚC khi lập phiếu, MISA không ghi đè công nợ ⇒ số dư là của Kengi, khoản đã trả phải còn
+    await caCua('KiotViet đã tắt từ trước')('đã trả chung đủ, huỷ phiếu', { A: -300, tien: 300 }, async (s) => {
+        noiKiotViet(s, { enabled: false, updatedAt: truocDo() })
+        s.b.misaConfig.ds.push({ id: 'default', overwriteDebt: false, lastSyncAt: sauDo() })
+        await s.huy((await daThu(s, 300000)).goc)
     })
 
     console.log(`\n${tong - loi}/${tong} ca đạt${loi ? ` — ${loi} HỎNG` : ''}`)

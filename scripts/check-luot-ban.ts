@@ -7,12 +7,14 @@
  *   - giỏ đã đổi sau lần bấm hỏng ⇒ 409 LUOT_DA_GHI kèm phiếu đã lưu, KHÔNG nói «đã lưu» cái vừa đổi, cũng không lập thêm phiếu;
  *   - gửi lại một lần cập nhật phiếu ⇒ ra phiếu mới đã lập, không phải «phiếu gốc đã bị huỷ»;
  *   - chưa đọc được lượt này đã ghi chưa ⇒ không ghi;
+ *   - gửi lại y nguyên thì phải nhận ra, kể cả khi máy chủ đã ghi khác thứ quầy gửi (người bán đã nghỉ); không thêm dòng nhật ký hoạt động;
  *   - không gửi mã ⇒ y như cũ.
  *
  * Không DB: chạy requirePermission + validate + handler THẬT với storePrisma giả giữ phiếu trong bộ nhớ, khoá chính và số phiếu là duy nhất.
  */
 import transactionsRouter from '../src/routes/transactions'
 import { MA_LUOT_BAN, laLuotDaGhi } from '../src/lib/luotBan'
+import { auditLoggerMiddleware } from '../src/middleware/auditLogger'
 import { BanNgoaiTuyenSchema, CreateTransactionSchema } from '../src/schemas'
 
 let loi = 0, tong = 0
@@ -41,7 +43,7 @@ function cuaHang(o: Tuy = {}) {
     const SP = { id: 'p1', name: 'Hàng A', sku: 'A1', productType: 'goods', baseUnit: 'Cái', costPrice: 50000, unitConversions: [], mergedIntoId: null, mergedRate: null }
     const theo = (w: any) => w?.id ? kho.phieu.get(w.id) ?? null : [...kho.phieu.values()].find((p) => p.receiptNumber === w?.receiptNumber) ?? null
     const ham: Record<string, Record<string, (a?: any) => any>> = {
-        user: { findUnique: (a: any) => ({ id: a.where.id, name: 'Thu Ngân', permissions: '[]' }), findFirst: (a: any) => ({ id: a.where.id, name: 'Chị Hoa' }) },
+        user: { findUnique: (a: any) => ({ id: a.where.id, name: 'Thu Ngân', permissions: '[]' }), findFirst: (a: any) => (a.where.id === 'da-nghi' && a.where.employeeStatus === 'active' ? null : { id: a.where.id, name: 'Chị Hoa' }) },
         transaction: {
             findUnique: (a: any) => {
                 if (o.docHong) throw new Error('mất kết nối CSDL')
@@ -192,10 +194,15 @@ async function main() {
         ['đổi nhân viên bán', { salespersonId: 'u9' }],
         ['thêm mã chuyển khoản', { payments: [{ type: 'cash', amount: 50000, reference: 'FT123' }] }],
     ]
-    for (const [ten, them] of doi) {
+    const giamDong = (...giam: number[]) => ({ items: giam.map((g) => ({ ...mon(1, 110000), discount: g, lineTotal: 110000 - g })) })
+    const doiTuDau: [string, any, any][] = [
+        ['dời giảm giá sang dòng khác, tổng không đổi', giamDong(20000, 0), { items: [{ ...mon(1, 110000), discount: 10000, lineTotal: 100000 }, { ...mon(1, 110000), discount: 10000, lineTotal: 100000 }] }],
+        ['người đã nghỉ đổi sang người khác', { salespersonId: 'da-nghi' }, { salespersonId: 'u9' }],
+    ]
+    for (const [ten, them, truoc] of [...doi.map(([t, sau]) => [t, sau, {}]), ...doiTuDau.map(([t, dau, sau]) => [t, sau, dau])] as [string, any, any][]) {
         const e = cuaHang()
-        const dau = await ban(e, gio({ salespersonId: 'u1' }))
-        const r = await ban(e, gio({ salespersonId: 'u1', ...them }))
+        const dau = await ban(e, gio({ salespersonId: 'u1', ...truoc }))
+        const r = await ban(e, gio({ salespersonId: 'u1', ...truoc, ...them }))
         dung(`giỏ đã đổi (${ten}) ⇒ 409 kèm phiếu đã lưu, không lập thêm`, r.ma === 409 && r.than?.code === 'LUOT_DA_GHI' && r.than.data?.id === MA && r.than.data.receiptNumber === dau.than.data.receiptNumber
             && r.than.data.total === 200000 && r.than.error.includes(dau.than.data.receiptNumber) && e.kho.phieu.size === 1 && e.kho.ton === 8 && e.kho.no.k1 === 150000, r)
     }
@@ -213,6 +220,9 @@ async function main() {
         ['một mặt hàng hai dòng khác giá', { items: [mon(1, 120000), mon(1, 80000)] }],
         ['tên khách gõ tay, không có hồ sơ', { ...du, customerId: null, customerName: 'Khách vãng lai' }],
         ['nhân viên bán khác người đang đăng nhập', { salespersonId: 'u2' }],
+        ['nhân viên bán đã nghỉ, máy chủ ghi tên người bấm máy', { salespersonId: 'da-nghi' }],
+        ['hai dòng cùng món, giảm giá khác nhau', giamDong(20000, 0)],
+        ['… hai dòng đó gửi lại ngược thứ tự', giamDong(20000, 0), giamDong(0, 20000)],
         ['không gửi trạng thái, ghi chú, nhân viên', { ...du, status: undefined, notes: undefined, salespersonId: undefined }],
     ]
     for (const [ten, dau, sau] of kieuPhieu) {
@@ -268,6 +278,13 @@ async function main() {
     const daGhi = await hoi(a, MA)
     dung('hỏi lượt đã ghi ⇒ số phiếu, tổng tiền, trạng thái', daGhi.than?.data?.phieu?.receiptNumber === l1.than.data.receiptNumber && daGhi.than.data.phieu.total === 200000 && daGhi.than.data.phieu.status === 'partial', daGhi)
     dung('… không kéo cả dòng hàng, khách ra', !daGhi.than.data.phieu.items && !daGhi.than.data.phieu.customerName)
+    const sua = cuaHang()
+    await ban(sua, gio())
+    const moi = await ban(sua, gio({ maLuotBan: MA2, revisionOfId: MA }))
+    const cuDaSua = (await hoi(sua, MA)).than?.data?.phieu, guiLaiCu = await ban(sua, gio())
+    dung('phiếu của lượt đã được sửa thành phiếu khác ⇒ nói số phiếu mới, để quầy không lập thêm', cuDaSua?.status === 'voided' && cuDaSua.thayBang === moi.than.data.receiptNumber
+        && guiLaiCu.ma === 409 && guiLaiCu.than.data?.thayBang === moi.than.data.receiptNumber && sua.kho.phieu.size === 2, { cuDaSua, guiLaiCu })
+    dung('… phiếu huỷ tay, phiếu còn hiệu lực ⇒ không có số nào', (await hoi(huy, MA)).than?.data?.phieu?.thayBang === null && daGhi.than.data.phieu.thayBang === null)
     dung('hỏi mã sai khuôn ⇒ 400', (await hoi(a, 'abc')).ma === 400)
     dung('hỏi lượt của chi nhánh khác ⇒ phieu null', (await hoi(cn, MA, nvCN1)).than?.data?.phieu === null)
     const khongQuyen = { user: { role: 'driver' } }
@@ -284,6 +301,16 @@ async function main() {
     dung('khuôn nhận đúng mã máy chủ vẫn tự đặt', MA_LUOT_BAN.test('cmrk4hp9y0000s601znmsx2vu') && MA_LUOT_BAN.test(MA) && !MA_LUOT_BAN.test('9f1c2d3e-0000-4000-8000-000000000000'))
     dung('zod giữ trường này ở đường bán thường, bỏ ở đường phiếu của app máy tính', (CreateTransactionSchema.parse(gio()) as any).maLuotBan === MA
         && !('maLuotBan' in BanNgoaiTuyenSchema.parse({ ...gio(), receiptNumber: 'HDM261227-101530-K7Q', transactionDate: new Date().toISOString() })))
+
+    // 8. nhật ký hoạt động: một lần bán một dòng, gửi lại mấy lần cũng vậy
+    const nhatKy = (than: any) => {
+        const dong: any[] = []
+        const res: any = { statusCode: 200, json: (b: any) => b }
+        auditLoggerMiddleware({ method: 'POST', originalUrl: '/api/transactions', headers: {}, body: gio(), user: { userId: 'u1', email: 'a@b.c' }, storePrisma: { auditLog: { create: async (a: any) => { dong.push(a) } } } } as any, res, () => { })
+        res.json(than)
+        return dong.length
+    }
+    dung('nhật ký hoạt động: lập phiếu ⇒ một dòng; trả lại phiếu đã ghi ⇒ không thêm dòng', nhatKy(l1.than) === 1 && nhatKy(l2.than) === 0, [nhatKy(l1.than), nhatKy(l2.than)])
 
     console.log(`\n${tong - loi}/${tong} ca đạt`)
     process.exit(loi ? 1 : 0)

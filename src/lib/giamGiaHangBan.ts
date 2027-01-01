@@ -15,6 +15,7 @@ import { postReturnCashOut, postReturnJournal } from './autoJournalPurchase'
 import { nextCode } from './codeGenerator'
 import { chuyenDangMoCuaDon, truSoBanChuyen } from './donBanTrenXe'
 import { moTaLoi } from './gomLoi'
+import { noBiDatLai, noGoDuoc } from './noCuaPhieu'
 import {
     cachHoanPhieuTra, cauPhieuVuaThem, dongSauGiam, donViCuaDong, giaTriTraCuaDong, laPhieuGiamGia, noConLaiCuaPhieu, phanTruNoCuaPhieuTra, PHIEU_TRA_KHONG_TINH,
 } from './traHangPhieu'
@@ -112,6 +113,7 @@ export async function giamGiaHangBan(prisma: any, phieu: any, yc: YeuCauGiamGia,
 
     const code = await nextCode(prisma, 'priceReductionCodeSeq', 'GG', 4, '-', 'ReturnOrder', 'code')   // ngoài giao dịch: sequence không quay lui theo giao dịch
     const now = new Date(), branchId: string | null = phieu.branchId ?? null
+    const chiToi0 = await noBiDatLai(prisma, phieu)
     const kq = await prisma.$transaction(async (tx: any) => {
         // GIÀNH PHIẾU, cùng điều kiện với trả hàng / thu nợ / huỷ: hai thao tác cùng lúc thì chỉ một lượt qua
         const gianh = await tx.transaction.updateMany({
@@ -138,13 +140,13 @@ export async function giamGiaHangBan(prisma: any, phieu: any, yc: YeuCauGiamGia,
         })
         if (phieu.customerId) {
             const kh = await tx.customer.findUnique({ where: { id: phieu.customerId }, select: { debt: true, name: true, phone: true } })
-            const giamNo = Math.min(truNo, Math.max(0, so(kh?.debt)))
+            const giamNo = kh ? await noGoDuoc(tx, phieu, truNo, so(kh.debt), chiToi0) : 0
             if (kh) await tx.customer.update({ where: { id: phieu.customerId }, data: { totalPurchases: { decrement: tongGiam }, ...(giamNo > 0 ? { debt: { decrement: giamNo } } : {}) } })
             // ⚠ Đầu câu mô tả khớp TX_LINKED_ENTRY và daTruNo ở routes/customers.ts: đổi chữ là lịch sử nợ của khách đếm khoản này hai lần
             if (giamNo > 0) await tx.debtEntry.create({
                 data: {
                     customerId: phieu.customerId, customerName: kh.name || phieu.customerName || 'Khách hàng', phone: kh.phone || null, type: 'return', amount: giamNo,
-                    description: `Giảm giá HĐ ${phieu.receiptNumber} (${code})`, balance: Math.max(0, so(kh.debt) - giamNo),
+                    description: `Giảm giá HĐ ${phieu.receiptNumber} (${code})`, balance: so(kh.debt) - giamNo,
                 },
             })
         }

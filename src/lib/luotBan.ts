@@ -21,12 +21,20 @@ const cachTra = (ds: any) => (Array.isArray(ds) ? ds : []).map((p: any) => `${p.
 /** Tiền cửa hàng giữ lại: khách đưa 500.000đ, thối 300.000đ thì là 200.000đ. Bấm lại mà gõ tiền khách đưa khác đi thì vẫn là phiếu đó. */
 const thuThat = (p: any) => (Number(p.amountReceived) || 0) - (Number(p.change) || 0)
 
+/** Quầy chọn người bán đã nghỉ hoặc bị khoá thì phiếu đứng tên người bấm máy (routes/transactions.ts): lệch tên mà vẫn là phiếu đó. */
+async function cungNguoiBan(prisma: any, daCo: any, gui: any): Promise<boolean> {
+    const chon = String(gui.salespersonId || '').trim()
+    if (!chon || !daCo.salespersonId || chon === daCo.salespersonId) return true
+    return !(await prisma.user.findFirst({ where: { id: chon, employeeStatus: 'active' }, select: { id: true } }))
+}
+
 /**
  * Phiếu đã ghi của lượt này có đúng là giỏ hàng vừa gửi lại không. Khác ⇒ thu ngân đã đổi giỏ sau lần bấm hỏng (thêm hàng, đổi cách trả tiền,
  * đổi khách…): trả lời «đã lưu» là thứ vừa đổi mất mà không ai biết.
  *
- * So kỹ hơn laPhieuDaGhi (so cả tiền đã thu, cách trả, ghi chú, người bán, phiếu được sửa): app máy tính gửi lại sau nhiều ngày, phiếu có thể đã thu thêm nợ nên
- * không so được; ở đây chỉ cách nhau vài giây, và nói «khác» thì cũng chỉ là bảo thu ngân phiếu trước đã lưu, không lập thêm phiếu nào.
+ * So kỹ hơn laPhieuDaGhi (so cả tiền đã thu, cách trả, thành tiền từng dòng, ghi chú, người bán, phiếu được sửa): app máy tính gửi lại sau
+ * nhiều ngày, phiếu có thể đã thu thêm nợ nên không so được; ở đây chỉ cách nhau vài giây, và nói «khác» thì cũng chỉ là bảo thu ngân phiếu
+ * trước đã lưu, không lập thêm phiếu nào.
  */
 export async function laLuotDaGhi(prisma: any, daCo: any, gui: any): Promise<boolean> {
     return daCo.status === (gui.status || 'completed')
@@ -35,6 +43,6 @@ export async function laLuotDaGhi(prisma: any, daCo: any, gui: any): Promise<boo
         && cachTra(daCo.payments) === cachTra(gui.payments)
         && (daCo.notes || '') === (gui.notes || '')
         && (daCo.revisionOfId || null) === (gui.revisionOfId || null)
-        && (!gui.salespersonId || !daCo.salespersonId || gui.salespersonId === daCo.salespersonId)
-        && await laPhieuDaGhi(prisma, daCo, gui)
+        && await laPhieuDaGhi(prisma, daCo, gui, true)
+        && await cungNguoiBan(prisma, daCo, gui)
 }

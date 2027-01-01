@@ -6,22 +6,27 @@
  * ghi lại khoản ấy bên KiotViet, phiếu thu KiotViet về Kengi lần nữa ⇒ tiền vào sổ HAI lần.
  * ⇒ Khách có ánh xạ KiotVietMap(entity 'customer') trong lúc cấu hình KiotViet đang bật: thu nợ bên KiotViet.
  *
+ * TẮT KiotViet rồi, số dư do nó đặt lần cuối vẫn nằm lại: phiếu ghi nợ lập ở Kengi lúc còn nối không có trong số dư đó. Hỏi cho một
+ * phiếu cụ thể thì đưa giờ lập phiếu (`lapLuc`, lib/noCuaPhieu.ts); cấu hình không ghi giờ tắt nên lấy lần sửa cấu hình cuối cùng.
+ *
  * Đọc hỏng (bảng chưa có ở schema cũ, mất kết nối…) ⇒ coi như KHÔNG do KiotViet giữ: không chặn oan một
  * cửa hàng không dùng KiotViet chỉ vì đọc cấu hình lỗi. Chỉ đọc cột `enabled`/`syncCustomers` — bảng
  * cấu hình còn giữ khoá bí mật, không bao giờ trả ra ngoài. */
 
-async function kiotVietDangGiuNoKhach(prisma: any): Promise<boolean> {
+async function kiotVietDangGiuNoKhach(prisma: any, lapLuc?: Date | null): Promise<boolean> {
     const cfg = await prisma.kiotVietConfig
-        .findUnique({ where: { id: 'default' }, select: { enabled: true, syncCustomers: true } })
+        .findUnique({ where: { id: 'default' }, select: { enabled: true, syncCustomers: true, updatedAt: true } })
         .catch(() => null)
+    if (!cfg) return false
     // Cùng điều kiện với cron đối chiếu nợ đêm: có cấu hình và không tắt hẳn
-    return !!cfg && cfg.enabled !== false && cfg.syncCustomers !== false
+    if (cfg.enabled !== false && cfg.syncCustomers !== false) return true
+    return !!lapLuc && !!cfg.updatedAt && new Date(cfg.updatedAt) >= lapLuc
 }
 
 /** Trong `ids`, những khách nào có nợ do KiotViet giữ. Rỗng nếu cửa hàng không nối KiotViet (hoặc đọc hỏng). */
-export async function khachNoTheoKiotViet(prisma: any, ids: string[]): Promise<Set<string>> {
+export async function khachNoTheoKiotViet(prisma: any, ids: string[], lapLuc?: Date | null): Promise<Set<string>> {
     const kq = new Set<string>()
-    if (!ids.length || !(await kiotVietDangGiuNoKhach(prisma))) return kq
+    if (!ids.length || !(await kiotVietDangGiuNoKhach(prisma, lapLuc))) return kq
     for (let i = 0; i < ids.length; i += 1000) {
         const rows: { localId: string }[] = await prisma.kiotVietMap
             .findMany({ where: { entity: 'customer', localId: { in: ids.slice(i, i + 1000) } }, select: { localId: true } })
@@ -31,8 +36,8 @@ export async function khachNoTheoKiotViet(prisma: any, ids: string[]): Promise<S
     return kq
 }
 
-export async function noTheoKiotViet(prisma: any, customerId: string): Promise<boolean> {
-    return (await khachNoTheoKiotViet(prisma, [customerId])).has(customerId)
+export async function noTheoKiotViet(prisma: any, customerId: string, lapLuc?: Date | null): Promise<boolean> {
+    return (await khachNoTheoKiotViet(prisma, [customerId], lapLuc)).has(customerId)
 }
 
 export const LOI_THU_NO_KIOTVIET =
