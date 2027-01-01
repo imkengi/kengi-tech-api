@@ -69,6 +69,10 @@ class PhieuMayDaBo extends StockConflictError {
 const phieuGocKhac = (nay: { amountReceived: number | null; status: string }, thay: { daThu: number; trangThai: string }) =>
     Math.abs((Number(nay.amountReceived) || 0) - thay.daThu) >= 1 || nay.status !== thay.trangThai
 
+/** Phiếu gốc với số đã thu đọc LẠI sau khi giành quyền huỷ. Ít hơn lúc đọc = vừa có lần huỷ phiếu thu chen vào, phiếu đã thành còn nợ. */
+const gocSauGianhQuyen = (goc: any, daThu: number | null | undefined) =>
+    ({ ...goc, amountReceived: daThu ?? goc.amountReceived, status: daThu != null && daThu < (goc.amountReceived ?? 0) ? 'partial' : goc.status })
+
 /**
  * Xoá phần NỢ còn treo của một phiếu bị huỷ (nút Huỷ, hoặc "Cập nhật phiếu" huỷ phiếu gốc): nợ = total − đã thu khi 'partial', ghi DebtEntry
  * 'return' "Hủy đơn <số> - xóa nợ" (sổ chi tiết công nợ nhận diện mô tả này là phát sinh gắn hoá đơn). Trước 10/11/2026 sửa phiếu ghi nợ thì
@@ -78,13 +82,15 @@ async function xoaNoPhieuHuy(
     tx: any,
     goc: { receiptNumber: string; status: string; total: number; amountReceived?: number | null; customerId?: string | null; customerName?: string | null },
     chiToi0: boolean,
+    /** Phiếu thay phiếu này vừa ghi thêm bao nhiêu nợ cho CÙNG khách: lúc chỉ trừ tới 0 thì đừng trừ lẹm vào khoản đó */
+    noPhieuMoi = 0,
 ): Promise<number> {
     if (!goc.customerId || goc.status !== 'partial') return 0
     const conNo = Math.max(0, (goc.total || 0) - (goc.amountReceived ?? 0))
     if (!(conNo > 0)) return 0
     const kh = await tx.customer.findUnique({ where: { id: goc.customerId }, select: { debt: true, name: true, phone: true } })
     const no = kh?.debt ?? 0
-    const giam = await noGoDuoc(tx, goc, conNo, no, chiToi0)
+    const giam = await noGoDuoc(tx, goc, conNo, chiToi0 ? no - noPhieuMoi : no, chiToi0)
     if (!(giam > 0)) return 0
     await tx.customer.update({ where: { id: goc.customerId }, data: { debt: { decrement: giam } } })
     await tx.debtEntry.create({
@@ -1523,7 +1529,7 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
                             // Nợ còn treo của phiếu gốc: xoá như nút Huỷ, SAU khi phiếu mới đã ghi nợ phần của nó (dưới kia). Số đã thu
                             // đọc LẠI sau khi giành — một lần thu nợ xen vào sau lúc đọc revisionSource thì nợ treo đã nhỏ hơn.
                             const gocSauGianh = await tx.transaction.findUnique({ where: { id: revisionSource.id }, select: { amountReceived: true } })
-                            gocXoaNo = { ...revisionSource, amountReceived: gocSauGianh?.amountReceived ?? revisionSource.amountReceived }
+                            gocXoaNo = gocSauGianhQuyen(revisionSource, gocSauGianh?.amountReceived)
                             const khoGoc = await getOrCreateDefaultWarehouse(tx as any, revisionSource.branchId || null)
                             const dongLenXeGoc: DongLenXe[] = []
                             for (const dong of (revisionSource.items || []) as any[]) {
@@ -1802,7 +1808,7 @@ async function banHang(req: AuthRequest, res: Response, nguoiLap?: { id: string;
 
                     /* Xoá nợ phiếu gốc SAU khi ghi nợ phiếu mới (28/12/2026): có lúc xoá chỉ trừ tới 0. Khách đã trả bằng «Thu nợ» theo khách
                      * thì nợ khách nhỏ hơn nợ còn treo của phiếu gốc ⇒ xoá trước là mất phần đã trả, phiếu mới ghi nợ lại đủ, khách nợ lần hai. */
-                    if (gocXoaNo) await xoaNoPhieuHuy(tx, gocXoaNo, gocChiToi0)
+                    if (gocXoaNo) await xoaNoPhieuHuy(tx, gocXoaNo, gocChiToi0, gocXoaNo.customerId === txData.customerId ? debtAmount : 0)
 
                     // Bút toán tự động (doanh thu/VAT/giá vốn) — cùng transaction khi bật.
                     // Helper tự bỏ qua ref đã tồn tại (idempotent theo SALE-/VAT-/COGS-...).
@@ -2148,7 +2154,7 @@ router.put('/:id/void', authMiddleware, requirePermission('pos.create_order'), a
                     data: { totalPurchases: { decrement: existing.total }, totalOrders: { decrement: 1 } },
                 })
                 // Số đã thu đọc LẠI trong giao dịch (t): một lần thu nợ xen vào sau lúc đọc `existing` thì nợ còn lại đã nhỏ hơn.
-                await xoaNoPhieuHuy(tx, { ...existing, amountReceived: t?.amountReceived ?? existing.amountReceived }, chiToi0)
+                await xoaNoPhieuHuy(tx, gocSauGianhQuyen(existing, t?.amountReceived), chiToi0)
             }
             return t
         }, GIAO_DICH)
@@ -3130,7 +3136,7 @@ router.post('/:id/revise', authMiddleware, requirePermission('pos.create_order')
         // 1b. Phiếu MỚI phải có thật — số phiếu lấy từ CSDL, không tin thân yêu cầu
         const phieuMoi: any = await prisma.transaction.findUnique({
             where: { id: newTransactionId },
-            select: { id: true, receiptNumber: true, branchId: true, status: true, revisionOfId: true },
+            select: { id: true, receiptNumber: true, branchId: true, status: true, revisionOfId: true, customerId: true, total: true, amountReceived: true },
         })
         if (!phieuMoi || phieuMoi.id === sourceId || !canAccessBranch(req, phieuMoi.branchId)) {
             res.status(400).json({ success: false, error: `Không tìm thấy phiếu mới để nối với phiếu ${existing.receiptNumber}.` })
@@ -3256,7 +3262,8 @@ router.post('/:id/revise', authMiddleware, requirePermission('pos.create_order')
                         where: { id: existing.customerId },
                         data: { totalPurchases: { decrement: existing.total }, totalOrders: { decrement: 1 } },
                     })
-                    await xoaNoPhieuHuy(tx, { ...existing, amountReceived: sauGianh?.amountReceived ?? existing.amountReceived }, chiToi0)
+                    await xoaNoPhieuHuy(tx, gocSauGianhQuyen(existing, sauGianh?.amountReceived), chiToi0,
+                        phieuMoi.status === 'partial' && phieuMoi.customerId === existing.customerId ? Math.max(0, Math.round(phieuMoi.total - (phieuMoi.amountReceived ?? 0))) : 0)
                 }
             }, GIAO_DICH)
             // (đảo bút toán phiếu gốc: ở cuối hàm, chạy cho cả hai đường — JournalEntry.reference @unique nên đường

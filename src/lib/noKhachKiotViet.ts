@@ -7,20 +7,30 @@
  * ⇒ Khách có ánh xạ KiotVietMap(entity 'customer') trong lúc cấu hình KiotViet đang bật: thu nợ bên KiotViet.
  *
  * TẮT KiotViet rồi, số dư do nó đặt lần cuối vẫn nằm lại: phiếu ghi nợ lập ở Kengi lúc còn nối không có trong số dư đó. Hỏi cho một
- * phiếu cụ thể thì đưa giờ lập phiếu (`lapLuc`, lib/noCuaPhieu.ts); cấu hình không ghi giờ tắt nên lấy lần sửa cấu hình cuối cùng.
+ * phiếu cụ thể thì đưa giờ lập phiếu (`lapLuc`, lib/noCuaPhieu.ts): tìm xem SAU giờ đó KiotViet còn ghi nợ lần nào không, webhook hoặc một
+ * lượt đồng bộ ghi thật. Đừng dựa vào `updatedAt` của cấu hình: lưu lại cấu hình sau khi tắt cũng đổi giờ đó. Không biết lượt ấy có đụng đúng
+ * khách này không ⇒ coi như có.
  *
  * Đọc hỏng (bảng chưa có ở schema cũ, mất kết nối…) ⇒ coi như KHÔNG do KiotViet giữ: không chặn oan một
  * cửa hàng không dùng KiotViet chỉ vì đọc cấu hình lỗi. Chỉ đọc cột `enabled`/`syncCustomers` — bảng
  * cấu hình còn giữ khoá bí mật, không bao giờ trả ra ngoài. */
 
+/** Những lượt đồng bộ có ghi lại nợ khách (KiotVietSyncLog.entity nối nhiều loại bằng dấu phẩy) */
+const GHI_NO = ['doi-chieu-no', 'customers', 'invoices', 'returns', 'cashflow']
+
 async function kiotVietDangGiuNoKhach(prisma: any, lapLuc?: Date | null): Promise<boolean> {
     const cfg = await prisma.kiotVietConfig
-        .findUnique({ where: { id: 'default' }, select: { enabled: true, syncCustomers: true, updatedAt: true } })
+        .findUnique({ where: { id: 'default' }, select: { enabled: true, syncCustomers: true, lastWebhookAt: true } })
         .catch(() => null)
     if (!cfg) return false
     // Cùng điều kiện với cron đối chiếu nợ đêm: có cấu hình và không tắt hẳn
     if (cfg.enabled !== false && cfg.syncCustomers !== false) return true
-    return !!lapLuc && !!cfg.updatedAt && new Date(cfg.updatedAt) >= lapLuc
+    if (!lapLuc) return false
+    if (cfg.lastWebhookAt && new Date(cfg.lastWebhookAt) >= lapLuc) return true // cổng tắt thì webhook dừng trước chỗ ghi giờ này
+    return !!(await prisma.kiotVietSyncLog.findFirst({
+        where: { dryRun: false, finishedAt: { gte: lapLuc }, OR: GHI_NO.map(e => ({ entity: { contains: e } })) },
+        select: { id: true },
+    }).catch(() => null))
 }
 
 /** Trong `ids`, những khách nào có nợ do KiotViet giữ. Rỗng nếu cửa hàng không nối KiotViet (hoặc đọc hỏng). */

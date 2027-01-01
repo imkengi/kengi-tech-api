@@ -37,6 +37,8 @@ export async function noBiDatLai(prisma: any, phieu: { status: string; customerI
     if (!phieu?.customerId || phieu.status !== 'partial') return false
     const lapLuc = phieu.createdAt ? new Date(phieu.createdAt) : null
     if (await noTheoKiotViet(prisma, phieu.customerId, lapLuc)) return true
-    const misa = await prisma.misaConfig.findUnique({ where: { id: 'default' }, select: { overwriteDebt: true, lastSyncAt: true } }).catch(() => null)
-    return !!misa?.overwriteDebt && !!misa.lastSyncAt && !!lapLuc && new Date(misa.lastSyncAt) >= lapLuc
+    const misa = await prisma.misaConfig.findUnique({ where: { id: 'default' }, select: { overwriteDebt: true } }).catch(() => null)
+    if (!misa?.overwriteDebt || !lapLuc) return false
+    // Hỏi đúng lượt có kéo công nợ: `lastSyncAt` của cấu hình nhích cả khi chỉ kéo hàng hoá
+    return !!(await prisma.misaSyncLog.findFirst({ where: { dryRun: false, entity: { contains: 'debtCustomer' }, finishedAt: { gte: lapLuc } }, select: { id: true } }).catch(() => null))
 }
