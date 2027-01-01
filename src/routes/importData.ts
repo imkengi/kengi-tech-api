@@ -796,7 +796,7 @@ router.post('/customers', authMiddleware, requirePermission('customers.import'),
             const birthday = col(row, 'Ngày sinh', 'Birthday', 'ngay_sinh') || null
             const genderRaw = col(row, 'Giới tính', 'Gender', 'gioi_tinh') || null
             const notes = col(row, 'Ghi chú', 'Notes', 'ghi_chu') || null
-            const congNo = col(row, 'Công nợ', 'Nợ', 'Debt', 'cong_no') // tệp không có cột này ⇒ giữ nguyên số đang nợ
+            const congNo = col(row, 'Công nợ', 'Nợ', 'Debt', 'cong_no') // không có cột này, hoặc ô không có số nào («-») ⇒ giữ nguyên số đang nợ
 
             let gender: string | null = null
             if (genderRaw) {
@@ -816,7 +816,7 @@ router.post('/customers', authMiddleware, requirePermission('customers.import'),
 
                 const existing = await getPrisma(req).customer.findFirst({ where: { code } })
                 const customerData = {
-                    name, phone, email, address, birthday, gender, notes, ...(congNo !== '' ? { debt: toNumber(congNo) } : {}),
+                    name, phone, email, address, birthday, gender, notes, ...(/\d/.test(congNo) ? { debt: toNumber(congNo) } : {}),
                     ...(groupId ? { groupId } : {})
                 }
 
@@ -876,11 +876,11 @@ router.post('/suppliers', authMiddleware, requirePermission('suppliers.import'),
             const address = col(row, 'Địa chỉ', 'Address', 'dia_chi') || null
             const taxCode = col(row, 'MST', 'Mã số thuế', 'Tax', 'tax_code', 'ma_so_thue') || null
             const notes = col(row, 'Ghi chú', 'Notes', 'ghi_chu') || null
-            const congNo = col(row, 'Công nợ', 'Nợ', 'payable', 'cong_no') // không có ⇒ giữ nguyên, như khách hàng ở trên
+            const congNo = col(row, 'Công nợ', 'Nợ', 'payable', 'cong_no') // không có số ⇒ giữ nguyên, như khách hàng ở trên
 
             try {
                 const existing = await getPrisma(req).supplier.findFirst({ where: { code } })
-                const supplierData = { name, contactName, phone, email, address, taxCode, notes, ...(congNo !== '' ? { payable: toNumber(congNo) } : {}) }
+                const supplierData = { name, contactName, phone, email, address, taxCode, notes, ...(/\d/.test(congNo) ? { payable: toNumber(congNo) } : {}) }
 
                 if (existing) {
                     await getPrisma(req).supplier.update({ where: { id: existing.id }, data: supplierData })

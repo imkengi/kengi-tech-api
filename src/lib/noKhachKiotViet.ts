@@ -15,8 +15,9 @@
  * cửa hàng không dùng KiotViet chỉ vì đọc cấu hình lỗi. Chỉ đọc cột `enabled`/`syncCustomers` — bảng
  * cấu hình còn giữ khoá bí mật, không bao giờ trả ra ngoài. */
 
-/** Những lượt đồng bộ có ghi lại nợ khách (KiotVietSyncLog.entity nối nhiều loại bằng dấu phẩy) */
-const GHI_NO = ['doi-chieu-no', 'customers', 'invoices', 'returns', 'cashflow']
+/** Những lượt đồng bộ có ghi lại nợ khách. Dò theo MỘT PHẦN tên: KiotVietSyncLog.entity nối nhiều loại bằng dấu phẩy, và có tên kèm đuôi
+ * (phieu-thu.khach, phieu-thu-bu, doi-chieu-no-tay). Thêm đường nào gọi lamTuoiNoKhach / doiChieuNoKhach thì nhật ký của nó phải khớp ở đây. */
+const GHI_NO = ['doi-chieu-no', 'phieu-thu', 'customers', 'invoices', 'returns', 'cashflow']
 
 async function kiotVietDangGiuNoKhach(prisma: any, lapLuc?: Date | null): Promise<boolean> {
     const cfg = await prisma.kiotVietConfig

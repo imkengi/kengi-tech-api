@@ -12183,8 +12183,15 @@ router.post('/kiotviet-phieu-thu', async (req: Request, res: Response) => {
     }
 })
 
+/** Đối chiếu nợ bấm tay phải để lại dấu: lib/noKhachKiotViet.ts hỏi nhật ký xem KiotViet đặt lại nợ khách lần cuối lúc nào. Tên khác lượt đêm
+ * ('doi-chieu-no') vì cron lấy tên đó làm mốc «24 giờ qua chạy rồi», mà lượt đêm còn đối chiếu cả nợ nhà cung cấp. */
+const ghiDoiChieuNoTay = (sp: any, batDau: Date, daSua: number) => sp.kiotVietSyncLog.create({
+    data: { entity: 'doi-chieu-no-tay', mode: 'manual', dryRun: false, status: 'success', updated: daSua, startedAt: batDau, finishedAt: new Date() },
+}).catch((e: any) => console.error('[admin] không ghi được nhật ký đối chiếu nợ tay:', moTaLoi(e)))
+
 router.get('/kiotviet-no-khach', async (req: Request, res: Response) => {
     try {
+        const batDau = new Date()
         const storeCode = String(req.query.storeCode || '').trim()
         const store = await prisma.store.findFirst({ where: { code: storeCode }, select: { schema: true, name: true } })
         if (!store) { res.status(404).json({ success: false, error: 'Không tìm thấy cửa hàng' }); return }
@@ -12204,7 +12211,9 @@ router.get('/kiotviet-no-khach', async (req: Request, res: Response) => {
             const cfgAll = await sp.kiotVietConfig.findUnique({ where: { id: 'default' } }).catch(() => null)
             if (!cfgAll) { res.json({ success: true, ketLuan: 'Cửa hàng chưa cấu hình KiotViet' }); return }
             const { doiChieuNoKhach } = await import('../services/kiotvietRunner')
-            const kq = await doiChieuNoKhach(sp, cfgAll, String(req.query.apply || '') === '1')
+            const ghi = String(req.query.apply || '') === '1'
+            const kq = await doiChieuNoKhach(sp, cfgAll, ghi)
+            if (ghi) await ghiDoiChieuNoTay(sp, batDau, kq.daSua)
             res.json({ success: true, cuaHang: store.name, ...kq, danhSachLech: kq.danhSachLech.slice(0, 100),
                 caiDat: { enabled: cfgAll.enabled, syncCustomers: cfgAll.syncCustomers, overwritePrices: cfgAll.overwritePrices, lastWebhookAt: cfgAll.lastWebhookAt },   // overwritePrices bật = webhook từng ghi đè 0 lên nợ (18/08)
                 ghiChu: 'chenh > 0: KiotViet nói nợ NHIỀU hơn Kengi (Kengi đang giấu nợ); chenh < 0: KiotViet nói ít hơn (khách trả dư / đã trả). Sửa hàng loạt: &apply=1.' })
@@ -12237,6 +12246,7 @@ router.get('/kiotviet-no-khach', async (req: Request, res: Response) => {
         if (String(req.query.apply || '') === '1' && !khop && kvDebt !== null && !loiKV) {
             const { lamTuoiNoKhach } = await import('../services/kiotvietSync')
             await lamTuoiNoKhach(sp, { creds: credsOf(cfg), apply: true } as any, map.kvId)
+            await ghiDoiChieuNoTay(sp, batDau, 1)
             const sau = await sp.customer.findUnique({ where: { id: localId }, select: { debt: true } })
             daLamTuoi = { truoc: kengiDebt, sau: Number(sau?.debt) || 0, thanhCong: Math.abs((Number(sau?.debt) || 0) - kvDebt) <= 1 }
             console.log(`[admin] làm tươi nợ ${kh.code} từ KiotViet: ${kengiDebt} → ${daLamTuoi.sau} (KV ${kvDebt})`)
