@@ -7,7 +7,7 @@
  *
  *  Số hoá đơn đã nằm ở GET /transactions/:id (hoaDonDienTu) nên ở đây chỉ trả lời vì sao CHƯA có (`chuaHoaDon`).
  * ═══════════════════════════════════════════════════════════════════════════════ */
-import { viSaoChuaHoaDon } from '../routes/einvoice'
+import { maPhieuTraCua, viSaoChuaHoaDon } from '../routes/einvoice'
 import { khoaThuNoHoaDon } from './autoJournal'
 import { CHON_BUT_TOAN, CHON_THE, docTungPhan, gonButToan, gonThe, soGoTay, THU_TU_SO } from './chungTuPhieuTra'
 import { laChungTuMisa } from './cuaHangGuong'
@@ -17,6 +17,8 @@ import { coBangHoaDon, HIEU_LUC } from './hangTraVaHoaDon'
 import { phiDaQuyetToan } from './kiemLaiDonSan'
 import type { NguonPhieu } from './nguonPhieu'
 import { docNgayThuPhieuRiengKV } from './phieuThuKiotViet'
+import { tachTienSanGiu } from './soHoKinhDoanh'
+import { daHoanChoKhach } from './traHangPhieu'
 
 /** Bảng thêm về sau: cửa hàng chưa chạy /admin/migrate thì chưa có, và chưa có thì không phải là đọc hỏng. */
 const coBang = async (prisma: any, ten: 'MisaPushItem' | 'PhiSanDon'): Promise<boolean> =>
@@ -52,11 +54,25 @@ async function cacLanThu(prisma: any, t: any): Promise<LanThu[]> {
     }).sort((a, b) => +new Date(a.luc) - +new Date(b.luc))
 }
 
-/** Số sàn đã quyết toán cho đơn; null = sàn chưa có số. Đơn đã dọn thì số nằm ở PhiSanDon, ở đó thực nhận 0 nghĩa là đã hỏi mà sàn chưa có. */
-async function quyetToanSan(prisma: any, maDon: string, don: any): Promise<{ thucNhan: number; phi: number } | null> {
+/** Thực nhận dương thì tổng phiếu = thucNhan + phi + giamGia − sanBu (cùng phép tách với sổ S2c). `coHoan`: trong `giamGia` có cả tiền hoàn khách. */
+export interface TienSan { thucNhan: number; phi: number; giamGia: number; sanBu: number; coHoan: boolean }
+
+/**
+ * Tiền sàn trả cho đơn. Đơn đã dọn thì số nằm ở PhiSanDon, ở đó thực nhận 0 nghĩa là đã hỏi mà sàn chưa có số.
+ *
+ * ⚠ CÓ SỐ CHƯA PHẢI LÀ ĐÃ TRẢ. Shopee tính sẵn phí và tiền thực nhận từ lúc đơn chờ lấy hàng, đơn hoàn tất mới trả (`daTra`); TikTok, Lazada chỉ ra số khi đã vào sao kê.
+ * Đơn huỷ giữa chừng thì số tính sẵn còn nằm lại ⇒ phiếu đã huỷ mà số vẫn dương là số trước khi huỷ hoặc hoàn tiền, không nói ra như tiền về.
+ */
+async function tienSan(prisma: any, t: any, maDon: string, don: any): Promise<{ daTra: boolean; so: TienSan | null }> {
     const f = don ? (phiDaQuyetToan(don) ? don : null)
         : await coBang(prisma, 'PhiSanDon') ? (await prisma.$queryRawUnsafe(`SELECT "platformFee", "netRevenue" FROM "PhiSanDon" WHERE "orderNumber" = $1 AND "netRevenue" <> 0`, maDon))[0] : null
-    return f ? { thucNhan: Number(f.netRevenue), phi: Number(f.platformFee) || 0 } : null
+    const thucNhan = Number(f?.netRevenue) || 0, phi = Number(f?.platformFee) || 0
+    if (!f || thucNhan > 0 && (t.status === 'voided' || /^cancelled$/i.test(don?.status))) return { daTra: false, so: null }
+    const tach = tachTienSanGiu(t.total, { phi, nhan: thucNhan }), giamGia = Math.round(tach.giam)
+    const coHoan = giamGia > 0 && (await prisma.returnOrder.findMany({
+        where: { code: { in: await maPhieuTraCua(prisma, t.id) } }, select: { code: true, status: true, refundAmount: true },
+    })).some((r: any) => daHoanChoKhach(r) && r.refundAmount > 0)
+    return { daTra: !(don?.platform === 'shopee' && !/^completed$/i.test(don.status)), so: { thucNhan, phi, giamGia, sanBu: Math.round(tach.bu), coHoan } }
 }
 
 /* ───────────────────────────── 2. MỌI CHỨNG TỪ CỦA MỘT PHIẾU BÁN ───────────────────────────── */
@@ -87,8 +103,8 @@ export async function chungTuPhieuBan(prisma: any, t: any, nguon: NguonPhieu, qu
         // S-Retail mua lại hàng của đơn MII, trả theo kỳ đối soát: không có phí sàn, không có tiền sàn giữ
         if (nguon === 'mii') return { loai: 'mii' as const, lan: [], daQuyetToan: null, quyetToan: null }
         await coDon()
-        const qt = await quyetToanSan(prisma, maDon, don)
-        return { loai: 'san' as const, lan: [], daQuyetToan: !!qt, quyetToan: quyen.donSan ? qt : null }
+        const ts = await tienSan(prisma, t, maDon, don)
+        return { loai: 'san' as const, lan: [], daQuyetToan: ts.daTra, quyetToan: quyen.donSan ? ts.so : null }
     })
     const theKho = await doc('theKho', async () => (await prisma.inventoryTransaction.findMany({
         where: { referenceId: so }, select: CHON_THE, orderBy: { createdAt: 'asc' },

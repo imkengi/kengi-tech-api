@@ -85,11 +85,41 @@ async function chay() {
     dung('sàn đã quyết toán ⇒ phí và thực nhận của đúng đơn này', s1.tien.loai === 'san' && s1.tien.daQuyetToan && s1.tien.quyetToan.thucNhan === 870 * k && s1.tien.quyetToan.phi === 130 * k, s1.tien)
     dung('phí ước tính (tổng × tỷ lệ) KHÔNG phải số quyết toán', s2.tien.daQuyetToan === false && s2.tien.quyetToan === null, s2.tien)
     dung('thực nhận âm (đã hoàn, sàn thu phí) vẫn là số thật', s4.tien.daQuyetToan && s4.tien.quyetToan.thucNhan === -9 * k, s4.tien)
-    dung('đơn đã dọn: lấy số ở bảng giữ phí; ở đó bằng 0 hoặc không có dòng ⇒ sàn chưa có số', s3.tien.quyetToan?.thucNhan === 900 * k && [s5, s6].every(x => x.tien.daQuyetToan === false && x.tien.quyetToan === null && !x.khongDocDuoc.length), [s3.tien, s5.tien, s6.tien])
+    dung('đơn đã dọn: lấy số ở bảng giữ phí; ở đó bằng 0 hoặc không có dòng ⇒ sàn chưa có số', s3.tien.daQuyetToan === true && s3.tien.quyetToan?.thucNhan === 900 * k && [s5, s6].every(x => x.tien.daQuyetToan === false && x.tien.quyetToan === null && !x.khongDocDuoc.length), [s3.tien, s5.tien, s6.tien])
     dung('đơn MII: S-Retail trả theo đối soát, không có phí sàn hay tiền sàn giữ', s7.tien.loai === 'mii' && s7.tien.daQuyetToan === null && s7.tien.quyetToan === null, s7.tien)
     dung('đơn sàn không có dòng khách trả ở quầy', [s1, s7].every(x => Array.isArray(x.tien.lan) && !x.tien.lan.length))
     const thieuBang = await xem(moKho(san, { thieuBang: ['PhiSanDon', 'MisaPushItem'] }), 's3')
     dung('cửa hàng chưa có bảng giữ phí, bảng đề nghị MISA ⇒ chưa có số, KHÔNG phải lỗi đọc', thieuBang.tien.daQuyetToan === false && thieuBang.misa === null && !thieuBang.khongDocDuoc.length, thieuBang)
+
+    // Có số chưa phải là đã trả: Shopee tính sẵn từ lúc chờ lấy hàng, đơn huỷ thì số tính sẵn còn nằm lại
+    const tinh = (phi: number, nhan: number, them: O = {}) => ({ platformFee: phi * k, netRevenue: nhan * k, ...them })
+    const vu = (id: string, cua: string, them: O = {}) => ({ id, code: `RTN-SH-${id}`, status: 'refunded', refundAmount: 50 * k, originalInvoice: cua, createdAt: luc('12-06'), ...them })
+    const sanTra = {
+        transaction: [
+            S('t1', 'SPE-D1'), S('t2', 'SPE-D2'), S('t3', 'SPE-D3', { status: 'voided' }), S('t4', 'SPE-D4'), S('t5', 'SPE-D5', { status: 'voided' }), S('t6', 'TIK-D6', { status: 'voided' }), S('t7', 'TIK-D7'), S('t8', 'LZD-D8'), S('t9', 'SPE-D9', { status: 'voided' }),
+            S('g1', 'SPE-G1'), S('g2', 'SPE-G2'), S('g3', 'SPE-G3'), S('g4', 'SPE-G4'), S('g5', 'TIK-G5'), S('g6', 'SPE-G6'),
+        ],
+        onlineOrder: [
+            don('SPE-D1', { status: 'SHIPPED', ...tinh(130, 870) }), don('SPE-D2', { status: 'TO_CONFIRM_RECEIVE', ...tinh(130, 870) }), don('SPE-D3', { status: 'CANCELLED', ...tinh(130, 870) }), don('SPE-D4', { status: 'CANCELLED', ...tinh(130, 870) }),
+            don('TIK-D6', { platform: 'tiktok', ...tinh(130, 870) }), don('TIK-D7', { platform: 'tiktok', status: 'DELIVERED', ...tinh(130, 870) }), don('LZD-D8', { platform: 'lazada', status: 'delivered', ...tinh(130, 870) }), don('SPE-D9', tinh(3, -3)),
+            don('SPE-G1', tinh(130, 600)), don('SPE-G2', tinh(130, 600)), don('SPE-G3', tinh(130, 600)), don('SPE-G4', { status: 'TO_RETURN', ...tinh(130, 600) }), don('TIK-G5', { platform: 'tiktok', ...tinh(300, 900) }), don('SPE-G6', tinh(130, 600)),
+        ],
+        phiSanDon: [{ orderNumber: 'SPE-D5', ...tinh(130, 870) }],
+        returnOrder: [vu('G2', 'SPE-G2'), vu('G3', 'SPE-G3', { status: 'rejected' }), vu('G4', 'SPE-G4', { status: 'processing' }), vu('G6', 'SPE-G6', { refundAmount: 0 })],
+    }
+    const kt2 = moKho(sanTra), T: Record<string, any> = {}
+    for (const t of sanTra.transaction) T[t.id] = (await xem(kt2, t.id)).tien
+    const khongCo = (x: any) => x.loai === 'san' && x.daQuyetToan === false && x.quyetToan === null
+    dung('Shopee đang giao, chờ khách bấm nhận ⇒ CHƯA trả, vẫn cho xem số sàn tính sẵn', [T.t1, T.t2].every(x => x.daQuyetToan === false && x.quyetToan?.thucNhan === 870 * k && x.quyetToan.phi === 130 * k), [T.t1, T.t2])
+    dung('đơn huỷ bên sàn ⇒ bỏ số tính sẵn lúc chưa huỷ, kể cả khi phiếu chưa kịp huỷ', [T.t3, T.t4].every(khongCo), [T.t3, T.t4])
+    dung('phiếu đã huỷ mà số còn dương, đơn đã dọn hoặc đã hoàn tất ⇒ không nói là tiền về', [T.t5, T.t6].every(khongCo), [T.t5, T.t6])
+    dung('phiếu đã huỷ, sàn thu phí (số âm) ⇒ vẫn nói', T.t9.daQuyetToan === true && T.t9.quyetToan?.thucNhan === -3 * k && T.t9.quyetToan.giamGia === 0, T.t9)
+    dung('TikTok đã giao, Lazada đã giao mà có số ⇒ đã vào sao kê', [T.t7, T.t8].every(x => x.daQuyetToan === true && x.quyetToan?.thucNhan === 870 * k), [T.t7, T.t8])
+    const cong = (q: any) => q.thucNhan + q.phi + q.giamGia - q.sanBu
+    dung('thực nhận + phí + giảm giá − sàn bù = đúng tổng phiếu', [T.t1, T.t7, T.g1, T.g2, T.g4, T.g5].every(x => cong(x.quyetToan) === 1000 * k), T)
+    dung('phần hụt là shop giảm giá; khớp đủ thì không có phần hụt nào', T.g1.quyetToan.giamGia === 270 * k && !T.g1.quyetToan.coHoan && T.t7.quyetToan.giamGia === 0 && T.t7.quyetToan.sanBu === 0, [T.g1, T.t7])
+    dung('sàn bù giá cho khách rồi trả lại shop ⇒ nói là sàn bù, không phải giảm giá', T.g5.quyetToan.sanBu === 200 * k && T.g5.quyetToan.giamGia === 0, T.g5)
+    dung('có vụ trả ĐÃ hoàn tiền ⇒ phần hụt lẫn tiền hoàn khách; vụ bị từ chối, đang xử lý, hoàn 0đ thì không', T.g2.quyetToan.coHoan === true && [T.g3, T.g4, T.g6].every(x => x.quyetToan.coHoan === false), [T.g2, T.g3, T.g4, T.g6])
 
     console.log('── 2. Tiền khách trả ở phiếu bán trực tiếp')
     const quay = {
