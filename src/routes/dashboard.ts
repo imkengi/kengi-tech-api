@@ -7,6 +7,8 @@ import { tinhViecCanLam, type KetQuaViecCanLam } from '../lib/viecCanLam'
 import { tinhSoDoQuyTrinh, kySoDo } from '../lib/soDoQuyTrinh'
 import { phepDemHangDoiHoaDon } from '../lib/demHoaDonDienTu'
 import { phamViBaoCao, khoaPhamVi, locSqlChiNhanh } from '../lib/phamViBaoCao'
+import { requirePermission, coQuyen } from '../middleware/permissionMiddleware'
+import { tinhTongKetNam, namHopLe, anTenKhach, type TongKetNam } from '../lib/tongKetNam'
 
 const router = Router()
 
@@ -165,6 +167,30 @@ router.get('/top-products', authMiddleware, async (req: AuthRequest, res: Respon
     } catch (err) {
         console.error('Get top products error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })
+    }
+})
+
+// ─── GET /api/dashboard/tong-ket-nam?nam=2026 ───────────────────────────────
+// «Kengi Wrapped»: một năm của cửa hàng theo con số (lib/tongKetNam — cùng cách cắt ngày và bộ lọc phiếu với Tổng Quan).
+// Khoá như các trang Báo cáo vì có doanh thu cả năm; tên khách chỉ trả cho người xem được danh sách khách.
+router.get('/tong-ket-nam', authMiddleware, requirePermission('reports.view'), async (req: AuthRequest, res: Response) => {
+    try {
+        const nam = namHopLe(req.query.nam)
+        if (!nam) return res.status(400).json({ success: false, error: 'Năm cần xem không hợp lệ' })
+        const pv = await phamViBaoCao(req) // ô "Chi nhánh" (lib/phamViBaoCao) — như /stats
+        const khoa = `${req.user?.storeSchema || 'unknown'}:${khoaPhamVi(pv)}:dashboard:tong-ket-nam:${nam}`
+        const daDem = req.query.fresh === '1' ? null : await cacheGet<TongKetNam>(khoa)
+        const tongKet = daDem ?? await tinhTongKetNam(req.storePrisma!, { nam, branchId: pv.id })
+        // năm đã hết thì số gần như đứng yên ⇒ giữ 1 giờ; năm đang chạy như các ô khác của Tổng Quan
+        if (!daDem) await cacheSet(khoa, tongKet, tongKet.daHetNam ? 3600 : 300)
+        const data = (await coQuyen(req, 'customers.view')) ? tongKet : anTenKhach(tongKet)
+        // đang xem riêng một chi nhánh thì nói rõ tên, kẻo tấm phiếu chia sẻ đọc thành số của cả cửa hàng
+        const chiNhanh = !pv.id ? null : pv.ten
+            ?? (await req.storePrisma!.branch.findUnique({ where: { id: pv.id }, select: { name: true } }).catch(() => null))?.name ?? 'một chi nhánh'
+        res.json({ success: true, data, chiNhanh, source: daDem ? 'cache' : 'prisma' })
+    } catch (err) {
+        console.error('Get tong-ket-nam error:', err)
+        res.status(500).json({ success: false, error: 'Máy chủ gặp lỗi khi cộng phiếu của cả năm' })
     }
 })
 
