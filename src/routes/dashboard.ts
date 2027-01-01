@@ -9,10 +9,14 @@ import { phepDemHangDoiHoaDon } from '../lib/demHoaDonDienTu'
 import { phamViBaoCao, khoaPhamVi, locSqlChiNhanh } from '../lib/phamViBaoCao'
 import { requirePermission, coQuyen } from '../middleware/permissionMiddleware'
 import { tinhTongKetNam, namHopLe, anTenKhach, type TongKetNam } from '../lib/tongKetNam'
+import { xemGiaVon, xemTienNcc, boLaiTongQuan, boLaiBieuDo, boTienViecCanLam } from '../lib/anTruongTheoQuyen'
 
 const router = Router()
 
 const VALID_PERIODS: DashboardPeriod[] = ['today', '7days', 'thisMonth', 'lastMonth', 'thisYear']
+
+/* Trang Tổng Quan mở cho mọi tài khoản, nên lãi, giá vốn, tiền nợ nhà cung cấp đi theo ô phân quyền (01/01/2027, chủ shop: «ok khoá luôn
+ * Tổng Quan với Chiến Lược đi»). Bộ đệm dùng chung cho mọi người ⇒ luôn giữ bản ĐỦ, chỉ cắt lúc trả lời. */
 
 // ─── GET /api/dashboard/viec-can-lam ────────────────────────────────────────
 // Bảng "Việc cần xử lý ngay" ở trang Tổng Quan. Luật gom nằm ở lib/viecCanLam
@@ -24,11 +28,12 @@ router.get('/viec-can-lam', authMiddleware, async (req: AuthRequest, res: Respon
         const cacheKey = `${schema}:${cacheBranch}:dashboard:viec-can-lam`
         // ?fresh=1 = người dùng bấm Làm mới — bỏ cache đọc nhưng vẫn ghi lại bản mới
         const cached = req.query.fresh === '1' ? null : await cacheGet(cacheKey)
-        if (cached) return res.json({ success: true, data: cached, source: 'cache' })
+        const xemTien = await xemTienNcc(req)
+        if (cached) return res.json({ success: true, data: xemTien ? cached : boTienViecCanLam(cached), source: 'cache' })
 
         const data = await tinhViecCanLam(req.storePrisma!, { branchFilter: getBranchFilter(req) })
         await cacheSet(cacheKey, data, 120)
-        res.json({ success: true, data, source: 'prisma' })
+        res.json({ success: true, data: xemTien ? data : boTienViecCanLam(data), source: 'prisma' })
     } catch (err) {
         console.error('Get viec-can-lam error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })
@@ -86,12 +91,13 @@ router.get('/stats', authMiddleware, async (req: AuthRequest, res: Response) => 
          * bản mới cho người sau. Không có đường này thì nút Làm mới chỉ làm mới
          * được phía trình duyệt, còn máy chủ vẫn trả số cũ tới hết TTL. */
         const cached = req.query.fresh === '1' ? null : await cacheGet(cacheKey)
-        if (cached) return res.json({ success: true, source: 'cache', data: cached })
+        const xemVon = await xemGiaVon(req)
+        if (cached) return res.json({ success: true, source: 'cache', data: xemVon ? cached : boLaiTongQuan(cached) })
 
         const stats = await getDashboardStats(prisma, branchFilter, period)
 
         await cacheSet(cacheKey, stats, 300)
-        res.json({ success: true, source: 'prisma', data: stats })
+        res.json({ success: true, source: 'prisma', data: xemVon ? stats : boLaiTongQuan(stats) })
     } catch (err) {
         console.error('Get dashboard stats error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })
@@ -108,13 +114,15 @@ router.get('/revenue', authMiddleware, async (req: AuthRequest, res: Response) =
         const pv = await phamViBaoCao(req) // ô "Chi nhánh" (lib/phamViBaoCao) — như /stats
         const branchFilter = locSqlChiNhanh(pv)
         const cacheBranch = khoaPhamVi(pv)
+        const xemVon = await xemGiaVon(req)
+        const tra = (kq: any) => (xemVon ? kq : boLaiBieuDo(kq))
         if (laKyHopLe(req.query.ky)) {
             const khoaKy = `${schema}:${cacheBranch}:dashboard:revenue-ky:${req.query.ky}`
             const daDem = req.query.fresh === '1' ? null : await cacheGet(khoaKy)
-            if (daDem) return res.json({ success: true, data: daDem, source: 'cache' })
+            if (daDem) return res.json({ success: true, data: tra(daDem), source: 'cache' })
             const theoKy = await getRevenueByKy(prisma, req.query.ky, branchFilter)
             await cacheSet(khoaKy, theoKy, 300)
-            return res.json({ success: true, data: theoKy, source: 'prisma' })
+            return res.json({ success: true, data: tra(theoKy), source: 'prisma' })
         }
         const days = Math.min(90, Math.max(1, parseInt(req.query.days as string) || 7))
 
@@ -123,12 +131,12 @@ router.get('/revenue', authMiddleware, async (req: AuthRequest, res: Response) =
          * bản mới cho người sau. Không có đường này thì nút Làm mới chỉ làm mới
          * được phía trình duyệt, còn máy chủ vẫn trả số cũ tới hết TTL. */
         const cached = req.query.fresh === '1' ? null : await cacheGet(cacheKey)
-        if (cached) return res.json({ success: true, data: cached, source: 'cache' })
+        if (cached) return res.json({ success: true, data: tra(cached), source: 'cache' })
 
         const data = await getRevenueByDays(prisma, days, branchFilter)
 
         await cacheSet(cacheKey, data, 300)
-        res.json({ success: true, data, source: 'prisma' })
+        res.json({ success: true, data: tra(data), source: 'prisma' })
     } catch (err) {
         console.error('Get revenue data error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })

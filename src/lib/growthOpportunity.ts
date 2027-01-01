@@ -124,7 +124,7 @@ export interface KetQuaCoHoi {
         mucTapTrungHang: 'phân tán' | 'vừa' | 'cao'
         topKhachChiemTyLe: number | null
         soKhachChiem50: number | null
-        maHangDauTau: { ten: string; loiNhuan: number; tyTrong: number }[]
+        maHangDauTau: { ten: string; loiNhuan: number; doanhThu: number; tyTrong: number }[]
         canhBao: string[]
         nhanXet: string
     }
@@ -200,6 +200,9 @@ export async function coHoiTangTruong(
         tyLeChuyenDoi?: number; nguongSoLuongSi?: number; tranDon?: number
         /** Điều kiện Prisma chi nhánh trên Transaction (lib/phamViBaoCao whereChiNhanh) — trống/không truyền = cả cửa hàng */
         locChiNhanh?: Record<string, any>
+        /** Người xem không có ô giá vốn, lợi nhuận (lib/anTruongTheoQuyen xemGiaVon): không dùng giá vốn ở bất cứ đâu, xếp và kết luận theo
+         *  doanh thu. Các ô lãi khi đó là 0 hoặc null — nơi gọi phải bỏ hẳn bằng boLaiCoHoi. */
+        anGiaVon?: boolean
     },
 ): Promise<KetQuaCoHoi> {
     const thieu: string[] = []
@@ -207,6 +210,7 @@ export async function coHoiTangTruong(
     const tyLeChuyenDoi = Math.min(1, Math.max(0.01, tuyChon?.tyLeChuyenDoi ?? 0.15))
     const nguongSoLuongSi = Math.max(2, tuyChon?.nguongSoLuongSi ?? 10)
     const tranDon = Math.max(500, Math.min(30000, tuyChon?.tranDon ?? 15000))
+    const anGiaVon = tuyChon?.anGiaVon === true
 
     /* Truy vấn TUẦN TỰ — pool Prisma mỗi cửa hàng chỉ vài kết nối; bắn song song
      * là một lượt xem báo cáo có thể hút cạn pool đúng lúc cron đang chạy. */
@@ -257,7 +261,10 @@ export async function coHoiTangTruong(
                 where: { id: { in: idHang } },
                 select: { id: true, name: true, costPrice: true },
             })
-            for (const p of ds) { giaVon.set(String(p.id), so(p.costPrice)); tenHang.set(String(p.id), String(p.name || '')) }
+            for (const p of ds) {
+                if (!anGiaVon) giaVon.set(String(p.id), so(p.costPrice))
+                tenHang.set(String(p.id), String(p.name || ''))
+            }
         } catch (e: any) {
             thieu.push(`Không đọc được giá vốn: ${String(e?.message || e).slice(0, 120)}`)
             ghiChu.push('Chưa đọc được giá vốn — phần lợi nhuận đang để trống, KHÔNG được hiểu là lãi bằng 0.')
@@ -300,7 +307,7 @@ export async function coHoiTangTruong(
     const tongDong = donHang.reduce((s: number, d: any) => s + (d.items?.length || 0), 0)
 
     // ══════════════════════════════════════════════════ 1. SỈ vs LẺ
-    const siLe = phanTichSiLe(don, tongDoanhThu, tongLai, nguongSoLuongSi, coGiaVon)
+    const siLe = phanTichSiLe(don, tongDoanhThu, tongLai, nguongSoLuongSi, coGiaVon, anGiaVon)
 
     // ══════════════════════════════════════════════════ 2. BÁN KÈM
     const banKem = phanTichBanKem(don, tenHang, giaVon, donHang, tyLeChuyenDoi, coGiaVon)
@@ -318,7 +325,8 @@ export async function coHoiTangTruong(
     const khuyenNghi = dungKhuyenNghi(siLe, banKem, tapTrung, muaVu, doNhayGia)
 
     ghiChu.push('Mọi con số "tiềm năng" là ước tính dựa trên giả định ghi ngay cạnh nó, không phải cam kết kết quả.')
-    if (!coGiaVon) ghiChu.push('Thiếu giá vốn nên mọi kết luận về LÃI ở trang này chưa dùng được — chỉ đọc phần doanh thu.')
+    if (anGiaVon) ghiChu.push('Tài khoản này chưa được cấp quyền xem giá vốn nên trang chỉ tính theo doanh thu. Cần xem phần lãi thì nhờ chủ cửa hàng bật ô «Giá vốn» hoặc «Lợi nhuận» ở Cài đặt › Phân quyền nhân viên.')
+    else if (!coGiaVon) ghiChu.push('Thiếu giá vốn nên mọi kết luận về LÃI ở trang này chưa dùng được — chỉ đọc phần doanh thu.')
 
     const nhan = (d: Date) => new Date(d.getTime() + VN_OFFSET_MS).toISOString().slice(0, 10)
     return {
@@ -330,7 +338,7 @@ export async function coHoiTangTruong(
 
 /* ══════════════════════════════════════════════════ 1. SỈ vs LẺ */
 
-function phanTichSiLe(don: any[], tongDT: number, tongLai: number, nguongSL: number, coGiaVon: boolean): KetQuaCoHoi['siLe'] {
+function phanTichSiLe(don: any[], tongDT: number, tongLai: number, nguongSL: number, coGiaVon: boolean, anGiaVon: boolean): KetQuaCoHoi['siLe'] {
     if (don.length < 20) {
         return {
             duocKetLuan: false,
@@ -379,6 +387,9 @@ function phanTichSiLe(don: any[], tongDT: number, tongLai: number, nguongSL: num
         danhDoi = chenh > 5
             ? 'Đẩy mạnh sỉ sẽ làm doanh thu đẹp lên nhưng kéo biên lãi chung xuống; chỉ đáng làm nếu nó giúp quay vòng hàng nhanh hơn hoặc giành được giá nhập tốt hơn từ nhà cung cấp.'
             : 'Sỉ đang không làm hỏng biên lãi — có thể đẩy thêm, nhưng theo dõi công nợ vì khách sỉ hay xin nợ.'
+    } else if (anGiaVon) {
+        nhanXet = `Đơn sỉ chiếm ${S.tyTrongDoanhThu}% doanh thu, đơn lẻ ${L.tyTrongDoanhThu}%.`
+        danhDoi = 'Bán sỉ thường lãi mỏng hơn bán lẻ và khách sỉ hay xin nợ — trước khi đẩy mạnh, nhờ người xem được giá vốn so biên lãi của hai nhóm.'
     } else {
         nhanXet = `Đơn sỉ chiếm ${S.tyTrongDoanhThu}% doanh thu. Chưa có giá vốn nên chưa so được biên lãi hai nhóm.`
         danhDoi = 'Nhập giá vốn cho hàng hoá rồi xem lại — quyết định đẩy sỉ hay lẻ mà không biết biên lãi là quyết định mù.'
@@ -570,7 +581,7 @@ function phanTichTapTrung(
         canhBao.push(`10% khách hàng lớn nhất đang chiếm ${topKhach}% doanh thu (trong nhóm khách có định danh). Mất một vài khách trong nhóm này là mất mảng lớn — đừng để họ chỉ quen một nhân viên duy nhất.`)
     }
     if (soMa80 <= Math.max(3, Math.ceil(soMa * 0.05))) {
-        canhBao.push(`Chỉ ${soMa80} mã tạo ra 80% ${dungLai ? 'lợi nhuận' : 'doanh thu'} trong tổng số ${soMa} mã đang bán. Phần đuôi rất dài mà gần như không sinh lãi — nó đang ăn vốn tồn kho và chỗ trên kệ.`)
+        canhBao.push(`Chỉ ${soMa80} mã tạo ra 80% ${dungLai ? 'lợi nhuận' : 'doanh thu'} trong tổng số ${soMa} mã đang bán. Phần đuôi rất dài mà ${dungLai ? 'gần như không sinh lãi' : 'bán được rất ít'} — nó đang ăn vốn tồn kho và chỗ trên kệ.`)
     }
 
     const tyLe80 = Math.round((soMa80 / soMa) * 1000) / 10
@@ -579,7 +590,7 @@ function phanTichTapTrung(
             ? 'Đây là cấu trúc rất tập trung: dồn lực vào nhóm đầu tàu sẽ hiệu quả hơn nhiều so với dàn đều, nhưng đổi lại rủi ro phụ thuộc cao.'
             : tyLe80 < 40
                 ? 'Cấu trúc tập trung ở mức lành mạnh — vẫn có nhóm đầu tàu rõ ràng nhưng không đặt hết trứng vào một giỏ.'
-                : 'Lợi nhuận trải khá đều. An toàn, nhưng cũng có nghĩa là chưa có mặt hàng nào đủ mạnh để làm thương hiệu cho cửa hàng.')
+                : `${dungLai ? 'Lợi nhuận' : 'Doanh thu'} trải khá đều. An toàn, nhưng cũng có nghĩa là chưa có mặt hàng nào đủ mạnh để làm thương hiệu cho cửa hàng.`)
 
     return {
         duocKetLuan: true,
@@ -593,6 +604,7 @@ function phanTichTapTrung(
         maHangDauTau: xep.slice(0, 8).map(x => ({
             ten: x.ten,
             loiNhuan: lam(x.giaTri),
+            doanhThu: lam(x.dt),
             tyTrong: tongGiaTri > 0 ? Math.round((x.giaTri / tongGiaTri) * 1000) / 10 : 0,
         })),
         canhBao, nhanXet,
@@ -945,16 +957,21 @@ function dungKhuyenNghi(
     const capDuChac = banKem.cap.filter(c => c.soDonCoCa2 >= 10)
     if (banKem.duocKetLuan && capDuChac.length > 0) {
         const c = capDuChac[0]
+        /* Chỉ cộng tiềm năng của những cặp ĐỦ CHẮC. Dùng tổng của cả 12 cặp
+         * (gồm cặp chỉ trùng 5 lần) là gắn một con số to vào lời khuyên mà
+         * phần lớn con số đó đến từ tín hiệu mình vừa tự loại. */
+        const uocTinh = lam(capDuChac.reduce((s, x) => s + (x.tiemNangLoiNhuan || 0), 0)) || null
+        const tyLe = Math.round(banKem.tyLeChuyenDoiGiaDinh * 100)
         ra.push({
             ma: 'combo',
             tieuDe: `Dựng combo "${c.tenA} + ${c.tenB}"`,
             viSao: `Hai món này đã đi cùng nhau trong ${c.soDonCoCa2} đơn, tức là gấp ${c.lift} lần mức ngẫu nhiên. Vẫn còn ${c.donCoAChuaCoB.toLocaleString('vi-VN')} đơn mua ${c.tenA} mà chưa mua ${c.tenB}.`,
-            lamGi: `Để hai món cạnh nhau, gợi ý bán kèm ngay trên máy tính tiền, hoặc gộp thành combo giảm nhẹ. Chỉ cần ${Math.round(banKem.tyLeChuyenDoiGiaDinh * 100)}% số đơn còn thiếu mua thêm là đã có phần lợi nhuận ước tính bên cạnh.`,
+            lamGi: `Để hai món cạnh nhau, gợi ý bán kèm ngay trên máy tính tiền, hoặc gộp thành combo giảm nhẹ. ${uocTinh
+                ? `Chỉ cần ${tyLe}% số đơn còn thiếu mua thêm là đã có phần lợi nhuận ước tính bên cạnh.`
+                // không có giá vốn ⇒ không có ô tiền bên cạnh để chỉ vào
+                : `Nếu ${tyLe}% số đơn còn thiếu mua thêm thì doanh thu tăng khoảng ${c.tiemNangDoanhThu.toLocaleString('vi-VN')}đ.`}`,
             danhDoi: 'Giảm giá combo sẽ ăn vào biên lãi của món đang bán tốt; đừng giảm sâu hơn phần lãi tăng thêm từ món kèm.',
-            /* Chỉ cộng tiềm năng của những cặp ĐỦ CHẮC. Dùng tổng của cả 12 cặp
-             * (gồm cặp chỉ trùng 5 lần) là gắn một con số to vào lời khuyên mà
-             * phần lớn con số đó đến từ tín hiệu mình vừa tự loại. */
-            uocTinh: lam(capDuChac.reduce((s, x) => s + (x.tiemNangLoiNhuan || 0), 0)) || null,
+            uocTinh,
         })
     }
 

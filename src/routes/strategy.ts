@@ -4,7 +4,8 @@ import { coHoiTangTruong } from '../lib/growthOpportunity'
 import { keHoachDatHang } from '../lib/reorderPlan'
 import { duBaoDongTien } from '../lib/cashForecast'
 import { phamViBaoCao, whereChiNhanh } from '../lib/phamViBaoCao'
-import { boTienKeHoachDatHang, xemGiaVon, xemTienDatHang } from '../lib/anTruongTheoQuyen'
+import { requirePermission } from '../middleware/permissionMiddleware'
+import { boLaiCoHoi, boTienKeHoachDatHang, xemGiaVon, xemSoDuNganHang, xemTienDatHang, xemTienNcc } from '../lib/anTruongTheoQuyen'
 
 const router = express.Router()
 
@@ -21,8 +22,10 @@ const VN_OFFSET_MS = 7 * 60 * 60 * 1000
  * Tham số tuỳ chọn:
  *   tyLeChuyenDoi   0.01–1   giả định bao nhiêu phần khách sẽ mua thêm món kèm
  *   nguongSoLuongSi ≥2       mua từ bao nhiêu đơn vị trở lên thì coi là đơn sỉ
+ *
+ * Đòi «Xem báo cáo» như chính trang Chiến Lược. Không có ô giá vốn, lợi nhuận thì nhận bản tính theo doanh thu (01/01/2027).
  */
-router.get('/opportunity', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/opportunity', authMiddleware, requirePermission('reports.view'), async (req: AuthRequest, res: Response) => {
     try {
         const prisma = req.storePrisma!
         const q = req.query as any
@@ -41,6 +44,7 @@ router.get('/opportunity', authMiddleware, async (req: AuthRequest, res: Respons
         }
 
         const nhan = (d: Date) => new Date(d.getTime() + VN_OFFSET_MS).toISOString().slice(0, 10)
+        const xemVon = await xemGiaVon(req)
         const kq = await coHoiTangTruong(
             prisma,
             { tu, den, moTa: `${nhan(tu)} → ${nhan(den)} (giờ VN)` },
@@ -49,9 +53,10 @@ router.get('/opportunity', authMiddleware, async (req: AuthRequest, res: Respons
                 nguongSoLuongSi: q.nguongSoLuongSi !== undefined ? Number(q.nguongSoLuongSi) : undefined,
                 // ô "Chi nhánh" (06/12/2026, lib/phamViBaoCao): đơn của chi nhánh đang xem; chi nhánh chính gồm đơn sàn
                 locChiNhanh: whereChiNhanh(await phamViBaoCao(req)),
+                anGiaVon: !xemVon,
             },
         )
-        res.json({ success: true, data: kq })
+        res.json({ success: true, data: xemVon ? kq : boLaiCoHoi(kq) })
     } catch (err) {
         console.error('GET /strategy/opportunity error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })
@@ -104,9 +109,20 @@ router.get('/reorder', authMiddleware, async (req: AuthRequest, res: Response) =
  *
  * tienMatDauKy: tiền mặt tại quầy do người dùng tự nhập — hệ thống không có
  * sổ quỹ tiền mặt thời gian thực nên không tự suy được.
+ *
+ * Chỉ mở cho người xem được CẢ số dư ngân hàng lẫn nợ nhà cung cấp (01/01/2027). Mọi khoản cộng dồn vào một đường số dư, nên bỏ riêng
+ * khoản nào thì lấy số dư hai ngày trừ nhau cũng ra lại khoản đó.
  */
-router.get('/cash-forecast', authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get('/cash-forecast', authMiddleware, requirePermission('reports.view'), async (req: AuthRequest, res: Response) => {
     try {
+        const thieuO = [
+            ...(await xemSoDuNganHang(req) ? [] : ['«Xem» ở mục Thuế & Kế toán']),
+            ...(await xemTienNcc(req) ? [] : ['«Xem nợ» ở mục Nhà cung cấp']),
+        ]
+        if (thieuO.length) return res.status(403).json({
+            success: false, code: 'THIEU_QUYEN',
+            error: `Lịch tiền có cả số dư ngân hàng lẫn nợ từng nhà cung cấp, phải xem được cả hai mới mở được. Nhờ chủ cửa hàng bật thêm ô ${thieuO.join(' và ô ')} (Cài đặt › Phân quyền nhân viên).`,
+        })
         const q = req.query as any
         const kq = await duBaoDongTien(req.storePrisma!, {
             soNgay: q.soNgay !== undefined && q.soNgay !== '' ? Number(q.soNgay) : undefined,

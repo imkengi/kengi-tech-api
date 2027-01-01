@@ -83,6 +83,47 @@ export function boTienKeHoachDatHang(kq: any, { xemTien = false, xemVon = false 
     return con
 }
 
+/** Tổng Quan (lib/queries getDashboardStats): lãi gộp của kỳ và của kỳ so sánh, cả thẻ Lãi / Lỗ. Doanh thu, số phiếu, khách nợ vẫn còn. */
+export function boLaiTongQuan(s: any): any {
+    const period: any = boTruong(s.period, 'profit', 'profitGrowth', 'margin')
+    if (period.soSanh) period.soSanh = boTruong(period.soSanh, 'laiGop')
+    return { ...boTruong(s, 'laiLo'), period }
+}
+
+/** Biểu đồ doanh thu (GET /dashboard/revenue): lãi của từng cột. `?ky=` trả { diem }, `?days=` trả mảng. */
+export function boLaiBieuDo(kq: any): any {
+    const bo = (diem: any[]) => diem.map(d => boTruong(d, 'profit'))
+    return Array.isArray(kq) ? bo(kq) : { ...kq, diem: bo(kq.diem) }
+}
+
+/** «Việc cần làm» (lib/viecCanLam): hai việc mang tiền với nhà cung cấp, số tiền nằm cả ở `soTien` lẫn trong câu. Việc, số phiếu, nút bấm vẫn còn. */
+const VIEC_TIEN_NCC = ['han-tra-ncc', 'tra-ncc-cho-hoa-don']
+export function boTienViecCanLam(kq: any): any {
+    const bo = (v: any) => ({
+        ...boTruong(v, 'soTien'),
+        chiTiet: v.chiTiet.replace(/^Còn nợ [\d.,]+đ\. /, ''),
+        ...(v.danhSach ? { danhSach: v.danhSach.map((d: any) => ({ ...d, moTa: d.moTa.replace(/(^| · )[\d.,]+đ$/, '') })) } : {}),
+    })
+    return { ...kq, items: kq.items.map((v: any) => (VIEC_TIEN_NCC.includes(v.ma) ? bo(v) : v)) }
+}
+
+/** Cơ hội tăng trưởng (lib/growthOpportunity). Gọi cỗ máy với `anGiaVon` trước: câu chữ và thứ tự xếp cũng mang lãi. Khi đó các ô dưới đây
+ *  là 0 hoặc null, để lại thì thành «lãi 0đ». */
+export function boLaiCoHoi(kq: any): any {
+    const { siLe, banKem, tapTrung, doNhayGia } = kq
+    return {
+        ...kq,
+        quyMo: boTruong(kq.quyMo, 'loiNhuan'),
+        siLe: { ...siLe, nhom: siLe.nhom.map((n: any) => boTruong(n, 'loiNhuan', 'bienLai', 'tyTrongLoiNhuan')) },
+        banKem: { ...boTruong(banKem, 'tongTiemNangLoiNhuan'), cap: banKem.cap.map((c: any) => boTruong(c, 'laiTrungBinhB', 'tiemNangLoiNhuan')) },
+        tapTrung: { ...tapTrung, maHangDauTau: tapTrung.maHangDauTau.map((m: any) => boTruong(m, 'loiNhuan')) },
+        doNhayGia: {
+            ...doNhayGia,
+            matHang: doNhayGia.matHang.map((m: any) => ({ ...boTruong(m, 'bienLai'), tang5: boTruong(m.tang5, 'loiNhuan'), giam5: boTruong(m.giam5, 'loiNhuan') })),
+        },
+    }
+}
+
 /** Id người trong cửa hàng có một trong các quyền — cho nơi không có request (push). Đọc hỏng thì NÉM: thà không gửi còn hơn gửi cho cả cửa hàng. */
 export async function nguoiCoQuyen(prisma: any, quyen: readonly string[]): Promise<string[]> {
     const ds: any[] = await prisma.user.findMany({ select: { id: true, role: true, permissions: true } })

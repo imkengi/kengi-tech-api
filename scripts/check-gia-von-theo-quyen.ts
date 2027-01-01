@@ -37,6 +37,7 @@ import misaDayRouter from '../src/routes/misaDay'
 import returnRouter from '../src/routes/returns'
 import notificationRouter, { sendPushToStore } from '../src/routes/notifications'
 import strategyRouter from '../src/routes/strategy'
+import dashboardRouter from '../src/routes/dashboard'
 import { authMiddleware } from '../src/middleware/auth'
 import { cacheDel } from '../src/lib/cache'
 import { boGiaVonPhieuBan, cheGiaSan } from '../src/lib/anTruongTheoQuyen'
@@ -84,6 +85,8 @@ const NGUOI: Dong[] = [
     { id: 'baoCaoLai', role: 'staff', permissions: Q('reports.view_profit') },
     { id: 'baoCaoLaiLo', role: 'staff', permissions: Q('reports.view_inventory', 'financial_reports.view_pnl') },
     { id: 'oLoiNhuanBaoCao', role: 'staff', permissions: Q('reports.view_revenue', 'transactions.view_profit') },
+    { id: 'baoCaoThue', role: 'staff', permissions: Q('reports.view_sales', 'tax.view') },
+    { id: 'lichTien', role: 'staff', permissions: Q('reports.view_sales', 'tax.view', 'suppliers.view_debt') },
     { id: 'xuatHoaDon', role: 'staff', permissions: Q('einvoice.view') },
     { id: 'danhMuc', role: 'staff', permissions: Q('categories.view_list') },
     { id: 'suaTen', role: 'staff', permissions: Q('products.view_list', 'products.edit_info') },
@@ -181,6 +184,8 @@ const GOC_NGAY = Date.now() - 40 * 86400_000
 const ngay = (n: number) => new Date(GOC_NGAY + n * 86400_000)
 const ngayChu = (n: number) => ngay(n).toISOString().slice(0, 10)
 const GIA_BAN = 99000
+/** Ngày VN của hai hôm trước — ô nằm chắc trong biểu đồ 7 ngày của Tổng Quan. */
+const haiNgayTruoc = new Date(Date.now() + 7 * 3600_000 - 2 * 86400_000).toISOString().slice(0, 10)
 
 /** Mọi con số tiền vốn của cửa hàng thử. Hai bộ khác hẳn nhau, cả thứ tự mã nào đắt hơn cũng đảo. */
 type Von = { quat: number; den: number; nhapQuat: number; nhapDen: number; tongPhieu: number; daTra: number; dat: number; no: number; chuong: string }
@@ -224,6 +229,18 @@ const SQL_MAU: Array<[string, RegExp, (v: Von) => Dong[]]> = [
     ['BCTC: cách trả tiền', /FROM "Payment" pm/, () => [{ type: 'cash', amount: 268000 }]],
     ['BCTC: hàng bán chạy', /AS product_id/, v => [{ product_id: 'sp1', name: 'Quạt thử', revenue: 198000, quantity: 2, cost: 2 * v.quat }, { product_id: 'sp2', name: 'Đèn thử', revenue: 70000, quantity: 1, cost: v.den }]],
     ['BCTC: doanh thu kỳ trước', /AS revenue\s+FROM "Transaction"/, () => [{ revenue: 100000 }]],
+    // Tổng Quan
+    ['tổng quan: phiếu bán', /AS prev_period_orders/, () => [{ total_revenue: 268000, total_orders: 1, today_revenue: 0, today_orders: 0, this_month_revenue: 268000, same_last_month_revenue: 200000, period_revenue: 268000, period_orders: 1, prev_period_revenue: 200000, prev_period_orders: 1, yesterday_same_orders: 0, yesterday_same_revenue: 0 }]],
+    ['tổng quan: hàng', /AS out_of_stock/, () => [{ total_products: 2, low_stock: 1, out_of_stock: 0 }]],
+    ['tổng quan: khách', /AS customers_with_debt/, () => [{ total_customers: 1, new_this_month: 0, new_last_month: 1, customers_with_debt: 1, debt_total: 5000 }]],
+    ['tổng quan: chi phí', /AS this_month_expenses/, () => [{ this_month_expenses: 15000, last_month_expenses: 10000, period_expenses: 15000 }]],
+    ['tổng quan: giá vốn', /AS period_cogs/, v => [{ period_cogs: 2 * v.quat + v.den, prev_period_cogs: v.quat + v.den, period_no_cost_products: 1, period_no_cost_revenue: 9000 }]],
+    ['tổng quan: phí sàn', /AS khau_tru/, () => [{ khau_tru: 12000, chua_so_don: 1, chua_doanh_thu: 99000 }]],
+    ['tổng quan: kênh bán', /AS kenh, COUNT/, () => [{ kenh: 'direct', so_phieu: 1, doanh_thu: 268000 }]],
+    ['tổng quan: biểu đồ theo kỳ', /SELECT d\.khoa, d\.doanh_thu/, v => [{ khoa: haiNgayTruoc, doanh_thu: 268000, so_don: 1, gia_von: 2 * v.quat + v.den }]],
+    ['tổng quan: biểu đồ theo ngày', /to_char\(d\.ngay, 'DD\/MM'\)/, v => [{ ngay: haiNgayTruoc.split('-').slice(1).reverse().join('/'), doanh_thu: 268000, so_don: 1, gia_von: 2 * v.quat + v.den }]],
+    ['việc cần làm: có cấu hình hoá đơn điện tử', /to_regclass\('"EInvoiceConfig"'\)/, () => [{ co: false }]],
+    ['lịch tiền: tiền thu mỗi ngày', /AS "lanThuDauTien"/, () => [{ tien: 268000, soNgay: 1, lanThuDauTien: ngay(5) }]],
 ]
 const sqlLa = new Set<string>()
 /** `SELECT a FROM (SELECT …) x` ⇒ `SELECT a FROM () x`. Câu bắt đầu bằng WITH thì để nguyên (cột nằm trong các khối WITH). */
@@ -284,7 +301,8 @@ function taoPrisma(v: Von) {
             items: JSON.stringify([{ productId: 'sp1', name: 'Quạt thử', sku: 'QT-1', quantity: 1, originalPrice: GIA_BAN, costPrice: v.quat }, { productId: 'sp2', name: 'Đèn thử', sku: 'DT-1', quantity: 1, originalPrice: 70000 }]),
         }]),
         supplier: bang('supplier', [ncc]),
-        importReceipt: bang('importReceipt', [phieuNhap('pn1', 3), phieuNhap('pn2', 4)]),
+        customer: bang('customer', [{ id: 'khNo', code: 'KH-NO', name: 'Khách nợ thử', phone: '0900000009', debt: 5000, status: 'active', createdAt: ngay(1), updatedAt: ngay(1) }]),
+        importReceipt: bang('importReceipt', [phieuNhap('pn1', 3), { ...phieuNhap('pn2', 4), dueDate: ngay(34) }]), // pn2 quá hạn trả
         importReceiptItem: bang('importReceiptItem', dongNhap.map(d => ({ ...d, receiptId: 'pn2' }))),
         purchaseOrder: bang('purchaseOrder', [{
             id: 'po1', code: 'PO-001', supplierId: 'ncc1', supplierName: 'NCC Thử', status: 'draft', totalAmount: v.dat * 5, notes: null, expectedDate: null, receivedDate: null, branchId: null, createdAt: ngay(6), updatedAt: ngay(6), supplier: ncc,
@@ -341,6 +359,27 @@ function taoPrisma(v: Von) {
     return { P, B, goi }
 }
 
+type Kho = ReturnType<typeof taoPrisma>
+/** «Cơ hội tăng trưởng» cần nhiều đơn mới chịu kết luận: 8 mã, 30 ngày × 5 đơn. Có đơn sỉ và đơn lẻ, cặp hay mua cùng (sp3 + sp4, sp5 + sp6), mã
+ *  đổi giá (sp1 khách nhạy giá, sp2 ít nhạy). Vốn từng mã lấy theo `v` nên hai bộ vốn xếp hạng lãi ngược nhau. */
+function nhieuDon(kho: Kho, v: Von) {
+    const GIA = [GIA_BAN, 70000, 50000, 45000, 120000, 88000, 30000, 25000]
+    for (let i = 2; i < 8; i++) {
+        kho.B.product.rows.push({ id: `sp${i + 1}`, name: `Hàng thử ${i + 1}`, sku: `HT-${i + 1}`, costPrice: Math.round(GIA[i] * (i % 2 ? v.den : v.quat) / 80000), sellingPrice: GIA[i], stock: 9, productType: 'goods' })
+    }
+    const don = (n: number, thu: number, mon: Array<[number, number, number?]>, khach: string | null = null) => {
+        const items = mon.map(([ma, sl, gia = GIA[ma - 1]]) => ({ productId: `sp${ma}`, productName: `Hàng thử ${ma}`, quantity: sl, unitPrice: gia, lineTotal: sl * gia }))
+        kho.B.transaction.rows.push({ id: `don-${n}-${thu}`, status: 'completed', branchId: null, total: items.reduce((t, x) => t + x.lineTotal, 0), customerId: khach, transactionDate: ngay(n), createdAt: ngay(n), items })
+    }
+    for (let n = 1; n <= 30; n++) {
+        don(n, 1, [[1, [23, 20, 18][n % 3], [90000, 99000, 108000][n % 3]]])
+        don(n, 2, [[2, [21, 20, 19][n % 3], [63000, 70000, 77000][n % 3]]])
+        don(n, 3, n <= 15 ? [[3, 1], [4, 1]] : n <= 27 ? [[5, 1], [6, 1]] : [[7, 1], [8, 1]])
+        don(n, 4, [[3 + n % 6, 1]])
+        don(n, 5, [[5, 1]], `kh${n % 7}`)
+    }
+}
+
 // ─── So câu trả lời ───────────────────────────────────────────────────────────────
 const phang = (v: any, duong = '', ra = new Map<string, any>()) => {
     if (laQuanHe(v)) for (const k of Object.keys(v)) phang(v[k], Array.isArray(v) ? `${duong}[]` : duong ? `${duong}.${k}` : k, ra)
@@ -379,11 +418,14 @@ type Ca = {
     rieng?: string[]
     /** Người thiếu ô vẫn thấy tiền CẢ PHIẾU (ô «Xem nợ», «Hạn thanh toán NCC») nên đổi vốn thì câu trả lời đổi là đúng. */
     conTien?: boolean
+    /** Dữ liệu riêng của ca này, thêm vào sau khi dựng kho. */
+    them?: (kho: Kho, v: Von) => void
 }
 const TIEN_PHIEU = ['totalCost', 'paidAmount', 'vatAmount', 'shippingFee', 'importTax', 'otherFees', 'totalDiscount'], TIEN_DONG = ['costPrice', 'discount', 'total']
 const TIEN_TRA = ['tienHang', 'giamGiaPhieu', 'tienThue', 'tongTien', 'giaTriKho', 'hoanTien', 'truPhieu', 'truNoChung', 'hdDieuChinhTien', 'hdDieuChinhThue'], DONG_TRA = ['unitPrice', 'total', 'giaTriKho']
 const dau = (goc: string, ds: string[]) => ds.map(x => goc + x)
 const LAI_DAT = [...dau('data.tomTat.', ['matMoiNgayDoHetHang', 'vonKetODongHang']), ...['canDat', 'tonDong'].flatMap(n => dau(`data.${n}[].`, ['matMoiNgay', 'vonKet']))]
+const CO_HOI = `/strategy/opportunity?from=${ngayChu(0)}&to=${ngayChu(31)}`
 const DUONG: Ca[] = [
     // Hàng hoá
     { d: '/products', mat: ['data.items[].costPrice'], thieu: HANG, du: BA_O },
@@ -438,6 +480,18 @@ const DUONG: Ca[] = [
     { d: '/kiem-kho/kk1', mat: ['data.giaTriThua', 'data.giaTriThieu', 'data.dong[].giaVon'], thieu: ['demKho', 'xemTon', 'quanLyKhongVon'], du: ['quanLy'] },
     { d: '/kiem-kho/kk2', mat: ['data.giaTriThua', 'data.giaTriThieu', 'data.dong[].giaVon'], thieu: ['demKho', 'xemTon'], du: ['quanLy'] },
     { d: '/notifications?limit=50', mat: [], thieu: [...VAI_THUONG, 'xemTon'], du: ['quanLy'], khacDong: true },
+    // Tổng Quan: mở cho mọi tài khoản, kể cả người không có ô xem sản phẩm
+    { d: '/dashboard/stats?period=thisYear', mat: ['data.laiLo', ...dau('data.period.', ['profit', 'profitGrowth', 'margin', 'soSanh.laiGop'])], thieu: [...VAI_THUONG, 'xemTon', 'nhapHang', 'xemNo', 'quanLyKhongVon'], du: [...BA_O, 'quanLy'], rieng: ['source'] },
+    { d: '/dashboard/revenue?ky=7days', mat: ['data.diem[].profit'], thieu: [...VAI_THUONG, 'xemTon', 'nhapHang', 'quanLyKhongVon'], du: [...BA_O, 'quanLy'], rieng: ['source'] },
+    { d: '/dashboard/revenue?days=7', mat: ['data[].profit'], thieu: [...VAI_THUONG, 'xemTon', 'nhapHang', 'quanLyKhongVon'], du: [...BA_O, 'quanLy'], rieng: ['source'] },
+    { d: '/dashboard/viec-can-lam', mat: [], thieu: [...VAI_THUONG, 'xemTon', 'xemNcc', 'datHang', 'quanLyKhongVon'], du: [...BA_O, 'quanLy', 'hanNcc', 'xemNo', 'nhapHang'], khacDong: true, rieng: ['source'] }, // soi từng việc ở nhóm A2
+    // Chiến Lược: ai có «Xem báo cáo» cũng mở được trang; thiếu ô giá vốn, lợi nhuận thì bản tính theo doanh thu
+    {
+        d: CO_HOI, them: nhieuDon, thieu: ['baoCaoTon', 'baoCaoThue', 'lichTien'], du: ['quanLy', 'baoCaoLai', 'oLoiNhuanTongHop', 'oLoiNhuanBaoCao'], khacDong: true,
+        mat: ['data.quyMo.loiNhuan', ...dau('data.siLe.nhom[].', ['loiNhuan', 'bienLai', 'tyTrongLoiNhuan']), 'data.banKem.tongTiemNangLoiNhuan', ...dau('data.banKem.cap[].', ['laiTrungBinhB', 'tiemNangLoiNhuan']),
+            'data.tapTrung.maHangDauTau[].loiNhuan', ...dau('data.doNhayGia.matHang[].', ['bienLai', 'tang5.loiNhuan', 'giam5.loiNhuan'])],
+    },
+    { d: '/strategy/cash-forecast?soNgay=30', mat: [], thieu: [], du: ['quanLy', 'lichTien'] }, // ai không đủ hai ô thì bị từ chối — nhóm A2
 ]
 
 async function main() {
@@ -445,7 +499,7 @@ async function main() {
         ['products', productRouter], ['categories', categoryRouter], ['inventory', inventoryRouter], ['transactions', transactionRouter], ['suppliers', supplierRouter], ['purchase-orders', purchaseOrderRouter], ['supplier-returns', supplierReturnRouter],
         ['import-receipts', importReceiptRouter], ['import-data', importDataRouter], ['bundles', bundleRouter], ['damaged-warehouse', damagedRouter], ['customers', customerRouter], ['online-orders', onlineOrderRouter],
         ['kiem-kho', kiemKhoRouter], ['reports/financial', financialReportRouter], ['accounting', accountingRouter], ['misa-day', misaDayRouter], ['notifications', notificationRouter], ['returns', returnRouter],
-        ['strategy', strategyRouter],
+        ['strategy', strategyRouter], ['dashboard', dashboardRouter],
     ]
     let kho = taoPrisma(VON_1)
     const app = express()
@@ -481,8 +535,9 @@ async function main() {
         return { ma: r.status, than, chu }
     }
     /** Hỏi một đường khi CSDL mang bộ vốn `v`, theo thứ tự người; bộ đệm trống ở đầu lượt. */
-    const hoi = async (v: Von, d: string, ais: string[]) => {
+    const hoi = async (v: Von, d: string, ais: string[], them?: Ca['them']) => {
         kho = taoPrisma(v)
+        them?.(kho, v)
         await cacheDel('*')
         const ra: Record<string, Awaited<ReturnType<typeof goi>>> = {}
         for (const ai of ais) ra[ai] = await goi(ai, 'GET', d)
@@ -493,8 +548,8 @@ async function main() {
     nhom('A. Đường đọc: chủ thấy đủ, người thiếu ô thấy bớt đúng các trường đã kê')
     for (const c of DUONG) {
         const du = ['chu', 'chuOwner', ...(c.du || [])]
-        const m1 = await hoi(VON_1, c.d, [...du, ...c.thieu]), m2 = await hoi(VON_2, c.d, [...du, ...c.thieu])
-        const nguoc = await hoi(VON_1, c.d, [...c.thieu, ...du]) // người thiếu quyền hỏi TRƯỚC, đệm ấm bằng lượt của họ
+        const m1 = await hoi(VON_1, c.d, [...du, ...c.thieu], c.them), m2 = await hoi(VON_2, c.d, [...du, ...c.thieu], c.them)
+        const nguoc = await hoi(VON_1, c.d, [...c.thieu, ...du], c.them) // người thiếu quyền hỏi TRƯỚC, đệm ấm bằng lượt của họ
         for (const m of [m1, m2, nguoc]) for (const x of Object.values(m)) if (c.rieng) x.than = bo(x.than, c.rieng)
         const cua = m1.chu
         const loi: string[] = []
@@ -515,6 +570,45 @@ async function main() {
             if (chuan(m1[ai].than) !== chuan(nguoc[ai].than)) loi.push(`${ai}: hỏi trước và hỏi sau chủ ra hai bản khác nhau — đệm lẫn quyền`)
         }
         dung(`${c.d}${c.thieu.length ? ` — ẩn với ${c.thieu.length} người, ${du.length} người thấy đủ` : ''}`, loi.length === 0, loi.slice(0, 6))
+    }
+
+    nhom('A2. Tổng Quan, Chiến Lược: phần không kê được thành trường')
+    {
+        // Việc cần làm: người thiếu ô vẫn thấy ĐỦ việc, hai việc với nhà cung cấp chỉ mất số tiền
+        const m = await hoi(VON_1, '/dashboard/viec-can-lam', ['chu', 'thuNgan'])
+        const cua = m.chu.than.data, an = m.thuNgan.than.data
+        const cat = (ds: any[]) => ds.map(v => (NCC.includes(v.ma) ? bo(v, ['soTien', 'chiTiet', 'danhSach[].moTa']) : v))
+        const NCC = ['han-tra-ncc', 'tra-ncc-cho-hoa-don'], haiViec = NCC.map(ma => an.items.find((v: any) => v.ma === ma))
+        dung('Việc cần làm: đủ việc như chủ, hai việc với nhà cung cấp chỉ mất số tiền', chuan(cat(cua.items)) === chuan(cat(an.items)) && haiViec.every(v => v && !('soTien' in v) && v.soLuong > 0)
+            && cua.items.filter((v: any) => NCC.includes(v.ma)).every((v: any) => v.soTien > 0) && an.items.some((v: any) => v.ma === 'khach-no' && v.soTien > 0), { chu: cua.items.map((v: any) => v.ma), an: an.items })
+        dung('Việc cần làm: câu chữ không còn số tiền, phần còn lại đọc được', haiViec[0]?.chiTiet === 'Trả trễ là mất chiết khấu và mất cửa lấy hàng gối đầu lần sau.'
+            && haiViec[1]?.danhSach.length > 0 && haiViec[1].danhSach.every((d: any) => /^NCC Thử · \d\d\/\d\d\/\d{4}$/.test(d.moTa)), haiViec)
+
+        // Sơ đồ quy trình đọc chung bộ đệm với Việc cần làm: ai mở trước thì bản nằm trong đệm vẫn phải đủ
+        kho = taoPrisma(VON_1); await cacheDel('*')
+        const soDo = await goi('thuNgan', 'GET', '/dashboard/so-do-quy-trinh')
+        const sau = [await goi('chu', 'GET', '/dashboard/viec-can-lam'), await goi('thuNgan', 'GET', '/dashboard/viec-can-lam')]
+        dung('Sơ đồ quy trình mở trước: chủ vẫn thấy đủ tiền, người thiếu ô vẫn không thấy', soDo.ma === 200 && sau.every(x => x.than.source === 'cache') && chuan(sau[0].than.data) === chuan(cua) && chuan(sau[1].than.data) === chuan(an),
+            { soDo: soDo.ma, nguon: sau.map(x => x.than.source) })
+        const sd = [await hoi(VON_1, '/dashboard/so-do-quy-trinh', ['chu', 'thuNgan']), await hoi(VON_2, '/dashboard/so-do-quy-trinh', ['chu', 'thuNgan'])]
+        dung('Sơ đồ quy trình: không mang tiền vốn, tiền nợ — đổi vốn không đổi gì, mọi người thấy như nhau', new Set(sd.flatMap(x => [chuan(x.chu.than.data), chuan(x.thuNgan.than.data)])).size === 1)
+
+        // Cơ hội tăng trưởng: dữ liệu thử chạm tới đủ các phần, bản theo doanh thu có nội dung và không bảo người xem đi nhập giá vốn
+        const ch = await hoi(VON_1, CO_HOI, ['chu', 'baoCaoTon'], nhieuDon)
+        const c = ch.chu.than.data, a = ch.baoCaoTon.than.data, chu = ch.baoCaoTon.chu, khuyen = (x: any, ma: string) => x.khuyenNghi.find((k: any) => k.ma === ma)
+        dung('Cơ hội: dữ liệu thử đủ để cả bốn phần có lãi chịu kết luận', [c, a].every(x => x.siLe.duocKetLuan && x.siLe.nhom.every((n: any) => n.soDon > 0) && x.banKem.cap.length > 0 && x.tapTrung.duocKetLuan && x.doNhayGia.matHang.length === 2)
+            && !!khuyen(c, 'gia') && khuyen(c, 'combo')?.uocTinh > 0, { c: c?.khuyenNghi, nhay: c?.doNhayGia })
+        dung('Cơ hội: người thiếu ô nhận bản xếp theo doanh thu', a.tapTrung.maHangDauTau.length > 0 && a.tapTrung.maHangDauTau.every((x: any, i: number, ds: any[]) => x.doanhThu > 0 && (i === 0 || ds[i - 1].doanhThu >= x.doanhThu))
+            && /tạo ra 80% doanh thu/.test(a.tapTrung.nhanXet) && !khuyen(a, 'gia') && khuyen(a, 'combo')?.uocTinh === null && /doanh thu tăng khoảng [\d.]+đ/.test(khuyen(a, 'combo').lamGi), a.tapTrung)
+        dung('Cơ hội: nói rõ vì sao không có lãi, không bảo nhập giá vốn', a.ghiChu.some((g: string) => g.includes('chưa được cấp quyền xem giá vốn')) && !/Chưa có giá vốn|Thiếu giá vốn|Nhập giá vốn|lợi nhuận ước tính bên cạnh|Lợi nhuận trải/.test(chu)
+            && !/chưa được cấp quyền/.test(ch.chu.chu), a.ghiChu)
+
+        // Lịch tiền: phải có CẢ ô xem số dư ngân hàng lẫn ô xem tiền nhà cung cấp; thiếu ô nào thì câu từ chối gọi tên ô đó
+        const o = { nganHang: '«Xem» ở mục Thuế & Kế toán', ncc: '«Xem nợ» ở mục Nhà cung cấp' }
+        const lt = await hoi(VON_1, '/strategy/cash-forecast', ['thuNgan', 'xemNo', 'baoCaoLai', 'baoCaoThue', 'baoCaoTon'])
+        const cam = (ai: string, co: string[], khong: string[]) => lt[ai].ma === 403 && lt[ai].than.code === 'THIEU_QUYEN' && !('data' in lt[ai].than) && co.every(x => lt[ai].than.error.includes(x)) && !khong.some(x => lt[ai].than.error.includes(x))
+        dung('Lịch tiền: thiếu ô nào thì từ chối và gọi tên ô đó', cam('baoCaoLai', [o.nganHang], [o.ncc]) && cam('baoCaoThue', [o.ncc], [o.nganHang]) && cam('baoCaoTon', [o.nganHang, o.ncc], []), lt)
+        dung('Chiến Lược: không có «Xem báo cáo» thì không mở được đường nào', cam('thuNgan', ['reports.view'], []) && cam('xemNo', ['reports.view'], []) && (await hoi(VON_1, CO_HOI, ['thuNgan'])).thuNgan.ma === 403)
     }
 
     // ══ B. LỆNH GHI ════════════════════════════════════════════════════════════════════
@@ -590,7 +684,7 @@ async function main() {
     const CO_VON = ['chu', 'chuOwner', 'quanLy', ...BA_O, 'oLoiNhuanBaoCao', 'baoCaoLai']
     for (const [type, title, can] of [
         ['loi_nhuan_thap', 'Lợi nhuận thấp', CO_VON], ['weekly-brief', 'Tóm tắt tuần', CO_VON], ['warning', 'Shopee Pilot: đổi giá', CO_VON],
-        ['payment_due', 'Sắp tới hạn trả nhà cung cấp', [...CO_VON, 'nhapHang', 'xemNo', 'hanNcc']], ['info', 'Lịch nghỉ', null],
+        ['payment_due', 'Sắp tới hạn trả nhà cung cấp', [...CO_VON, 'nhapHang', 'xemNo', 'hanNcc', 'lichTien']], ['info', 'Lịch nghỉ', null],
     ] as Array<[string, string, string[] | null]>) {
         kho = taoPrisma(VON_1)
         await sendPushToStore(kho.P, title, 'nội dung', { type })
