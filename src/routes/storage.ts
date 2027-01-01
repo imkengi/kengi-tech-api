@@ -30,8 +30,8 @@ import { Prisma as StoreNS } from '../generated/store-client'
 const router = Router()
 
 export const NHOM_TAI_LIEU = ['contracts_customer', 'docs_supplier', 'internal', 'other'] as const
-// 'return' = phiếu khách trả / giảm giá (ReturnOrder), 'supplier_return' = phiếu trả nhà cung cấp (SupplierReturn): biên bản, ảnh hàng, tệp đi kèm phiếu
-export const LOAI_LIEN_KET = ['customer', 'supplier', 'vehicle', 'employee', 'product', 'return', 'supplier_return', 'other'] as const
+// 'transaction' = phiếu bán (Transaction), 'return' = phiếu khách trả / giảm giá (ReturnOrder), 'supplier_return' = phiếu trả nhà cung cấp (SupplierReturn): biên bản, ảnh hàng, tệp đi kèm phiếu
+export const LOAI_LIEN_KET = ['customer', 'supplier', 'vehicle', 'employee', 'product', 'transaction', 'return', 'supplier_return', 'other'] as const
 const TRAN_CUA_HANG = Number(process.env.VAULT_TRAN_CUA_HANG_GB || 50) * 1024 ** 3
 const ZIP_TOI_DA_TEP = 150
 const ZIP_TOI_DA_BYTE = 1_000_000_000 // Cloud Run cắt yêu cầu sau 900 giây — 1 GB cần ~9 Mbps là kịp

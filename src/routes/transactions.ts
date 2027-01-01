@@ -2,7 +2,7 @@ import { Router, Request, Response } from 'express'
 import { authMiddleware, AuthRequest, getBranchId, canAccessBranch } from '../middleware/auth'
 import { napPhamViBaoCao, phamViBaoCao, locChiNhanhBaoCao, khoaPhamVi } from '../lib/phamViBaoCao'
 import { thongTinHoaDonTuKhach } from '../lib/zaloNhom'
-import { requirePermission } from '../middleware/permissionMiddleware'
+import { coQuyen, requirePermission } from '../middleware/permissionMiddleware'
 import { validate } from '../middleware/validate'
 import { BanNgoaiTuyenSchema, BoPhieuMaySchema, CreateTransactionSchema } from '../schemas'
 import { cacheGet, cacheSet, cacheDel } from '../lib/cache'
@@ -22,6 +22,7 @@ import {
     cauDaCoPhieuTra, cauPhieuVuaThem, dongSauGiam, laPhieuGiamGia, phanGiamKhiTra,
 } from '../lib/traHangPhieu'
 import { giamGiaHangBan, LoiGiamGia } from '../lib/giamGiaHangBan'
+import { chungTuPhieuBan } from '../lib/chungTuPhieuBan'
 import { hoaDonVaPhieuTraSan } from '../lib/chungTuPhieuTra'
 import { postReturnJournal, postReturnCashOut } from '../lib/autoJournalPurchase'
 import { emitStockChanged, webhooksActive, emitEntityEvent, invoicePayload } from '../lib/webhookDispatch'
@@ -882,6 +883,20 @@ router.get('/:id', authMiddleware, requirePermission('pos.view'), async (req: Au
     } catch (err) {
         console.error('Get transaction error:', err)
         res.status(500).json({ success: false, error: 'Internal server error' })
+    }
+})
+
+// GET /api/transactions/:id/chung-tu — chứng từ đi kèm một phiếu bán: vận đơn, tiền về, thẻ kho, bút toán, MISA, và vì sao chưa có hoá đơn. CHỈ ĐỌC.
+router.get('/:id/chung-tu', authMiddleware, requirePermission('pos.view'), async (req: AuthRequest, res: Response) => {
+    try {
+        const prisma = req.storePrisma!
+        const t = await prisma.transaction.findUnique({ where: { id: String(req.params.id) }, include: { payments: true } })
+        if (!t || !canAccessBranch(req, t.branchId)) return res.status(404).json({ success: false, error: 'Không tìm thấy phiếu bán này' })
+        const quyen = { butToan: await coQuyen(req, 'tax.view'), donSan: await coQuyen(req, 'online_orders.view', 'tax.view') }
+        res.json({ success: true, data: await chungTuPhieuBan(prisma, t, await nguonThatCuaPhieu(prisma, t as any), quyen) })
+    } catch (e) {
+        console.error('[giao-dich/:id/chung-tu]', moTaLoi(e))
+        res.status(500).json({ success: false, error: 'Không đọc được chứng từ của phiếu bán này, thử tải lại trang' })
     }
 })
 

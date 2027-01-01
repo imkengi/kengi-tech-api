@@ -58,7 +58,7 @@ export function mocQuetDem(extra: any, now: Date): { lookback: Date; autoFrom: D
     return { lookback, autoFrom, autoFromMii, sweepFrom }
 }
 
-const laDongMii = (r: any) => laPhieuMii(r.receiptNumber) || String(r.platform ?? '').trim().toLowerCase() === NEN_TANG_MII
+export const laDongMii = (r: any) => laPhieuMii(r.receiptNumber) || String(r.platform ?? '').trim().toLowerCase() === NEN_TANG_MII
 
 /** Đơn có trả hàng/hoàn tiền KHÔNG tự xuất — chỉ hiện trên hàng đợi để xử lý tay. */
 export function boPhieuCoTraHang<T>(all: T[]): T[] {

@@ -25,12 +25,14 @@
  *     BÁO; VNPT hỏng không ăn tồn; chốt tồn của đường xuất chặn giữa lượt ⇒ danh sách thiếu có cấu trúc;
  *     mã có dấu cách («AB12 Pro») không dồn thành một dòng trong tin đêm. Trình tự chayLuotDem thử riêng.
  *
+ *  K. VÌ SAO MỘT PHIẾU CHƯA CÓ HOÁ ĐƠN (01/01/2027, viSaoChuaHoaDon): câu trả lời trên phiếu bán phải khớp màn hình và lượt đêm cho MỌI phiếu.
+ *
  * Dữ liệu toàn bộ là mã giả TEST-… (repo công khai). Không DB, không mạng: máy chủ thử nghe
  * 127.0.0.1 cổng ngẫu nhiên, mọi fetch ra ngoài bị chặn và đếm.
  */
 import express from 'express'
 import type { AddressInfo } from 'net'
-import einvoiceRouter, { findInvoiceQueue, maChanHoaDon, issueInvoiceForTransaction, phieuThuocDonMii, LOI_CHAN_HD_MII } from '../src/routes/einvoice'
+import einvoiceRouter, { findInvoiceQueue, maChanHoaDon, issueInvoiceForTransaction, phieuThuocDonMii, viSaoChuaHoaDon, LOI_CHAN_HD_MII } from '../src/routes/einvoice'
 import { ghiChuDonMii } from '../src/lib/miiShopee'
 import { batTuXuatMii, xemTuXuatMii } from '../src/services/hoaDonMii'
 import { runQueueForStore } from '../src/cron/einvoiceQueue'
@@ -73,7 +75,8 @@ type Phieu = {
     // doiSoat = «Giá bán» một cái ở bảng đối soát S-Retail; bỏ trống ⇒ đơn chưa lên bảng
     // khachXin = đơn còn trong danh sách khách xin hoá đơn đọc từ bảng đối soát, chưa ai xử lý (MiiXinHoaDon."xong" trống)
     // daDon = đơn đã bị máy dọn xoá khỏi bảng đơn (createdAt khi đó là ngày bán ghi trên phiếu)
-    don: { deliveredAt: Date | null; createdAt: Date; traHang: boolean; nenTang: string; khachTra?: number; doiSoat?: number; khachXin?: boolean; daDon?: boolean }
+    // trangThai: trạng thái đơn bên sàn, bỏ trống ⇒ đã giao xong
+    don: { deliveredAt: Date | null; createdAt: Date; traHang: boolean; nenTang: string; khachTra?: number; doiSoat?: number; khachXin?: boolean; daDon?: boolean; trangThai?: string }
 }
 type Db = {
     config: any | null
@@ -82,7 +85,7 @@ type Db = {
     phieu: Record<string, Phieu>
     nhap: { sku: string; q: number }[]
     traLai: { sku: string; q: number }[]
-    hoaDon: { id: string; transactionId: string; status: string; invoiceNumber: string | null }[]
+    hoaDon: { id: string; transactionId: string; status: string; invoiceNumber: string | null; errorMessage?: string | null; createdAt?: Date }[]
     thongBao: any[]
     // PhiSanDon: số phiếu → tiền sàn trả shop của đơn đã dọn; bỏ trống ⇒ cửa hàng chưa có bảng
     phi?: Record<string, number>
@@ -224,7 +227,12 @@ function taoPrisma(db: Db, o: { choGhi?: boolean; hong?: string[]; sauDocNhap?: 
             return !!dungLai && ve !== undefined && (!dungLai[1] || ve > 0) && (!dungLai[2] || donLuc.getTime() < new Date(dungLai[2]).getTime())
                 && (!dungLai[3] || t.don.createdAt.getTime() >= new Date(dungLai[3]).getTime())
         }
+        // Hỏi riêng một phiếu: số thứ tự tham số trong câu phải trỏ đúng vào mã phiếu
+        const motPhieu = sql.match(/ AND t\.id = \$(\d+)/)
+        if (motPhieu && typeof params[Number(motPhieu[1]) - 1] !== 'string') throw new Error('tham số của «t.id = $n» không phải mã phiếu')
         return Object.values(db.phieu)
+            .filter(t => !motPhieu || t.id === params[Number(motPhieu[1]) - 1])
+            .filter(t => !t.don.trangThai || !!t.don.deliveredAt || params[0].includes(t.don.trangThai))
             .filter(noiDuoc)
             .filter(t => !laMii(t) || t.vatBuyerInfo !== null || (ngayDon(t) >= mocMii && (!doiGia || tienDoiSoat(t) !== null) && !(boKhachXin && chuaDien(t))))
             .filter(t => TRANG_THAI_BAN.includes(t.status))
@@ -238,7 +246,7 @@ function taoPrisma(db: Db, o: { choGhi?: boolean; hong?: string[]; sauDocNhap?: 
                 total: laMii(t) ? tienDoiSoat(t) ?? t.don.khachTra ?? null : t.total,
                 buyerTaxCode: null, buyerAddress: null, orderDate: t.don.createdAt,
                 deliveredAt: t.don.deliveredAt || t.don.createdAt, orderStatus: 'COMPLETED', platform: t.don.nenTang,
-                hasReturn: t.don.traHang, hasBuyerInfo: t.vatBuyerInfo !== null,
+                hasReturn: t.don.traHang || (!!t.don.trangThai && params[3].includes(t.don.trangThai)), hasBuyerInfo: t.vatBuyerInfo !== null,
                 choDoiSoat: laMii(t) && tienDoiSoat(t) === null,
                 ...(sql.includes('AS "choDuyet"') ? { choDuyet: !!t.vatBuyerInfo?.includes(CHO_DUYET) || (laMii(t) && chuaDien(t)) } : {}),
             }))
@@ -365,7 +373,9 @@ function taoPrisma(db: Db, o: { choGhi?: boolean; hong?: string[]; sauDocNhap?: 
             },
             async findFirst(a: any) {
                 vo('hdDaCoSo')
-                return db.hoaDon.find(h => khop(h, a.where, ['transactionId', 'status', 'invoiceNumber'])) || null
+                const ds = db.hoaDon.filter(h => khop(h, a.where, ['transactionId', 'status', 'invoiceNumber']))
+                if (a.orderBy?.createdAt === 'desc') ds.sort((x, y) => (y.createdAt?.getTime() ?? 0) - (x.createdAt?.getTime() ?? 0))
+                return ds[0] ? chon(ds[0], a.select) : null
             },
             async create(a: any) {
                 ghi('eInvoice.create')
@@ -1403,6 +1413,73 @@ async function main() {
         ok('không có số phí / bằng 0 / âm / bán trước mốc bật tự xuất / bị dọn sau bản sửa ⇒ không kéo vào, kể cả khi xem từ trước mốc', bang(co, ['tx-test-3501', 'tx-test-3506', 'tx-test-3507']), co)
         ok('cửa hàng chưa có bảng PhiSanDon ⇒ chỉ đơn còn trong bảng, không lỗi', bang(khong, ['tx-test-3507']), khong)
     }
+
+    nhom('K. Vì sao một phiếu chưa có hoá đơn (viSaoChuaHoaDon)')
+    {
+        const donCua = (t: Phieu) => t.don.daDon ? null : { status: t.don.trangThai ?? 'COMPLETED', deliveredAt: t.don.deliveredAt }
+        const hoi = (db: Db, id: string, now?: Date) => { const { prisma, dem } = taoPrisma(db); return viSaoChuaHoaDon(prisma, db.phieu[id], donCua(db.phieu[id]), now).then(r => ({ ...r, dem })) }
+        const TEN: Record<string, string> = { qua: 'cho_luot', chan: 'thieu_dau_vao' }
+        // Từng phiếu một phải nói đúng điều màn «Mã đang chặn hoá đơn» (đã đối chiếu với đêm thật ở nhóm C) nói về nó.
+        // `rieng`: những phiếu biết trước là khác, kèm câu trả lời đúng của nó.
+        const soiHet = async (ten: string, taoDb: () => Db, rieng: Record<string, string> = {}) => {
+            const db = taoDb(), man = await maChanHoaDon(taoPrisma(db).prisma), theoMan = new Map(man.phieu.map(p => [p.id, p])), lech: unknown[] = []
+            for (const id of Object.keys(db.phieu)) {
+                if (daXuatHd(db, id)) continue
+                const r = await hoi(db, id), m = theoMan.get(id)
+                if (r.dem.ghi.length || r.dem.ddl) lech.push([id, 'GHI', r.dem.ghi])
+                const mong = rieng[id] ?? (m ? TEN[m.ketQua] : null)
+                if (mong ? r.ma !== mong : ['cho_luot', 'thieu_dau_vao', 'loi', 'ky_hieu'].includes(r.ma)) lech.push([id, r.ma, m?.ketQua ?? 'ngoài lượt'])
+                if (mong === 'thieu_dau_vao' && !bang(r.thieu.map(x => x.sku), m!.thieu.map(x => x.sku))) lech.push([id, r.thieu, m!.thieu])
+            }
+            ok(`${ten}: MỌI phiếu nói khớp màn hình, không ghi gì`, !lech.length, lech)
+        }
+        const boSo = (taoDb: () => Db) => () => { const db = taoDb(); db.hoaDon = db.hoaDon.filter(h => h.status !== 'ISSUING'); return db }   // ISSUING: trạng thái cũ, không còn nơi nào ghi
+        await soiHet('kịch bản chính', boSo(kichBanChinh), { 'tx-test-4': 'cho_luot' })    // phiếu 3 đứng trước lấy hết hàng; xét riêng phiếu 4 thì đủ
+        await soiHet('tự xuất tắt', kichBanTatTuXuat)
+        await soiHet('mốc bật gần', kichBanMocGan)
+        await soiHet('đơn đã bị dọn', kichBanDonDaDon)
+        await soiHet('đơn Shopee MII, chưa bật tự xuất MII', kichBanMii, { 'tx-test-46': 'lap_tay' })   // phiếu quầy: CSDL thật không nối được với đơn sàn nào, bản giả thì cho vào hàng
+        await soiHet('đơn Shopee MII, tự xuất MII bật 4 ngày trước', kichBanMiiDem({ autoIssueOnDelivery: true, autoIssueSince: ngayTruoc(30).toISOString(), autoIssueMii: true, autoIssueMiiSince: ngayTruoc(4).toISOString() }),
+            { 'tx-test-88': 'cho_doi_soat' })   // khách đã gửi thông tin nên vào lượt, nhưng đường xuất chừa lại vì chưa có giá đối soát
+
+        const chinh = kichBanChinh(), noi = async (db: Db, id: string) => { const r = await hoi(db, id); return `${r.ma}: ${r.cau}` }
+        const thieu = await hoi(chinh, 'tx-test-1')
+        ok('thiếu hoá đơn nhập ⇒ nói rõ mã nào thiếu bao nhiêu', thieu.ma === 'thieu_dau_vao' && bang(thieu.thieu.map(x => [x.sku, x.thieu]), [['TEST-A', 2]]), thieu)
+        ok('có trả hàng, chờ duyệt thông tin người mua', bang([(await hoi(chinh, 'tx-test-8')).ma, (await hoi(chinh, 'tx-test-10')).ma], ['co_tra', 'cho_duyet']))
+        const gan = await noi(kichBanMocGan(), 'tx-test-31'), tat = await noi(kichBanTatTuXuat(), 'tx-test-21'), ngoai = await noi(kichBanTatTuXuat(), 'tx-test-23')
+        ok('giao trước ngày bật tự xuất ⇒ nói đúng ngày bật (giờ VN); tự xuất tắt ⇒ nói là tắt, kể cả phiếu khách xin hoá đơn đã quá 7 ngày', gan === `ngoai_tu_xuat: Đơn giao trước ngày bật tự xuất (${ngayVN(ngayTruoc(2)).split('-').reverse().join('/')}), máy không xuất bù`
+            && tat === 'ngoai_tu_xuat: Tự xuất đang tắt' && ngoai === tat, [gan, tat, ngoai])
+        const mii = kichBanMii(), miiTat = await noi(mii, 'tx-test-41')
+        ok('đơn MII: chưa có giá đối soát ⇒ chờ bảng; có giá mà chưa bật tự xuất MII ⇒ nói đúng công tắc MII', miiTat === 'ngoai_tu_xuat: Tự xuất đơn Shopee MII đang tắt' && (await hoi(mii, 'tx-test-48')).ma === 'cho_doi_soat' && (await hoi(mii, 'tx-test-42')).ma === 'cho_doi_soat', miiTat)
+        const don = kichBanDonDaDon()
+        ok('đơn đã dọn, không dựng lại được ⇒ nói là đã dọn; có vụ trả hàng thì vẫn nói có trả hàng', bang([(await hoi(don, 'tx-test-3502')).ma, (await hoi(don, 'tx-test-3506')).ma], ['da_don', 'co_tra']))
+
+        // Đơn chưa vào hàng đợi: trạng thái đơn quyết định câu nói
+        const doi = (trangThai: string, giao: boolean) => { const db = kichBanChinh(); Object.assign(db.phieu['tx-test-2'].don, { trangThai, ...(giao ? {} : { deliveredAt: null }) }); return hoi(db, 'tx-test-2').then(r => r.ma) }
+        const tt = [await doi('SHIPPED', false), await doi('IN_TRANSIT', false), await doi('SHIPPED', true), await doi('COMPLETED', false), await doi('CANCELLED', false), await doi('cancelled', true), await doi('TO_RETURN', false), await doi('TO_RETURN', true)]
+        ok('đang giao ⇒ chưa giao xong; có giờ giao hoặc sàn báo hoàn tất ⇒ chờ lượt; huỷ ⇒ đơn huỷ; đang trả ⇒ có trả hàng', bang(tt, ['chua_giao', 'chua_giao', 'cho_luot', 'cho_luot', 'don_huy', 'don_huy', 'co_tra', 'co_tra']), tt)
+
+        // Những thứ xét trước hàng đợi
+        const khac = kichBanChinh(); khac.phieu['tx-test-2'].status = 'voided'; khac.phieu['tx-test-3'].receiptNumber = 'HD-TEST-0003'
+        ok('phiếu đã huỷ; phiếu bán tại quầy (lượt đêm không lấy)', bang([(await hoi(khac, 'tx-test-2')).ma, (await hoi(khac, 'tx-test-3')).ma], ['phieu_huy', 'lap_tay']))
+        const khongDung = kichBanChinh(); khongDung.config = null
+        const kd = await hoi(khongDung, 'tx-test-2')
+        ok('cửa hàng chưa cấu hình hoá đơn điện tử ⇒ nói vậy, không chạm hàng đợi', kd.ma === 'khong_dung' && !kd.dem.sql.length, kd)
+        // Ký hiệu, lần xuất lỗi
+        const cuNam = kichBanChinh(); cuNam.config.serialNo = doiNamKyHieu('C26TTT', namVN(new Date()) - 1)
+        const kh = await hoi(cuNam, 'tx-test-2')
+        ok('ký hiệu của năm trước ⇒ nói phải đổi ký hiệu; thiếu hoá đơn nhập hay có trả hàng thì nói cái đó trước', kh.ma === 'ky_hieu' && kh.cau.includes(cuNam.config.serialNo) && bang([(await hoi(cuNam, 'tx-test-1')).ma, (await hoi(cuNam, 'tx-test-8')).ma], ['thieu_dau_vao', 'co_tra']), kh)
+        const coLoi = kichBanChinh()
+        coLoi.hoaDon.push({ id: 'l1', transactionId: 'tx-test-2', status: 'ERROR', invoiceNumber: null, errorMessage: 'lỗi cũ', createdAt: ngayTruoc(2) }, { id: 'l2', transactionId: 'tx-test-2', status: 'ERROR', invoiceNumber: null, errorMessage: 'NCC giả từ chối ' + 'x'.repeat(400), createdAt: ngayTruoc(1) })
+        const lx = await hoi(coLoi, 'tx-test-2')
+        ok('đã thử xuất mà lỗi ⇒ nói lỗi GẦN NHẤT, cắt ngắn; phiếu khác không bị lây', lx.ma === 'loi' && lx.cau.startsWith('Lần xuất gần nhất bị lỗi: NCC giả từ chối') && lx.cau.length < 240 && (await hoi(coLoi, 'tx-test-3')).ma === 'cho_luot', lx)
+        for (const buoc of ['config', 'hangDoi', 'bangDoiSoat', 'hdDaCoSo', 'dongHang', 'tonNhap', 'daBan', 'traLai']) {
+            let nem = false
+            await imLog(() => viSaoChuaHoaDon(taoPrisma(kichBanChinh(), { hong: [buoc] }).prisma, kichBanChinh().phieu['tx-test-2'], { status: 'COMPLETED', deliveredAt: ngayTruoc(5) })).catch(() => { nem = true })
+            ok(`đọc hỏng ở «${buoc}» ⇒ NÉM, không bịa lý do`, nem)
+        }
+    }
+    ok('nhóm K không chạm mạng', soLanGoiMang === 0, soLanGoiMang)
 
     console.log(`\n${dat}/${dat + hongCa} ca đạt`)
     /* process.exitCode, KHÔNG process.exit(): thoát cưỡng bức lúc socket fetch tới máy chủ thử còn

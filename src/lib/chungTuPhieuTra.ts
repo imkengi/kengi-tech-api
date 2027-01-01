@@ -111,7 +111,7 @@ export async function phieuBanGoc(prisma: any, phieuTra: any[]): Promise<Map<str
 }
 
 /** Số hoá đơn gõ tay trên phiếu bán: hoá đơn xuất ngoài Kengi, máy không theo dõi được tờ điều chỉnh của nó. */
-const soGoTay = (t: any): string | null => String(t?.vatInvoiceNumber || '').trim() || null
+export const soGoTay = (t: any): string | null => String(t?.vatInvoiceNumber || '').trim() || null
 
 export interface HoaDonTrenDanhSach { trangThai: TrangThaiHoaDonTra; so: string | null; soDieuChinh: string | null }
 /** Cho danh sách phiếu trả: mỗi phiếu một tình trạng và số tờ. Đọc hỏng thì NÉM. */
@@ -128,11 +128,11 @@ export async function hoaDonCuaDanhSach(prisma: any, phieuTra: any[]): Promise<M
 /* ───────────────────────────── 3. CHỨNG TỪ CỦA MỘT PHIẾU KHÁCH TRẢ ───────────────────────────── */
 
 /** Đọc từng phần: phần hỏng trả null và ghi tên lại, các phần khác vẫn hiện. */
-function docTungPhan(ma: string) {
+export function docTungPhan(ma: string, noi = 'chung-tu-phieu-tra') {
     const khongDocDuoc: string[] = []
     const doc = async <T>(ten: string, viec: () => Promise<T>): Promise<T | null> => {
         try { return await viec() } catch (e) {
-            console.error(`[chung-tu-phieu-tra] ${ma} — ${ten}:`, moTaLoi(e))
+            console.error(`[${noi}] ${ma} — ${ten}:`, moTaLoi(e))
             khongDocDuoc.push(ten)
             return null
         }
@@ -140,13 +140,13 @@ function docTungPhan(ma: string) {
     return { doc, khongDocDuoc }
 }
 
-const CHON_BUT_TOAN = { reference: true, date: true, description: true, debitAccount: true, creditAccount: true, amount: true }
-const gonButToan = (e: any) => ({ so: e.reference, ngay: e.date, dienGiai: e.description, no: e.debitAccount, co: e.creditAccount, tien: e.amount, dao: /^(VOID|REV)-/.test(e.reference) })
-const THU_TU_SO = [{ date: 'asc' as const }, { createdAt: 'asc' as const }]
+export const CHON_BUT_TOAN = { reference: true, date: true, description: true, debitAccount: true, creditAccount: true, amount: true }
+export const gonButToan = (e: any) => ({ so: e.reference, ngay: e.date, dienGiai: e.description, no: e.debitAccount, co: e.creditAccount, tien: e.amount, dao: /^(VOID|REV)-/.test(e.reference) })
+export const THU_TU_SO = [{ date: 'asc' as const }, { createdAt: 'asc' as const }]
 
-const CHON_THE = { id: true, type: true, productName: true, productSku: true, quantity: true, reason: true, referenceType: true, transactionDate: true, createdAt: true, userName: true }
+export const CHON_THE = { id: true, type: true, productName: true, productSku: true, quantity: true, reason: true, referenceType: true, transactionDate: true, createdAt: true, userName: true }
 /** `vaoTon` false = dòng chỉ để lại dấu (hàng vào kho hư hỏng, hàng huỷ bỏ), tồn bán được không đổi. */
-const gonThe = (t: any) => ({
+export const gonThe = (t: any) => ({
     id: t.id, luc: t.transactionDate ?? t.createdAt, ten: t.productName, sku: t.productSku, soLuong: t.quantity, lyDo: t.reason, nguoi: t.userName || null,
     vaoTon: t.type !== 'dispose' && t.referenceType !== 'return_damaged' && t.quantity !== 0 && !/HƯ HỎNG/.test(String(t.reason || '')),
 })

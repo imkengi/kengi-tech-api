@@ -54,11 +54,12 @@ import { coNguoiMuaTay, mocTuXuatMii, phieuTheoGiaKhach, sqlKhachTra, type GiaKh
 import { sqlTienDoiSoat } from '../lib/doiSoatMii'
 import { coBangMiiLuoi, docHoaDonMii } from '../services/giaKhachMii'
 import {
-    CO_CHO_DUYET, TRAN_GOI_NCC_MOI_DEM, TRAN_QUET_MOI_DEM, mocQuetDem, chayLuotDem, moTaChamTran,
+    CO_CHO_DUYET, TRAN_GOI_NCC_MOI_DEM, TRAN_QUET_MOI_DEM, mocQuetDem, laDongMii, locPhieuXuatDem, chayLuotDem, moTaChamTran,
     khoaMa, khoaMaCuaDong, thieuTonThue, gomMaChan, demKetQua,
 } from '../lib/maChanHoaDon'
 import type { TonThue, PhieuMoPhong, KetQuaPhieu, MaChan, ThieuMotMa } from '../lib/maChanHoaDon'
-import { loiKyHieuSaiNam, nhacKyHieu, xetDaiKyHieu } from '../lib/kyHieuHoaDon'
+import { loiKyHieuSaiNam, namVN, nhacKyHieu, xetDaiKyHieu } from '../lib/kyHieuHoaDon'
+import { ngayVN } from '../lib/vnTime'
 
 const router = Router()
 
@@ -1988,7 +1989,8 @@ export async function findInvoiceQueue(
     prisma: any,
     // miiTu: phiếu Shopee MII giao từ mốc này và đã có đơn giá ở bảng đối soát mới vào hàng (mocTuXuatMii). Bỏ trống ⇒ chỉ phiếu MII
     // khách đã gửi thông tin HĐ.
-    opts: { from?: Date; to?: Date; limit?: number; offset?: number; day?: string; platform?: string; miiTu?: Date | null } = {}
+    // chiPhieu: chỉ hỏi MỘT phiếu (viSaoChuaHoaDon). Phiếu MII chưa đủ điều kiện tự xuất vẫn trả về, vì cột choDoiSoat / choDuyet của nó là lý do.
+    opts: { from?: Date; to?: Date; limit?: number; offset?: number; day?: string; platform?: string; miiTu?: Date | null; chiPhieu?: string } = {}
 ): Promise<any[]> {
     const from = opts.from || new Date(Date.now() - 30 * 86400_000)
     const to = opts.to || new Date()
@@ -2009,6 +2011,10 @@ export async function findInvoiceQueue(
         params.push(opts.platform.toLowerCase())
         dayFilter += ` AND LOWER(COALESCE(o.platform,'')) = $${params.length}`
     }
+    if (opts.chiPhieu) {
+        params.push(opts.chiPhieu)
+        dayFilter += ` AND t.id = $${params.length}`
+    }
     const bt = await bieuThucHangDoi(prisma)
     // Khách của phiếu MII là S-Retail, không phải người mua ⇒ không đưa tên / địa chỉ đó ra hàng đợi hoá đơn
     return prisma.$queryRawUnsafe(
@@ -2020,7 +2026,7 @@ export async function findInvoiceQueue(
                 ${bt.traHang} AS "hasReturn",
                 (t."vatBuyerInfo" IS NOT NULL) AS "hasBuyerInfo", ${bt.choDuyet} AS "choDuyet",
                 (${LA_MII} AND ${bt.doiSoat} IS NULL) AS "choDoiSoat"
-         ${queueFrom(opts.miiTu ?? null, bt.tuXuatMii, bt.noiDon)}
+         ${queueFrom(opts.miiTu ?? null, opts.chiPhieu ? null : bt.tuXuatMii, bt.noiDon)}
          ${dayFilter}
          -- t.id phá hoà: hai phiếu cùng giờ giao mà không có thứ tự xác định thì phân trang OFFSET (lượt đêm
          -- đọc nhiều trang, bảng hàng đợi trên web) có thể lặp một phiếu và sót phiếu kia.
@@ -2095,6 +2101,53 @@ export async function docChotTonDem(
     }
     const ton = await docTonKhoThue(prisma, khoaMaCuaDong([...phieu.values()].flatMap(p => p.itemsXuat)))
     return { phieu, ton }
+}
+
+export type MaLyDoHoaDon =
+    | 'khong_dung' | 'phieu_huy' | 'lap_tay' | 'chua_giao' | 'don_huy' | 'co_tra' | 'da_don' | 'cho_doi_soat' | 'cho_duyet'
+    | 'ngoai_tu_xuat' | 'thieu_dau_vao' | 'ky_hieu' | 'loi' | 'cho_luot'
+/** `thieu`: các mã chưa đủ hoá đơn nhập, chỉ có ở 'thieu_dau_vao'. */
+export interface LyDoChuaHoaDon { ma: MaLyDoHoaDon; cau: string; thieu: ThieuMotMa[] }
+
+/**
+ * VÌ SAO MỘT PHIẾU BÁN CHƯA CÓ HOÁ ĐƠN (01/01/2027) — cho chi tiết phiếu bán. Hỏi bằng đúng câu của hàng đợi, đúng bộ lọc và chốt tồn của lượt
+ * 20:30, để phiếu bán không nói khác trang Hàng đợi. Chỉ xét riêng phiếu này: còn «Chờ lượt» mà phiếu trước nó lấy hết hàng thì sau lượt mới thành
+ * thiếu. CHỈ ĐỌC, không gọi ra ngoài; đọc hỏng thì NÉM.
+ * Người gọi đã biết phiếu không có tờ nào còn hiệu lực. `don` = đơn sàn của phiếu, null = không còn trong bảng (đã dọn).
+ */
+export async function viSaoChuaHoaDon(
+    prisma: any, t: { id: string; receiptNumber: string; status: string }, don: { status: string; deliveredAt: Date | null } | null, now: Date = new Date(),
+): Promise<LyDoChuaHoaDon> {
+    const ly = (ma: MaLyDoHoaDon, cau: string, thieu: ThieuMotMa[] = []): LyDoChuaHoaDon => ({ ma, cau, thieu })
+    const config = await getActiveConfig(prisma, { nemLoi: true })
+    if (!config) return ly('khong_dung', 'Cửa hàng này không xuất hoá đơn điện tử từ Kengi')
+    if (t.status === 'voided') return ly('phieu_huy', 'Phiếu đã huỷ, không xuất hoá đơn')
+    if (!t.receiptNumber.startsWith('ONLINE-')) return ly('lap_tay', 'Lượt tự xuất chỉ lấy đơn hàng online, phiếu này phải lập tay')
+
+    const [dong] = await findInvoiceQueue(prisma, { from: new Date(0), to: now, miiTu: new Date(0), chiPhieu: t.id, limit: 1 })
+    if (don && /^cancelled$/i.test(don.status)) return ly('don_huy', 'Đơn đã huỷ bên sàn, không xuất hoá đơn')
+    if (dong?.hasReturn || (don && RETURN_STATUSES.includes(don.status))) return ly('co_tra', 'Đơn có trả hàng hoặc hoàn tiền, máy không tự xuất')
+    if (!dong) {
+        return don && !don.deliveredAt && !DELIVERED_STATUSES.includes(don.status)
+            ? ly('chua_giao', 'Đơn chưa giao xong, giao xong mới xuất')
+            : ly('da_don', 'Đơn đã dọn khỏi danh sách đơn sàn, máy không tự xuất')
+    }
+    if (dong.choDoiSoat) return ly('cho_doi_soat', 'Chờ giá bán ở bảng đối soát S-Retail')
+    if (dong.choDuyet) return ly('cho_duyet', 'Khách xin hoá đơn mang tên mình, thông tin chờ duyệt ở Hàng đợi')
+
+    const { autoFrom, autoFromMii, sweepFrom } = mocQuetDem(parseConfigExtra(config), now)
+    if (new Date(dong.deliveredAt || dong.orderDate) < sweepFrom || !locPhieuXuatDem([dong], { autoFrom, autoFromMii, choDuyet: new Set(), docCoHong: false }).length) {
+        const mii = laDongMii(dong), moc = mii ? autoFromMii : autoFrom
+        return ly('ngoai_tu_xuat', moc ? `Đơn giao trước ngày bật tự xuất (${ngayVN(moc).split('-').reverse().join('/')}), máy không xuất bù` : `Tự xuất ${mii ? 'đơn Shopee MII ' : ''}đang tắt`)
+    }
+    const { phieu, ton } = await docChotTonDem(prisma, [dong])
+    const thieu = thieuTonThue(phieu.get(t.id)?.itemsXuat ?? [], ton)
+    if (thieu.length) return ly('thieu_dau_vao', 'Hàng chưa đủ hoá đơn nhập', thieu)
+    if (loiKyHieuSaiNam(config.serialNo, now, config.provider)) {
+        return ly('ky_hieu', `Ký hiệu ${String(config.serialNo).trim()} không phải của năm ${namVN(now)}, đổi ở Hoá đơn điện tử › Cấu hình thì máy mới xuất tiếp`)
+    }
+    const loi = await prisma.eInvoice.findFirst({ where: { transactionId: t.id, status: 'ERROR' }, select: { errorMessage: true }, orderBy: { createdAt: 'desc' } })
+    return loi ? ly('loi', `Lần xuất gần nhất bị lỗi: ${String(loi.errorMessage || 'không rõ lý do').slice(0, 200)}`) : ly('cho_luot', 'Chờ lượt tự xuất 20:30')
 }
 
 export interface KetQuaMaChanHoaDon {
