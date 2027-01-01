@@ -5,7 +5,8 @@
  * chỉ phiếu Lấy HĐ. Nhịp ngoài /api/cron/tick gọi `nhipTuDongDayMisa` mỗi 5 phút. Mỗi cửa hàng, mỗi ngày MỘT lượt:
  *   1. tới giờ chưa, hôm nay chạy chưa (pushConfig.tuDongLan) — `denLuot`, hàm thuần có ca kiểm
  *   2. GIÀNH lượt bằng ghi so-rồi-ghi (capNhatCaiDat): Cloud Run nhiều bản máy, prod KHÔNG có Redis ⇒ loại trừ phải nằm trên dòng CSDL
- *   3. dựng kế hoạch như nút "Xem trước" rồi gửi mọi phiếu "Sẵn sàng" (guiDi) — y như bấm tay; phiếu đã đẩy tự đứng "Đã đẩy"
+ *   3. dựng kế hoạch như nút "Xem trước" rồi gửi mọi phiếu "Sẵn sàng" (guiDi) — y như bấm tay; phiếu đã đẩy tự đứng "Đã đẩy". Trừ bản ra lại mà
+ *      bản cũ còn nằm bên MISA (banCuDaGui): gửi thêm là ghi bán hai lần ⇒ chừa lại cho kế toán, nói rõ trong ghi chú
  *   4. ghi kết quả vào tuDongLan — trang "Đẩy HĐ sang MISA" hiện "Lần tự đẩy gần nhất"
  * Lượt đang chạy mà treo quá 20 phút (bản máy chết giữa chừng) thì nhịp sau được giành lại. Phiếu đã gửi đã vào sổ MisaPushItem nên
  * chạy lại không gửi trùng.
@@ -131,7 +132,8 @@ export async function tuDongDayMotCuaHang(sp: any, schema: string, now = new Dat
         const kh = await pt.lapKeHoach(sp, creds, gianh, dm, {
             loai: 'banhang', tu: kp.tu, den: kp.den, schema, chiLayHoaDon: gianh.tuDong.chiLayHoaDon,
         })
-        const sanSang = kh.dong.filter(d => d.trangThai === 'san_sang')
+        const sanSang = kh.dong.filter(d => d.trangThai === 'san_sang' && !d.banCuDaGui)
+        const chuaLai = kh.dong.filter(d => d.trangThai === 'san_sang' && d.banCuDaGui).map(d => d.refNo)
         lan.tong = kh.dong.length
         lan.sanSang = daGuiTruoc + sanSang.length
         lan.thieu = kh.dem.thieu || 0
@@ -143,6 +145,10 @@ export async function tuDongDayMotCuaHang(sp: any, schema: string, now = new Dat
             if (kq.loi.length) lan.ghiChu = kq.loi.slice(0, 3).map(l => `${l.refNo}: ${l.loi}`).join(' · ').slice(0, 300)
         } else if (kh.canhBaoChung.length) {
             lan.ghiChu = kh.canhBaoChung.join(' · ').slice(0, 300)
+        }
+        if (chuaLai.length) {
+            const nhac = `${chuaLai.length} bản ra lại chưa tự gửi vì bản cũ còn nằm bên MISA: ${chuaLai.slice(0, 3).join(', ')}${chuaLai.length > 3 ? '…' : ''}`
+            lan.ghiChu = [nhac, lan.ghiChu].filter(Boolean).join(' · ').slice(0, 300)
         }
         if (lan.phieuTu && !lan.ghiChu) lan.ghiChu = `Gồm cả phiếu từ ${lan.phieuTu.split('-').reverse().join('/')} — mấy hôm đó chưa gọi được MISA`
     } catch (e: any) {

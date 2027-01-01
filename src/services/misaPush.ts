@@ -33,6 +33,7 @@
 import crypto from 'crypto'
 import { MISA, MisaError, misaTime, type MisaCreds } from './misa'
 import { detectOnlinePlatform, tienGiamGiaPhieu } from '../lib/autoJournal'
+import { banCuConBenMisa } from '../lib/misaCanXuLy'
 import { mucTheoNgay } from '../lib/thueSuatGtgt'
 
 export const LOAI_DAY = ['vattu', 'doituong', 'banhang', 'muahang'] as const
@@ -394,6 +395,9 @@ export interface DongKeHoach {
     canhBao: string[]
     /** Lần đẩy trước (nếu có) */
     lanTruoc: { trangThai: string; guiLuc: string; loi: string | null; lanGui: number } | null
+    /** Chứng từ bán: phiếu này là bản ra lại mà (các) bản cũ số này còn nằm bên MISA, đẩy thêm là MISA ghi bán hai lần.
+     *  Vẫn "sẵn sàng" để kế toán xoá bản cũ xong thì tự tích; lượt tự đẩy KHÔNG tự gửi. */
+    banCuDaGui?: string
     orgRefid: string
     payload?: any
     /** Chứng từ bán: liên kết phiếu bán ↔ phiếu xuất kho ↔ hoá đơn (khối `reference` trong mẫu của chủ shop — cổng cũ) */
@@ -584,6 +588,7 @@ async function keHoachBanHang(sp: any, caiDat: CaiDatDay, dm: DanhMucMisa, ts: T
     const canhBaoChung: string[] = []
     const chung = thieuChung(caiDat, dm)
     const lanTruoc = await docLanTruoc(sp, 'banhang', txs.map((t: any) => t.id))
+    const banCu = await banCuConBenMisa(sp, txs)
     const maHangQuaMap = await maMisaQuaMap(sp, 'product',
         [...new Set<string>(txs.flatMap((t: any) => t.items.map((i: any) => i.productId)))], dm.vatTuTheoId)
     const maKhachQuaMap = await maMisaQuaMap(sp, 'customer',
@@ -609,6 +614,8 @@ async function keHoachBanHang(sp: any, caiDat: CaiDatDay, dm: DanhMucMisa, ts: T
             continue
         }
         if (chung.length) { d.trangThai = 'thieu'; d.lyDo.push(...chung) }
+        d.banCuDaGui = banCu.get(tx.id)
+        if (d.banCuDaGui) d.canhBao.push(`Bản cũ ${d.banCuDaGui} còn nằm bên MISA — xoá bên đó trước, kẻo MISA ghi bán hai lần`)
 
         // ── Đối tượng ──
         /* Chủ shop 19/10/2026: "khách nào có yêu cầu xuất HĐ thì mới xuất qua MST người ta, còn lại xuất qua khách tiêu dùng".

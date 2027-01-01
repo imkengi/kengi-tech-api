@@ -26,6 +26,7 @@ import {
     type ChiMucMisa, type DongNhap, type NhomHang,
 } from '../lib/misaLienKet'
 import { xemGiaVon } from '../lib/anTruongTheoQuyen'
+import { phieuCanXuLyMisa } from '../lib/misaCanXuLy'
 
 const router = Router()
 router.use(authMiddleware)
@@ -86,7 +87,7 @@ function khoangNgayVN(tu: any, den: any): { tu: Date; den: Date } | null {
 /** Bỏ payload (thân chứng từ, nặng) trước khi trả về trình duyệt */
 const goiDong = (d: DongKeHoach) => ({
     localId: d.localId, refNo: d.refNo, ngay: d.ngay, doiTuong: d.doiTuong, soTien: d.soTien,
-    trangThai: d.trangThai, lyDo: d.lyDo, canhBao: d.canhBao, lanTruoc: d.lanTruoc,
+    trangThai: d.trangThai, lyDo: d.lyDo, canhBao: d.canhBao, lanTruoc: d.lanTruoc, banCuDaGui: d.banCuDaGui ?? null,
     soDong: Array.isArray(d.payload?.detail) ? d.payload.detail.length : null,
 })
 
@@ -236,11 +237,16 @@ router.post('/hoa-don/xoa-de-nghi', DAY, async (req: AuthRequest, res: Response)
          * Người dùng tự xác nhận đã soát "Đề nghị lập chứng từ kế toán" bên MISA; MISA nhận trùng org_refid thì tự báo. */
         const chiBoQua = req.body?.chiBoQua === true
         const rows: any[] = await kn.sp.misaPushItem.findMany({ where: { loai: 'banhang', localId: { in: ids } } })
+        // Phiếu đã huỷ bên Kengi thì không "gửi lại": đây là kế toán báo đã xoá chứng từ cũ bên MISA (danh sách /hoa-don/can-xu-ly)
+        const daHuy = new Set<string>(!chiBoQua ? [] : (await kn.sp.transaction.findMany({
+            where: { id: { in: rows.map(r => r.localId) }, status: 'voided' }, select: { id: true },
+        })).map((t: any) => t.id))
         const ketQua: Array<{ refNo: string; ok: boolean; loi?: string }> = []
         for (const r of rows) {
             if (r.trangThai === 'da_xoa') { ketQua.push({ refNo: r.refNo, ok: true }); continue }
             if (chiBoQua) {
-                await kn.sp.misaPushItem.update({ where: { id: r.id }, data: { trangThai: 'da_xoa', loi: 'Bỏ qua lần đẩy trước (không thấy bên MISA) — gửi lại', ketQuaLuc: new Date() } })
+                const loi = daHuy.has(r.localId) ? 'Phiếu đã huỷ — kế toán báo đã xoá chứng từ bên MISA' : 'Bỏ qua lần đẩy trước (không thấy bên MISA) — gửi lại'
+                await kn.sp.misaPushItem.update({ where: { id: r.id }, data: { trangThai: 'da_xoa', loi, ketQuaLuc: new Date() } })
                 ketQua.push({ refNo: r.refNo, ok: true })
                 continue
             }
@@ -253,6 +259,32 @@ router.post('/hoa-don/xoa-de-nghi', DAY, async (req: AuthRequest, res: Response)
             }
         }
         res.json({ success: true, data: { ketQua } })
+    } catch (e: any) { tra500(res, e) }
+})
+
+/**
+ * Phiếu bị huỷ hoặc ra lại sau khi đã gửi MISA (lib/misaCanXuLy) — CHỈ NHẮC. Mặc định chỉ đọc CSDL nên MISA đang chập chờn vẫn hiện được.
+ * `?xetMa=1`: đọc thêm danh mục MISA (lần đầu 10–60 giây), dựng kế hoạch cho các bản ra lại để biết bản nào đẩy được và ra bao nhiêu tiền.
+ */
+router.get('/hoa-don/can-xu-ly', XEM, async (req: AuthRequest, res: Response) => {
+    try {
+        const kn = await canKetNoi(req, res); if (!kn) return
+        const caiDat = docCaiDat(kn.cfg.pushConfig)
+        const { daHuy, raLai } = await phieuCanXuLyMisa(kn.sp, { chiLayHoaDon: caiDat.tuDong.chiLayHoaDon })
+        const daXetMa = req.query.xetMa === '1'
+        const keHoach = new Map<string, DongKeHoach>()
+        if (daXetMa && raLai.length) {
+            const { dm } = await danhMuc(kn)
+            const kh = await lapKeHoach(kn.sp, kn.creds, caiDat, dm, { loai: 'banhang', tu: new Date(0), den: new Date(), schema: kn.schema, ids: raLai.map(r => r.id) })
+            for (const d of kh.dong) keHoach.set(d.localId, d)
+        }
+        res.json({ success: true, data: {
+            daXetMa, daHuy,
+            raLai: raLai.map(r => {
+                const d = keHoach.get(r.id)
+                return { ...r, day: d ? { duoc: d.trangThai === 'san_sang', soTien: d.soTien, lyDo: d.lyDo } : null }
+            }),
+        } })
     } catch (e: any) { tra500(res, e) }
 })
 

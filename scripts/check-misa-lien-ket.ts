@@ -7,6 +7,8 @@ import { lapKeHoach, guiDi, docCaiDat, tenKhongDau, NHAN_TIEU_DUNG, cungDvt, cap
 import { denLuot, khoangNgayPhieu, tuDongDayMotCuaHang, gioVN, TREO_MS, THU_LAI_SAU_MS } from '../src/lib/misaTuDong'
 import { getMisaToken, clearMisaToken, MISA, MisaError, NGHI_ROT_MANG_MS } from '../src/services/misa'
 import { batLayHoaDonKhachLuonLay } from '../src/lib/zaloNhom'
+import { phieuCanXuLyMisa, soGoc } from '../src/lib/misaCanXuLy'
+import misaDayRouter from '../src/routes/misaDay'
 
 let loi = 0
 const dung = (t: string, ok: boolean, x?: any) => { if (!ok) loi++; console.log(`${ok ? '✓' : '✗'} ${t}${x !== undefined ? ' — ' + JSON.stringify(x) : ''}`) }
@@ -667,6 +669,152 @@ async function main() {
     const nc = docNhomChon(' g-a, g-b,,g-a,' + 'x'.repeat(65))
     dung('đọc nhóm đang chọn: tách dấu phẩy, bỏ trống / trùng / id dài bất thường; không gửi ⇒ rỗng (= mọi nhóm)',
         nc.size === 2 && nc.has('g-a') && nc.has('g-b') && docNhomChon(undefined).size === 0, Array.from(nc))
+
+    /* ── PHIẾU BỊ HUỶ / RA LẠI SAU KHI ĐÃ GỬI MISA (01/01/2027) — lib/misaCanXuLy.ts: trang phải NÊU TÊN, lượt tự đẩy không tự gửi chồng ── */
+    // Đủ phép lọc mà lib dùng; gặp phép lạ thì dừng, kẻo lib đổi câu hỏi mà ca vẫn xanh
+    const locDuoc = (r: any, w: any): boolean => Object.entries(w).every(([k, v]: any) => {
+        if (k === 'OR') return v.some((x: any) => locDuoc(r, x))
+        if (v === null || typeof v !== 'object') return (r[k] ?? null) === v
+        return Object.entries(v).every(([phep, gt]: any) => {
+            if (phep === 'in') return gt.includes(r[k])
+            if (phep === 'gte') return r[k] != null && r[k] >= gt
+            if (phep === 'startsWith') return String(r[k]).startsWith(gt)
+            if (phep === 'contains') return String(r[k]).includes(gt)
+            throw new Error(`prisma giả chưa biết phép lọc "${phep}"`)
+        })
+    })
+    const spHuy = (phieu: any[], so: any[]) => {
+        const doc = { phieu: 0, so: 0 }
+        return { doc, transaction: { findMany: async ({ where }: any) => { doc.phieu++; return phieu.filter(t => locDuoc(t, where)) } },
+            misaPushItem: { findMany: async ({ where }: any) => { doc.so++; return so.filter(g => locDuoc(g, where)) } } } as any
+    }
+    const phieu = (so: string, status: string, them: any = {}) => ({ id: `t-${so}`, receiptNumber: so, status, total: 1000, customerName: 'Khách thử', layHoaDon: false, customer: null,
+        transactionDate: new Date('2026-11-05T10:00:00+07:00'), createdAt: new Date('2026-11-05T10:00:00+07:00'), ...them })
+    const daGui = (so: string, them: any = {}) => ({ loai: 'banhang', localId: `t-${so}`, refNo: so, ngay: new Date('2026-11-05T10:00:00+07:00'), soTien: 900,
+        guiLuc: new Date('2026-11-05T20:00:00+07:00'), trangThai: 'da_gui', ...them })
+    const luc06h30 = { transactionDate: new Date('2026-11-04T23:30:00Z') }   // = 06:30 sáng 05/11 giờ VN
+    const ngay = (d: string) => ({ transactionDate: new Date(`${d}T10:00:00+07:00`) })
+    const PHIEU_HUY = [
+        phieu('HD1', 'voided', { ...luc06h30, total: 1000 }), phieu('HD1.01', 'completed', { ...luc06h30, total: 800 }),
+        phieu('HD2', 'voided'),
+        phieu('HD3', 'voided'), phieu('HD3.01', 'voided'), phieu('HD3.02', 'partial'),
+        phieu('HD4.01', 'voided'), phieu('HD4.01.01', 'completed'),
+        phieu('HD5', 'voided'), phieu('HD5.01', 'completed'),
+        phieu('HD6', 'voided', ngay('2026-11-07')), phieu('HD6.01', 'completed', ngay('2026-11-07')),
+        phieu('HD7', 'voided', ngay('2026-10-01')), phieu('HD7.01', 'completed', ngay('2026-10-01')), phieu('HD70', 'completed', ngay('2026-10-01')),
+        phieu('HD8', 'voided'), phieu('HD80', 'completed'),
+        phieu('MISA-9.01', 'completed'), phieu('HD10', 'completed'),
+        phieu('HD11', 'voided', ngay('2026-11-07')), phieu('HD11.01', 'completed', ngay('2026-11-07')),
+        phieu('HD12', 'voided'), phieu('HD14', 'voided'), phieu('HD14.01', 'completed', { customer: { name: 'Khách luôn lấy', luonLayHoaDon: true } }),
+        phieu('HD13', 'voided'), phieu('HD13.01', 'completed', ngay('2026-10-02')),
+    ]
+    const SO_HUY = [
+        ...['HD1', 'HD2', 'HD3.01', 'HD3.02', 'HD8', 'HD10', 'HD13'].map(so => daGui(so)), daGui('HD4.01', { trangThai: 'misa_ok' }),
+        daGui('HD70', { ngay: new Date('2026-10-01T10:00:00+07:00') }),
+        daGui('HD11', { trangThai: 'da_xoa', ngay: null }), daGui('HD12', { trangThai: 'loi_gui' }), { ...daGui('HD5'), loai: 'muahang' },
+    ]
+    const canXuLy = await phieuCanXuLyMisa(spHuy(PHIEU_HUY, SO_HUY))
+    const huyCua = (so: string) => canXuLy.daHuy.find(d => d.so === so)
+    const raLaiCua = (kq: any, so: string) => kq.raLai.find((d: any) => d.so === so)
+    dung('số gốc của phiếu: bỏ HẾT đuôi .01 / .2 / .01.01; đuôi không phải số thì giữ', ['HD1', 'HD1.02', 'HD1.3', 'HD1.01.01', ' HD1.10 '].every(x => soGoc(x) === 'HD1') && soGoc('HD.A1') === 'HD.A1' && soGoc(null) === '')
+    dung('đã gửi, nay đã huỷ: nêu ĐÚNG các phiếu đó — không kể phiếu huỷ chưa gửi bao giờ, MISA từ chối lúc gửi, hay đã xoá bên MISA',
+        JSON.stringify(canXuLy.daHuy.map(d => d.so).sort()) === JSON.stringify(['HD1', 'HD13', 'HD2', 'HD3.01', 'HD4.01', 'HD8']), canXuLy.daHuy.map(d => d.so))
+    dung('…kèm bản thay + tiền cũ, tiền mới, tiền đã gửi, ngày bán giờ VN (phiếu 06:30 sáng không lùi về hôm trước)',
+        JSON.stringify(huyCua('HD1')) === JSON.stringify({ id: 't-HD1', so: 'HD1', ngay: '2026-11-05', khach: 'Khách thử', tienDaGui: 900, tongPhieu: 1000,
+            banThay: { so: 'HD1.01', tongPhieu: 800, daGui: false } }), huyCua('HD1'))
+    dung('…huỷ hẳn ⇒ không có bản thay; HD80 không bị nhận nhầm là bản thay của HD8', huyCua('HD2')?.banThay === null && huyCua('HD8')?.banThay === null, huyCua('HD8'))
+    dung('…bản thay cũng đã gửi ⇒ nói rõ MISA đang có cả hai bản; bản thay hai đuôi (.01.01) và bản thay đổi cả ngày bán vẫn tìm ra',
+        huyCua('HD3.01')?.banThay?.so === 'HD3.02' && huyCua('HD3.01')?.banThay?.daGui === true && huyCua('HD4.01')?.banThay?.so === 'HD4.01.01' && huyCua('HD13')?.banThay?.so === 'HD13.01')
+    dung('bản ra lại chưa gửi: nêu đúng phiếu + bản cũ còn nằm bên MISA (HD1) hay đã xoá bên đó (HD11, kể cả khi ngày ấy chưa đẩy phiếu nào khác); chưa bản nào gửi ⇒ trống cả hai',
+        JSON.stringify(canXuLy.raLai.map(d => [d.so, d.banCuDaGui, d.banCuDaXoa]).sort()) === JSON.stringify([['HD1.01', 'HD1', null], ['HD11.01', null, 'HD11'], ['HD13.01', 'HD13', null],
+            ['HD14.01', null, null], ['HD4.01.01', 'HD4.01', null], ['HD5.01', null, null]]),
+        canXuLy.raLai.map(d => [d.so, d.banCuDaGui, d.banCuDaXoa]))
+    dung('…KHÔNG kể: ngày chưa đẩy (HD6.01 — lượt tới sẽ nhặt), ngày trước khi cửa hàng bắt đầu đẩy (HD7.01), phiếu đổ từ MISA về',
+        !['HD6.01', 'HD7.01', 'MISA-9.01'].some(so => raLaiCua(canXuLy, so)))
+    const chiLay = await phieuCanXuLyMisa(spHuy(PHIEU_HUY, SO_HUY), { chiLayHoaDon: true })
+    dung('cửa hàng chỉ đẩy phiếu Lấy HĐ ⇒ bỏ bản ra lại không lấy HĐ (HD5.01), giữ khách luôn lấy HĐ (HD14.01) và mọi bản mà bản cũ từng gửi (HD1.01, HD11.01)',
+        !raLaiCua(chiLay, 'HD5.01') && ['HD14.01', 'HD1.01', 'HD11.01'].every(so => !!raLaiCua(chiLay, so)) && chiLay.daHuy.length === canXuLy.daHuy.length, chiLay.raLai.map(d => d.so))
+    const haiBan = await phieuCanXuLyMisa(spHuy([phieu('HD1', 'voided'), phieu('HD1.2', 'completed'), phieu('HD1.10', 'completed')], [daGui('HD1')]))
+    dung('lỡ có hai bản còn hiệu lực cùng số gốc ⇒ bản thay là đuôi LỚN nhất (.10 sau .2)', haiBan.daHuy[0]?.banThay?.so === 'HD1.10', haiBan.daHuy)
+    const spTrong = spHuy(PHIEU_HUY, [])
+    const trong = await phieuCanXuLyMisa(spTrong)
+    dung('chưa đẩy phiếu nào ⇒ hai nhóm rỗng, không đọc bảng phiếu', trong.daHuy.length === 0 && trong.raLai.length === 0 && spTrong.doc.phieu === 0)
+    const hong = async (lan: number) => {
+        const s = spHuy(PHIEU_HUY, SO_HUY), that = s.transaction.findMany
+        s.transaction.findMany = async (a: any) => { if (s.doc.phieu + 1 === lan) throw new Error('đứt kết nối'); return that(a) }
+        return phieuCanXuLyMisa(s).then(() => 'nuốt lỗi', e => e.message)
+    }
+    dung('đọc hỏng ở bất kỳ lượt nào ⇒ NÉM lỗi, không trả danh sách rỗng hay thiếu', (await hong(1)) === 'đứt kết nối' && (await hong(2)) === 'đứt kết nối' && (await hong(3)) === 'đứt kết nối')
+
+    // Kế hoạch đẩy: bản ra lại mang cờ + cảnh báo khi bản cũ còn bên MISA
+    const txRaLai = (so: string) => ({ ...tx(so, '', 'x'), id: `t-${so}`, receiptNumber: so })
+    const keHoachCo = async (ds: any[], so: any[]) => {
+        const s = { ...spKh, ...spHuy([], so), transaction: { count: async () => ds.length, findMany: async () => ds } }
+        return { dong: (await lapKeHoach(s, {} as any, caiDat, dm, { loai: 'banhang', tu: new Date('2026-10-01'), den: new Date('2026-12-31'), schema: 's' })).dong, docSo: s.doc.so }
+    }
+    const khRa = await keHoachCo([txRaLai('HD1.01'), txRaLai('HD5.01'), txRaLai('HD11.01'), txRaLai('HD9')], SO_HUY)
+    dung('kế hoạch đẩy: bản ra lại mà bản cũ còn bên MISA ⇒ cờ banCuDaGui + cảnh báo "xoá bên đó trước"; vẫn sẵn sàng để kế toán tự tích',
+        khRa.dong[0].banCuDaGui === 'HD1' && khRa.dong[0].trangThai === 'san_sang' && khRa.dong[0].canhBao.some(c => c.includes('Bản cũ HD1 còn nằm bên MISA')), khRa.dong[0].canhBao)
+    dung('…bản ra lại chưa có bản cũ bên MISA, hay bản cũ đã xoá bên đó (HD11.01), và phiếu thường ⇒ không cờ, không cảnh báo',
+        khRa.dong.length === 4 && khRa.dong.slice(1).every(d => d.banCuDaGui === undefined && d.trangThai === 'san_sang' && !d.canhBao.some(c => c.includes('còn nằm bên MISA'))))
+    dung('…không có phiếu nào mang đuôi ⇒ không đọc thêm sổ đẩy', (await keHoachCo([txRaLai('HD9')], SO_HUY)).docSo === khRa.docSo - 1)
+
+    // Lượt tự đẩy: chừa bản ra lại mà bản cũ còn bên MISA
+    const ptRaLai = (dong: any[]): any => ({ ...ptGia, lapKeHoach: async () => ({ dong, dem: { san_sang: dong.length, thieu: 0, da_day: 0, da_co: 0, bo_qua: 0 }, canhBaoChung: [] }),
+        guiDi: async (_sp: any, _c: any, _l: string, ds: any[]) => { goi.guiIds = ds.map(d => d.refNo); return { daGui: ds.length, loi: [], xuLy: [] } } })
+    const dongRaLai = { localId: 'x', refNo: 'HD1.01', trangThai: 'san_sang', banCuDaGui: 'HD1' }
+    const luotRaLai = async (dong: any[]) => {
+        goi.guiIds = []
+        const c = cfgGia(JSON.stringify({ maKho: 'HH', tuDong: batTd }))
+        await tuDongDayMotCuaHang(c.sp, 's', luc('07:04'), ptRaLai(dong))
+        return { gui: [...goi.guiIds], lan: JSON.parse(c.raw).tuDongLan }
+    }
+    const r1 = await luotRaLai([{ localId: 'a', refNo: 'HD2', trangThai: 'san_sang' }, dongRaLai, { localId: 'b', refNo: 'HD5.01', trangThai: 'san_sang' }])
+    dung('lượt tự đẩy: KHÔNG gửi bản ra lại khi bản cũ còn bên MISA, vẫn gửi phiếu khác (kể cả bản ra lại chưa có bản nào bên MISA), ghi chú nêu số phiếu',
+        JSON.stringify(r1.gui) === JSON.stringify(['HD2', 'HD5.01']) && r1.lan.daGui === 2 && r1.lan.sanSang === 2 && r1.lan.tong === 3 && /1 bản ra lại chưa tự gửi.*HD1\.01/.test(r1.lan.ghiChu), r1)
+    const r2 = await luotRaLai([dongRaLai])
+    dung('…cả lượt chỉ có phiếu đó ⇒ không gọi gửi, lượt vẫn đóng, ghi chú vẫn nêu', r2.gui.length === 0 && r2.lan.xong === true && r2.lan.sanSang === 0 && String(r2.lan.ghiChu).includes('HD1.01'), r2.lan)
+
+    // Đường API (gọi thẳng handler, bỏ lớp đăng nhập + quyền)
+    const duongApi = (kieu: string, duong: string) => (misaDayRouter as any).stack.find((l: any) => l.route?.path === duong && l.route.methods[kieu]).route.stack.at(-1).handle
+    const goiApi = async (h: any, storePrisma: any, them: any) => {
+        const ra: any = { ma: 200, than: null }
+        const res: any = { status: (m: number) => { ra.ma = m; return res }, json: (b: any) => { ra.than = b; return res } }
+        await h({ storePrisma, user: { storeSchema: 'thu_can_xu_ly' }, query: {}, body: {}, ...them }, res)
+        return ra
+    }
+    const coKetNoi = { misaConfig: { findUnique: async () => ({ id: 'default', appId: 'a', accessCode: 'b', orgCompanyCode: 'c', pushConfig: null }) } }
+    const ghiSo: any[] = []
+    const spApi = () => { const s = spHuy(PHIEU_HUY, SO_HUY); return { ...s, ...coKetNoi, misaPushItem: { ...s.misaPushItem, update: async (a: any) => { ghiSo.push([a.where.id, a.data.trangThai, a.data.loi]) } } } }
+    const fetchThat = globalThis.fetch, consoleLoi = console.error
+    let goiMisa = 0
+    globalThis.fetch = (async () => { goiMisa++; throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } }) }) as any
+    console.error = () => { }
+    const nghiThat = NGHI_ROT_MANG_MS.splice(0, NGHI_ROT_MANG_MS.length, 1, 1, 1, 1)
+    try {
+        const docDs = duongApi('get', '/hoa-don/can-xu-ly')
+        const a1 = await goiApi(docDs, spApi(), {})
+        dung('GET /hoa-don/can-xu-ly: trả hai nhóm mà KHÔNG gọi MISA (MISA đứt vẫn hiện), nói rõ chưa xét mã hàng',
+            a1.ma === 200 && a1.than.data.daHuy.length === 6 && a1.than.data.raLai.length === 6 && a1.than.data.daXetMa === false && a1.than.data.raLai.every((r: any) => r.day === null) && goiMisa === 0, { ma: a1.ma, goiMisa })
+        const spChiLay = { ...spApi(), misaConfig: { findUnique: async () => ({ id: 'default', appId: 'a', accessCode: 'b', orgCompanyCode: 'c', pushConfig: JSON.stringify({ tuDong: { ...batTd, chiLayHoaDon: true } }) }) } }
+        const a5 = await goiApi(docDs, spChiLay, {})
+        dung('…cửa hàng đặt chỉ đẩy phiếu Lấy HĐ ⇒ danh sách theo đúng thiết lập đó (không kể HD5.01)', a5.ma === 200 && a5.than.data.raLai.length === 5 && !raLaiCua(a5.than.data, 'HD5.01'), a5.than)
+        const a2 = await goiApi(docDs, spApi(), { query: { xetMa: '1' } })
+        dung('…xetMa=1 mà không gọi được MISA ⇒ báo lỗi, không trả danh sách như đã xét', a2.ma === 500 && a2.than.success === false && /MISA/.test(a2.than.error) && goiMisa > 0, a2)
+        const spDut = spApi(); spDut.misaPushItem.findMany = async () => { throw new Error('đứt kết nối') }
+        const a3 = await goiApi(docDs, spDut, {})
+        dung('…đọc sổ hỏng ⇒ 500, không phải "không có phiếu nào"', a3.ma === 500 && a3.than.success === false, a3)
+        goiMisa = 0
+        const spXoa = spApi(), soCoId = SO_HUY.map(g => ({ ...g, id: `so-${g.refNo}` }))
+        spXoa.misaPushItem.findMany = async ({ where }: any) => soCoId.filter(g => locDuoc(g, where))
+        const a4 = await goiApi(duongApi('post', '/hoa-don/xoa-de-nghi'), spXoa, { body: { ids: ['t-HD1', 't-HD10'], chiBoQua: true } })
+        dung('kế toán báo đã xoá bên MISA: chỉ đổi sổ Kengi, KHÔNG gọi MISA; phiếu đã huỷ ghi đúng lý do, phiếu còn hiệu lực vẫn ghi "gửi lại" như cũ',
+            a4.ma === 200 && goiMisa === 0 && ghiSo.length === 2 && ghiSo.every(g => g[1] === 'da_xoa') && ghiSo[0][0] === 'so-HD1' && /đã huỷ.*đã xoá chứng từ bên MISA/.test(ghiSo[0][2]) && /gửi lại/.test(ghiSo[1][2]), { a4, ghiSo })
+    } finally {
+        globalThis.fetch = fetchThat; console.error = consoleLoi
+        NGHI_ROT_MANG_MS.splice(0, NGHI_ROT_MANG_MS.length, ...nghiThat)
+        clearMisaToken()
+    }
 
     console.log(loi ? `\n✗ ${loi} ca SAI` : '\n✓ Tất cả ca đều đúng')
     process.exit(loi ? 1 : 0)
