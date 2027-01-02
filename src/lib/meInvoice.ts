@@ -20,6 +20,11 @@
  * 29/10/2026 HUTI nối thật, ĐO bằng doTho (POST /api/meinvoice/do-tho): /invoiceweb/paging chỉ thấy HĐ lập trên web app (năm 2026: 11)
  * trong khi tháng 10 đã phát hành 351 HĐ (lập từ AMIS) ⇒ nguồn soi = /invoice/paging (danh sách tích hợp theo ký hiệu, dsHoaDonPhatHanh).
  * Mã tra cứu = TransactionID (12 ký tự); mã khách = BuyerCode; ToDate tính trọn ngày. Hình lạ ⇒ báo "không đọc được", không ra 0.
+ *
+ * LUẬT GỌI CỦA MISA (tài liệu MEINVOICE, mục "Rate limit" + "Blocked", đọc 02/01/2027):
+ *   - /invoice/paging, /status, /Download: 60 lượt / 60 giây mỗi token; quá thì {ErrorCode: TooManyRequests, RetryAt: "<giờ được gọi lại>"}.
+ *   - 30 yêu cầu LỖI (HTTP ≥ 400) trong 10 giây ⇒ KHOÁ ClientID 10 → 30 → 120 phút; vi phạm lần thứ 11 ⇒ khoá VĨNH VIỄN.
+ *   ⇒ đọc danh sách phải giữ nhịp (NhipGoi), MISA báo quá nhịp thì ĐỨNG CHỜ tới RetryAt — không bao giờ gọi dồn.
  */
 
 import { maHoa, giaiMa, coKhoaVault } from './maHoaKhoa'
@@ -40,7 +45,8 @@ export type LoaiToken = 'tichHop' | 'web'
 
 /** Lỗi đọc được cho người vận hành — route hiện NGUYÊN VĂN (lỗi của MISA không phải chi tiết nội bộ) */
 export class LoiMeInvoice extends Error {
-    constructor(msg: string, public readonly httpStatus?: number) {
+    /** matMang: không nhận được câu trả lời nào (đứt mạng / quá giờ chờ) — khác với MISA trả lời là lỗi */
+    constructor(msg: string, public readonly httpStatus?: number, public readonly matMang = false) {
         super(msg)
         this.name = 'LoiMeInvoice'
     }
@@ -417,8 +423,8 @@ async function goiHttp(url: string, method: string, headers: Record<string, stri
         try { json = text ? JSON.parse(text) : null } catch { json = null }
         return { status: r.status, json, text }
     } catch (e: any) {
-        if (e?.name === 'AbortError') throw new LoiMeInvoice(`MISA meInvoice không trả lời sau ${HAN_GOI_MS / 1000} giây.`)
-        throw new LoiMeInvoice(`Không gọi được MISA meInvoice: ${e?.message || e}`)
+        if (e?.name === 'AbortError') throw new LoiMeInvoice(`MISA meInvoice không trả lời sau ${HAN_GOI_MS / 1000} giây.`, undefined, true)
+        throw new LoiMeInvoice(`Không gọi được MISA meInvoice: ${e?.message || e}`, undefined, true)
     } finally {
         clearTimeout(hen)
     }
@@ -522,53 +528,194 @@ export interface DongHd { raw: any; nguon: NguonWeb }
 
 const laMayTinhTien = (r: any) => { const v = docTruong(r, 'IsInvoiceCalculatingMachine'); return v === true || v === 'true' }
 
+const nghiMs = (ms: number) => new Promise<void>(r => setTimeout(r, ms))
+
+/** Giữ nhịp gọi trong cửa sổ trượt (theo từng tiến trình). `xin` chờ tới lượt; false = tới lượt thì đã quá `hetGio` ⇒ không được gọi */
+export class NhipGoi {
+    private readonly luc = new Map<string, number[]>()
+    constructor(private readonly toiDa: number, private readonly cuaSoMs: number) {}
+    async xin(khoa: string, hetGio: number): Promise<boolean> {
+        for (;;) {
+            const bayGio = Date.now()
+            if (bayGio >= hetGio) return false
+            const ds = (this.luc.get(khoa) || []).filter(t => bayGio - t < this.cuaSoMs)
+            this.luc.set(khoa, ds)
+            if (ds.length < this.toiDa) { ds.push(bayGio); return true }
+            const cho = ds[0] + this.cuaSoMs - bayGio + 5
+            if (bayGio + cho >= hetGio) return false
+            await nghiMs(cho)
+        }
+    }
+}
+/** MISA cho 60 lượt / 60 giây — giữ 50, chừa 10 cho bản máy khác đang chạy (token nằm trong CSDL, nhiều máy dùng chung) */
+const nhipDanhSach = new NhipGoi(50, 60_000)
+
+const LA_QUA_NHIP = /TooManyRequests|quá giới hạn/i
+/** ClientID đang bị MISA khoá: gọi thêm chỉ làm khoá lâu hơn ⇒ dừng ngay, kể cả khi MISA trả mã 429 */
+const LA_BI_KHOA = /Key(Permanently)?Blocked|bị chặn/i
+/** Chờ bao lâu khi MISA báo quá nhịp: tới RetryAt (chặn trong 1–65 giây — cửa sổ của MISA là 60 giây); không ghi giờ ⇒ 15 giây */
+export function choGoiLaiMs(text: string | undefined, bayGio = Date.now()): number {
+    let o: any = null
+    try { o = JSON.parse(String(text || '')) } catch { o = null }
+    const t = Date.parse(String(docTruong(o, 'RetryAt') ?? ''))
+    return Number.isFinite(t) ? Math.min(65_000, Math.max(1_000, t - bayGio + 500)) : 15_000
+}
+
+/**
+ * MỘT trang danh sách của MỘT ngày; null = hết giờ nên CHƯA đọc (không phải "không có hoá đơn"). MISA báo lỗi ⇒ ném nguyên văn.
+ * Quá nhịp ⇒ chờ đúng giờ MISA hẹn rồi đọc tiếp; đứt mạng / MISA sập (5xx) ⇒ thử lại MỘT lần; lỗi nghiệp vụ, sai mật khẩu, bị khoá ⇒ không.
+ */
+async function docTrangNgay(sp: any, kn: KetNoiMeInvoice, ngay: string, skip: number, hetGio: number): Promise<{ data: any } | null> {
+    for (let lan = 1; ; lan++) {
+        if (!await nhipDanhSach.xin(`${kn.cong}|${kn.mst}|${kn.taiKhoan}`, hetGio)) return null
+        let text: string | undefined
+        let loi: LoiMeInvoice
+        try {
+            const kq = await goiApiTho(sp, kn, 'tichHop', `/invoice/paging?invoiceWithCode=${kn.coMa ? 'true' : 'false'}`, {
+                FromDate: ngay, ToDate: ngay, Skip: skip, Take: MOI_TRANG, ListInvTemplate: [],
+            })
+            if (kq.tv.ok) return { data: kq.tv.data }
+            text = kq.text
+            loi = new LoiMeInvoice(`MISA meInvoice /invoice/paging: ${kq.tv.loi}`, kq.status)
+        } catch (e: any) {
+            if (!(e instanceof LoiMeInvoice)) throw e
+            loi = e
+        }
+        if (LA_BI_KHOA.test(loi.message)) throw loi
+        const quaNhip = loi.httpStatus === 429 || LA_QUA_NHIP.test(loi.message)
+        const thuLai = quaNhip ? lan < 4 : lan < 2 && (loi.matMang || (loi.httpStatus ?? 0) >= 500)
+        if (!thuLai) throw loi
+        const cho = quaNhip ? choGoiLaiMs(text) : 1_500
+        if (Date.now() + cho >= hetGio) { if (quaNhip) return null; throw loi }
+        await nghiMs(cho)
+    }
+}
+
+export interface CachDocDs {
+    /** Mốc giờ (ms) phải dừng: trả phần đã đọc, ngày dở / chưa tới nằm trong ngayCat + docDo. Mặc định 2 phút */
+    hetGio?: number
+    /** Chỉ để chống lặp vô tận khi MISA không trả tổng — KHÔNG phải giới hạn nghiệp vụ */
+    tranTrang?: number
+    /** Đọc ngày MỚI NHẤT trước (hết giờ thì thiếu ngày cũ, không thiếu hôm nay). Danh sách trả về luôn xếp ngày cũ → mới */
+    moiTruoc?: boolean
+}
+/** 200 trang = 20.000 hoá đơn một ngày */
+const TRAN_TRANG = 200
+
+/** Vì sao một ngày chưa đọc hết: hết giờ (MISA chậm / bắt chờ vì quá nhịp) · MISA báo lỗi giữa chừng (loiDoc) · trả lại trang cũ · quá tranTrang */
+export type ViSaoDocDo = 'hetGio' | 'loi' | 'lapTrang' | 'quaNhieu'
+
+/** Một hoá đơn trong danh sách + chỗ nó đứng trong danh sách của NGÀY đó (gửi tay đọc thẳng đúng trang) */
+export interface DongPhatHanh extends DongHd { viTri: number }
+
 /**
  * Hoá đơn ĐÃ PHÁT HÀNH trong [tu, den] (YYYY-MM-DD) — POST /invoice/paging "Danh sách hóa đơn theo ký hiệu" (token TÍCH HỢP).
  * ĐO 29/10/2026 HUTI: tháng 10 = 351 HĐ 1C26TSG, mọi kênh lập (AMIS, web app; máy tính tiền có cờ IsInvoiceCalculatingMachine);
  * data = {PageData, TotalCount, Summary}; FromDate=ToDate một ngày ⇒ đúng HĐ ngày đó (27/10 = 14, 28/10 = 27) ⇒ đi TỪNG NGÀY,
- * Skip/Take 100 tới hết TotalCount, tối đa `tranTrang` trang. Không lặng lẽ thiếu:
- *   ngayCat       ngày chạm trần trang
- *   khongDocDuoc  MISA trả thành công mà hình lạ (moTaHinh) — ngày đó KHÔNG được hiểu là không có hoá đơn
- *   thieu         đọc ít hơn TotalCount MISA báo
+ * Skip/Take 100 tới HẾT TotalCount.
+ * 02/01/2027 (chủ shop: "sao coi không được"): trước đây dừng ở 5 trang = 500 hoá đơn một ngày ⇒ ngày nhiều hơn thế thì ô tìm khách ra 0 dù
+ * hoá đơn có thật, và phần tự gửi Zalo bỏ sót mà không ai biết. Nay đọc tới hết; chỉ dừng khi quá giờ, và dừng thì phải nói.
+ * Không lặng lẽ thiếu:
+ *   ngayCat + docDo  ngày chưa đọc hết, kèm đã đọc bao nhiêu trên bao nhiêu và vì sao dừng
+ *   khongDocDuoc     MISA trả thành công mà hình lạ (moTaHinh) — ngày đó KHÔNG được hiểu là không có hoá đơn
+ *   thieu            đi hết trang mà vẫn ít hơn TotalCount MISA báo
+ * MISA báo lỗi ngay trang đầu tiên ⇒ NÉM nguyên văn. Lỗi khi đã đọc được một phần ⇒ giữ phần đó, thôi gọi thêm, ghi loiDoc + docDo cho mọi
+ * ngày còn lại (hỏng trang thứ 11 mà vứt cả nghìn tờ đã đọc thì phần tự gửi đứng luôn).
+ * Hoá đơn mới phát hành chen vào giữa lúc lật trang ⇒ một tờ lặp sang trang sau, tờ khác bị hụt: đọc lại MỘT lượt để nhặt nốt.
  */
-export async function dsHoaDonPhatHanh(sp: any, kn: KetNoiMeInvoice, tu: string, den: string, tranTrang = 5) {
+export async function dsHoaDonPhatHanh(sp: any, kn: KetNoiMeInvoice, tu: string, den: string, cach: CachDocDs = {}) {
     const ngay: string[] = []
     for (let t = Date.parse(tu + 'T00:00:00Z'); t <= Date.parse(den + 'T00:00:00Z'); t += 86_400_000) ngay.push(new Date(t).toISOString().slice(0, 10))
     if (!ngay.length || ngay.length > 31) throw new LoiMeInvoice('Khoảng ngày phải từ 1 tới 31 ngày.')
-    const dong: DongHd[] = []
-    const daCo = new Set<string>()
-    const ngayCat = new Set<string>()
+    const hetGio = cach.hetGio ?? Date.now() + 120_000
+    const tranTrang = cach.tranTrang ?? TRAN_TRANG
+    const theoNgay = new Map<string, DongPhatHanh[]>()
+    /** khoá hoá đơn → trang đầu tiên thấy nó */
+    const daCo = new Map<string, { ngay: string; trang: number }>()
+    const docDo: { ngay: string; misa: number | null; doc: number; viSao: ViSaoDocDo }[] = []
     const khongDocDuoc: { ngay: string; hinh: string }[] = []
     const thieu: { ngay: string; misa: number; doc: number }[] = []
     const demNguon: Record<NguonWeb, number> = { thuong: 0, mtt: 0 }
-    for (const n of ngay) {
+    let soTrang = 0
+    let loiDoc: string | null = null
+    for (const n of cach.moiTruoc ? [...ngay].reverse() : ngay) {
+        const cua: DongPhatHanh[] = []
+        theoNgay.set(n, cua)
         let doc = 0
         let tongNgay: number | null = null
+        let lap = false
+        let docLai = false
         let hong = false
+        let doDang: ViSaoDocDo | null = null
         for (let trang = 0; ; trang++) {
-            if (trang >= tranTrang) { ngayCat.add(n); break }
-            const data = await goiApi(sp, kn, 'tichHop', `/invoice/paging?invoiceWithCode=${kn.coMa ? 'true' : 'false'}`, {
-                FromDate: n, ToDate: n, Skip: trang * MOI_TRANG, Take: MOI_TRANG, ListInvTemplate: [],
-            })
-            const { ds, tong, docDuoc } = tachDanhSach(data)
-            if (!docDuoc) { khongDocDuoc.push({ ngay: n, hinh: moTaHinh(data) }); hong = true; break }
+            if (trang >= tranTrang) { doDang = 'quaNhieu'; break }
+            let tr: { data: any } | null = null
+            if (!loiDoc) {
+                try { tr = await docTrangNgay(sp, kn, n, trang * MOI_TRANG, hetGio) } catch (e: any) {
+                    if (!soTrang || !(e instanceof LoiMeInvoice)) throw e
+                    loiDoc = e.message
+                }
+            }
+            if (!tr) { doDang = loiDoc ? 'loi' : 'hetGio'; break }
+            soTrang++
+            const { ds, tong, docDuoc } = tachDanhSach(tr.data)
+            if (!docDuoc) { khongDocDuoc.push({ ngay: n, hinh: moTaHinh(tr.data) }); hong = true; break }
             if (tong !== null) tongNgay = tong
             doc += ds.length
-            for (const r of ds) {
+            const truoc = cua.length
+            ds.forEach((r, j) => {
                 // trang chồng nhau ⇒ đếm một lần (RefID, rồi mã tra cứu, rồi ký hiệu + số)
                 const h = docHoaDon(r)
                 const khoa = h.refId || h.maTraCuu || (h.kyHieu && h.so ? `${h.kyHieu}#${h.so}` : '')
-                if (khoa && daCo.has(khoa)) continue
-                if (khoa) daCo.add(khoa)
+                const cu = khoa ? daCo.get(khoa) : undefined
+                if (cu) { if (cu.ngay === n && cu.trang !== trang) lap = true; return }
+                if (khoa) daCo.set(khoa, { ngay: n, trang })
                 const nguon: NguonWeb = laMayTinhTien(r) ? 'mtt' : 'thuong'
-                dong.push({ raw: r, nguon })
+                cua.push({ raw: r, nguon, viTri: trang * MOI_TRANG + j })
                 demNguon[nguon]++
+            })
+            const hut = tongNgay !== null && cua.length < tongNgay
+            if (docLai && !hut) break
+            if (ds.length < MOI_TRANG || (tongNgay !== null && doc >= tongNgay)) {
+                if (!lap || docLai || !hut) break
+                docLai = true
+                doc = 0
+                trang = -1
+                continue
             }
-            if (ds.length < MOI_TRANG || (tongNgay !== null && doc >= tongNgay)) break
+            // trang đầy mà không có tờ nào mới ⇒ MISA đang trả lại trang cũ, đọc nữa cũng thế
+            if (!docLai && cua.length === truoc) { doDang = 'lapTrang'; break }
         }
-        if (!hong && !ngayCat.has(n) && tongNgay !== null && doc < tongNgay) thieu.push({ ngay: n, misa: tongNgay, doc })
+        if (doDang) docDo.push({ ngay: n, misa: tongNgay, doc: cua.length, viSao: doDang })
+        // trùng RefID ngay trong MỘT trang là dòng lặp của chính MISA (TotalCount đếm cả nó) ⇒ không tính là thiếu
+        else if (!hong && tongNgay !== null && cua.length < tongNgay && (lap || doc < tongNgay)) thieu.push({ ngay: n, misa: tongNgay, doc: cua.length })
     }
-    return { tho: dong.map(d => d.raw), dong, ngayCat: [...ngayCat].sort(), khongDocDuoc, thieu, demNguon }
+    const theoThuTu = <T extends { ngay: string }>(ds: T[]) => ds.sort((a, b) => a.ngay.localeCompare(b.ngay))
+    const dong = ngay.flatMap(n => theoNgay.get(n) || [])
+    return {
+        tho: dong.map(d => d.raw), dong, ngayCat: theoThuTu(docDo).map(d => d.ngay), docDo, khongDocDuoc: theoThuTu(khongDocDuoc), thieu: theoThuTu(thieu),
+        demNguon, soTrang, loiDoc,
+    }
+}
+
+/**
+ * MỘT hoá đơn (theo mã tra cứu) trong danh sách ngày `ngay`. Thử đúng trang chứa `viTri` (chỗ nó đứng lúc soi — chỉ là GỢI Ý chỗ tìm, hoá đơn
+ * vẫn lấy từ MISA) trước ⇒ gửi tay một tờ không phải đọc lại cả nghìn tờ; không có / không thấy ở đó thì đọc cả ngày.
+ * docHet=false: chưa đọc hết danh sách ⇒ không thấy KHÔNG có nghĩa là không có.
+ */
+export async function timHoaDonPhatHanh(
+    sp: any, kn: KetNoiMeInvoice, ngay: string, maTraCuu: string, viTri?: number | null, hetGio = Date.now() + 60_000,
+): Promise<{ hd: DongPhatHanh | null; docHet: boolean }> {
+    if (typeof viTri === 'number' && Number.isInteger(viTri) && viTri >= 0 && viTri < TRAN_TRANG * MOI_TRANG) {
+        const skip = Math.floor(viTri / MOI_TRANG) * MOI_TRANG
+        const tr = await docTrangNgay(sp, kn, ngay, skip, hetGio)
+        const ds = tr ? tachDanhSach(tr.data).ds : []
+        const j = ds.findIndex(r => docHoaDon(r).maTraCuu === maTraCuu)
+        if (j >= 0) return { hd: { raw: ds[j], nguon: laMayTinhTien(ds[j]) ? 'mtt' : 'thuong', viTri: skip + j }, docHet: true }
+    }
+    const ph = await dsHoaDonPhatHanh(sp, kn, ngay, ngay, { hetGio })
+    const hd = ph.dong.find(d => docHoaDon(d.raw).maTraCuu === maTraCuu) ?? null
+    return { hd, docHet: !!hd || !(ph.docDo.length || ph.thieu.length || ph.khongDocDuoc.length) }
 }
 
 /**

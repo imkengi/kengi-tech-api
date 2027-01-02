@@ -15479,7 +15479,7 @@ router.get('/hd-misa-ban-cho', async (req: Request, res: Response) => {
         const sp = getStorePrisma(ban.schema)
         const kn = await docKetNoi(sp)
         if (!kn) return res.status(400).json({ success: false, error: 'Cửa hàng bán chưa nhập kết nối meInvoice' })
-        const ph = await dsHoaDonPhatHanh(sp, kn, tu, den)
+        const ph = await dsHoaDonPhatHanh(sp, kn, tu, den, { hetGio: Date.now() + 240_000 })
         const tat = ph.tho.map(docHoaDon)
         const dong = tat.filter(h => h.mst && mst.has(chuanMst(h.mst)))
             .map(h => ({ ngay: h.ngay, kyHieu: h.kyHieu, so: h.so, tongTien: h.tongTien, trangThai: h.trangThai }))
@@ -15487,7 +15487,7 @@ router.get('/hd-misa-ban-cho', async (req: Request, res: Response) => {
             tu, den, tongHd: tat.length, khongMst: tat.filter(h => !h.mst).length, soHd: dong.length,
             tongTien: dong.reduce((s, d) => s + (Number(d.tongTien) || 0), 0), dong,
             // ba dấu «đọc thiếu» — có là KHÔNG được kết luận tháng đó đủ
-            khongDocDuoc: ph.khongDocDuoc, ngayCat: ph.ngayCat, thieu: ph.thieu,
+            khongDocDuoc: ph.khongDocDuoc, ngayCat: ph.ngayCat, docDo: ph.docDo, thieu: ph.thieu, loiDoc: ph.loiDoc,
         } })
     } catch (e) {
         res.status(500).json({ success: false, error: moTaLoi(e) })

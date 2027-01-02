@@ -12,12 +12,13 @@ import fs from 'fs'
 import path from 'path'
 import {
     docTruong, docTraVe, moTaLoi, tachToken, ngayHoaDon, docHoaDon, tachDanhSach, congHopLe, moTaKetNoi, mstChuan,
-    luuKetNoi, docKetNoi, thuKetNoi, goiApi, dsHoaDonPhatHanh, doTho, doTrangThai, moTaHinh, LoiMeInvoice, CONG_MAC_DINH, type KetNoiMeInvoice, type HoaDonMisa,
+    luuKetNoi, docKetNoi, thuKetNoi, goiApi, dsHoaDonPhatHanh, timHoaDonPhatHanh, choGoiLaiMs, NhipGoi, doTho, doTrangThai, moTaHinh, LoiMeInvoice, CONG_MAC_DINH,
+    type KetNoiMeInvoice, type HoaDonMisa,
 } from '../src/lib/meInvoice'
 import { quyetDinh, timKhach, phieuTrongCuaSo, CUA_SO_NGAY, type BangKhach, type PhieuLayHd, type NhomZalo, type DongXemTruoc } from '../src/lib/hoaDonMisaZalo'
 import {
     ketLuanTrangThai, docPdf, bienHoaDon, linkHoaDon, chonUngVien, nhanTrangThaiGui, trongGioGui, xepMot, TOKEN_RE, MAU_MAC_DINH, LAN_TU_DONG_TOI_DA,
-    docLinkXem, moHoaDon, TRANG_TRA_CUU_MISA, type DongDaGui,
+    docLinkXem, moHoaDon, moTaSot, TRANG_TRA_CUU_MISA, type DongDaGui,
 } from '../src/lib/guiHoaDonMisa'
 import { dienMau } from '../src/lib/zaloGui'
 
@@ -64,14 +65,16 @@ function spGia() {
     return sp
 }
 
-/** MISA giả qua global.fetch — ghi lại mọi lời gọi */
+/** MISA giả qua global.fetch — ghi lại mọi lời gọi. `cham` = trả lời sau bấy nhiêu ms; `dut` = đứt mạng */
 type Goi = { url: string; method: string; headers: Record<string, string>; body: any }
-function misaGia(xuLy: (g: Goi, lan: number) => { status?: number; json?: any; text?: string }) {
+function misaGia(xuLy: (g: Goi, lan: number) => { status?: number; json?: any; text?: string; cham?: number; dut?: boolean }) {
     const goi: Goi[] = []
     ;(globalThis as any).fetch = async (url: string, init: any) => {
         const g: Goi = { url, method: init?.method || 'GET', headers: init?.headers || {}, body: init?.body ? JSON.parse(init.body) : undefined }
         goi.push(g)
         const r = xuLy(g, goi.length)
+        if (r.cham) await new Promise(x => setTimeout(x, r.cham))
+        if (r.dut) throw new TypeError('fetch failed')
         const text = r.text ?? (r.json !== undefined ? JSON.stringify(r.json) : '')
         return { status: r.status ?? 200, text: async () => text } as any
     }
@@ -238,8 +241,9 @@ async function main() {
         ok('8h. Đọc đủ TotalCount, không chạm trần ⇒ ngayCat + thieu rỗng', ngayCat.length === 0 && thieu.length === 0, { ngayCat, thieu })
         // trần trang: luôn trả đủ 100 ⇒ phải báo ngày bị cắt, không lặng lẽ
         misaGia((g) => g.url.includes(TICH) ? trangTich(Array.from({ length: 100 }, () => ({ InvNo: '1' })), 1000) : { json: { Success: true, Data: 'TK' } })
-        const cat = await dsHoaDonPhatHanh(sp, kn, '2026-10-27', '2026-10-28', 2)
-        ok('8i. Chạm trần trang ⇒ báo đúng ngày bị cắt (không cắt âm thầm)', cat.ngayCat.join(',') === '2026-10-27,2026-10-28' && cat.tho.length === 400 && cat.thieu.length === 0, cat.ngayCat)
+        const cat = await dsHoaDonPhatHanh(sp, kn, '2026-10-27', '2026-10-28', { tranTrang: 2 })
+        ok('8i. Chạm trần trang ⇒ báo đúng ngày bị cắt (không cắt âm thầm)', cat.ngayCat.join(',') === '2026-10-27,2026-10-28' && cat.tho.length === 400 && cat.thieu.length === 0
+            && cat.docDo.every(d => d.viSao === 'quaNhieu' && d.misa === 1000 && d.doc === 200), cat.docDo)
         // lỗi thật (không phải token) ⇒ ném nguyên văn, không thử lại vô tận
         let lan = 0
         misaGia((g) => { if (g.url.includes('/invoiceweb/paging')) { lan++; return { json: { success: false, errorCode: 'InvalidParameter', descriptionErrorCode: 'FromDate không hợp lệ' } } } return { json: { Success: true, Data: 'TK' } } })
@@ -372,7 +376,8 @@ async function main() {
         const lib = fs.readFileSync(path.join(goc, 'lib', 'meInvoice.ts'), 'utf8')
         ok('10e. Thư viện meInvoice CHỈ đọc: không gọi publishing / insert / delete / sendemail', !/\/invoice\/publishing|\/invoiceweb\/insert|\/invoiceweb\/delete|\/invoice\/sendemail/.test(lib.replace(/\/\*[\s\S]*?\*\//g, '')))
         ok('10f. /do-tho: quyền xem, khoá quản trị được dùng để đo', /router\.post\('\/do-tho', XEM/.test(route) && ds.includes("'POST /do-tho'"), ds)
-        ok('10g. /soi báo cảnh báo khi hình lạ / đọc thiếu so với TotalCount (không để 0 che đọc hỏng)', /canhBao/.test(route) && /ph\.khongDocDuoc/.test(route) && /ph\.thieu/.test(route))
+        ok('10g. /soi báo cảnh báo khi hình lạ / đọc thiếu so với TotalCount (không để 0 che đọc hỏng)', /canhBao/.test(route) && /ph\.khongDocDuoc/.test(route) && /ph\.thieu/.test(route) && /ph\.docDo/.test(route))
+        ok('10h. /soi trả ĐỦ dòng (ô tìm của web chạy trên danh sách này), không cắt theo số dòng', !/dong\.slice\(0,/.test(route) && /dong: dong\.map\(/.test(route) && /catDong: false/.test(route))
     }
 
     /* 11 — GỬI (29/10/2026, chủ shop: "làm phần gửi luôn đi"): 4 cửa — trạng thái MISA, PDF thật, giành một lần, hàng đợi Zalo */
@@ -589,6 +594,184 @@ async function main() {
         const thanGuiTay = (/export async function guiTay[\s\S]*?\n\}/.exec(libGui) || [''])[0]
         ok('11z3. guiTay = bắt buộc gửi: gọi xepMot(…, true), KHÔNG chặn vì "khách không yêu cầu" / đã gửi / đã bỏ',
             /'tay', nguoi, true\)/.test(thanGuiTay) && !/ketQua !== 'se_gui'/.test(thanGuiTay) && !/trangThai === 'bo_qua'/.test(thanGuiTay), thanGuiTay.slice(0, 200))
+    }
+
+    /* 12 — NGÀY NHIỀU HOÁ ĐƠN (02/01/2027, chủ shop: "sao coi không được"): trước đây chỉ đọc 500 tờ đầu mỗi ngày ⇒ tìm khách ra 0, tự gửi bỏ sót */
+    {
+        const TICH = '/invoice/paging?'
+        const trang = (ds: any[], tong: number | null) => ({ json: { Success: true, Data: { PageData: ds, TotalCount: tong, Summary: {} } } })
+        const TK = { json: { Success: true, Data: 'TK' } }
+        const to = (ngay: string, i: number, them: any = {}) => ({
+            RefID: `${ngay}#${i}`, TransactionID: `M${ngay.replace(/-/g, '')}X${i}`, InvSeries: '1C26TVD', InvNo: String(i + 1).padStart(8, '0'),
+            InvDate: `${ngay}T00:00:00+07:00`, BuyerName: 'Khách lẻ', ...them,
+        })
+        /** MISA giả trả danh sách cắt theo Skip / Take như thật */
+        const cat = (g: Goi, ds: any[]) => trang(ds.slice(g.body.Skip, g.body.Skip + g.body.Take), ds.length)
+        const ngayDay = (ngay: string, n: number) => Array.from({ length: n }, (_, i) => to(ngay, i))
+        // mỗi ca một tài khoản: bộ giữ nhịp 50 lượt/phút tính theo tài khoản, không để ca này ăn lượt của ca kia
+        let stt = 0
+        const noi = async () => {
+            const sp = spGia()
+            await luuKetNoi(sp, { clientId: 'CID-12', clientSecret: 'SEC-12', mst: '0312345678', taiKhoan: `kt${++stt}@vd.vn`, matKhau: 'mk' }, 'chu')
+            return { sp, kn: (await docKetNoi(sp))! }
+        }
+        const soGoi = (goi: Goi[]) => goi.filter(g => g.url.includes(TICH)).length
+
+        {
+            const ds = ngayDay('2026-12-31', 1043)
+            ds[812] = to('2026-12-31', 812, { BuyerCode: 'KH812', BuyerName: 'Khách cần tìm' })
+            const goi = misaGia(g => g.url.includes(TICH) ? cat(g, ds) : TK)
+            const { sp, kn } = await noi()
+            const ph = await dsHoaDonPhatHanh(sp, kn, '2026-12-31', '2026-12-31')
+            const i = ph.tho.findIndex(r => r.BuyerCode === 'KH812')
+            ok('12a. Ngày 1.043 hoá đơn ⇒ đọc ĐỦ 1.043 (11 lượt, Skip 0…1000), thấy tờ thứ 813, không báo cắt / thiếu',
+                ph.tho.length === 1043 && soGoi(goi) === 11 && ph.soTrang === 11 && i === 812 && ph.dong[i].viTri === 812
+                && !ph.ngayCat.length && !ph.docDo.length && !ph.thieu.length, { doc: ph.tho.length, goi: soGoi(goi), i, docDo: ph.docDo, thieu: ph.thieu })
+
+            const truoc = soGoi(goi)
+            const a = await timHoaDonPhatHanh(sp, kn, '2026-12-31', ds[812].TransactionID, 812)
+            ok('12b. Gửi tay: biết chỗ ⇒ đọc đúng MỘT trang (Skip 800), ra đúng tờ', a.hd?.raw.BuyerCode === 'KH812' && a.hd?.viTri === 812 && soGoi(goi) - truoc === 1
+                && goi[goi.length - 1].body.Skip === 800, { goi: soGoi(goi) - truoc })
+            const giua = soGoi(goi)
+            const c = await timHoaDonPhatHanh(sp, kn, '2026-12-31', ds[812].TransactionID, 5)
+            ok('12c. Chỗ đã cũ (có hoá đơn mới chen vào) ⇒ tự tìm trong cả ngày', c.hd?.raw.BuyerCode === 'KH812' && c.hd?.viTri === 812 && soGoi(goi) - giua === 12, { goi: soGoi(goi) - giua })
+            const k = await timHoaDonPhatHanh(sp, kn, '2026-12-31', 'KHONGCO')
+            ok('12d. Mã không có trong ngày ⇒ đi hết danh sách rồi mới nói không thấy', k.hd === null && k.docHet === true, k)
+        }
+        {
+            // MISA bỏ qua Skip, trả mãi trang đầu, không kèm tổng ⇒ bản cũ đọc 5 lần cùng một trang
+            const ds = ngayDay('2026-12-30', 100)
+            const goi = misaGia(g => g.url.includes(TICH) ? trang(ds, null) : TK)
+            const { sp, kn } = await noi()
+            const ph = await dsHoaDonPhatHanh(sp, kn, '2026-12-30', '2026-12-30')
+            ok('12e. MISA trả lại đúng trang cũ ⇒ dừng ngay + báo, không lặp vô tận, không đếm trùng',
+                ph.tho.length === 100 && soGoi(goi) === 2 && ph.docDo.length === 1 && ph.docDo[0].viSao === 'lapTrang' && ph.ngayCat.join() === '2026-12-30', { goi: soGoi(goi), docDo: ph.docDo })
+        }
+        {
+            // xếp mới → cũ, một tờ mới phát hành sau khi đọc trang đầu: tờ thứ 100 lặp sang trang hai, tờ mới thì không thấy
+            const cu = Array.from({ length: 250 }, (_, i) => to('2027-01-02', 249 - i))
+            let moi = false
+            const goi = misaGia(g => {
+                if (!g.url.includes(TICH)) return TK
+                const r = cat(g, moi ? [to('2027-01-02', 250), ...cu] : cu)
+                moi = true
+                return r
+            })
+            const { sp, kn } = await noi()
+            const ph = await dsHoaDonPhatHanh(sp, kn, '2027-01-02', '2027-01-02')
+            ok('12f. Danh sách đổi giữa lúc đọc (tờ lặp ở hai trang, tờ mới bị hụt) ⇒ tự đọc lại, nhặt đủ 251, dừng ngay khi đủ',
+                ph.tho.length === 251 && ph.tho.some(r => r.RefID === '2027-01-02#250') && new Set(ph.tho.map(r => r.RefID)).size === 251 && soGoi(goi) === 4
+                && !ph.thieu.length && !ph.docDo.length, { doc: ph.tho.length, goi: soGoi(goi), thieu: ph.thieu })
+        }
+        {
+            // tờ thứ 100 lặp sang trang hai, còn một tờ MISA báo có mà không bao giờ trả ⇒ đọc lại vẫn hụt
+            const ds = ngayDay('2026-12-28', 200)
+            const xo = [...ds.slice(0, 100), ds[99], ...ds.slice(100)]
+            const goi = misaGia(g => g.url.includes(TICH) ? cat(g, xo) : TK)
+            const { sp, kn } = await noi()
+            const ph = await dsHoaDonPhatHanh(sp, kn, '2026-12-28', '2026-12-28')
+            ok('12f2. Đọc lại một lượt mà vẫn hụt ⇒ báo thiếu, không đọc mãi', ph.tho.length === 200 && soGoi(goi) === 6 && ph.thieu.length === 1 && ph.thieu[0].misa === 201
+                && ph.thieu[0].doc === 200 && !ph.docDo.length, { doc: ph.tho.length, goi: soGoi(goi), thieu: ph.thieu })
+            const k = await timHoaDonPhatHanh(sp, kn, '2026-12-28', 'KHONGCO')
+            ok('12f3. …gửi tay tờ không thấy ⇒ nói CHƯA đọc hết, không nói "không có"', k.hd === null && k.docHet === false, k)
+        }
+        {
+            // ba ngày, mỗi ngày 300 tờ; lượt đọc thứ 5 chậm quá giờ
+            const theo = new Map(['2026-12-30', '2026-12-31', '2027-01-01'].map(n => [n, ngayDay(n, 300)] as const))
+            let lan = 0
+            const goi = misaGia(g => g.url.includes(TICH) ? { ...cat(g, theo.get(g.body.FromDate)!), cham: ++lan === 5 ? 1600 : 0 } : TK)
+            const { sp, kn } = await noi()
+            const ph = await dsHoaDonPhatHanh(sp, kn, '2026-12-30', '2027-01-01', { moiTruoc: true, hetGio: Date.now() + 1500 })
+            const dem = (n: string) => ph.tho.filter(r => String(r.InvDate).startsWith(n)).length
+            ok('12g. Hết giờ ⇒ giữ phần đã đọc, ngày mới nhất trước; ngày dở và ngày chưa tới đều bị ghi tên',
+                dem('2027-01-01') === 300 && dem('2026-12-31') === 200 && dem('2026-12-30') === 0 && soGoi(goi) === 5
+                && JSON.stringify(ph.docDo) === JSON.stringify([{ ngay: '2026-12-30', misa: null, doc: 0, viSao: 'hetGio' }, { ngay: '2026-12-31', misa: 300, doc: 200, viSao: 'hetGio' }]), { docDo: ph.docDo, goi: soGoi(goi) })
+            ok('12h. …danh sách trả về vẫn xếp ngày cũ → mới (gửi bù ngày cũ trước)', ph.tho.slice(0, 200).every(r => r.InvDate.startsWith('2026-12-31')) && ph.tho[200].InvDate.startsWith('2027-01-01'))
+            ok('12i. Nhật ký nói rõ sót ngày nào, bao nhiêu trên bao nhiêu; đọc đủ thì không có chữ nào',
+                moTaSot(ph) === ' SÓT[2026-12-30 đọc 0/?, 2026-12-31 đọc 200/300]' && moTaSot({ docDo: [], thieu: [], khongDocDuoc: [], loiDoc: null }) === '', moTaSot(ph))
+            const het = await timHoaDonPhatHanh(sp, kn, '2026-12-30', 'KHONGCO', null, Date.now() - 1)
+            ok('12j. Gửi tay hết giờ ⇒ nói CHƯA đọc hết, không nói "không thấy"', het.hd === null && het.docHet === false, het)
+        }
+        {
+            // MISA không cho lật quá trang thứ 5 (chưa đo được với MISA thật) ⇒ không được tệ hơn bản cũ: vẫn giữ 500 tờ đầu, và nói ra
+            const goi = misaGia(g => !g.url.includes(TICH) ? TK : g.body.Skip >= 500 ? { json: { Success: false, ErrorCode: 'InvalidParameter', DescriptionErrorCode: 'Skip không hợp lệ' } }
+                : cat(g, ngayDay(g.body.FromDate, g.body.FromDate === '2026-12-31' ? 1043 : 20)))
+            const { sp, kn } = await noi()
+            const ph = await dsHoaDonPhatHanh(sp, kn, '2026-12-30', '2027-01-01', { moiTruoc: true })
+            ok('12t. MISA báo lỗi giữa chừng ⇒ giữ phần đã đọc, thôi gọi thêm, ghi nguyên văn lỗi + mọi ngày chưa đủ',
+                ph.tho.length === 520 && soGoi(goi) === 7 && String(ph.loiDoc).includes('Skip không hợp lệ')
+                && JSON.stringify(ph.docDo) === JSON.stringify([{ ngay: '2026-12-30', misa: null, doc: 0, viSao: 'loi' }, { ngay: '2026-12-31', misa: 1043, doc: 500, viSao: 'loi' }]), { doc: ph.tho.length, goi: soGoi(goi), docDo: ph.docDo, loi: ph.loiDoc })
+            ok('12t2. …nhật ký có cả ngày sót lẫn câu lỗi của MISA', moTaSot(ph) === ' SÓT[2026-12-30 đọc 0/?, 2026-12-31 đọc 500/1043] MISA meInvoice /invoice/paging: InvalidParameter — Skip không hợp lệ', moTaSot(ph))
+        }
+        {
+            // luật MISA: 60 lượt / phút; quá thì hẹn giờ gọi lại
+            const gioVn = (t: number) => new Date(t + 7 * 3600_000).toISOString().slice(0, 19) + '+07:00'
+            const ds = ngayDay('2026-12-29', 250)
+            let lan = 0, hen = 0, somNhat = Infinity
+            const goi = misaGia(g => {
+                if (!g.url.includes(TICH)) return TK
+                if (++lan === 2) {
+                    hen = Math.floor(Date.now() / 1000) * 1000 + 2000
+                    return { status: 429, json: { Success: false, ErrorCode: 'TooManyRequests', DescriptionErrorCode: 'Quá giới hạn 60 lần gọi trong 60 giây.', RetryAt: gioVn(hen) } }
+                }
+                if (lan === 3) somNhat = Date.now()
+                return cat(g, ds)
+            })
+            const { sp, kn } = await noi()
+            const ph = await dsHoaDonPhatHanh(sp, kn, '2026-12-29', '2026-12-29')
+            ok('12k. MISA báo quá nhịp ⇒ đứng chờ tới đúng giờ MISA hẹn rồi đọc tiếp, không mất tờ nào', ph.tho.length === 250 && soGoi(goi) === 4 && somNhat >= hen && !ph.docDo.length, { doc: ph.tho.length, goi: soGoi(goi), som: hen - somNhat })
+            const t0 = Date.parse('2026-12-16T15:04:07+07:00')
+            ok('12l. Giờ hẹn: 10 giây nữa ⇒ chờ ~10 giây; đã qua ⇒ vẫn nghỉ 1 giây; quá xa ⇒ tối đa 65 giây; không ghi ⇒ 15 giây',
+                choGoiLaiMs('{"RetryAt":"2026-12-16T15:04:17+07:00"}', t0) === 10_500 && choGoiLaiMs('{"RetryAt":"2026-12-16T15:04:00+07:00"}', t0) === 1_000
+                && choGoiLaiMs('{"RetryAt":"2026-12-16T16:04:17+07:00"}', t0) === 65_000 && choGoiLaiMs('không phải JSON', t0) === 15_000 && choGoiLaiMs(undefined, t0) === 15_000)
+        }
+        {
+            // ba kiểu hỏng, mỗi kiểu một ngày (chạy cùng lúc cho nhanh)
+            const dem = new Map<string, number>()
+            misaGia(g => {
+                if (!g.url.includes(TICH)) return TK
+                const n = g.body.FromDate as string
+                const lan = (dem.get(n) || 0) + 1
+                dem.set(n, lan)
+                if (n === '2026-11-01') return lan === 1 ? { status: 502, text: '<html>Bad Gateway</html>' } : cat(g, ngayDay(n, 3))
+                if (n === '2026-11-02') return lan === 1 ? { dut: true } : cat(g, ngayDay(n, 3))
+                if (n === '2026-11-03') return { status: 503, text: 'Service Unavailable' }
+                return { status: 429, json: { Success: false, ErrorCode: 'KeyBlocked', DescriptionErrorCode: 'Key của bạn đã bị chặn do liên tục gửi request lỗi.', UnblockAt: '2026-12-16T15:04:17+07:00' } }
+            })
+            const doc = async (n: string) => { const { sp, kn } = await noi(); return dsHoaDonPhatHanh(sp, kn, n, n) }
+            const [a, b2, c, d] = await Promise.all([doc('2026-11-01'), doc('2026-11-02'), nem(() => doc('2026-11-03')), nem(() => doc('2026-11-04'))])
+            ok('12m. MISA sập một nhịp (502) hoặc đứt mạng một lần ⇒ thử lại một lần là đọc đủ', a.tho.length === 3 && b2.tho.length === 3 && dem.get('2026-11-01') === 2 && dem.get('2026-11-02') === 2, [...dem])
+            ok('12n. MISA sập hẳn ⇒ báo lỗi sau đúng 2 lượt (30 yêu cầu lỗi / 10 giây là bị khoá)', c.includes('Service Unavailable') && dem.get('2026-11-03') === 2, { c, lan: dem.get('2026-11-03') })
+            ok('12o. MISA đang khoá ClientID ⇒ dừng sau MỘT lượt kể cả khi trả mã 429, báo nguyên văn', d.includes('KeyBlocked') && dem.get('2026-11-04') === 1, { d, lan: dem.get('2026-11-04') })
+        }
+        {
+            let lan = 0
+            misaGia(g => { if (g.url.endsWith('/invoice/token')) lan++; return { json: { Success: false, ErrorCode: 'InvalidUser', DescriptionErrorCode: 'Sai tài khoản hoặc mật khẩu' } } })
+            const { sp, kn } = await noi()
+            const loi = await nem(() => dsHoaDonPhatHanh(sp, kn, '2026-12-31', '2026-12-31'))
+            ok('12p. Sai mật khẩu ⇒ đăng nhập đúng MỘT lần rồi báo (không thử lại tới khi MISA khoá tài khoản)', loi.includes('Sai tài khoản hoặc mật khẩu') && lan === 1, { loi, lan })
+        }
+        {
+            const nhip = new NhipGoi(3, 800)
+            const t0 = Date.now()
+            const xa = t0 + 10_000
+            for (let i = 0; i < 3; i++) await nhip.xin('a', xa)
+            const ba = Date.now() - t0
+            const khac = await nhip.xin('b', xa)
+            const hai = Date.now() - t0
+            const qua = await nhip.xin('a', Date.now() + 50)
+            const bon = await nhip.xin('a', xa)
+            const cho = Date.now() - t0
+            ok('12q. Giữ nhịp: đủ số lượt trong cửa sổ thì chờ tới lượt; tài khoản khác không phải chờ; chờ quá giờ thì thôi, không gọi lén',
+                ba < 600 && khac && hai < 700 && qua === false && bon && cho >= 800, { ba, hai, qua, bon, cho })
+        }
+        const goc = path.join(__dirname, '..', 'src')
+        const gui = fs.readFileSync(path.join(goc, 'lib', 'guiHoaDonMisa.ts'), 'utf8')
+        ok('12r. Tự gửi đọc ngày mới trước, có giờ dừng riêng, in nhật ký khi gửi / lỗi / sót (chỉ số đếm)',
+            /dsHoaDonPhatHanh\(sp, kn, tu, homNay, \{ moiTruoc: true, hetGio: batDau \+ DOC_TOI_DA_MS \}\)/.test(gui) && /console\.log\(`\[HĐ MISA → Zalo\] \$\{kq\}`\)/.test(gui))
+        const maMisa = fs.readFileSync(path.join(goc, 'lib', 'meInvoice.ts'), 'utf8')
+        const toiDa = Number((/const nhipDanhSach = new NhipGoi\((\d+), 60_000\)/.exec(maMisa) || [])[1])
+        ok('12s. Giữ nhịp đọc danh sách dưới mức 60 lượt / 60 giây của MISA', toiDa > 0 && toiDa < 60, toiDa)
     }
 
     console.log(`\n${hong === 0 ? '✅' : '❌'} ${dat} đạt, ${hong} hỏng\n`)

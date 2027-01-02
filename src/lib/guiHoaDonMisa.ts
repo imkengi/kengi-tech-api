@@ -28,7 +28,7 @@ import { registryPrisma, getStorePrisma } from './prisma'
 import { tenSchema } from './zaloKengi'
 import { chonKenhGui, CAU_CHUA_CO_KENH } from './zaloGui'
 import {
-    LoiMeInvoice, docKetNoi, goiApi, docTruong, moChuoiJson, docHoaDon, dsHoaDonPhatHanh, type KetNoiMeInvoice, type HoaDonMisa,
+    LoiMeInvoice, docKetNoi, goiApi, docTruong, moChuoiJson, docHoaDon, dsHoaDonPhatHanh, timHoaDonPhatHanh, type KetNoiMeInvoice, type HoaDonMisa,
 } from './meInvoice'
 import { xemTruocGui, type DongXemTruoc } from './hoaDonMisaZalo'
 
@@ -41,6 +41,8 @@ const GIO_KET_THUC = 21
 /** Tự động xét hôm nay + bấy nhiêu ngày trước */
 const LUI_NGAY = 3
 const TOI_DA_MOI_NHIP = 15
+/** Mỗi nhịp đọc danh sách MISA tối đa bấy lâu, phần còn lại của ngân sách để gửi (Cloud Scheduler không chạy chồng nhịp) */
+const DOC_TOI_DA_MS = 30_000
 /** Tự động thử lại hoá đơn lỗi (chưa cấp mã, MISA chưa trả PDF…) tối đa bấy nhiêu lượt; gửi tay thì không giới hạn */
 export const LAN_TU_DONG_TOI_DA = 5
 /** Dòng kẹt 'dang_xep' (máy dừng giữa lúc xếp) quá bấy lâu thì soát lại */
@@ -456,21 +458,25 @@ export async function moTaKenhZalo(sp: any): Promise<{ ok: boolean; lyDo: string
  * Gửi TAY một hoá đơn — chủ shop 29/10/2026: "khi gửi tay thì bắt buộc gửi". Đọc lại hoá đơn từ MISA (không tin dữ liệu trình duyệt),
  * rồi gửi bất kể trạng thái MISA / khách có yêu cầu hay không / đã gửi rồi; trạng thái + tải thử PDF chỉ để BÁO (luuY).
  * Chỉ dừng khi KHÔNG THỂ gửi: chưa đăng nhập Zalo, không ra khách Kengi, khách chưa nối nhóm Zalo.
+ * `viTri` = chỗ tờ này đứng trong danh sách lúc soi: chỉ để đọc đúng trang, không có / sai thì tự tìm từ đầu.
  */
-export async function guiTay(sp: any, maCuaHang: string, maTraCuu: string, ngay: string, nguoi: string): Promise<KetQuaXep> {
+export async function guiTay(sp: any, maCuaHang: string, maTraCuu: string, ngay: string, nguoi: string, viTri?: number | null): Promise<KetQuaXep> {
     const kn = await docKetNoi(sp)
     if (!kn) throw new LoiMeInvoice('Cửa hàng chưa nhập kết nối meInvoice.')
     await donKet(sp)
     const kenh = await kiemKenhZalo(sp)
     if (!kenh.ok) throw new LoiMeInvoice(kenh.lyDo || CAU_CHUA_CO_KENH)
-    const ph = await dsHoaDonPhatHanh(sp, kn, ngay, ngay)
-    const i = ph.tho.findIndex(r => docHoaDon(r).maTraCuu === maTraCuu)
-    if (i < 0) throw new LoiMeInvoice('Không thấy hoá đơn này trong danh sách MISA của ngày đó — soi lại rồi thử.')
-    const { dong } = await xemTruocGui(sp, [docHoaDon(ph.tho[i])], true)
+    const { hd, docHet } = await timHoaDonPhatHanh(sp, kn, ngay, maTraCuu, viTri)
+    if (!hd) {
+        throw new LoiMeInvoice(docHet
+            ? 'Không thấy hoá đơn này trong danh sách MISA của ngày đó — soi lại rồi thử.'
+            : 'Chưa đọc hết danh sách hoá đơn của ngày đó trên MISA nên chưa tìm ra tờ này — thử lại sau ít phút.')
+    }
+    const { dong } = await xemTruocGui(sp, [docHoaDon(hd.raw)], true)
     const d = dong[0]
     if (!d.khach) throw new LoiMeInvoice(`Không gửi được: ${d.lyDo}`)
     if (!d.nhom.length) throw new LoiMeInvoice(`Không gửi được: khách ${d.khach.code} chưa nối nhóm Zalo nào`)
-    const mtt = ph.dong[i].nguon === 'mtt'
+    const mtt = hd.nguon === 'mtt'
     const luuY: string[] = []
     if (d.ketQua === 'khong_yeu_cau') luuY.push('Khách không yêu cầu hoá đơn — gửi theo lệnh tay')
     try {
@@ -485,7 +491,7 @@ export async function guiTay(sp: any, maCuaHang: string, maTraCuu: string, ngay:
         luuY.push(`Chưa mở được hoá đơn trên MISA (${String(e?.message || e).slice(0, 140)}) — khách tra bằng mã tra cứu tại meinvoice.vn/tra-cuu; link tự thử lại khi khách mở`)
     }
     const cd = await docCaiDat(sp)
-    const kq = await xepMot(sp, maCuaHang, kn, { dong: d, raw: ph.tho[i], mtt }, { guiDuoc: true, vinhVien: false, lyDo: null }, cd.mauTin || MAU_MAC_DINH, 'tay', nguoi, true)
+    const kq = await xepMot(sp, maCuaHang, kn, { dong: d, raw: hd.raw, mtt }, { guiDuoc: true, vinhVien: false, lyDo: null }, cd.mauTin || MAU_MAC_DINH, 'tay', nguoi, true)
     return kq.ketQua === 'da_xep' && luuY.length ? { ...kq, luuY } : kq
 }
 
@@ -505,6 +511,12 @@ export function chonUngVien(
     return ra
 }
 
+/** Phần danh sách MISA lượt này CHƯA đọc được, cho nhật ký ("" = đọc đủ) — bỏ sót thì phải thấy được, chỉ ngày + số tờ, không tên khách */
+export function moTaSot(ph: Pick<Awaited<ReturnType<typeof dsHoaDonPhatHanh>>, 'docDo' | 'thieu' | 'khongDocDuoc' | 'loiDoc'>): string {
+    const ds = [...ph.docDo, ...ph.thieu].map(x => `${x.ngay} đọc ${x.doc}/${x.misa ?? '?'}`).concat(ph.khongDocDuoc.map(x => `${x.ngay} hình lạ`))
+    return ds.length ? ` SÓT[${ds.join(', ')}]${ph.loiDoc ? ` ${ph.loiDoc.slice(0, 160)}` : ''}` : ''
+}
+
 /** Một lượt TỰ ĐỘNG cho một cửa hàng. null = không có việc (chưa từng dùng / chưa bật) — không tạo bảng cho cửa hàng chưa dùng. */
 export async function guiTuDongCuaHang(sp: any, maCuaHang: string, bayGio = new Date(), nganSachMs = 45_000): Promise<string | null> {
     const batDau = Date.now()
@@ -521,12 +533,16 @@ export async function guiTuDongCuaHang(sp: any, maCuaHang: string, bayGio = new 
     const lui = congNgay(homNay, -LUI_NGAY)
     const tu = cd.guiTuNgay > lui ? cd.guiTuNgay : lui
     if (tu > homNay) return null
-    const ph = await dsHoaDonPhatHanh(sp, kn, tu, homNay)
-    if (!ph.tho.length) return '0'
+    // Ngày mới trước: MISA chậm mà hết giờ thì thiếu ngày cũ (đã xét ở các lượt trước), không thiếu hoá đơn hôm nay
+    const ph = await dsHoaDonPhatHanh(sp, kn, tu, homNay, { moiTruoc: true, hetGio: batDau + DOC_TOI_DA_MS })
+    const sot = moTaSot(ph)
+    if (!ph.tho.length) return `0${sot}`
     const { dong } = await xemTruocGui(sp, ph.tho.map(docHoaDon), true)
     const daGui = await docDaGui(sp, dong.map(d => d.hoaDon.maTraCuu || ''))
-    const ung = chonUngVien(dong, ph.tho, ph.dong.map(d => d.nguon), daGui, cd.guiTuNgay)
-    if (!ung.length) return `0/${ph.tho.length}`
+    // Cũ trước, mỗi lượt TOI_DA_MOI_NHIP tờ: ngày sắp ra khỏi cửa sổ LUI_NGAY được gửi trước; `con` = còn chờ lượt sau
+    const tatCa = chonUngVien(dong, ph.tho, ph.dong.map(d => d.nguon), daGui, cd.guiTuNgay, Infinity)
+    const ung = tatCa.slice(0, TOI_DA_MOI_NHIP)
+    if (!ung.length) return `0/${ph.tho.length}${sot}`
     // trạng thái theo lô — HĐ thường và máy tính tiền hỏi riêng (tham số invoiceCalcu)
     const st = new Map<string, any>()
     for (const mtt of [false, true]) {
@@ -542,8 +558,12 @@ export async function guiTuDongCuaHang(sp: any, maCuaHang: string, bayGio = new 
         else if (kq.ketQua === 'loi') loi++
         else if (kq.ketQua === 'bo_qua') bo++
     }
-    return `xep${xep}${loi ? `/loi${loi}` : ''}${bo ? `/bo${bo}` : ''}`
+    const con = tatCa.length - xep - loi - bo
+    return `xep${xep}${loi ? `/loi${loi}` : ''}${bo ? `/bo${bo}` : ''}${con > 0 ? `/con${con}` : ''} trong ${ph.tho.length}${sot}`
 }
+
+/** Lượt đầu của mỗi bản máy luôn in nhật ký — để biết nhịp có chạy và đọc được bao nhiêu hoá đơn */
+let daInLuotDau = false
 
 /** Nhịp ngoài /api/cron/tick — mọi cửa hàng đang hoạt động, TUẦN TỰ; ngoài 7–21 giờ VN thì nghỉ */
 export async function nhipGuiHoaDonMisa(bayGio = new Date()): Promise<string> {
@@ -556,7 +576,11 @@ export async function nhipGuiHoaDonMisa(bayGio = new Date()): Promise<string> {
             if (kq) ra.push(`${s.code}:${kq}`)
         } catch (e: any) { ra.push(`${s.code}:loi ${String(e?.message || e).slice(0, 80)}`) }
     }
-    return ra.join(' ') || 'khong-co-gi'
+    const kq = ra.join(' ') || 'khong-co-gi'
+    // cronTick không in kết quả từng việc ⇒ tự in khi CÓ chuyện (gửi / lỗi / đọc sót); lượt không có gì mới thì im
+    if (!daInLuotDau || /:xep|:loi|SÓT\[/.test(kq)) console.log(`[HĐ MISA → Zalo] ${kq}`)
+    daInLuotDau = true
+    return kq
 }
 
 // ─── Link công khai: tải PDF theo token ────────────────────────────────────────

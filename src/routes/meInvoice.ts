@@ -6,14 +6,15 @@
  *   PUT    /ket-noi       lưu kết nối (Client Secret / mật khẩu để trống = giữ nguyên)         einvoice.config
  *   DELETE /ket-noi       xoá kết nối                                                         einvoice.config
  *   POST   /ket-noi/thu   thử đăng nhập cả hai đường (lấy token mới)                          einvoice.config
- *   POST   /soi           {tu, den?} CHỈ ĐỌC: hoá đơn ĐÃ PHÁT HÀNH (danh sách tích hợp /invoice/paging — mọi kênh lập) +
- *                         xem trước hoá đơn nào sẽ gửi nhóm Zalo nào (chưa gửi gì)              einvoice.view
+ *   POST   /soi           {tu, den?} CHỈ ĐỌC: TẤT CẢ hoá đơn ĐÃ PHÁT HÀNH (danh sách tích hợp /invoice/paging — mọi kênh lập) +
+ *                         xem trước hoá đơn nào sẽ gửi nhóm Zalo nào (chưa gửi gì). Ô tìm của web chạy trên đúng danh sách này ⇒
+ *                         không được cắt bớt dòng (02/01/2027: cắt ở 500 tờ/ngày làm tìm khách ra 0)   einvoice.view
  *   POST   /do-tho        {tu, den?, trangThai?, bienThe?, maTraCuu?, taiPdf?, xemLink?} CHỈ ĐỌC: hình dữ liệu MISA trả về theo
  *                         từng biến thể + trạng thái theo mã tra cứu + tải thử PDF / link xem (không trả tệp, không trả link)  einvoice.view
  * Gửi hoá đơn qua nhóm Zalo (29/10/2026, lib/guiHoaDonMisa.ts):
  *   GET    /gui/cai-dat   tự động gửi + mẫu tin + kênh Zalo                                    einvoice.view
  *   PUT    /gui/cai-dat   {tuDong?, mauTin?}                                                   einvoice.config
- *   POST   /gui           {maTraCuu, ngay} GỬI TAY một hoá đơn (đọc lại từ MISA, đủ 4 cửa)      einvoice.config
+ *   POST   /gui           {maTraCuu, ngay, viTri?} GỬI TAY một hoá đơn (đọc lại từ MISA, đủ 4 cửa)   einvoice.config
  *   GET    /gui/gan-day   sổ hoá đơn đã xếp / lỗi / bỏ gần đây                                  einvoice.view
  *   GET    /hd/:ma/:token CÔNG KHAI — link trong tin Zalo: tải PDF có chữ ký số từ MISA (token ngẫu nhiên 144 bit)
  *
@@ -147,7 +148,9 @@ router.post('/ket-noi/thu', CAU_HINH, async (req: AuthRequest, res: Response) =>
 
 const laNgay = (v: any) => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) && Number.isFinite(Date.parse(v + 'T00:00:00Z'))
 const SOI_TOI_DA_NGAY = 7
-const SOI_TOI_DA_DONG = 1000
+/** Web chờ tối đa 180 giây ⇒ đọc MISA tối đa 120 giây, chừa giờ khớp khách */
+const SOI_DOC_TOI_DA_MS = 120_000
+const ngayVn = (ymd: string) => ymd.split('-').reverse().join('/')
 
 router.post('/soi', XEM, async (req: AuthRequest, res: Response) => {
     try {
@@ -159,7 +162,7 @@ router.post('/soi', XEM, async (req: AuthRequest, res: Response) => {
 
         const kn = await docKetNoi(req.storePrisma)
         if (!kn) { res.status(400).json({ success: false, error: 'Cửa hàng chưa nhập kết nối meInvoice' }); return }
-        const ph = await dsHoaDonPhatHanh(req.storePrisma, kn, tu, den)
+        const ph = await dsHoaDonPhatHanh(req.storePrisma, kn, tu, den, { hetGio: Date.now() + SOI_DOC_TOI_DA_MS })
         const tho = ph.tho
         const hoaDons = tho.map(docHoaDon)
         // danh sách tích hợp chỉ có HĐ ĐÃ PHÁT HÀNH; trạng thái cấp mã / xoá / thay thế từng HĐ sẽ hỏi lại MISA ngay trước khi gửi.
@@ -170,9 +173,15 @@ router.post('/soi', XEM, async (req: AuthRequest, res: Response) => {
         const canhBao: string[] = []
         if (ph.khongDocDuoc.length) {
             const k = ph.khongDocDuoc
-            canhBao.push(`MISA trả dữ liệu Kengi chưa đọc được ở ${k.length} ngày (${k.slice(0, 3).map(x => `${x.ngay}: ${x.hinh}`).join('; ')}) — những ngày đó KHÔNG có nghĩa là không có hoá đơn.`)
+            canhBao.push(`MISA trả dữ liệu Kengi chưa đọc được ở ${k.length} ngày (${k.slice(0, 3).map(x => `${ngayVn(x.ngay)}: ${x.hinh}`).join('; ')}) — những ngày đó KHÔNG có nghĩa là không có hoá đơn.`)
         }
-        for (const t of ph.thieu) canhBao.push(`Ngày ${t.ngay}: MISA báo ${t.misa} hoá đơn mà Kengi mới đọc được ${t.doc}.`)
+        for (const t of ph.thieu) canhBao.push(`Ngày ${ngayVn(t.ngay)}: MISA báo ${t.misa} hoá đơn mà Kengi mới đọc được ${t.doc} — bấm Soi lại.`)
+        if (ph.loiDoc) canhBao.push(`${ph.loiDoc} — Kengi giữ phần đã đọc được trước đó.`)
+        for (const d of ph.docDo) {
+            const daDoc = d.doc ? `mới đọc ${d.doc}${d.misa === null ? '' : `/${d.misa}`} hoá đơn` : 'chưa đọc được hoá đơn nào'
+            const vi = { hetGio: 'vì hết giờ chờ MISA', loi: 'vì MISA báo lỗi', lapTrang: 'vì MISA trả lại trang cũ', quaNhieu: 'vì ngày này quá nhiều hoá đơn' }[d.viSao]
+            canhBao.push(`Ngày ${ngayVn(d.ngay)}: ${daDoc} ${vi} — ${tu !== den ? 'chọn riêng ngày này rồi bấm Soi lại' : 'chờ ít phút rồi bấm Soi lại'}.`)
+        }
         // Đã xếp gửi / lỗi / bỏ của từng hoá đơn (sổ MeInvoiceDaGui + hàng đợi Zalo)
         const gui = await trangThaiGuiNhieu(req.storePrisma, hoaDons.map(h => h.maTraCuu || ''))
 
@@ -182,15 +191,15 @@ router.post('/soi', XEM, async (req: AuthRequest, res: Response) => {
             success: true,
             data: {
                 tu, den, trangThai: 'phat_hanh', nhanTrangThai: 'Đã phát hành',
-                tong: tho.length, ngayCat: ph.ngayCat,
+                tong: tho.length, ngayCat: ph.ngayCat, docDo: ph.docDo,
                 demNguon: ph.demNguon, nhanNguon: { thuong: NGUON_WEB.thuong.nhan, mtt: NGUON_WEB.mtt.nhan },
                 canhBao,
                 coMaTraCuu: hoaDons.filter(h => h.maTraCuu).length,
                 truong, mau: tho[0] ?? null,
                 dem, nhanKetQua: NHAN_KET_QUA,
-                catDong: dong.length > SOI_TOI_DA_DONG,
-                dong: dong.slice(0, SOI_TOI_DA_DONG).map((d, i) => ({
-                    nguon: ph.dong[i]?.nguon ?? null,
+                catDong: false,   // trả ĐỦ dòng — web cũ còn đọc khoá này
+                dong: dong.map((d, i) => ({
+                    nguon: ph.dong[i]?.nguon ?? null, viTri: ph.dong[i]?.viTri ?? null,
                     refId: d.hoaDon.refId, kyHieu: d.hoaDon.kyHieu, so: d.hoaDon.so, ngay: d.hoaDon.ngay,
                     nguoiMua: d.hoaDon.tenNguoiMua, mst: d.hoaDon.mst, maKhach: d.hoaDon.maKhach, tongTien: d.hoaDon.tongTien,
                     coMaTraCuu: !!d.hoaDon.maTraCuu, maTraCuu: d.hoaDon.maTraCuu, trangThaiMisa: d.hoaDon.trangThai,
@@ -329,7 +338,8 @@ router.post('/gui', CAU_HINH, async (req: AuthRequest, res: Response) => {
         const ma = String(b.maTraCuu || '').trim()
         const ngay = String(b.ngay || '')
         if (!/^[0-9A-Za-z_-]{4,40}$/.test(ma) || !laNgay(ngay)) { res.status(400).json({ success: false, error: 'Cần mã tra cứu và ngày hoá đơn (YYYY-MM-DD)' }); return }
-        const kq = await guiTay(req.storePrisma, await maCuaHang(req), ma, ngay, nguoiCua(req))
+        const viTri = Number.isInteger(b.viTri) && b.viTri >= 0 ? b.viTri : null
+        const kq = await guiTay(req.storePrisma, await maCuaHang(req), ma, ngay, nguoiCua(req), viTri)
         const tt = (await trangThaiGuiNhieu(req.storePrisma, [ma])).get(ma) ?? null
         res.json({ success: true, data: { ...kq, gui: tt } })
     } catch (e: any) { traLoi(res, e) }
