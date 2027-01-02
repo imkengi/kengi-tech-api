@@ -126,7 +126,7 @@ import { nenTangInstagram, nenTangThreads, nenTangTiktok, nenTangYoutube } from 
 import { startAiAgentCron, stopAiAgentCron } from './cron/aiAgentCron'
 import { startWebhookCron, stopWebhookCron } from './cron/webhookCron'
 import { startHopThuWebhookCron, stopHopThuWebhookCron } from './cron/hopThuWebhookCron'
-import { startKiotVietWebhookWatchdog, stopKiotVietWebhookWatchdog } from './cron/kiotvietWebhookWatchdog'
+// Bộ canh webhook KiotViet KHÔNG còn setInterval (02/01/2027): chạy từ nhịp ngoài /api/cron/tick — routes/cronTick.ts
 import { startHoaDonXmlEmailCron, stopHoaDonXmlEmailCron } from './cron/hoaDonXmlEmailCron'
 import { startTaxAuditCron, stopTaxAuditCron } from './cron/taxAuditCron'
 import { startTaxDeadlineCron, stopTaxDeadlineCron } from './cron/taxDeadlineCron'
@@ -1690,7 +1690,6 @@ if (!process.env.PASSENGER_BASE_URI) {
                 startAiAgentCron()
                 startWebhookCron()
                 startHopThuWebhookCron()
-                startKiotVietWebhookWatchdog()
                 startHoaDonXmlEmailCron()
                 startEmailReplyCron()
                 startHanThanhToanCron()
@@ -1730,7 +1729,6 @@ if (!process.env.PASSENGER_BASE_URI) {
         stopAiAgentCron()
         stopWebhookCron()
         stopHopThuWebhookCron()
-        stopKiotVietWebhookWatchdog()
         stopHoaDonXmlEmailCron()
         stopEmailReplyCron()
         stopTaxAuditCron()

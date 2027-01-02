@@ -5,6 +5,7 @@ import { registryPrisma, getStorePrisma } from '../lib/prisma'
 import { duongPilotCuaTieuDe, NHOM_PILOT } from '../lib/pilotBaoChuShop'
 import { coQuyen } from '../middleware/permissionMiddleware'
 import { QUYEN_GIA_VON, QUYEN_TIEN_NCC, nguoiCoQuyen } from '../lib/anTruongTheoQuyen'
+import { nhomTinCanhKiotViet, QUYEN_XEM_CANH_KV } from '../lib/tinCanhKiotViet'
 
 const router = Router()
 
@@ -134,6 +135,8 @@ export function quyenXemTin(type = '', title = ''): readonly string[] | null {
         case 'weekly-brief': return QUYEN_GIA_VON     // vốn cần để nhập hàng, vốn nằm chết
         case 'payment_due': return QUYEN_TIEN_NCC
         case 'warning': {
+            // 02/01/2027: tin bộ canh webhook KiotViet — chủ shop / quản lý (người sửa được cài đặt), thu ngân khỏi nhận
+            if (nhomTinCanhKiotViet(title)) return QUYEN_XEM_CANH_KV
             const web = duongPilotCuaTieuDe(title)
             return web && web !== '/pilot-facebook' ? QUYEN_GIA_VON : null
         }
@@ -272,6 +275,10 @@ export function phanNhomThongBao(type: string, title = ''): { nhom: string; rout
     // (cùng bảng chuông web dùng). Nhóm riêng 'pilot' = kênh có chuông trên app; app chưa có màn Pilot ⇒ `web` = trang Pilot trên
     // kengi.vn (app ≥ 1.0.47 mở trình duyệt). route để null: app cũ gặp route lạ thì bấm không mở gì, null thì còn mở màn Thông báo.
     if (type === 'warning') {
+        // 02/01/2027: bộ canh webhook KiotViet (lib/tinCanhKiotViet) — tin hoá đơn ngừng về vào kênh có chuông 'don_hang', tin khác 'he_thong'.
+        // App chưa có màn KiotViet ⇒ route null (bấm mở màn Thông báo).
+        const kv = nhomTinCanhKiotViet(title)
+        if (kv) return { nhom: kv, route: null }
         const web = duongPilotCuaTieuDe(title)
         if (web) return { nhom: NHOM_PILOT, route: null, web }
     }

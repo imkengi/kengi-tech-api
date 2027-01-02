@@ -148,6 +148,16 @@ router.post('/tick', async (req: Request, res: Response) => {
         } catch (e: any) { ra.phieuThuKV = 'loi: ' + (e?.message || e) }
     }
 
+    /* Bộ canh webhook KiotViet (02/01/2027): 10 phút một lượt ở phút 3, 13, 23… Nhịp chỉ MỞ yêu cầu riêng POST /canh-webhook-kv ở
+     * dưới rồi đi tiếp — gọi KiotViet có khi mất cả phút. Trước đây chạy bằng setInterval nên vắng khách là không có CPU: 31/12/2026
+     * tin hoá đơn im 41 giờ mà bộ canh không ghi một dòng. cron/kiotvietWebhookWatchdog.ts */
+    if (new Date().getUTCMinutes() % 10 === 3) {
+        try {
+            const { moCanhWebhookKV } = await import('../cron/kiotvietWebhookWatchdog')
+            ra.canhWebhookKV = await moCanhWebhookKV()
+        } catch (e: any) { ra.canhWebhookKV = 'loi: ' + (e?.message || e) }
+    }
+
     /* Shopee MII (30/11/2026): đọc tệp Google Sheet S-Retail chia sẻ — mỗi giờ một lượt ở phút 11 (phút trống,
      * không trùng nhịp nào ở trên). Mỗi kênh còn khoá 50 phút trên CSDL (lastSyncAt) nên nhiều bản chạy cùng
      * phút cũng chỉ một bản đọc. services/miiShopee.ts */
@@ -228,6 +238,13 @@ router.post('/xa-tin-shopee', async (req: Request, res: Response) => {
         const doi = await doiMay.neuBiChan('/api/cron/xa-tin-shopee')
         return doi ? `${kq} · đổi máy: ${doi}` : kq
     })
+})
+
+/* BỘ CANH WEBHOOK KIOTVIET (02/01/2027) — nhịp ở trên mở mỗi 10 phút, cùng khoá nhịp. Khoá CSDL ⇒ gọi chồng thì lượt sau về ngay.
+ * Chỉ in log khi bộ canh có làm / có báo / có lỗi (cron/kiotvietWebhookWatchdog.ts tự ghi nhật ký đồng bộ khi ra tay). */
+router.post('/canh-webhook-kv', async (req: Request, res: Response) => {
+    const r = await phucVuYeuCauRieng(req, res, async () => (await import('../cron/kiotvietWebhookWatchdog')).nhipCanhWebhookKV())
+    if (r && /bật lại|báo \d|lỗi|^loi/.test(r.kq)) console.log(`[KiotViet canh] ${r.ms}ms · ${r.kq}`)
 })
 
 export default router

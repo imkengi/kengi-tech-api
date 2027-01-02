@@ -15216,11 +15216,15 @@ router.get('/do-ket-noi-db', async (_req: Request, res: Response) => {
     }
 })
 
-/* BỘ ĐO BỘ CANH WEBHOOK KIOTVIET: chạy THỬ (không xoá/tạo, không ghi nhật ký) —
- * trả danh sách webhook từng cửa hàng + cái nào bộ canh SẼ bật lại. */
-router.get('/do-canh-webhook-kiotviet', async (_req: Request, res: Response) => {
+/* BỘ ĐO BỘ CANH WEBHOOK KIOTVIET: chạy THỬ (không xoá/tạo, không báo, không ghi nhật ký) —
+ * trả danh sách webhook từng cửa hàng + lần cuối nhận từng loại tin + cái nào bộ canh SẼ bật lại / SẼ báo.
+ * ?thuMoc=<ISO> (02/01/2027): giả như tin hoá đơn về lần cuối lúc đó — đo trên dữ liệu thật xem bộ canh có thấy đúng
+ * "KiotViet có hoá đơn mới mà Kengi chưa nhận tin" không, mà không phải chờ một lần hỏng thật. */
+router.get('/do-canh-webhook-kiotviet', async (req: Request, res: Response) => {
     try {
-        res.json({ success: true, data: await canhWebhookKiotViet(true) })
+        const thuMoc = req.query.thuMoc ? new Date(String(req.query.thuMoc)) : null
+        if (thuMoc && isNaN(thuMoc.getTime())) { res.status(400).json({ success: false, error: 'thuMoc phải là ngày giờ ISO' }); return }
+        res.json({ success: true, data: await canhWebhookKiotViet(true, { thuMoc }) })
     } catch (e) {
         res.status(500).json({ success: false, error: moTaLoi(e) })
     }
