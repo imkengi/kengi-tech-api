@@ -104,6 +104,13 @@ router.post('/tick', async (req: Request, res: Response) => {
             ra.guiHoaDonMisa = await nhipGuiHoaDonMisa()
         } catch (e: any) { ra.guiHoaDonMisa = 'loi: ' + (e?.message || e) }
     }
+    /* Khung ảnh bìa hết ngày ⇒ trả ảnh bìa cũ cho hàng đang bán trên Shopee (02/01/2027), mỗi giờ. lib/doiAnhBia.ts */
+    if (new Date().getUTCMinutes() === 23) {
+        try {
+            const { nhipTraAnhBia } = await import('../lib/doiAnhBia')
+            ra.traAnhBia = await nhipTraAnhBia()
+        } catch (e: any) { ra.traAnhBia = 'loi: ' + (e?.message || e) }
+    }
     /* Tồn kẹt ở MÃ ĐÃ GỘP (30/10/2026, chủ shop: "phải luôn có logic chứ"): mỗi 10 phút dời sang mã đích ×hệ số,
      * kèm dòng phiếu/thẻ kho + giá vốn. Dò bằng kết nối registry, cửa hàng không có gì thì không mở client. lib/donTonMaGop.ts */
     if (new Date().getUTCMinutes() % 10 === 8) {

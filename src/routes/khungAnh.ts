@@ -22,6 +22,7 @@ import {
     danhDauAnhKhongNen, xoaAnhKhongNen, viecTachNen, demAnhKhongNen, baoMayTachNen, docMayTachNen, chuanVung, chuanMau,
     TOI_DA_BYTE_ANH, tuKiemGhep, type KhungAnh,
 } from '../lib/khungAnh'
+import { dsBaiDoiAnh, xemTruocDoiAnh, doiAnhBia, traAnhBia } from '../lib/doiAnhBia'
 
 const router = Router()
 
@@ -31,7 +32,7 @@ const QUAN_LY = ['admin', 'manager', 'owner', 'superadmin']
 
 function chiQuanLy(req: AuthRequest, res: Response, next: NextFunction) {
     if (QUAN_LY.includes(String(req.user?.role || ''))) { next(); return }
-    res.status(403).json({ success: false, error: 'Chỉ quản lý / chủ cửa hàng được thêm, sửa, xoá khung ảnh.' })
+    res.status(403).json({ success: false, error: 'Chỉ quản lý / chủ cửa hàng được sửa khung ảnh và ảnh bìa trên sàn.' })
 }
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: TOI_DA_BYTE_ANH, files: 1 } })
@@ -176,6 +177,29 @@ router.post('/xem-thu', authMiddleware, XEM, async (req: AuthRequest, res: Respo
             data: { anh: `data:image/jpeg;base64,${g.buf.toString('base64')}`, rong: g.rong, cao: g.cao, cheDo: g.cheDo, vung: g.vung, nguon },
         })
     } catch (e) { traLoi(res, e, 'ghép thử') }
+})
+
+// ─── Đổi ảnh bìa hàng ĐANG BÁN (lib/doiAnhBia.ts) — mỗi lời gọi một bài, trang web gọi lần lượt ─
+const baiVao = (req: AuthRequest) => ({ channelId: String(req.body?.channelId || ''), itemId: String(req.body?.itemId || '') })
+router.get('/hang-dang-ban', authMiddleware, XEM, async (req: AuthRequest, res: Response) => {
+    try {
+        res.json({ success: true, data: await dsBaiDoiAnh(req.storePrisma as any, String(req.query.channelId || ''), String(req.query.q || '')) })
+    } catch (e) { traLoi(res, e, 'đọc hàng đang bán') }
+})
+router.post('/hang-dang-ban/xem-truoc', authMiddleware, XEM, chiQuanLy, async (req: AuthRequest, res: Response) => {
+    try {
+        res.json({ success: true, data: await xemTruocDoiAnh(req.storePrisma as any, baiVao(req)) })
+    } catch (e) { traLoi(res, e, 'xem trước ảnh bìa') }
+})
+router.post('/hang-dang-ban/doi', authMiddleware, XEM, chiQuanLy, async (req: AuthRequest, res: Response) => {
+    try {
+        res.json({ success: true, data: await doiAnhBia(req.storePrisma as any, { ...baiVao(req), nguoi: nguoi(req) }) })
+    } catch (e) { traLoi(res, e, 'đổi ảnh bìa') }
+})
+router.post('/hang-dang-ban/tra', authMiddleware, XEM, chiQuanLy, async (req: AuthRequest, res: Response) => {
+    try {
+        res.json({ success: true, data: await traAnhBia(req.storePrisma as any, baiVao(req)) })
+    } catch (e) { traLoi(res, e, 'trả ảnh bìa cũ') }
 })
 
 // ─── Máy tách nền ───────────────────────────────────────────────────────────────

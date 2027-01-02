@@ -2253,6 +2253,17 @@ export class ShopeeService extends PlatformService {
         return { itemId: String(itemId), canhBao: data.warning || data.response?.warning || undefined, raw: data.response }
     }
 
+    /** Thay danh sách ảnh của bài — v2.product.update_item, CHỈ gửi trường image (danh sách gửi lên thay trọn danh sách cũ, ảnh
+     *  đầu = ảnh bìa). Trả danh sách mã ảnh Shopee ghi nhận (trống nếu Shopee không trả). */
+    async updateItemImages(itemId: string | number, imageIds: string[], tyLe?: string | null): Promise<string[]> {
+        if (!imageIds.length) throw new Error('Danh sách ảnh trống — không gửi')
+        const data = await this.httpPost(this.apiUrl('/api/v2/product/update_item'), {
+            item_id: Number(itemId), image: { image_id_list: imageIds, ...(tyLe ? { image_ratio: tyLe } : {}) },
+        })
+        if (data.error) throw new Error(`Shopee update_item: ${data.error} - ${data.message}`)
+        return (data.response?.images?.image_id_list || data.response?.image?.image_id_list || []).map(String)
+    }
+
     /** Ẩn (unlist=true) / hiện lại (false) một sản phẩm — v2.product.unlist_item. */
     async unlistItem(itemId: string | number, unlist: boolean): Promise<void> {
         const data = await this.httpPost(this.apiUrl('/api/v2/product/unlist_item'), {
