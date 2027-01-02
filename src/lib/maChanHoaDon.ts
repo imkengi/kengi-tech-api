@@ -161,6 +161,8 @@ export interface PhieuMoPhong {
     receiptNumber?: string | null
     /** Đã có bản ghi HĐ CÓ SỐ (ISSUING/issued/SIGNED/SENT) — đường xuất trả "skipped". */
     daCoSo: boolean
+    /** VNPT đã cấp số mà chưa phát hành xong: đường xuất chỉ hỏi lại tờ đó nên không xét tồn, và hàng của nó đã trừ sẵn ở vế «đã bán» (daBanCoHoaDonSql › giuCho). */
+    giuSo?: boolean
     /** Dòng hàng gốc của phiếu (để trừ tồn sau khi xuất). */
     itemsGoc: DongHangThue[]
     /** Dòng hàng đã bung combo (để kiểm tồn — đúng thứ đường xuất kiểm). */
@@ -200,12 +202,12 @@ export function taoBoXetTonThue(tonBanDau: TonThue): BoXetTonThue {
         xet(p) {
             const goc = { id: p.id, receiptNumber: p.receiptNumber ?? null }
             if (p.daCoSo || daXuatId.has(p.id)) return { ...goc, ketQua: 'da-co-so', thieu: [] }
-            const thieu = thieuTonThue(p.itemsXuat, ton)
+            const thieu = p.giuSo ? [] : thieuTonThue(p.itemsXuat, ton)
             return thieu.length ? { ...goc, ketQua: 'chan', thieu } : { ...goc, ketQua: 'qua', thieu: [] }
         },
         daXuat(p) {
             if (daXuatId.has(p.id)) return
-            for (const [k, q] of Object.entries(luongTruKhiXuat(p.itemsGoc))) ton.out[k] = (ton.out[k] || 0) + q
+            if (!p.giuSo) for (const [k, q] of Object.entries(luongTruKhiXuat(p.itemsGoc))) ton.out[k] = (ton.out[k] || 0) + q
             daXuatId.add(p.id)
         },
     }

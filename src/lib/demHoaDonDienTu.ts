@@ -148,6 +148,9 @@ export async function phieuChoXuatHoaDon(prisma: any, hd: Pick<HangDoiHoaDon, 't
     }))
 }
 
+/** Lỗi trong 30 ngày, hoặc tờ VNPT đã cấp số mà chưa phát hành xong (bản ghi lỗi có số): tờ sau thì bao lâu cũng còn phải xử, vì số đó đã nằm bên cơ quan thuế. */
+const conSoi = (bayGio: Date) => ({ OR: [{ createdAt: { gte: new Date(bayGio.getTime() - NGAY_SOI_LOI_HD * MOT_NGAY) } }, { invoiceNumber: { not: null } }] })
+
 /**
  * Số PHIẾU BÁN có lần xuất hoá đơn LỖI trong 30 ngày mà tới giờ vẫn chưa có tờ nào phát hành được.
  *
@@ -156,9 +159,8 @@ export async function phieuChoXuatHoaDon(prisma: any, hd: Pick<HangDoiHoaDon, 't
  * hết thì không còn cần hoá đơn nên cũng không tính.
  */
 export async function demPhieuXuatHoaDonLoi(prisma: any, bayGio: Date, bo: any = {}): Promise<KetQuaLoiHoaDon> {
-    const tu = new Date(bayGio.getTime() - NGAY_SOI_LOI_HD * MOT_NGAY)
     const loi: { transactionId: string | null }[] = await prisma.eInvoice.findMany({
-        where: { status: 'ERROR', transactionId: { not: null }, createdAt: { gte: tu }, ...bo },
+        where: { status: 'ERROR', transactionId: { not: null }, ...conSoi(bayGio), ...bo },
         select: { transactionId: true },
         orderBy: { createdAt: 'desc' },
         take: TRAN_LOI_HD,
@@ -213,16 +215,15 @@ export interface LyDoLoiHoaDon {
 }
 
 /**
- * Lý do lần xuất lỗi gần nhất + số lần lỗi của từng phiếu `ma` — CÙNG cửa sổ 30 ngày, CÙNG bộ lọc chi nhánh `bo` với
+ * Lý do lần xuất lỗi gần nhất + số lần lỗi của từng phiếu `ma` — CÙNG cửa sổ (conSoi), CÙNG bộ lọc chi nhánh `bo` với
  * demPhieuXuatHoaDonLoi. Chỉ gọi cho vài phiếu đem ra làm ví dụ (≤ 20): đọc câu lỗi của cả 2.000 lần thì nặng vô ích.
  * Đọc hỏng ⇒ NÉM.
  */
 export async function lyDoXuatHoaDonLoi(prisma: any, ma: string[], bayGio: Date, bo: any = {}): Promise<Map<string, LyDoLoiHoaDon>> {
     const kq = new Map<string, LyDoLoiHoaDon>()
     if (!ma.length) return kq
-    const tu = new Date(bayGio.getTime() - NGAY_SOI_LOI_HD * MOT_NGAY)
     const ds: { transactionId: string | null; errorMessage: string | null; createdAt: Date }[] = await prisma.eInvoice.findMany({
-        where: { status: 'ERROR', transactionId: { in: ma }, createdAt: { gte: tu }, ...bo },
+        where: { status: 'ERROR', transactionId: { in: ma }, ...conSoi(bayGio), ...bo },
         select: { transactionId: true, errorMessage: true, createdAt: true },
         orderBy: { createdAt: 'desc' },
         take: TRAN_LOI_HD,

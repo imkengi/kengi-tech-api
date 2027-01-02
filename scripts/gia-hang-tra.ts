@@ -21,7 +21,8 @@ export function khopWhere(r: any, w: any): boolean {
         if (dk === null || typeof dk !== 'object' || dk instanceof Date) return so(v) === so(dk)
         return Object.entries(dk).every(([p, x]: [string, any]) => {
             if (x === undefined) return true
-            if (p === 'equals') return so(v) === so(x)
+            if (p === 'mode') return true
+            if (p === 'equals') return dk.mode === 'insensitive' && v !== null && x !== null ? String(v).toLowerCase() === String(x).toLowerCase() : so(v) === so(x)
             if (p === 'not' && x === null) return v !== null
             if (v === null) return false
             switch (p) {

@@ -20,6 +20,8 @@
 import einvoiceRouter, { hoaDonCanDieuChinh, dungDongDieuChinh, dungDongDieuChinhToanBo, issueInvoiceForTransaction } from '../src/routes/einvoice'
 import { giaTriTraCuaDong } from '../src/lib/traHangPhieu'
 import { doiNamKyHieu, namVN } from '../src/lib/kyHieuHoaDon'
+import { khopWhere } from './gia-hang-tra'
+import { rutHanVnpt, vnptGia as vnptTrangThai, type KichBan } from './gia-vnpt'
 
 /** Ký hiệu của năm đang chạy. Ký hiệu lệch năm thì đường xuất dừng (lib/kyHieuHoaDon), để cứng một năm là sang năm sau bộ này tự đỏ. */
 const KY_HIEU = doiNamKyHieu('C26MGI', namVN(new Date()))
@@ -99,12 +101,13 @@ async function khoTra(ban: Ban[], o: TuyChon) {
         $queryRawUnsafe: async (sql: string) => { sqls.push(sql); return [] },
         eInvoiceConfig: { findFirst: async () => ({ provider: 'vnpt', companyName: 'Cửa hàng thử', apiUrl: 'https://gia.example.test', apiKey: 'gia', apiSecret: 'gia', templateId: '2', serialNo: KY_HIEU }) },
         eInvoice: {
-            findFirst: async () => null, findMany: async (a: any) => to.filter(t => !a.where.status || a.where.status.in.includes(t.status)), findUnique: async (a: any) => [goc, ...to].find(h => h.id === a.where.id) || null,
+            findFirst: async (a: any) => [goc, ...to].find(h => khopWhere(h, a.where)) || null, findMany: async (a: any) => to.filter(t => khopWhere(t, a.where)), findUnique: async (a: any) => [goc, ...to].find(h => h.id === a.where.id) || null,
             create: async ({ data: { items, ...h } }: any) => {
                 if (h.id && to.some(t => t.id === h.id)) throw Object.assign(new Error('trùng id'), { code: 'P2002' })
                 ghi.push('tạo hoá đơn'); to.push({ ...h, items: items.create }); return to.at(-1)
             },
-            update: async (a: any) => { ghi.push('sửa hoá đơn'); return Object.assign([goc, ...to].find(h => h.id === a.where.id), a.data) },
+            update: async ({ where, data: { items, ...d } }: any) => { ghi.push('sửa hoá đơn'); return Object.assign([goc, ...to].find(h => h.id === where.id), d, items?.create ? { items: items.create } : {}) },
+            updateMany: async (a: any) => { const ds = [goc, ...to].filter(h => khopWhere(h, a.where)); ds.forEach(h => Object.assign(h, a.data)); return { count: ds.length } },
         },
         eInvoiceItem: { findMany: async (a: any) => (to.find(h => h.id === a.where.eInvoiceId) || goc).items },
         transaction: { findUnique: async () => { if (o.hongDoc && goc.items.length) throw new Error('mất kết nối'); return phieu } },
@@ -156,7 +159,7 @@ function vnptGia() {
         const t = to.get(String(b.fkey ?? b.lstFkey?.[0]))
         if (u.includes('/portal/get-pos-by-fkey')) {
             if (dut.tra) throw new Error('đứt mạng (giả)')
-            return dap({ data: t ? { id: t.so, sHDon: t.so, mCCQT: 'M', statusSend: 1 } : null })
+            return dap({ data: t ? { id: t.so, status: 1, sHDon: t.so, mCCQT: 'M', statusSend: 1 } : null })
         }
         if (u.includes('/portal/download-by-fkeys')) return dap({ data: t ? [`PD94${Buffer.from(`<so>${t.so}</so>`.padEnd(200)).toString('base64')}`] : [] })
         throw new Error(`nhà cung cấp giả chưa biết ${u}`)
@@ -471,10 +474,13 @@ async function main() {
             noi[duong] = cau.join('\n')
         }
         const gon = (s: string) => s.replace(/\s+/g, ' '), khac = (dk: (s: string) => boolean) => Object.entries(noi).filter(([, s]) => !dk(gon(s))).map(([ten]) => ten)
-        const BAN = `FROM "TransactionItem" ti WHERE EXISTS ( SELECT 1 FROM "EInvoice" e WHERE e."transactionId" = ti."transactionId" AND e.status IN ('issued','SENT') AND e."invoiceType" <> 'ADJUSTMENT')`
+        const BAN = `FROM "TransactionItem" ti WHERE (EXISTS ( SELECT 1 FROM "EInvoice" e WHERE e."transactionId" = ti."transactionId" AND e.status IN ('issued','SENT') AND e."invoiceType" <> 'ADJUSTMENT')`
         const LOC_PHIEU = `t.status IN ('completed','partial','returned') AND EXISTS`
         ok('I4. «đã bán» theo hoá đơn còn hiệu lực, KHÔNG theo trạng thái phiếu bán (phiếu huỷ mà hoá đơn chưa điều chỉnh vẫn là đã bán), cả 4 nơi',
             khac(s => s.includes(BAN) && !s.includes(LOC_PHIEU)).length === 0, khac(s => s.includes(BAN) && !s.includes(LOC_PHIEU)))
+        const GIU_CHO = `OR EXISTS (SELECT 1 FROM "EInvoice" e WHERE e."transactionId" = ti."transactionId" AND e.status = 'ERROR' AND e."invoiceNumber" IS NOT NULL AND e."invoiceType" = 'SALE')`
+        ok('I8. tờ VNPT đã cấp số mà chưa phát hành xong: chốt chặn lúc xuất (và trang mổ xẻ con số của nó) giữ chỗ cho hàng của tờ đó, hai bảng tồn thì chưa tính là đã xuất',
+            khac(s => s.includes(GIU_CHO)).join() === '/tax-stock,/tax-stock-gap', khac(s => s.includes(GIU_CHO)))
         ok('I5. cộng lại không quá số đã bán của chính phiếu đó, cả 4 nơi', khac(s => s.includes('SUM(LEAST(r.tra, r.ban))')).length === 0, khac(s => s.includes('SUM(LEAST(r.tra, r.ban))')))
         const LAP = `cu."invoiceNumber" = adj."invoiceNumber" AND cu."invoiceType" = 'ADJUSTMENT' AND cu.status IN ('issued','SENT') AND (cu."createdAt", cu.id) < (adj."createdAt", adj.id)`
         ok('I6. hai bản ghi điều chỉnh cùng số chỉ cộng một lần, cả 4 nơi', khac(s => s.includes(LAP)).length === 0, khac(s => s.includes(LAP)))
@@ -590,6 +596,40 @@ async function main() {
         const lapLai = await lap(dbBiHuy)
         ok('J23. tờ bị bấm Huỷ trong sổ (nhà cung cấp vẫn còn) mà lập lại ⇒ bản ghi trở về còn hiệu lực, không ra tờ mới',
             lapLai.ma === 201 && biHuy.to.size === 1 && soGhi(dbBiHuy) === '1001:SENT:RT-1:-100000' && dbBiHuy.to[0].cancelledAt === null, [lapLai.than?.error, soGhi(dbBiHuy)])
+    }
+
+    console.log('— K. Tờ điều chỉnh VNPT chưa phát hành xong (02/01/2027) —')
+    {
+        const traHan = rutHanVnpt(), BAN: Ban[] = [[hang('quat', 'Quạt điện'), 5, 5, 500_000]], soGhi = (db: any) => db.to.map((t: any) => `${t.invoiceNumber}:${t.status}:${t.adjustReturnCode}:${t.totalAmount}`).join()
+        const lap = (db: any, returnCode: string) => goiDuong(db, 'post', '/:id/adjust', { params: { id: 'hd1' }, body: { returnCode } })
+        for (const [ten, kb] of [['báo «không cấp được số»', 'khong-ma'], ['báo THÀNH CÔNG rồi hỏng ở bước ký', 'hong-ky']] as Array<[string, KichBan]>) {
+            const v = vnptTrangThai({ kichBan: (_f, lan) => lan === 1 ? kb : 'tot' }), db = await khoTra(BAN, { quay: [[0, 1]] })
+            db.lapTra('RT-2', { quay: [[0, 2]] })
+            const a = await lap(db, 'RT-1')
+            ok(`K1. VNPT ${ten} ⇒ 502 nói số và việc phải làm; vào sổ dạng lỗi kèm số, hoá đơn gốc chưa bị coi là đã điều chỉnh`,
+                a.ma === 502 && /số 101 chưa phát hành xong/.test(a.than.error) && soGhi(db) === '101:ERROR:RT-1:-100000' && !db.goc.adjustedByInvoiceId && v.gui.length === 1, [a, soGhi(db)])
+            const b = await lap(db, 'RT-1'), c = await lap(db, 'RT-2')
+            ok('K2. … bấm lại, hay lập cho phiếu trả khác của cùng hoá đơn ⇒ vẫn nói tờ 101, không gửi thêm tờ nào', b.ma === 502 && c.ma === 502 && /số 101/.test(c.than.error) && v.gui.length === 1 && db.to.length === 1, [b, c, v.gui])
+            v.che.hoi = 'dut'
+            const d = await lap(db, 'RT-1')
+            ok('K3. … không hỏi được VNPT ⇒ 502, sổ giữ nguyên, không gửi', d.ma === 502 && /Chưa hỏi được VNPT/.test(d.than.error) && soGhi(db) === '101:ERROR:RT-1:-100000' && v.gui.length === 1, d)
+            delete v.che.hoi
+            v.phatHanhLai(v.gui[0]!)
+            const e = await lap(db, 'RT-1')
+            ok('K4. … phát hành lại ở cổng rồi bấm lại ⇒ tờ 101 thành «đã gửi», nối với hoá đơn gốc, báo phiếu trả đã có tờ', e.ma === 409 && /RT-1 đã có hoá đơn điều chỉnh số 101/.test(e.than.error) && soGhi(db) === '101:SENT:RT-1:-100000' && db.goc.adjustedByInvoiceId === db.to[0].id && v.gui.length === 1, [e, db.to, db.goc.adjustedByInvoiceId])
+            const f = await lap(db, 'RT-2')
+            ok('K5. … phiếu trả kia lập được tờ riêng như thường', f.ma === 201 && soGhi(db) === '101:SENT:RT-1:-100000,102:SENT:RT-2:-200000', [f.than?.error, soGhi(db)])
+        }
+        {
+            const v = vnptTrangThai({ kichBan: (_f, lan) => lan === 1 ? 'khong-ma' : 'tot' }), db = await khoTra(BAN, { quay: [[0, 1]] })
+            await lap(db, 'RT-1')
+            v.to.clear()
+            // Lần lập sau người lập sửa lại đơn giá: bản ghi phải theo tờ vừa gửi, không giữ nội dung của tờ đã bỏ
+            const a = await goiDuong(db, 'post', '/:id/adjust', { params: { id: 'hd1' }, body: { returnCode: 'RT-1', items: [{ ...dongHd(1, 90_000) }] } })
+            ok('K6. VNPT đã bỏ hẳn tờ hỏng ⇒ lập tờ mới, ghi đè cả nội dung lên đúng bản ghi lỗi cũ', a.ma === 201 && v.gui.length === 2 && soGhi(db) === '102:SENT:RT-1:-90000' && db.to[0].items.length === 1 && db.to[0].items[0].amount === -90_000,
+                [a.than?.error, soGhi(db), db.to[0]?.items])
+        }
+        traHan()
     }
 
     console.log(`\n${dat} đạt, ${hong} hỏng`)

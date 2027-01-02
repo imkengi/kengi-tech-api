@@ -26,6 +26,7 @@ import { moPhongAnDinh, TY_LE_TT40 } from '../lib/taxAssessment'
 import { lapKeHoachKhacPhuc } from '../lib/remediationPlan'
 import { quyetToanTndn, layLaiLoTheoNam, layThueDaTamNop } from '../lib/citAdjustment'
 import { docThueSuatTndn } from '../lib/thueSuatTndn'
+import { CACH_GO_TO_CHUA_XONG } from '../services/einvoice/vnpt'
 
 const router = Router()
 
@@ -121,7 +122,7 @@ router.get('/data-health', authMiddleware, XEM_THUE, async (req: AuthRequest, re
 /**
  * GET /api/tax/einvoice-errors?from=YYYY-MM-DD&to=YYYY-MM-DD
  *
- * Hoá đơn PHÁT HÀNH HỎNG — trạng thái ERROR, không có số hoá đơn.
+ * Hoá đơn PHÁT HÀNH HỎNG — trạng thái ERROR. Có số = VNPT đã cấp số mà chưa phát hành xong (`cacSo` của mỗi nhóm).
  *
  * Vì sao cần: bán hàng xong mà hoá đơn không phát hành được thì về mặt thuế
  * giống hệt như chưa lập hoá đơn (Điều 90 Luật QLT 38/2019). Nhưng trên phần
@@ -146,7 +147,7 @@ router.get('/einvoice-errors', authMiddleware, XEM_LOI_HDDT, async (req: AuthReq
         const ds: any[] = await prisma.eInvoice.findMany({
             where: { invoiceDate: { gte: from, lte: to }, status: 'ERROR' },
             select: {
-                id: true, invoiceDate: true, totalAmount: true, errorMessage: true,
+                id: true, invoiceDate: true, totalAmount: true, errorMessage: true, invoiceNumber: true,
                 transactionId: true, buyerName: true, buyerTaxCode: true, invoiceType: true,
             },
             orderBy: { invoiceDate: 'desc' },
@@ -157,16 +158,23 @@ router.get('/einvoice-errors', authMiddleware, XEM_LOI_HDDT, async (req: AuthReq
          * dòng một khác. Cắt phần đầu để gom được về cùng nguyên nhân, thay số
          * bằng dấu # để "hoá đơn 00012345" và "hoá đơn 00012346" về một nhóm. */
         const chuanHoa = (s: any) => String(s || '(không ghi lý do)')
+            .replace(CACH_GO_TO_CHUA_XONG, '')
             .replace(/\d+/g, '#')
             .replace(/\s+/g, ' ')
             .trim()
             .slice(0, 160)
 
-        const nhom = new Map<string, { so: number; tien: number; mau: any[]; ganNhat: string }>()
+        /* Tờ VNPT đã cấp số mà chưa phát hành xong: VNPT nêu lý do gì thì việc phải làm cũng là một, nên chung một nhóm
+         * để người dùng có MỘT danh sách số mà tìm ở cổng. Các lý do khác nhau vẫn nêu đủ trong `lyDo`. */
+        const nhomCua = (s: any) => (/chưa phát hành xong/.test(String(s || '')) ? 'chưa phát hành xong' : chuanHoa(s))
+
+        const nhom = new Map<string, { so: number; tien: number; mau: any[]; ganNhat: string; cacSo: Set<string>; lyDo: Set<string> }>()
         for (const h of ds) {
-            const k = chuanHoa(h.errorMessage)
-            const o = nhom.get(k) || { so: 0, tien: 0, mau: [], ganNhat: '' }
+            const k = nhomCua(h.errorMessage)
+            const o = nhom.get(k) || { so: 0, tien: 0, mau: [], ganNhat: '', cacSo: new Set<string>(), lyDo: new Set<string>() }
             o.so++
+            o.lyDo.add(chuanHoa(h.errorMessage))
+            if (h.invoiceNumber) o.cacSo.add(String(h.invoiceNumber))   // tờ VNPT đã cấp số mà chưa phát hành xong: phải tìm đúng số đó ở cổng
             o.tien += Number(h.totalAmount) || 0
             /* Ngày hỏng GẦN NHẤT của nhóm — thứ quyết định nhóm này còn đang
              * sinh ra hay đã tắt. Không có nó thì người dùng phải mở từng nhóm
@@ -202,8 +210,8 @@ router.get('/einvoice-errors', authMiddleware, XEM_LOI_HDDT, async (req: AuthReq
                 ky: { from, to },
                 tong: { so: ds.length, tien: Math.round(ds.reduce((s, h) => s + (Number(h.totalAmount) || 0), 0)) },
                 daCatBot: ds.length >= 2000,
-                theoNguyenNhan: Array.from(nhom.entries())
-                    .map(([lyDo, v]) => ({ lyDo, so: v.so, tien: Math.round(v.tien), ngayGanNhat: v.ganNhat || null, mau: v.mau }))
+                theoNguyenNhan: Array.from(nhom.values())
+                    .map(v => ({ lyDo: [...v.lyDo].slice(0, 5).join(' · '), so: v.so, tien: Math.round(v.tien), ngayGanNhat: v.ganNhat || null, cacSo: [...v.cacSo], mau: v.mau }))
                     .sort((a, b) => b.so - a.so),
                 theoNgay: ngay,
                 ngayDonNhat: ngayDon,
@@ -231,8 +239,8 @@ router.get('/einvoice-errors', authMiddleware, XEM_LOI_HDDT, async (req: AuthReq
  * MẶC ĐỊNH CHẠY THỬ. Phải truyền apply=1 mới ghi. Đây là ghi vào sổ hoá đơn nên
  * người dùng phải nhìn kết quả chạy thử trước rồi mới bấm đồng ý.
  *
- * Chỉ điền phần CÒN TRỐNG và chỉ chuyển sang SENT khi nhà cung cấp xác nhận cơ
- * quan thuế đã cấp mã. Không ghi đè dữ liệu đang có.
+ * Ghi qua ghiTheoTo (services/einvoice/soatTo): chỉ thành SENT khi tờ đã phát hành
+ * xong; VNPT có số mà chưa phát hành xong thì vẫn là lỗi, kèm số và việc phải làm.
  */
 /* 01/12/2026: requireRole chỉ nhìn VAI TRÒ — quản lý có quyền lẻ không gồm HĐĐT / thuế vẫn ghi được sổ hoá đơn. Thêm khoá
  * quyền đứng trước (chỉ SIẾT thêm, vai trò vẫn phải là admin / manager như cũ). */
@@ -252,43 +260,33 @@ router.post('/einvoice-fkey-repair', authMiddleware, GHI_BU_HDDT, requireRole('a
         if (!cfgRow) return res.status(400).json({ success: false, error: 'Cửa hàng chưa cấu hình nhà cung cấp hoá đơn điện tử' })
 
         const { VnptProvider, fkeyCuaBanGhi } = await import('../services/einvoice/vnpt')
-        const vnpt: any = new (VnptProvider as any)()
+        const { COT_SOAT, ghiTheoTo } = await import('../services/einvoice/soatTo')
+        const vnpt = new VnptProvider()
 
         const ds: any[] = await prisma.eInvoice.findMany({
             where: { invoiceDate: { gte: from, lte: to }, status: 'ERROR' },
-            select: {
-                id: true, invoiceDate: true, totalAmount: true, errorMessage: true, transactionId: true,
-                invoiceNumber: true, lookupCode: true, invoiceType: true,
-                adjustsInvoiceId: true, replacesInvoiceId: true,
-            },
+            select: { ...COT_SOAT, invoiceDate: true, totalAmount: true, errorMessage: true },
             orderBy: { invoiceDate: 'asc' },
             take: 200,
         })
         const ungVien = ds.filter(h => /fkey/i.test(String(h.errorMessage || '')) && /đã được sử dụng|already/i.test(String(h.errorMessage || '')))
 
-        let ghiDuoc = 0, khongThay = 0
+        let ghiDuoc = 0, khongThay = 0, chuaXong = 0
         const chiTiet: any[] = []
         for (const h of ungVien) {
-            const fkey = fkeyCuaBanGhi(h)
-            let kq: any
-            try { kq = await vnpt.findByFkey(cfgRow, fkey) } catch { kq = { found: false } }
-            if (!kq?.found || !kq.invoiceNumber) {
+            const kq = await vnpt.findByFkey(cfgRow, fkeyCuaBanGhi(h))
+            const dong = { ngay: h.invoiceDate, tien: Math.round(Number(h.totalAmount) || 0) }
+            if (!kq.found) {
                 khongThay++
-                chiTiet.push({ ngay: h.invoiceDate, tien: Math.round(Number(h.totalAmount) || 0), ketQua: 'nhà cung cấp không trả về hoá đơn' })
+                chiTiet.push({ ...dong, ketQua: kq.loi ? `chưa hỏi được nhà cung cấp: ${kq.loi}` : 'nhà cung cấp không trả về hoá đơn' })
                 continue
             }
-            const data: any = {}
-            if (kq.invoiceNumber && !h.invoiceNumber) data.invoiceNumber = kq.invoiceNumber
-            if (kq.lookupCode && !h.lookupCode) data.lookupCode = kq.lookupCode
-            if (kq.sent) { data.status = 'SENT'; data.sentAt = new Date(); data.errorMessage = null }
-            if (apply && Object.keys(data).length) {
-                await prisma.eInvoice.update({ where: { id: h.id }, data }).catch(() => { })
-            }
-            ghiDuoc++
+            const ghi = apply ? await ghiTheoTo(prisma, h, kq) : null
+            if (kq.chuaXong) chuaXong++
+            else ghiDuoc++
             chiTiet.push({
-                ngay: h.invoiceDate, tien: Math.round(Number(h.totalAmount) || 0),
-                soHoaDon: kq.invoiceNumber, maCQT: kq.lookupCode || null,
-                ketQua: apply ? 'đã ghi bù' : 'sẽ ghi bù (đang chạy thử)',
+                ...dong, soHoaDon: kq.invoiceNumber || null, maCQT: kq.lookupCode || null,
+                ketQua: kq.chuaXong || (!ghi ? 'sẽ ghi bù (đang chạy thử)' : ghi.doi ? 'đã ghi bù' : 'sổ đã có tờ này, không ghi thêm'),
             })
         }
 
@@ -300,6 +298,7 @@ router.post('/einvoice-fkey-repair', authMiddleware, GHI_BU_HDDT, requireRole('a
                 soKetVìTrungKhoa: ungVien.length,
                 traRaHoaDon: ghiDuoc,
                 khongTraRa: khongThay,
+                chuaPhatHanhXong: chuaXong,
                 chiTiet: chiTiet.slice(0, 100),
                 ghiChu: apply
                     ? `Đã ghi bù ${ghiDuoc} hoá đơn. Mở lại bảng hoá đơn hỏng để xác nhận.`

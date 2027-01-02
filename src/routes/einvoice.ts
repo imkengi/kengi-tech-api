@@ -39,6 +39,8 @@ import { requireRole } from '../middleware/roleMiddleware'
  * (người xử lý đơn nhập MST khách đòi hoá đơn). Lối x-admin-key: shim đặt role admin ⇒ qua như cũ. */
 import { requirePermission } from '../middleware/permissionMiddleware'
 import { getProvider, PROVIDERS } from '../services/einvoice'
+import { VnptProvider, fkeyCuaBanGhi, CACH_GO_TO_CHUA_XONG } from '../services/einvoice/vnpt'
+import { COT_SOAT, TO_TREO, hoiLaiTo, laVnpt, soatNhieu } from '../services/einvoice/soatTo'
 import type { EInvoiceProviderConfig, EInvoiceData } from '../services/einvoice'
 import { moTaLoi } from '../lib/gomLoi'
 import { lienQuanHoaDon } from '../lib/chungTuPhieuTra'
@@ -820,6 +822,52 @@ export async function luuHoaDonDaPhatHanh(prisma: any, data: any, cho = (ms: num
     }
 }
 
+/** Một hoá đơn bán hàng vừa phát hành xong: tin trong app (phiếu xuất lẻ), email cho khách. Hỏng ở đây KHÔNG làm hỏng việc phát hành. */
+async function baoDaXuatHoaDon(
+    prisma: any, config: any, record: any, v: { phieu: string; nguoiMua: string; tien: number; email: string },
+    o: { thongBaoLe?: boolean; buoc: (ten: string) => void },
+): Promise<void> {
+    // Thông báo trong app (web + Android đọc chung GET /notifications) — chỉ cho
+    // phiếu xuất LẺ; lô/cron tự tổng kết (xem opts.thongBaoLe).
+    const notifTitle = `🧾 Đã xuất hoá đơn số ${record.invoiceNumber || '?'}`
+    const notifMessage = `Phiếu ${v.phieu} — ${v.nguoiMua} — ${Math.round(v.tien).toLocaleString('vi-VN')}₫`
+        + (v.email ? ` (gửi email tới ${v.email})` : '')
+    if (o.thongBaoLe !== false) {
+        await prisma.notification.create({
+            data: { type: 'einvoice', title: notifTitle, message: notifMessage },
+        }).catch(() => { })
+    }
+    // Web KHÔNG cần đẩy riêng: bản ghi Notification ở trên là nguồn duy nhất,
+    // hook poll của FE (15 giây) tự toast tin mới. SSE đã gỡ 02/09/2026 vì
+    // giữ instance Cloud Run sống 24/7 — xem routes/notifications.ts.
+    // KHÔNG push FCM từng hoá đơn (06/10/2026): cron đêm từng dội hàng chục–trăm push
+    // "Đã xuất hoá đơn số …" lên điện thoại; người xuất lẻ đang nhìn màn hình rồi.
+    // Tin tổng kết đêm (cron/einvoiceQueue.ts) mới push.
+    // Khách có email → nhờ VNPT gửi hoá đơn. Lỗi email chỉ ghi log + đánh dấu vào notes của bản ghi.
+    if (v.email && laVnpt(config.provider)) {
+        o.buoc('gửi email')
+        try {
+            const { VnptProvider, vnptFkey } = await import('../services/einvoice/vnpt')
+            const mail = await new VnptProvider().sendInvoiceEmail(config, vnptFkey(record.transactionId), v.email)
+            await prisma.eInvoice.update({
+                where: { id: record.id },
+                data: { notes: mail.success ? `Đã gửi email HĐ tới ${v.email}` : `Gửi email HĐ tới ${v.email} LỖI: ${mail.errorMessage || ''}`.slice(0, 300) },
+            }).catch(() => { })
+            if (!mail.success) console.warn(`[einvoice] email HĐ ${record.invoiceNumber} → ${v.email} lỗi: ${mail.errorMessage}`)
+        } catch (e: any) {
+            console.warn(`[einvoice] email HĐ lỗi: ${moTaLoi(e)}`)
+        }
+    }
+}
+
+/** Email nhận hoá đơn của một phiếu, cùng thứ tự với lúc xuất: gõ tay, khách khai trên phiếu, hồ sơ khách (phiếu Shopee MII đứng tên S-Retail nên bỏ nguồn này). */
+async function emailCuaPhieu(prisma: any, phieu: any, body: any): Promise<string> {
+    let khai: any = null
+    try { khai = phieu?.vatBuyerInfo ? JSON.parse(phieu.vatBuyerInfo) : null } catch { /* chuỗi hỏng = coi như chưa khai */ }
+    const email = String(body.buyerEmail || khai?.email || (await phieuThuocDonMii(prisma, phieu?.receiptNumber) ? '' : hoaDonCuaKhach(phieu?.customer).email) || '').trim()
+    return email.includes('*') ? '' : email
+}
+
 export async function issueInvoiceForTransaction(
     prisma: any,
     txId: string,
@@ -882,6 +930,24 @@ export async function issueInvoiceForTransaction(
         },
     })
     if (existing) return { success: true, skipped: true, invoiceNumber: existing.invoiceNumber, error: `Đã xuất HĐ số ${existing.invoiceNumber}` }
+
+    /* TỜ TREO (02/01/2027): lần trước VNPT đã cấp số mà chưa phát hành xong (services/einvoice/soatTo). Nội dung tờ đã nằm bên VNPT nên chỉ hỏi lại đúng
+     * tờ đó: không qua các chốt ký hiệu, hàng, tồn bên dưới, không gửi tờ khác. */
+    const treo = laVnpt(config.provider) && !opts.xemThu
+        ? await prisma.eInvoice.findFirst({ where: { transactionId: txId, invoiceType: 'SALE', ...TO_TREO }, orderBy: { createdAt: 'desc' } }) : null
+    if (treo && laVnpt(treo.provider)) {
+        buoc('hỏi lại tờ chưa phát hành xong')
+        const s = await hoiLaiTo(prisma, config as EInvoiceProviderConfig, treo)
+        if (s.doi === 'thanh-xong') {
+            buoc('báo tờ vừa phát hành xong')
+            try {
+                const p = await prisma.transaction.findUnique({ where: { id: txId }, include: { customer: true } })
+                await baoDaXuatHoaDon(prisma, config, s.banGhi, { phieu: p?.receiptNumber || txId, nguoiMua: s.banGhi.buyerName || '', tien: Number(s.banGhi.totalAmount) || 0, email: await emailCuaPhieu(prisma, p, body) },
+                    { thongBaoLe: opts.thongBaoLe, buoc })
+            } catch (e) { console.warn(`[einvoice] hoá đơn số ${s.banGhi.invoiceNumber} đã xong, chưa báo được: ${moTaLoi(e)}`) }
+        }
+        return { success: s.ketQua === 'xong', error: s.cau || undefined, invoiceNumber: s.banGhi.invoiceNumber || undefined, record: s.banGhi, goiNcc: true, quaHan: s.to.quaHan }
+    }
 
     // Ký hiệu sai năm: dừng TRƯỚC mọi bước đọc, gọi, ghi. Nhà cung cấp VNPT còn soát lại lần cuối ngay trước khi gửi
     const saiNam = loiKyHieuSaiNam(config.serialNo, new Date(), config.provider)
@@ -1117,39 +1183,8 @@ export async function issueInvoiceForTransaction(
             where: { id: txId },
             data: { vatStatus: 'issued', vatInvoiceNumber: result.invoiceNumber, vatIssuedAt: new Date() },
         }).catch(() => { })
-        // Thông báo trong app (web + Android đọc chung GET /notifications) — chỉ cho
-        // phiếu xuất LẺ; lô/cron tự tổng kết (xem opts.thongBaoLe).
-        const notifTitle = `🧾 Đã xuất hoá đơn số ${result.invoiceNumber || '?'}`
-        const notifMessage = `Phiếu ${tx.receiptNumber || txId} — ${invoiceData.buyerName} — ${Math.round(tx.total || 0).toLocaleString('vi-VN')}₫`
-            + (invoiceData.buyerEmail ? ` (gửi email tới ${invoiceData.buyerEmail})` : '')
-        if (opts.thongBaoLe !== false) {
-            await prisma.notification.create({
-                data: { type: 'einvoice', title: notifTitle, message: notifMessage },
-            }).catch(() => { })
-        }
-        // Web KHÔNG cần đẩy riêng: bản ghi Notification ở trên là nguồn duy nhất,
-        // hook poll của FE (15 giây) tự toast tin mới. SSE đã gỡ 02/09/2026 vì
-        // giữ instance Cloud Run sống 24/7 — xem routes/notifications.ts.
-        // KHÔNG push FCM từng hoá đơn (06/10/2026): cron đêm từng dội hàng chục–trăm push
-        // "Đã xuất hoá đơn số …" lên điện thoại; người xuất lẻ đang nhìn màn hình rồi.
-        // Tin tổng kết đêm (cron/einvoiceQueue.ts) mới push.
-        // Khách có email → nhờ VNPT gửi hoá đơn. Lỗi email KHÔNG làm hỏng phát
-        // hành — chỉ ghi log + đánh dấu vào notes của bản ghi.
-        const emailTo = invoiceData.buyerEmail
-        if (emailTo && String(config.provider || '').toLowerCase() === 'vnpt') {
-            buoc('gửi email')
-            try {
-                const { VnptProvider, vnptFkey } = await import('../services/einvoice/vnpt')
-                const mail = await new VnptProvider().sendInvoiceEmail(config, vnptFkey(txId), emailTo)
-                await prisma.eInvoice.update({
-                    where: { id: record.id },
-                    data: { notes: mail.success ? `Đã gửi email HĐ tới ${emailTo}` : `Gửi email HĐ tới ${emailTo} LỖI: ${mail.errorMessage || ''}`.slice(0, 300) },
-                }).catch(() => { })
-                if (!mail.success) console.warn(`[einvoice] email HĐ ${result.invoiceNumber} → ${emailTo} lỗi: ${mail.errorMessage}`)
-            } catch (e: any) {
-                console.warn(`[einvoice] email HĐ lỗi: ${moTaLoi(e)}`)
-            }
-        }
+        await baoDaXuatHoaDon(prisma, config, record, { phieu: tx.receiptNumber || txId, nguoiMua: invoiceData.buyerName, tien: tx.total || 0, email: invoiceData.buyerEmail || '' },
+            { thongBaoLe: opts.thongBaoLe, buoc })
     }
     return { success: result.success, error: result.errorMessage || undefined, invoiceNumber: result.invoiceNumber, record, goiNcc: true, quaHan: result.quaHan }
 }
@@ -1167,7 +1202,7 @@ router.post('/issue/:transactionId', einvoiceAuth, requireRole('admin', 'manager
             if (r.chanMii) return res.status(400).json({ success: false, chanMii: true, chuaDoiSoat: r.chuaDoiSoat, error: r.error })
             if (!r.record) return res.status(400).json({ success: false, error: r.error })
         }
-        res.json({ success: r.success, data: r.record })
+        res.json({ success: r.success, data: r.record, ...(r.success ? {} : { error: r.error || 'Chưa xuất được hoá đơn' }) })
     } catch (err: any) {
         console.error('Issue e-invoice error:', err)
         console.error('[EInvoiceQueue route]', err?.message || err)
@@ -1560,15 +1595,18 @@ const TRA_LAI_SQL = `${TRA_LAI_SELECT}
  * Nay hoá đơn gốc giữ vế trừ, tờ điều chỉnh là vế cộng DUY NHẤT: huỷ mà chưa điều chỉnh thì vẫn −3, điều chỉnh đủ thì về 0.
  *
  * EXISTS (không JOIN) để phiếu có vài bản ghi hoá đơn không bị đếm nhiều lần. Tờ điều chỉnh mang cùng mã phiếu nhưng không phải hoá đơn bán.
+ *
+ * `giuCho` (chỉ chốt tồn lúc xuất dùng): tính cả tờ VNPT đã cấp số mà chưa phát hành xong, kẻo phiếu sau lấy mất hàng của nó, tới lúc nó phát hành lại thì âm.
  */
-const daBanCoHoaDonSql = (loc = `NULLIF(TRIM(ti.sku),'') IS NOT NULL`) => `
+const daBanCoHoaDonSql = (loc = `NULLIF(TRIM(ti.sku),'') IS NOT NULL`, giuCho = false) => `
     SELECT LOWER(TRIM(ti.sku)) AS k,
            SUM(COALESCE(NULLIF(ti."baseQuantity", 0), ti.quantity))::float8 AS q,
            MIN(ti."productName") AS any_name
     FROM "TransactionItem" ti
-    WHERE EXISTS (
+    WHERE (EXISTS (
         SELECT 1 FROM "EInvoice" e
-        WHERE e."transactionId" = ti."transactionId" AND e.status IN ('issued','SENT') AND e."invoiceType" <> 'ADJUSTMENT')
+        WHERE e."transactionId" = ti."transactionId" AND e.status IN ('issued','SENT') AND e."invoiceType" <> 'ADJUSTMENT')${giuCho ? `
+        OR EXISTS (SELECT 1 FROM "EInvoice" e WHERE e."transactionId" = ti."transactionId" AND e.status = 'ERROR' AND e."invoiceNumber" IS NOT NULL AND e."invoiceType" = 'SALE')` : ''})
       AND ${loc}
     GROUP BY 1`
 
@@ -1594,7 +1632,7 @@ async function docTonKhoThue(prisma: any, skus: string[]): Promise<TonThue> {
          FROM "ImportReceiptItem" ii JOIN "ImportReceipt" r ON r.id = ii."receiptId"
          WHERE r."hasVatInvoice" = true AND r.status = 'completed'
            AND LOWER(TRIM(ii."productSku")) = ANY($1::text[]) GROUP BY 1`, skus)
-    const outRows = await prisma.$queryRawUnsafe(daBanCoHoaDonSql('LOWER(TRIM(ti.sku)) = ANY($1::text[])'), skus)
+    const outRows = await prisma.$queryRawUnsafe(daBanCoHoaDonSql('LOWER(TRIM(ti.sku)) = ANY($1::text[])', true), skus)
     const backRows = await prisma.$queryRawUnsafe(TRA_LAI_SQL, skus)
     const imp: Record<string, number> = Object.fromEntries((inRows as any[]).map((r: any) => [r.k, Number(r.q)]))
     const out: Record<string, number> = Object.fromEntries((outRows as any[]).map((r: any) => [r.k, Number(r.q)]))
@@ -1646,7 +1684,7 @@ router.get('/tax-stock-debug', einvoiceAuth, requirePermission('einvoice.config'
                 ghiChu: {
                     congThuc: 'ton = nhapVat − daXuat + traLai',
                     nhapVat: 'Số đã nhập, CHỈ tính phiếu nhập có hoá đơn GTGT (hasVatInvoice) và đã hoàn thành',
-                    daXuat: 'CHỈ tính hàng ĐÃ XUẤT HOÁ ĐƠN (EInvoice issued/SENT) — KHÔNG phải mọi hàng đã bán. Phiếu đã huỷ mà hoá đơn còn hiệu lực VẪN tính, tới khi lập hoá đơn điều chỉnh',
+                    daXuat: 'CHỈ tính hàng ĐÃ XUẤT HOÁ ĐƠN (EInvoice issued/SENT), kể cả tờ VNPT đã cấp số mà chưa phát hành xong — KHÔNG phải mọi hàng đã bán. Phiếu đã huỷ mà hoá đơn còn hiệu lực VẪN tính, tới khi lập hoá đơn điều chỉnh',
                     traLai: 'Hàng đã giảm trên hoá đơn điều chỉnh (khách trả, hoặc phiếu bán đã huỷ), được cộng lại vào tồn',
                     canhBao: 'nhapVat=0 và daXuat=0 nghĩa là chưa có chứng từ VAT và chưa xuất HĐ nào cho mã này — KHÔNG phải dấu hiệu lệch mã',
                 },
@@ -2066,14 +2104,17 @@ export async function docChotTonDem(
     nhipTho: () => void = () => { },
 ): Promise<{ phieu: Map<string, PhieuMoPhong>; ton: TonThue }> {
     const ids = [...new Set(rows.map(r => String(r.id)))]
-    const daCoSo = new Set<string>()
+    const daCoSo = new Set<string>(), giuSo = new Set<string>()
     const dongTheoPhieu = new Map<string, any[]>()
     if (ids.length) {
         const hd: any[] = await prisma.eInvoice.findMany({
-            where: { transactionId: { in: ids }, status: { in: TRANG_THAI_HD_DA_CO_SO }, invoiceNumber: { not: null } },
-            select: { transactionId: true },
+            where: { transactionId: { in: ids }, status: { in: [...TRANG_THAI_HD_DA_CO_SO, 'ERROR'] }, invoiceNumber: { not: null } },
+            select: { transactionId: true, status: true, invoiceType: true },
         })
-        for (const h of hd) daCoSo.add(String(h.transactionId))
+        for (const h of hd) {
+            if (h.status !== 'ERROR') daCoSo.add(String(h.transactionId))
+            else if (h.invoiceType === 'SALE') giuSo.add(String(h.transactionId))
+        }
         const canDong = ids.filter(id => !daCoSo.has(id))
         if (canDong.length) {
             const dong: any[] = await prisma.transactionItem.findMany({
@@ -2097,7 +2138,7 @@ export async function docChotTonDem(
         // Bung combo MỖI phiếu một lần — đúng hàm đường xuất dùng (phiếu đã có số thì đường xuất dừng
         // trước bước này, ở đây cũng vậy).
         const itemsXuat = coSo ? [] : await expandComboItems(prisma, itemsGoc)
-        phieu.set(id, { id, receiptNumber: r.receiptNumber ?? null, daCoSo: coSo, itemsGoc, itemsXuat })
+        phieu.set(id, { id, receiptNumber: r.receiptNumber ?? null, daCoSo: coSo, giuSo: giuSo.has(id), itemsGoc, itemsXuat })
     }
     const ton = await docTonKhoThue(prisma, khoaMaCuaDong([...phieu.values()].flatMap(p => p.itemsXuat)))
     return { phieu, ton }
@@ -2122,6 +2163,8 @@ export async function viSaoChuaHoaDon(
     const config = await getActiveConfig(prisma, { nemLoi: true })
     if (!config) return ly('khong_dung', 'Cửa hàng này không xuất hoá đơn điện tử từ Kengi')
     if (t.status === 'voided') return ly('phieu_huy', 'Phiếu đã huỷ, không xuất hoá đơn')
+    const treo = await prisma.eInvoice.findFirst({ where: { transactionId: t.id, ...TO_TREO }, select: { errorMessage: true }, orderBy: { createdAt: 'desc' } })
+    if (treo) return ly('loi', String(treo.errorMessage || 'VNPT đã cấp số nhưng chưa phát hành xong'))
     if (!t.receiptNumber.startsWith('ONLINE-')) return ly('lap_tay', 'Lượt tự xuất chỉ lấy đơn hàng online, phiếu này phải lập tay')
 
     const [dong] = await findInvoiceQueue(prisma, { from: new Date(0), to: now, miiTu: new Date(0), chiPhieu: t.id, limit: 1 })
@@ -2506,9 +2549,12 @@ router.get('/queue/receipt/:txId', einvoiceAuth, requirePermission('einvoice.vie
         if (!vbi?.taxCode && !khHd.mst) warnings.push('Người mua chưa có MÃ SỐ THUẾ — hoá đơn sẽ xuất dạng khách lẻ (không khấu trừ được)')
         if (!diaChi && !tx.customerPhone) warnings.push('Thiếu địa chỉ & SĐT người mua')
         else if (!diaChi) warnings.push('Thiếu địa chỉ người mua')
+        // Phiếu đang có tờ VNPT chưa phát hành xong: nói tờ đó. Bấm xuất chỉ là hỏi lại nó, không xét tồn
+        const treo = await prisma.eInvoice.findFirst({ where: { transactionId: phieu.id, invoiceType: 'SALE', ...TO_TREO }, orderBy: { createdAt: 'desc' } })
+        if (treo) warnings.unshift(String(treo.errorMessage || `Hoá đơn số ${treo.invoiceNumber} chưa phát hành xong ở VNPT`))
         // Đủ tồn kho thuế mới xuất được HĐ — báo trước ngay trong drawer
         try {
-            const shortages = await taxStockShortages(prisma, items)
+            const shortages = treo ? [] : await taxStockShortages(prisma, items)
             for (const s of shortages.slice(0, 5)) {
                 warnings.push(`THIẾU TỒN KHO THUẾ: ${s.sku} thiếu ${s.thieu} — nhập chứng từ đầu vào trước, nếu không sẽ KHÔNG xuất được HĐ`)
             }
@@ -2936,7 +2982,7 @@ router.get('/queue/history', einvoiceAuth, requirePermission('einvoice.view'), a
             skip: (page - 1) * pageSize, take: pageSize,
             select: {
                 id: true, transactionId: true, invoiceNumber: true, status: true,
-                errorMessage: true, buyerName: true, totalAmount: true,
+                errorMessage: true, buyerName: true, totalAmount: true, invoiceType: true,
                 issuedAt: true, createdAt: true, provider: true, lookupCode: true,
             },
         })
@@ -3278,6 +3324,8 @@ router.post('/from-sale/:saleId', einvoiceAuth, requireRole('admin', 'manager', 
         if (existing) {
             return res.status(409).json({ success: false, error: `Giao dịch đã có hóa đơn (${existing.status})`, data: existing })
         }
+        const treo = await prisma.eInvoice.findFirst({ where: { transactionId: saleId, ...TO_TREO } })
+        if (treo) return res.status(409).json({ success: false, error: treo.errorMessage || `Hoá đơn số ${treo.invoiceNumber} của phiếu này chưa phát hành xong ở VNPT`, data: treo })
 
         const config = await getActiveConfig(prisma)
         const seller = await resolveSeller(prisma, config)
@@ -3354,9 +3402,71 @@ router.get('/vnpt-raw', einvoiceAuth, requirePermission('einvoice.config'), asyn
     }
 })
 
-// POST /api/einvoice/:id/sync-vnpt — kéo SỐ HOÁ ĐƠN + MÃ CQT thật từ VNPT về
-// cho bản ghi đang thiếu (hoá đơn đã phát hành nhưng lúc lưu bị lỗi/thiếu số).
-// CHỈ ĐỌC bên VNPT rồi cập nhật bản ghi — KHÔNG phát hành gì thêm.
+/* SOÁT LẠI TỜ ĐÃ GHI «ĐÃ GỬI» (02/01/2027). Trước đó Kengi tin lời đáp của VNPT nên có tờ ghi «đã gửi» mà thật ra chưa phát hành xong. Lượt đêm chỉ xem lại hai
+ * ngày gần nhất; kỳ cũ thì người dùng tự soát ở đây, xem danh sách rồi chọn tờ nào ghi nhận là lỗi.
+ *
+ * GET ?from&to[&sau] — CHỈ XEM, không đổi sổ. Mỗi lần hỏi VNPT về một đoạn (tối đa 120 tờ, chừng 20 giây); `tiep` = vị trí của đoạn sau, null là hết.
+ * PHẢI khai TRƯỚC router.get('/:id'). */
+const DOAN_SOAT = 120, DOAN_SOAT_MS = 20_000
+router.get('/soat-vnpt', einvoiceAuth, requirePermission('einvoice.issue', 'einvoice.config'), async (req: AuthRequest, res: Response) => {
+    try {
+        await ensureTables(req)
+        const prisma = req.storePrisma! as any
+        const cfgRow: any = await getActiveConfig(prisma, { nemLoi: true })
+        if (!laVnpt(cfgRow?.provider)) return res.status(400).json({ success: false, error: 'Chỉ soát được khi nhà cung cấp hoá đơn là VNPT' })
+        const ngay = (v: unknown) => (/^\d{4}-\d{2}-\d{2}$/.test(String(v || '')) ? String(v) : '')
+        const from = ngay(req.query.from), to = ngay(req.query.to), sau = Math.max(0, Math.floor(Number(req.query.sau)) || 0)
+        if (!from || !to) return res.status(400).json({ success: false, error: 'Cần khoảng ngày để soát (from, to dạng YYYY-MM-DD)' })
+        const where = { ...getBranchFilter(req), invoiceDate: { gte: from, lte: to }, status: { in: ['SENT', 'issued'] }, provider: { equals: 'vnpt', mode: 'insensitive' } }
+        const tong = await prisma.eInvoice.count({ where })
+        const ds: any[] = await prisma.eInvoice.findMany({
+            where, select: { ...COT_SOAT, invoiceDate: true, buyerName: true, totalAmount: true }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], skip: sau, take: DOAN_SOAT,
+        })
+        const het = Date.now() + DOAN_SOAT_MS
+        const tra = await new VnptProvider().traNhieu(cfgRow, [...new Set(ds.map(fkeyCuaBanGhi))], () => Date.now() < het)
+        // Hỏi theo đúng thứ tự danh sách nên phần đã hỏi nằm ở đầu. Tờ không hỏi được thì dừng ngay trước nó: đoạn sau hỏi lại, đừng để nó lọt qua im lặng
+        const hong = ds.findIndex(h => !tra.get(fkeyCuaBanGhi(h)) || tra.get(fkeyCuaBanGhi(h))!.loi)
+        const daHoi = hong < 0 ? ds : ds.slice(0, hong)
+        if (ds.length && !daHoi.length) return res.status(502).json({ success: false, error: `Chưa hỏi được VNPT, thử lại sau ít phút. ${tra.get(fkeyCuaBanGhi(ds[0]))?.loi || ''}`.trim() })
+        const danhSach = daHoi.flatMap(h => {
+            const t = tra.get(fkeyCuaBanGhi(h))!
+            if (t.found && !t.chuaXong) return []
+            return [{
+                id: h.id, loaiTo: h.invoiceType, soHoaDon: h.invoiceNumber, kyHieu: h.invoiceSymbol, ngay: h.invoiceDate, nguoiMua: h.buyerName, tien: h.totalAmount,
+                // Ghi nhận là lỗi được: chỉ tờ VNPT giữ mà chưa phát hành xong. Tờ đã huỷ ở cổng, hoặc VNPT không có, thì người dùng phải xem lại
+                ghiNhanDuoc: !!t.chuaXong && !t.daHuy, lyDo: t.chuaXong?.replace(CACH_GO_TO_CHUA_XONG, '') || 'VNPT không có tờ nào của hoá đơn này.',
+            }]
+        })
+        const toi = sau + daHoi.length
+        res.json({ success: true, data: { tong, daSoat: Math.min(toi, tong), tiep: ds.length && toi < tong ? toi : null, danhSach } })
+    } catch (err: any) {
+        console.error('GET /einvoice/soat-vnpt error:', moTaLoi(err))
+        res.status(502).json({ success: false, error: `Chưa soát được với VNPT: ${moTaLoi(err)}` })
+    }
+})
+
+// POST /api/einvoice/soat-vnpt { ids } — ghi nhận các tờ vừa chọn: hỏi lại từng tờ rồi ghi theo tình trạng lúc này (chưa phát hành xong thì hạ xuống lỗi, kèm số).
+router.post('/soat-vnpt', einvoiceAuth, requireRole('admin', 'manager'), async (req: AuthRequest, res: Response) => {
+    try {
+        await ensureTables(req)
+        const prisma = req.storePrisma! as any
+        const ids: string[] = [...new Set<string>((Array.isArray(req.body?.ids) ? req.body.ids : []).map(String))]
+        if (!ids.length) return res.status(400).json({ success: false, error: 'Chưa chọn tờ nào' })
+        if (ids.length > DOAN_SOAT) return res.status(400).json({ success: false, error: `Mỗi lần ghi nhận tối đa ${DOAN_SOAT} tờ` })
+        const cfgRow: any = await getActiveConfig(prisma, { nemLoi: true })
+        if (!laVnpt(cfgRow?.provider)) return res.status(400).json({ success: false, error: 'Chỉ soát được khi nhà cung cấp hoá đơn là VNPT' })
+        const ds: any[] = (await prisma.eInvoice.findMany({ where: { ...getBranchFilter(req), id: { in: ids } }, select: COT_SOAT })).filter((h: any) => laVnpt(h.provider))
+        const kq = await soatNhieu(prisma, cfgRow, ds, { haXuong: true })
+        // Chỉ những số vừa ghi thành lỗi. Tờ còn lại: VNPT không trả lời, hoặc vừa được phát hành xong
+        res.json({ success: true, data: { cacSo: kq.filter(k => k.doi === 'thanh-loi').map(k => k.banGhi.invoiceNumber) } })
+    } catch (err: any) {
+        console.error('POST /einvoice/soat-vnpt error:', moTaLoi(err))
+        res.status(502).json({ success: false, error: `Chưa soát được với VNPT: ${moTaLoi(err)}` })
+    }
+})
+
+// POST /api/einvoice/:id/sync-vnpt — hỏi lại VNPT về đúng tờ của bản ghi này rồi ghi sổ theo tình trạng thật: điền số, mã còn thiếu; tờ vừa được phát hành lại
+// ở cổng thì thành «đã gửi»; tờ ghi nhầm «đã gửi» mà chưa phát hành xong thì hạ xuống lỗi (`chuaXong` = vì sao). KHÔNG phát hành gì thêm.
 router.post('/:id/sync-vnpt', einvoiceAuth, requirePermission('einvoice.issue', 'einvoice.config'), async (req: AuthRequest, res: Response) => {
     try {
         await ensureTables(req)
@@ -3365,30 +3475,21 @@ router.post('/:id/sync-vnpt', einvoiceAuth, requirePermission('einvoice.issue', 
         if (!inv) return res.status(404).json({ success: false, error: 'Không tìm thấy hóa đơn' })
         const cfgRow: any = await getActiveConfig(prisma).catch(() => null)
         if (!cfgRow) return res.status(400).json({ success: false, error: 'Chưa cấu hình nhà cung cấp HĐĐT' })
+        if (!laVnpt(cfgRow.provider) || !laVnpt(inv.provider)) return res.status(400).json({ success: false, error: 'Chỉ hỏi lại được tờ của VNPT, và cửa hàng đang dùng VNPT' })
 
-        const { VnptProvider, fkeyCuaBanGhi } = await import('../services/einvoice/vnpt')
-        const vnpt = new VnptProvider()
-        const fkey = fkeyCuaBanGhi(inv)
-        const kq: any = await vnpt.findByFkey(cfgRow, fkey)
-        if (!kq.found) return res.status(404).json({ success: false, error: `VNPT không có hoá đơn nào theo khoá ${fkey}` })
-
-        const data: any = {}
-        if (kq.invoiceNumber && !inv.invoiceNumber) data.invoiceNumber = kq.invoiceNumber
-        if (kq.lookupCode && !inv.lookupCode) data.lookupCode = kq.lookupCode
-        // Có mã CQT = cơ quan thuế đã cấp mã → hoá đơn hợp lệ
-        if (kq.sent && inv.status !== 'SENT') { data.status = 'SENT'; data.sentAt = new Date() }
-        const updated = Object.keys(data).length
-            ? await prisma.eInvoice.update({ where: { id: inv.id }, data })
-            : inv
+        const { ketQua, cau, to, banGhi } = await hoiLaiTo(prisma, cfgRow, inv, { haXuong: true })
+        if (ketQua === 'khong-hoi-duoc') return res.status(502).json({ success: false, error: cau })
+        if (ketQua === 'khong-co') return res.status(404).json({ success: false, error: cau })
         return res.json({
             success: true,
             data: {
-                fkey,
-                capNhat: Object.keys(data),
-                invoiceNumber: updated.invoiceNumber,
-                lookupCode: updated.lookupCode,
-                status: updated.status,
-                vnpt: { soHoaDon: kq.invoiceNumber, maCQT: kq.lookupCode, maThongDiep: kq.messageCode, daGuiCQT: kq.sent },
+                fkey: fkeyCuaBanGhi(inv),
+                capNhat: ['status', 'invoiceNumber', 'invoiceSymbol', 'lookupCode'].filter(k => (banGhi[k] || null) !== (inv[k] || null)),
+                invoiceNumber: banGhi.invoiceNumber,
+                lookupCode: banGhi.lookupCode,
+                status: banGhi.status,
+                chuaXong: cau || null,
+                vnpt: { soHoaDon: to.invoiceNumber, maCQT: to.lookupCode, maThongDiep: to.messageCode, daGuiCQT: !!to.sent },
             },
         })
     } catch (err: any) {
@@ -3772,6 +3873,12 @@ router.post('/:id/replace', einvoiceAuth, requireRole('admin', 'manager'), async
             && !!original.transactionId
             && String(cfgRow?.provider || '').toLowerCase() === 'vnpt'
         if (isVnptIssued) {
+            // Lần lập trước có tờ VNPT cấp số rồi mà chưa phát hành xong: hỏi lại chính nó, đừng gửi thêm tờ nữa
+            const treo = await prisma.eInvoice.findFirst({ where: { replacesInvoiceId: id, invoiceType: 'REPLACEMENT', status: 'ERROR' }, orderBy: { createdAt: 'desc' } })
+            const s = treo ? await hoiLaiTo(prisma, cfgRow, treo) : null
+            if (s?.ketQua === 'xong') return res.status(409).json({ success: false, error: `Hoá đơn thay thế số ${s.banGhi.invoiceNumber} lập lần trước đã phát hành xong, Kengi vừa ghi nhận. Chưa lập thêm tờ nào.` })
+            if (s && s.ketQua !== 'khong-co') return res.status(502).json({ success: false, error: s.cau })
+
             const { VnptProvider, vnptFkey } = await import('../services/einvoice/vnpt')
             const vnpt = new VnptProvider()
             const totalAmount = computed.totalAmount || original.totalAmount || 0
@@ -3820,21 +3927,24 @@ router.post('/:id/replace', einvoiceAuth, requireRole('admin', 'manager'), async
                 : vnptFkey(original.transactionId)
             const result = await vnpt.replaceInvoice(cfgRow, originalFkey, replData as any)
             if (result.kyHieuSaiNam) return res.status(400).json({ success: false, kyHieuSaiNam: true, error: result.errorMessage })
-            if (!result.success) {
+            // VNPT giữ tờ rồi mà chưa phát hành xong ⇒ vẫn ghi vào sổ, dạng lỗi, để theo dõi. Hoá đơn gốc còn nguyên hiệu lực tới khi tờ này xong
+            if (!result.success && !result.chuaPhatHanhXong) {
                 return res.status(502).json({ success: false, error: result.errorMessage || 'Thay thế bên VNPT thất bại' })
             }
+            const luc = result.success ? new Date() : null
             const replacement = await prisma.eInvoice.create({
                 data: {
                     transactionId: original.transactionId,
                     provider: cfgRow.provider,
                     invoiceType: 'REPLACEMENT',
-                    status: 'SENT',
+                    status: result.success ? 'SENT' : 'ERROR',
+                    errorMessage: result.success ? null : result.errorMessage,
                     invoiceDate: todayISO(),
                     invoiceNumber: result.invoiceNumber || null,
                     // Ký hiệu của tờ THAY THẾ (đã gửi VNPT). Hoá đơn gốc có thể mang ký hiệu năm trước, nằm ở notes
                     invoiceSymbol: result.invoiceSymbol || null,
                     lookupCode: result.lookupCode || null,
-                    issuedAt: new Date(), sentAt: new Date(),
+                    issuedAt: luc, sentAt: luc,
                     sellerName: replData.sellerName, sellerTaxCode: replData.sellerTaxCode, sellerAddress: replData.sellerAddress,
                     buyerName: replData.buyerName, buyerTaxCode: replData.buyerTaxCode, buyerAddress: replData.buyerAddress,
                     totalBeforeVat: subtotal, vatAmount, totalAmount, currency: 'VND',
@@ -3848,6 +3958,7 @@ router.post('/:id/replace', einvoiceAuth, requireRole('admin', 'manager'), async
                 },
                 include: { items: true },
             })
+            if (!result.success) return res.status(502).json({ success: false, error: result.errorMessage })
             await prisma.eInvoice.update({
                 where: { id },
                 data: { status: 'REPLACED', replacedByInvoiceId: replacement.id, cancelReason: bStr(b.reason) || null },
@@ -4219,6 +4330,14 @@ router.post('/:id/adjust', einvoiceAuth, requireRole('admin', 'manager'), async 
 
         const b = req.body || {}
         const bStr = (v: any) => (v === undefined || v === null ? '' : String(v).trim())
+        const cfgRow: any = await getActiveConfig(prisma).catch(() => null)
+        // Tờ lập trước mà VNPT chưa phát hành xong: hỏi lại chính nó. Xong thì tính là tờ đã lập, chưa xong thì dừng, đừng lập thêm tờ khác cho cùng lần trả
+        if (laVnpt(cfgRow?.provider)) {
+            for (const treo of await prisma.eInvoice.findMany({ where: { adjustsInvoiceId: id, invoiceType: 'ADJUSTMENT', status: 'ERROR' } })) {
+                const s = await hoiLaiTo(prisma, cfgRow, treo)
+                if ((s.ketQua === 'chua-xong' && !s.to.daHuy) || s.ketQua === 'khong-hoi-duoc') return res.status(502).json({ success: false, error: s.cau })
+            }
+        }
         const truoc = await cacToDieuChinh(prisma, original)
         // Tờ này cho phiếu trả nào. Màn «Cần điều chỉnh» gửi các dòng đã xem, mã phiếu trả chỉ nằm trong lý do ("Khách trả hàng — phiếu trả RT-…")
         const tuKhoa = bStr(b.returnCode) ? [bStr(b.returnCode)] : tachTu(b.reason)
@@ -4267,15 +4386,14 @@ router.post('/:id/adjust', einvoiceAuth, requireRole('admin', 'manager'), async 
             })
         }
 
-        const cfgRow: any = await getActiveConfig(prisma).catch(() => null)
         const isVnptIssued = String(original.status).toUpperCase() === 'SENT'
             && !!original.transactionId
-            && String(cfgRow?.provider || '').toLowerCase() === 'vnpt'
+            && laVnpt(cfgRow?.provider)
         if (!isVnptIssued) {
             return res.status(400).json({ success: false, error: 'Hoá đơn chưa phát hành qua VNPT — dùng sửa nháp/thay thế thay vì điều chỉnh' })
         }
 
-        const { VnptProvider, fkeyCuaBanGhi, khoaDieuChinh, vnptFkey } = await import('../services/einvoice/vnpt')
+        const { VnptProvider, ketQuaTuTo, khoaDieuChinh, vnptFkey } = await import('../services/einvoice/vnpt')
         const vnpt = new VnptProvider()
         const loiVnpt = (loi: string | undefined) => res.status(502).json({ success: false, error: loi || 'Điều chỉnh bên VNPT thất bại' })
         // Cùng một việc phải ra cùng một khoá: bấm lại sau khi đứt mạng thì VNPT nhận ra tờ đã phát hành (đừng đổi chữ trong hai chuỗi này)
@@ -4338,66 +4456,76 @@ router.post('/:id/adjust', einvoiceAuth, requireRole('admin', 'manager'), async 
             receiptNumber: '',
             coTuLuc: original.createdAt,
         }
-        let result: any = toTruoc.found ? { success: true, ...toTruoc } : await vnpt.adjustInvoice(cfgRow, fkeyCuaBanGhi(original), adjData as any)
-        if (!result.success) {
+        let result = toTruoc.found ? ketQuaTuTo(toTruoc) : await vnpt.adjustInvoice(cfgRow, fkeyCuaBanGhi(original), adjData as any)
+        if (!result.success && !result.chuaPhatHanhXong) {
             // CỨU bản đã phát hành: lần trước gọi VNPT xong nhưng lưu DB hỏng →
             // hoá đơn có thật bên thuế, phát hành lại bị chặn vì trùng Fkey.
             // Tra theo Fkey của bản điều chỉnh; có thật thì đi tiếp để ghi bản ghi.
             const daCo = await vnpt.findByFkey(cfgRow, khoa)
             if (!daCo.found && result.kyHieuSaiNam) return res.status(400).json({ success: false, kyHieuSaiNam: true, error: result.errorMessage })
             if (!daCo.found) return loiVnpt(result.errorMessage)
-            result = { success: true, ...daCo }
+            result = ketQuaTuTo(daCo)
             console.warn(`[adjust] HĐ điều chỉnh đã tồn tại bên VNPT (số ${daCo.invoiceNumber}) — ghi bản ghi bù thay vì phát hành lại`)
         }
+        // Không có số thì không có gì để theo dõi (tờ đã huỷ, VNPT chưa cấp số): bấm lại là hỏi lại đúng khoá này
+        if (!result.success && !result.invoiceNumber) return loiVnpt(result.errorMessage)
 
-        const adjustment = await prisma.eInvoice.create({
-            data: {
-                id: khoa,
-                transactionId: original.transactionId,
-                provider: cfgRow.provider,
-                invoiceType: 'ADJUSTMENT',
-                status: 'SENT',
-                invoiceDate: todayISO(),
-                invoiceNumber: result.invoiceNumber || null,
-                // Ký hiệu của tờ ĐIỀU CHỈNH (đã gửi, hoặc của tờ tra lại được). Hoá đơn gốc có thể mang ký hiệu năm trước, nằm ở notes
-                invoiceSymbol: result.invoiceSymbol || null,
-                lookupCode: result.lookupCode || null,
-                issuedAt: new Date(), sentAt: new Date(),
-                sellerName: adjData.sellerName, sellerTaxCode: adjData.sellerTaxCode, sellerAddress: adjData.sellerAddress,
-                buyerName: adjData.buyerName, buyerTaxCode: adjData.buyerTaxCode, buyerAddress: adjData.buyerAddress,
-                // LƯU SỐ ÂM: bản ghi phải phản ánh đúng hoá đơn đã phát hành
-                // (điều chỉnh giảm ghi tiền âm) — báo cáo doanh thu/thuế cộng dồn
-                // thẳng là ra số đã trừ, không phải bỏ riêng ADJUSTMENT ra tính tay.
-                totalBeforeVat: -Math.abs(subtotal),
-                vatAmount: -Math.abs(vatAmount),
-                totalAmount: -Math.abs(totalAmount),
-                currency: 'VND',
-                paymentMethod: adjData.paymentMethod,
-                notes: `Điều chỉnh giảm HĐ ${original.invoiceSymbol || ''} số ${original.invoiceNumber || ''}${lyDo ? `: ${lyDo}` : ''}`,
-                adjustsInvoiceId: original.id,
-                // Tờ gộp nhiều phiếu trả: mã nằm trong ghi chú (từ lý do), xem loiDaCoTo
-                adjustReturnCode: maCuaTo.length === 1 ? maCuaTo[0] : null,
-                branchId: original.branchId || req.user?.branchId || null,
-                createdBy: req.user?.userId || null,
-                createdByName: (req.user as any)?.email || null,
-                // Dòng hàng cũng ghi âm cho khớp hoá đơn đã phát hành
-                items: {
-                    create: computed.items.map((it: any) => ({
-                        ...it,
-                        amount: -Math.abs(Number(it.amount) || 0),
-                        vatAmount: -Math.abs(Number(it.vatAmount) || 0),
-                    })),
-                },
-            },
-            include: { items: true },
-        }).catch(async (e: any) => {
+        // Tờ VNPT giữ mà chưa phát hành xong vẫn vào sổ, dạng lỗi: chưa giảm doanh thu, chưa nối với hoá đơn gốc
+        const luc = result.success ? new Date() : null
+        const cuaTo = {
+            status: result.success ? 'SENT' : 'ERROR', errorMessage: result.success ? null : result.errorMessage,
+            invoiceNumber: result.invoiceNumber || null,
+            // Ký hiệu của tờ ĐIỀU CHỈNH (đã gửi, hoặc của tờ tra lại được). Hoá đơn gốc có thể mang ký hiệu năm trước, nằm ở notes
+            invoiceSymbol: result.invoiceSymbol || null,
+            lookupCode: result.lookupCode || null,
+            issuedAt: luc, sentAt: luc,
+        }
+        const noiDung = {
+            transactionId: original.transactionId,
+            provider: cfgRow.provider,
+            invoiceType: 'ADJUSTMENT',
+            invoiceDate: todayISO(),
+            sellerName: adjData.sellerName, sellerTaxCode: adjData.sellerTaxCode, sellerAddress: adjData.sellerAddress,
+            buyerName: adjData.buyerName, buyerTaxCode: adjData.buyerTaxCode, buyerAddress: adjData.buyerAddress,
+            // LƯU SỐ ÂM: bản ghi phải phản ánh đúng hoá đơn đã phát hành
+            // (điều chỉnh giảm ghi tiền âm) — báo cáo doanh thu/thuế cộng dồn
+            // thẳng là ra số đã trừ, không phải bỏ riêng ADJUSTMENT ra tính tay.
+            totalBeforeVat: -Math.abs(subtotal),
+            vatAmount: -Math.abs(vatAmount),
+            totalAmount: -Math.abs(totalAmount),
+            currency: 'VND',
+            paymentMethod: adjData.paymentMethod,
+            notes: `Điều chỉnh giảm HĐ ${original.invoiceSymbol || ''} số ${original.invoiceNumber || ''}${lyDo ? `: ${lyDo}` : ''}`,
+            adjustsInvoiceId: original.id,
+            // Tờ gộp nhiều phiếu trả: mã nằm trong ghi chú (từ lý do), xem loiDaCoTo
+            adjustReturnCode: maCuaTo.length === 1 ? maCuaTo[0] : null,
+            branchId: original.branchId || req.user?.branchId || null,
+            createdBy: req.user?.userId || null,
+            createdByName: (req.user as any)?.email || null,
+        }
+        // Dòng hàng cũng ghi âm cho khớp hoá đơn đã phát hành
+        const dong = computed.items.map((it: any) => ({
+            ...it,
+            amount: -Math.abs(Number(it.amount) || 0),
+            vatAmount: -Math.abs(Number(it.vatAmount) || 0),
+        }))
+        const adjustment = await prisma.eInvoice.create({ data: { id: khoa, ...noiDung, ...cuaTo, items: { create: dong } }, include: { items: true } }).catch(async (e: any) => {
             // Bấm hai lần cùng lúc: hai lượt cùng khoá ⇒ VNPT chỉ có một tờ, lượt kia vừa ghi xong
             const daGhi = e?.code === 'P2002' ? await prisma.eInvoice.findUnique({ where: { id: khoa }, include: { items: true } }) : null
             if (!daGhi) throw e
             if (['SENT', 'issued'].includes(daGhi.status)) return daGhi
-            // Tờ này từng bị bấm «Huỷ» trong sổ. Nút đó không báo VNPT, tờ thật vẫn còn hiệu lực ⇒ trả bản ghi về đúng như vậy
-            return prisma.eInvoice.update({ where: { id: khoa }, data: { status: 'SENT', cancelReason: null, cancelledAt: null }, include: { items: true } })
+            return prisma.eInvoice.update({
+                where: { id: khoa },
+                data: {
+                    ...cuaTo, cancelReason: null, cancelledAt: null,
+                    // Từng bị bấm «Huỷ» trong sổ: nút đó không báo VNPT, tờ thật vẫn còn ⇒ trả bản ghi về đúng như vậy, nội dung giữ nguyên.
+                    // Từng lỗi mà VNPT không giữ tờ nào ⇒ tờ vừa gửi mang nội dung lần này
+                    ...(daGhi.status === 'ERROR' ? { ...noiDung, items: { deleteMany: {}, create: dong } } : {}),
+                },
+                include: { items: true },
+            })
         })
+        if (!['SENT', 'issued'].includes(adjustment.status)) return loiVnpt([loiGhiBu, result.errorMessage].filter(Boolean).join(' '))
         // HĐ gốc GIỮ NGUYÊN status (vẫn hiệu lực), chỉ ghi liên kết tới tờ MỚI NHẤT
         await prisma.eInvoice.update({
             where: { id },

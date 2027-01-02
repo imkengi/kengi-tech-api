@@ -13735,8 +13735,8 @@ router.get('/einvoice-error-sweep', async (req: Request, res: Response) => {
  * Đây là ghi vào sổ hoá đơn — thứ không có nút hoàn tác — nên phải nhìn kết quả
  * chạy thử trước rồi mới quyết định.
  *
- * Chỉ điền phần CÒN TRỐNG (số hoá đơn, mã tra cứu) và chỉ chuyển sang SENT khi
- * VNPT xác nhận cơ quan thuế đã cấp mã. Không ghi đè dữ liệu đang có.
+ * Ghi qua ghiTheoTo (services/einvoice/soatTo): chỉ thành SENT khi tờ đã phát hành
+ * xong; VNPT có số mà chưa phát hành xong thì vẫn là lỗi, kèm số và việc phải làm.
  */
 router.post('/einvoice-fkey-repair', async (req: Request, res: Response) => {
     try {
@@ -13760,46 +13760,34 @@ router.post('/einvoice-fkey-repair', async (req: Request, res: Response) => {
         if (!cfgRow) return res.status(400).json({ success: false, error: 'Cửa hàng chưa cấu hình nhà cung cấp hoá đơn điện tử' })
 
         const { VnptProvider, fkeyCuaBanGhi } = await import('../services/einvoice/vnpt')
-        const vnpt: any = new (VnptProvider as any)()
+        const { COT_SOAT, ghiTheoTo } = await import('../services/einvoice/soatTo')
+        const vnpt = new VnptProvider()
 
         const ds: any[] = await prisma.eInvoice.findMany({
             where: { invoiceDate: { gte: from, lte: to }, status: 'ERROR' },
-            select: {
-                id: true, invoiceDate: true, totalAmount: true, errorMessage: true, transactionId: true,
-                invoiceNumber: true, lookupCode: true, invoiceType: true,
-                adjustsInvoiceId: true, replacesInvoiceId: true,
-            },
+            select: { ...COT_SOAT, invoiceDate: true, totalAmount: true, errorMessage: true },
             orderBy: { invoiceDate: 'asc' },
             take: tran,
         })
         const ungVien = ds.filter(h => /fkey/i.test(String(h.errorMessage || '')) && /đã được sử dụng|already/i.test(String(h.errorMessage || '')))
 
         const ketQua: any[] = []
-        let suaDuoc = 0, khongThay = 0
+        let suaDuoc = 0, khongThay = 0, chuaXong = 0
         for (const h of ungVien) {
             const fkey = fkeyCuaBanGhi(h)
-            let kq: any
-            try { kq = await vnpt.findByFkey(cfgRow, fkey) } catch (e: any) { kq = { found: false, loi: String(e?.message || e) } }
-
-            if (!kq?.found || !kq.invoiceNumber) {
+            const kq = await vnpt.findByFkey(cfgRow, fkey)
+            const dong = { id: h.id, ngay: h.invoiceDate, tien: Math.round(Number(h.totalAmount) || 0), fkey }
+            if (!kq.found) {
                 khongThay++
-                ketQua.push({ id: h.id, ngay: h.invoiceDate, tien: Math.round(Number(h.totalAmount) || 0), fkey, ketQua: 'VNPT không trả về hoá đơn' })
+                ketQua.push({ ...dong, ketQua: kq.loi ? `chưa hỏi được VNPT: ${kq.loi}` : 'VNPT không trả về hoá đơn' })
                 continue
             }
-            const data: any = {}
-            if (kq.invoiceNumber && !h.invoiceNumber) data.invoiceNumber = kq.invoiceNumber
-            if (kq.lookupCode && !h.lookupCode) data.lookupCode = kq.lookupCode
-            if (kq.sent) { data.status = 'SENT'; data.sentAt = new Date(); data.errorMessage = null }
-
-            if (apply && Object.keys(data).length) {
-                await prisma.eInvoice.update({ where: { id: h.id }, data }).catch(() => { })
-            }
-            suaDuoc++
+            const ghi = apply ? await ghiTheoTo(prisma, h, kq) : null
+            if (kq.chuaXong) chuaXong++
+            else suaDuoc++
             ketQua.push({
-                id: h.id, ngay: h.invoiceDate, tien: Math.round(Number(h.totalAmount) || 0), fkey,
-                soHoaDon: kq.invoiceNumber, maCQT: kq.lookupCode || null, daGuiCQT: !!kq.sent,
-                seCapNhat: Object.keys(data),
-                ketQua: apply ? 'đã ghi' : 'sẽ ghi (chạy thử)',
+                ...dong, soHoaDon: kq.invoiceNumber || null, maCQT: kq.lookupCode || null, daGuiCQT: !!kq.sent,
+                ketQua: kq.chuaXong || (!ghi ? 'sẽ ghi (chạy thử)' : ghi.doi ? 'đã ghi' : 'sổ đã có tờ này, không ghi thêm'),
             })
         }
 
@@ -13812,6 +13800,7 @@ router.post('/einvoice-fkey-repair', async (req: Request, res: Response) => {
                 soUngVienTrungFkey: ungVien.length,
                 traRaHoaDon: suaDuoc,
                 khongTraRa: khongThay,
+                chuaPhatHanhXong: chuaXong,
                 chiTiet: ketQua.slice(0, 100),
                 ghiChu: apply
                     ? 'Đã ghi bù. Chạy lại báo cáo hoá đơn hỏng để xác nhận.'

@@ -364,9 +364,9 @@ async function main() {
         const lyDo = cauLyDo(a.g.tim), dem = a.g.tim.find(x => x.ten === 'eInvoice' && x.a.where?.status === 'ERROR' && x.a.where?.transactionId?.not === null)
         ok('7f. Câu đọc lý do: MỘT câu, chỉ hỏi đúng các phiếu đem ra làm ví dụ, cùng cửa sổ 30 ngày với phép đếm',
             lyDo.length === 1 && [...lyDo[0].a.where.transactionId.in].sort().join(',') === 't2,t6,t7,t8' && lyDo[0].a.where.status === 'ERROR'
-            && !!dem && soSanh(lyDo[0].a.where.createdAt?.gte) === soSanh(dem.a.where.createdAt?.gte), lyDo.map(x => x.a.where))
-        ok('7g. …không có gì «không đọc được»; lời khuyên KHÔNG bảo chung «bấm Thử lại», nói rõ lỗi trùng Fkey là đã phát hành — đừng xuất lại, ghi bù',
-            im(a.kq) && !/Thử lại/.test(a.loi?.chiTiet || '') && /trùng Fkey».*đừng xuất lại.*«Ghi bù»/.test(a.loi?.chiTiet || ''), { kdd: a.kq.khongDocDuoc, chiTiet: a.loi?.chiTiet })
+            && !!dem && Math.abs(soSanh(lyDo[0].a.where.OR?.[0]?.createdAt?.gte) - (BAY_GIO - 30 * MOT_NGAY)) < 60_000 && JSON.stringify(lyDo[0].a.where.OR) === JSON.stringify(dem.a.where.OR), lyDo.map(x => x.a.where))
+        ok('7g. …không có gì «không đọc được»; lời khuyên KHÔNG bảo chung «bấm Thử lại» (chỉ bảo sau khi đã phát hành lại ở cổng VNPT), nói rõ lỗi trùng Fkey là đã phát hành — đừng xuất lại, ghi bù',
+            im(a.kq) && /^[^]*Lỗi «chưa phát hành xong»[^.]*phát hành lại đúng tờ đó, rồi bấm «Thử lại»[^.]*\.$/.test(a.loi?.chiTiet || '') && a.loi!.chiTiet!.split('Thử lại').length === 2 && /trùng Fkey».*đừng xuất lại.*«Ghi bù»/.test(a.loi?.chiTiet || ''), { kdd: a.kq.khongDocDuoc, chiTiet: a.loi?.chiTiet })
         const cn = await chay({ bang }, { branchFilter: { branchId: 'b1' } })
         const lyDoCn = cauLyDo(cn.g.tim)
         ok('7h. Nhân viên chi nhánh b1: danh sách không có phiếu chi nhánh khác (T6); câu lý do cũng lọc chi nhánh b1',
@@ -387,6 +387,14 @@ async function main() {
             && lyDoM.length === 1 && lyDoM[0].a.where.transactionId.in.length === 20 && !lyDoM[0].a.where.transactionId.in.includes('m20'), { n: dsM.length, hoi: lyDoM[0]?.a?.where?.transactionId?.in?.length })
         const sach = await chay({ bang: { ...bang, eInvoice: bang.eInvoice.filter(e => e.status !== 'ERROR') } })
         ok('7k. …im: không có lần xuất lỗi nào ⇒ không việc, không đọc câu lý do', !sach.loi && cauLyDo(sach.g.tim).length === 0 && im(sach.kq))
+        // 02/01/2027: tờ VNPT đã cấp số mà chưa phát hành xong nằm đó tới khi có người phát hành lại, không tự hết sau 30 ngày
+        const lau = await chay({ bang: { ...bang, eInvoice: [
+            hd({ transactionId: 't2', status: 'ERROR', createdAt: truoc(75), invoiceNumber: '9', errorMessage: 'Hoá đơn số 9 chưa phát hành xong: thử' }),
+            hd({ transactionId: 't7', status: 'ERROR', createdAt: truoc(75), invoiceNumber: null, errorMessage: 'lỗi cũ không số' }),
+            hd({ transactionId: 't8', status: 'ERROR', createdAt: truoc(75), invoiceNumber: '10', errorMessage: 'Hoá đơn số 10 chưa phát hành xong: thử' }), hd({ transactionId: 't8', status: 'SENT', invoiceNumber: '10' }),
+        ] } })
+        ok('7l. Tờ đã có số mà chưa phát hành xong ⇒ quá 30 ngày vẫn là việc phải làm, kèm lý do; lỗi không số quá 30 ngày thì thôi, tờ đã xong thì thôi',
+            lau.loi?.soLuong === 1 && lau.loi.danhSach?.map(d => d.ma).join() === 'ONLINE-T2' && !!lau.loi.danhSach?.[0]?.moTa.startsWith('Hoá đơn số 9 chưa phát hành xong: thử · lỗi 1 lần') && im(lau.kq), lau.loi)
     }
 
     /* 8 — sơ đồ /workflow chỉ cần con số: không tốn thêm câu hỏi nào */

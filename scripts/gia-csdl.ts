@@ -10,7 +10,8 @@ type Dong = Record<string, any>
 
 /** bảng → khoá quan hệ → [bảng kia, cột khoá ngoại, nhiều dòng?] */
 const QUAN_HE: Record<string, Record<string, [string, string, boolean]>> = {
-    transaction: { items: ['transactionItem', 'transactionId', true], payments: ['payment', 'transactionId', true] },
+    transaction: { items: ['transactionItem', 'transactionId', true], payments: ['payment', 'transactionId', true], customer: ['customer', 'customerId', false] },
+    eInvoice: { items: ['eInvoiceItem', 'eInvoiceId', true] },
     transactionItem: { product: ['product', 'productId', false] },
     eInvoiceItem: { eInvoice: ['eInvoice', 'eInvoiceId', false] },
     returnOrder: { items: ['returnItem', 'returnOrderId', true] },
@@ -22,6 +23,7 @@ const MAC_DINH: Record<string, Dong> = {
     returnItem: { restocked: false, disposed: false, condition: null, returnReason: null, productId: null, sku: null },
     returnOrder: { transactionId: null, channelId: null, notes: null, branchId: null },
     warehouseStock: { quantity: 0 },
+    eInvoice: { invoiceType: 'SALE' },
 }
 
 export function csdlGia(dauVao: Record<string, Dong[]>, o: { sql?: (cau: string, ts: any[]) => any } = {}) {
@@ -64,11 +66,13 @@ export function csdlGia(dauVao: Record<string, Dong[]>, o: { sql?: (cau: string,
             else if (v && typeof v === 'object' && 'decrement' in v) r[k] = (Number(r[k]) || 0) - v.decrement
             else r[k] = v
         }
+        if (r.updatedAt !== undefined && data?.updatedAt === undefined) r.updatedAt = luc()
         return r
     }
     const loiPrisma = (code: string, cau: string) => Object.assign(new Error(cau), { code })
     const tao = (t: string, data: any): Dong => {
         const r: Dong = { id: `${t}-${++dem}`, createdAt: luc(), ...MAC_DINH[t] }, qh = QUAN_HE[t] || {}
+        if (t === 'eInvoice') r.updatedAt = r.createdAt
         for (const [k, v] of Object.entries(data)) if (v !== undefined && !qh[k]) r[k] = v
         if (t === 'journalEntry' && cua(t).some(x => x.reference === r.reference)) throw loiPrisma('P2002', 'Unique constraint failed on reference')
         cua(t).push(r)

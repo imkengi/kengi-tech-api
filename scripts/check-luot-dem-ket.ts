@@ -341,8 +341,8 @@ function csdlGia(n: number, khi: Khi = () => { }, o: { combo?: boolean; cauHinh?
             },
         },
         eInvoice: {
-            async findMany() { return [] },
-            async findFirst(a: any) { await khi('chống trùng', ma(a.where.transactionId)); return null },
+            async findMany(a: any) { if (a.where.status === 'ERROR') await khi('xem lại tờ', ''); return [] },
+            async findFirst(a: any) { await khi(a.where.status === 'ERROR' ? 'tìm tờ treo' : 'chống trùng', ma(a.where.transactionId)); return null },
             async create(a: any) { await khi('lưu HĐ', ma(a.data.transactionId)); hoaDon.push(a.data); return { id: `hd-${hoaDon.length}`, ...a.data } },
         },
         transaction: {
@@ -459,6 +459,9 @@ async function phanC() {
     {
         const r = await chayDem(csdlGia(2, b => b === 'soát HĐ đã xuất' ? KHONG_BAO_GIO() : undefined))
         ok('treo ở việc phụ «soát HĐ đã xuất» ⇒ ghi log rồi vẫn xuất đủ', r.daXuat.length === 2 && r.log.some(l => /soát HĐ đã xuất hỏng — bước «soát HĐ đã xuất» quá/.test(l)), r)
+        const rx = await chayDem(csdlGia(2, b => b === 'xem lại tờ' ? KHONG_BAO_GIO() : undefined))
+        ok('treo ở việc phụ «xem lại tờ với VNPT» ⇒ ghi log, lượt vẫn kết thúc đủ 2 tờ và có dòng tổng kết', !rx.treo && !rx.loi && !rx.kq?.chayLai && rx.daXuat.length === 2 && /xuất 2, lỗi 0/.test(tongKet(rx.log))
+            && rx.log.some(l => /chưa xem lại được các tờ với VNPT — bước «xem lại tờ với VNPT» quá/.test(l)), rx)
         const r2 = await chayDem(csdlGia(2, b => b === 'tạo tin' ? KHONG_BAO_GIO() : undefined))
         ok('treo ở việc phụ «tạo tin tổng kết» ⇒ lượt vẫn kết thúc, dòng tổng kết vẫn có trong log', !r2.treo && !r2.loi && /xuất 2, lỗi 0/.test(tongKet(r2.log)), r2)
         const r3 = await chayDem(csdlGia(2, b => { if (b === 'cấu hình') throw new Error('P1001 giả') }))
@@ -512,7 +515,7 @@ const coSo = (so: string) => ({ err_code: '0', data: { id: 1, shdon: so, mccqt: 
 async function phanD() {
     nhom('D. CHÍNH VnptProvider, VNPT giả không trả lời')
     const goc = { ...HAN_VNPT }
-    Object.assign(HAN_VNPT, { dangNhapMs: 40, goiMs: 40, phatHanhMs: 60, anHanMs: 10 })
+    Object.assign(HAN_VNPT, { dangNhapMs: 40, goiMs: 40, phatHanhMs: 60, traLaiMs: 40, choTraLaiMs: 5, anHanMs: 10 })
     const moi = (n: number) => ({ ...CAU_HINH, apiUrl: `https://goc-${n}.test` })     // gốc riêng mỗi ca: provider nhớ gốc/chứng thư
     const voiCt = (n: number) => ({ ...moi(n), extra: JSON.stringify({ typeCert: 'HSM', serialNumber: 'TEST' }) })
     const tra = (ghi: Record<string, TraLoi>) => (d: string) => d in ghi ? ghi[d] : d === 'auth' ? DANG_NHAP : d === 'ca-config/findAll' ? CHUNG_THU : { err_code: '1', message: `bộ soát chưa giả ${d}` }
@@ -547,6 +550,14 @@ async function phanD() {
             ok('phát hành treo, tra cũng treo ⇒ vẫn trả về', r2.kq !== 'TREO' && r2.kq.success === false && r2.kq.quaHan === true && r2.ms < 2000, r2)
         }
         {
+            const r = await voiVnpt(tra({ [PH]: coSo('127'), [TRA]: 'TREO' }), p => p.issueInvoice(voiCt(12), HOA_DON))
+            ok('phát hành xong kèm mã, xem lại thì treo ⇒ nhận theo lời đáp, xem lại nhiều nhất 3 lần', r.kq.success === true && r.kq.invoiceNumber === '127' && r.kq.lookupCode === 'TEST-TRACUU'
+                && r.goi.filter(g => g.duong === TRA).length === 1 && r.goi.filter(g => g.duong === PH).length === 1, { kq: r.kq, goi: r.goi.map(g => g.duong) })
+            const r2 = await voiVnpt(tra({ [PH]: { err_code: '0', data: { shdon: '128' } }, [TRA]: 'TREO' }), p => p.issueInvoice(voiCt(13), HOA_DON))
+            ok('… không kèm mã của cơ quan thuế ⇒ chưa phải là xong, giữ số để hỏi lại, không đứng im', r2.kq !== 'TREO' && r2.kq.success === false && r2.kq.chuaPhatHanhXong === true && r2.kq.invoiceNumber === '128'
+                && r2.goi.filter(g => g.duong === TRA).length <= 3 && r2.goi.filter(g => g.duong === PH).length === 1, { kq: r2.kq, goi: r2.goi.map(g => g.duong) })
+        }
+        {
             const r = await voiVnpt(tra({ [PH]: { err_code: '1', message: 'Chứng thư không đúng (giả)' } }), p => p.issueInvoice(voiCt(8), HOA_DON))
             ok('VNPT từ chối ⇒ lỗi thường, KHÔNG gắn cờ quá hạn, không đi tra Fkey', r.kq.success === false && !r.kq.quaHan && !r.goi.some(g => g.duong === TRA), r)
             const r2 = await voiVnpt(tra({ auth: { err_code: '9', message: 'sai mật khẩu (giả)' } }), p => p.issueInvoice(moi(9), HOA_DON))
@@ -569,8 +580,9 @@ async function phanD() {
 function phanE() {
     nhom('E. Các hạn khớp nhau, không còn bước chờ không hạn')
     const an = HAN_VNPT.anHanMs
-    // Trường hợp xấu nhất của đường VNPT trong một phiếu: đăng nhập dò 3 gốc + chứng thư + phát hành + tra Fkey + (đăng nhập + gửi email)
-    const vnpt = 3 * (HAN_VNPT.dangNhapMs + an) + (HAN_VNPT.dangNhapMs + an) + (HAN_VNPT.phatHanhMs + an) + (HAN_VNPT.goiMs + an) + (HAN_VNPT.dangNhapMs + an) + (HAN_VNPT.goiMs + an)
+    // Trường hợp xấu nhất của đường VNPT trong một phiếu: đăng nhập dò 3 gốc + chứng thư + phát hành + tra Fkey + xem lại tờ 3 lần + (đăng nhập + gửi email)
+    const vnpt = 3 * (HAN_VNPT.dangNhapMs + an) + (HAN_VNPT.dangNhapMs + an) + (HAN_VNPT.phatHanhMs + an) + (HAN_VNPT.goiMs + an)
+        + 3 * (HAN_VNPT.traLaiMs + an) + 2 * HAN_VNPT.choTraLaiMs + (HAN_VNPT.dangNhapMs + an) + (HAN_VNPT.goiMs + an)
     ok('hạn một phiếu dài hơn tổng hạn VNPT bên trong (để lỗi VNPT được xử đúng chỗ, có tra Fkey)', HAN_LUOT_DEM.phieuMs > vnpt, { phieu: HAN_LUOT_DEM.phieuMs, vnpt })
     ok('mọi hạn trong lượt ngắn hơn ngưỡng gỡ lượt kẹt (không gỡ oan lượt đang chờ đúng luật)', Math.max(HAN_LUOT_DEM.phieuMs, HAN_LUOT_DEM.buocMs) + 60_000 < KET_MS, { ...HAN_LUOT_DEM, KET_MS })
     const boChuThich = (s: string) => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1')

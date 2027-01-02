@@ -22,6 +22,7 @@ import { gomCungTo, laCungTo, tachKyHieuVaSo } from '../src/lib/cungToHoaDon'
 import { runQueueForStore } from '../src/cron/einvoiceQueue'
 import { VnptProvider, vnptFkey, khoaDieuChinh } from '../src/services/einvoice/vnpt'
 import { doiNamKyHieu, loiKyHieuSaiNam, namTrongKyHieu, nhacKyHieu, xetDaiKyHieu } from '../src/lib/kyHieuHoaDon'
+import { khopWhere } from './gia-hang-tra'
 
 let dat = 0, hong = 0
 const ok = (ten: string, dk: boolean, thucTe?: unknown) => {
@@ -68,7 +69,7 @@ function vnptGia(o: { to?: Record<string, To>; dai?: any; khiGoi?: (duong: strin
         if (duong === 'symbol/gets') return dap(o.dai ?? { err_code: '0', data: { content: [] } })
         if (duong === 'portal/get-pos-by-fkey') {
             const t = to.get(String(than.fkey))
-            return dap({ data: t ? { id: 1, sHDon: t.so.padStart(8, '0'), mCCQT: t.maCqt, kHHDon: t.kyHieu } : null })
+            return dap({ data: t ? { id: 1, status: 1, sHDon: t.so.padStart(8, '0'), mCCQT: t.maCqt ?? 'M2-GIA', kHHDon: t.kyHieu } : null })
         }
         const phatHanh = duong === 'posinvoice/create-and-publish' ? than.HDons?.[0] : duong === 'invoice-adjustment/save-and-publish' ? than.HDon : null
         if (!phatHanh) throw new Error(`VNPT giả chưa biết ${duong}`)
@@ -77,7 +78,9 @@ function vnptGia(o: { to?: Record<string, To>; dai?: any; khiGoi?: (duong: strin
         return dap({ err_code: '0', data: [{ SHDon: String(so), MCCQT: 'M2-GIA' }] })
     }
     const gui = () => goi.filter(g => /publish$/.test(g.duong))
-    return { to, goi, gui, soLanTra: () => goi.filter(g => g.duong === 'portal/get-pos-by-fkey').length }
+    /** Số lần hỏi «đã có tờ chưa» TRƯỚC khi gửi. Gửi xong Kengi còn xem lại chính tờ đó, không tính vào đây. */
+    const soLanHoiTruoc = () => goi.slice(0, goi.findIndex(g => /publish$/.test(g.duong)) >>> 0).filter(g => g.duong === 'portal/get-pos-by-fkey').length
+    return { to, goi, gui, soLanHoiTruoc }
 }
 const cauHinh = (serialNo: string, them: any = {}): any => ({
     id: 'cfg', active: true, isActive: true, provider: 'VNPT', apiUrl: 'https://gia.example.test', apiKey: 'gia', apiSecret: 'gia', apiPassword: 'gia',
@@ -164,13 +167,13 @@ async function phanB() {
     }
     {
         const g = vnptGia(), r = await luc(DAU_2027, () => p.issueInvoice(cauHinh('C27MNH'), hoaDon('tx-cu', '2026-12-30T10:00:00Z')))
-        ok('phiếu 2026 chưa có tờ nào ⇒ hỏi một lần rồi phát hành', r.success && r.invoiceSymbol === 'C27MNH' && g.soLanTra() === 1 && g.gui().length === 1, g.goi.map(x => x.duong))
+        ok('phiếu 2026 chưa có tờ nào ⇒ hỏi một lần rồi phát hành', r.success && r.invoiceSymbol === 'C27MNH' && g.soLanHoiTruoc() === 1 && g.gui().length === 1, g.goi.map(x => x.duong))
         const g2 = vnptGia({ hong: d => d === 'portal/get-pos-by-fkey' }), r2 = await luc(DAU_2027, () => p.issueInvoice(cauHinh('C27MNH'), hoaDon('tx-cu', '2026-12-30T10:00:00Z')))
         ok('hỏi không được ⇒ chưa phát hành, báo lỗi để tối sau thử lại', !r2.success && !r2.kyHieuSaiNam && g2.gui().length === 0, r2)
         const g3 = vnptGia(); await luc(SANG_02_01, () => p.issueInvoice(cauHinh('C27MNH'), hoaDon('tx-moi', '2027-01-01T01:00:00Z')))
-        ok('phiếu tạo trong năm nay ⇒ không tốn lượt hỏi', g3.soLanTra() === 0 && g3.gui().length === 1, g3.goi.map(x => x.duong))
+        ok('phiếu tạo trong năm nay ⇒ không tốn lượt hỏi', g3.soLanHoiTruoc() === 0 && g3.gui().length === 1, g3.goi.map(x => x.duong))
         const g4 = vnptGia(); await luc(SANG_02_01, () => p.issueInvoice(cauHinh('C27MNH'), hoaDon('tx-moi', '2026-12-31T18:00:00Z')))
-        ok('phiếu tạo 01:00 ngày 01/01 giờ VN (còn 31/12 theo giờ quốc tế) ⇒ là phiếu năm nay', g4.soLanTra() === 0, g4.goi.map(x => x.duong))
+        ok('phiếu tạo 01:00 ngày 01/01 giờ VN (còn 31/12 theo giờ quốc tế) ⇒ là phiếu năm nay', g4.soLanHoiTruoc() === 0 && g4.gui().length === 1, g4.goi.map(x => x.duong))
     }
     {
         const kd = vnptFkey('dc-cu'), kt = vnptFkey('tt-cu')
@@ -209,10 +212,10 @@ function csdl(o: { serialNo: string; soPhieu?: number; provider?: string; khiDoc
     const bang: Record<string, any> = {
         eInvoiceConfig: { findFirst: async () => cfg, updateMany: async () => ({}), update: async (a: any) => { ghi.push('eInvoiceConfig.update'); return Object.assign(cfg, a.data) } },
         eInvoice: {
-            findFirst: async (a: any) => hoaDonSo.find(h => h.transactionId === a.where.transactionId && ['SENT'].includes(h.status)) || null,
-            findMany: async (a: any) => hoaDonSo.filter(h => h.transactionId === a.where.transactionId && (!a.where.invoiceType || h.invoiceType === a.where.invoiceType) && (!a.where.status || a.where.status.in.includes(h.status))),
+            findFirst: async (a: any) => hoaDonSo.find(h => khopWhere(h, a.where)) || null,
+            findMany: async (a: any) => hoaDonSo.filter(h => khopWhere(h, a.where)),
             findUnique: async (a: any) => hoaDonSo.find(h => h.id === a.where.id) || null,
-            create: async (a: any) => { ghi.push(`eInvoice.create ${a.data.status}`); const h = { id: `hd-${hoaDonSo.length + 1}`, createdAt: new Date(), ...a.data, items: a.data.items?.create || [] }; hoaDonSo.push(h); return h },
+            create: async (a: any) => { ghi.push(`eInvoice.create ${a.data.status}`); const h = { id: `hd-${hoaDonSo.length + 1}`, createdAt: new Date(), updatedAt: new Date(), invoiceType: 'SALE', ...a.data, items: a.data.items?.create || [] }; hoaDonSo.push(h); return h },
             update: async (a: any) => { ghi.push('eInvoice.update'); return Object.assign(hoaDonSo.find(h => h.id === a.where.id), a.data) },
         },
         eInvoiceItem: { findMany: async (a: any) => hoaDonSo.find(h => h.id === a.where.eInvoiceId)?.items || [] },

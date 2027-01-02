@@ -9,6 +9,7 @@ import {
 } from '../routes/einvoice'
 import { mocQuetDem, chayLuotDem, demKetQua, moTaChamTran } from '../lib/maChanHoaDon'
 import type { KetQuaXuatThat } from '../lib/maChanHoaDon'
+import { laVnpt, soatToMoi } from '../services/einvoice/soatTo'
 import { coHan, laLoiQuaHan } from '../lib/coHan'
 import { TheoDoiLuot, taoLichDem } from '../lib/lichLuotDem'
 import type { CuaHangDem, KetQuaCuaHang } from '../lib/lichLuotDem'
@@ -42,7 +43,7 @@ export interface HanLuotDem {
     /** Mỗi bước chờ ngoài phần xuất từng phiếu. Phải NGẮN hơn ngưỡng gỡ lượt kẹt của lịch (lichLuotDem › KET_MS). */
     buocMs: number
     /** Trọn một phiếu. Phải DÀI hơn tổng các hạn của đường VNPT bên trong (HAN_VNPT: đăng nhập, chứng thư, phát hành, tra Fkey,
-     *  gửi email ≈ 11 phút) — đó mới là chỗ xử đúng lỗi VNPT; hạn này là chốt cuối cho bước không tự có hạn (CSDL…). */
+     *  xem lại tờ vừa gửi, gửi email ≈ 11 phút) — đó mới là chỗ xử đúng lỗi VNPT; hạn này là chốt cuối cho bước không tự có hạn (CSDL…). */
     phieuMs: number
     /** Tạo tin báo trong app — việc phụ, không đáng giữ lượt lâu. */
     guiTinMs: number
@@ -55,6 +56,8 @@ export const HAN_LUOT_DEM: HanLuotDem = { buocMs: 15 * 60_000, phieuMs: 12 * 60_
  * (`hongDemNay`), kẻo vài phiếu hỏng riêng ở đầu hàng đợi chặn mọi phiếu phía sau. */
 const QUA_HAN_LIEN_TIEP_TOI_DA = 3
 const HONG_LIEN_TIEP_TOI_DA = 10
+/** Cuối lượt xem lại các tờ với VNPT (soatToMoi) tối đa chừng này, phải NGẮN hơn HAN_LUOT_DEM.buocMs. Tờ chưa kịp xem thì đêm sau. */
+const XEM_LAI_TOI_DA_MS = 8 * 60_000
 /** Phiếu lâu hơn chừng này thì ghi log từng bước (tối đa SO_DONG_PHIEU_CHAM dòng mỗi lượt). */
 const PHIEU_CHAM_MS = 120_000
 const SO_DONG_PHIEU_CHAM = 10
@@ -107,6 +110,8 @@ export async function runQueueForStore(schema: string, storeName: string, prisma
      * shop chỉ thấy 3 dòng ví dụ, không biết phải nhập chứng từ cho mã nào. */
     const tatCaLoi: string[] = []
     const hoiShopee = { daHoi: 0, coKhai: 0, dungDuoc: 0, daGhi: 0, caNhanBiChe: 0, loi: [] as string[] }
+    /** Số của các tờ VNPT đã cấp số mà chưa phát hành xong: phải có người vào cổng VNPT, nên báo riêng một tin. */
+    const chuaPhatHanhXong = new Set<string>()
 
     const luot = await chayLuotDem<any>({
         docTrang: (offset, limit) => lam('đọc hàng đợi', () => findInvoiceQueue(prisma, { from: sweepFrom, to: bayGio, limit, offset, miiTu: autoFromMii })),
@@ -174,8 +179,10 @@ export async function runQueueForStore(schema: string, storeName: string, prisma
                     return { goiNcc: false, daPhatHanh: false }
                 }
                 theo.daHong = ++failed
+                if (rs.invoiceNumber) chuaPhatHanhXong.add(String(rs.invoiceNumber))
                 tatCaLoi.push(moTaLoi(rs.error))
-                if (errors.length < 3) errors.push(`${r.receiptNumber}: ${rs.error}`)
+                // Tờ có số đã có tin riêng nói đủ cách làm, tin tổng kết chỉ nhắc tên
+                if (errors.length < 3) errors.push(`${r.receiptNumber}: ${rs.invoiceNumber ? `hoá đơn số ${rs.invoiceNumber} chưa phát hành xong` : rs.error}`)
                 if (rs.goiNcc) await nghi()
                 return { goiNcc: !!rs.goiNcc, daPhatHanh: false }
             } catch (e: any) {
@@ -200,6 +207,17 @@ export async function runQueueForStore(schema: string, storeName: string, prisma
         },
     }, { autoFrom, autoFromMii })
 
+    /* XEM LẠI VỚI VNPT (02/01/2027): có tờ VNPT trả lời «thành công» rồi mới hỏng ở bước ký, sổ đã ghi «đã gửi» mà khách không dùng được. Lượt vừa dừng vì VNPT
+     * không trả lời thì thôi, lần chạy lại xem. Hỏng ở bước này không làm hỏng lượt: tờ chưa xem được thì đêm sau. */
+    if (!theo.daGo && !luot.dungSom && laVnpt(config.provider)) {
+        const het = Date.now() + XEM_LAI_TOI_DA_MS
+        try {
+            const kq = await lam('xem lại tờ với VNPT', nhipTho => soatToMoi(prisma, config, bayGio, { nhipTho, tiep: () => { nhipTho(); return !theo.daGo && Date.now() < het } }))
+            for (const k of kq) if (k.ketQua === 'chua-xong' && k.to.invoiceNumber) chuaPhatHanhXong.add(k.to.invoiceNumber)
+            const so = (loai: string) => kq.filter(k => k.ketQua === loai || k.doi === loai).length
+            if (kq.length) console.log(`[EInvoiceQueue] ${storeName}: xem lại ${kq.length} tờ với VNPT: chưa phát hành xong ${so('chua-xong')} (vừa hạ xuống lỗi ${so('thanh-loi')}), vừa ghi nhận xong ${so('thanh-xong')}, VNPT không có ${so('khong-co')}, chưa hỏi được ${so('khong-hoi-duoc')}`)
+        } catch (e) { console.warn(`[EInvoiceQueue] ${storeName}: chưa xem lại được các tờ với VNPT — ${moTaLoi(e)}`) }
+    }
     const giay = Math.round((Date.now() - batDau) / 1000)
     const dem = demKetQua(luot.ketQua)
     const soChan = dem.chan
@@ -208,6 +226,10 @@ export async function runQueueForStore(schema: string, storeName: string, prisma
         // Lượt mới đã (hoặc sắp) chạy lại cửa hàng này và tự báo tổng kết — lượt cũ chỉ để lại dấu vết trong log
         console.warn(`[EInvoiceQueue] ${storeName}: lượt này đã bị gỡ (${theo.lyDoGo}) — dừng ở đây, đã xuất ${issued}, lỗi ${failed}`)
         return {}
+    }
+    if (chuaPhatHanhXong.size) {
+        await theo.lam('tạo tin chưa phát hành xong', han.guiTinMs, () => baoChuaPhatHanhXong(prisma, [...chuaPhatHanhXong]), anHan).catch(e =>
+            console.warn(`[EInvoiceQueue] ${storeName}: chưa tạo được tin hoá đơn chưa phát hành xong — ${moTaLoi(e)}`))
     }
     const theoBuoc = theo.tongTheoBuoc()
     if (theoBuoc) console.log(`[EInvoiceQueue] ${storeName}: thời gian theo bước — ${theoBuoc}`)
@@ -332,6 +354,21 @@ async function baoKyHieuSaiNam(prisma: any, loi: string, daXuat: number, con: nu
                 + 'Đổi xong, các phiếu này xuất ở Hàng đợi hoặc để 20:30 tối mai tự xuất.').slice(0, 500),
         },
     })
+    const { sendPushToStore } = await import('../routes/notifications')
+    sendPushToStore(prisma, tin.title, tin.message, { id: tin.id, type: 'einvoice' }).catch(() => { })
+}
+
+/** Tờ VNPT đã cấp số mà chưa phát hành xong: chỉ người vào cổng VNPT mới gỡ được, nên đêm nào còn thì báo. Chạy lại trong cùng đêm mà vẫn đúng các tờ đó thì thôi. */
+async function baoChuaPhatHanhXong(prisma: any, so: string[]): Promise<void> {
+    so.sort((a, b) => Number(a) - Number(b))
+    const title = `⚠️ ${so.length} hoá đơn VNPT chưa phát hành xong`
+    const message = (`Số ${so.slice(0, 20).join(', ')}${so.length > 20 ? ` và ${so.length - 20} tờ nữa` : ''}: VNPT đã cấp số nhưng chưa phát hành xong, khách chưa dùng được. `
+        + 'Vào cổng VNPT, lọc «Phát hành lỗi», phát hành lại đúng các tờ này. Xong bấm «Thử lại» trên hoá đơn, hoặc để 20:30 tối mai Kengi tự ghi nhận.').slice(0, 500)
+    const daBao = await prisma.notification.findFirst({
+        where: { type: 'einvoice', title, message, createdAt: { gte: new Date(Date.now() - 12 * 3600_000) } }, select: { id: true },
+    }).catch(() => null)      // đọc hỏng: thà báo thừa một tin còn hơn không báo
+    if (daBao) return
+    const tin = await prisma.notification.create({ data: { type: 'einvoice', title, message } })
     const { sendPushToStore } = await import('../routes/notifications')
     sendPushToStore(prisma, tin.title, tin.message, { id: tin.id, type: 'einvoice' }).catch(() => { })
 }

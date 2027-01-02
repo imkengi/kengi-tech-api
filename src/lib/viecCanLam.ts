@@ -393,7 +393,7 @@ export async function tinhViecCanLam(prisma: any, opts?: { branchFilter?: any })
         items.push({
             ma: 'hddt-loi', nhom: 'thue', mucDo: 'khan',
             tieuDe: `${hddLoi.so} phiếu xuất hoá đơn LỖI chưa xuất lại được`,
-            chiTiet: `Có lần xuất hoá đơn lỗi trong ${NGAY_SOI_LOI_HD} ngày qua mà tới giờ phiếu vẫn chưa có hoá đơn hợp lệ — đã bán mà chưa có hoá đơn giao khách, để lâu là rơi khỏi kỳ kê khai. Lý do lỗi từng phiếu ở danh sách dưới: sửa đúng chỗ đó rồi mới xuất lại ở tab Hàng đợi xuất HĐ. Riêng lỗi «trùng Fkey» là hoá đơn THỰC RA đã phát hành — đừng xuất lại, bấm «Ghi bù» ở trang Hóa Đơn VAT (/dashboard-tax-invoices) để kéo số hoá đơn về.`
+            chiTiet: `Có lần xuất hoá đơn lỗi trong ${NGAY_SOI_LOI_HD} ngày qua mà tới giờ phiếu vẫn chưa có hoá đơn hợp lệ — đã bán mà chưa có hoá đơn giao khách, để lâu là rơi khỏi kỳ kê khai. Lý do lỗi từng phiếu ở danh sách dưới: sửa đúng chỗ đó rồi mới xuất lại ở tab Hàng đợi xuất HĐ. Riêng lỗi «trùng Fkey» là hoá đơn THỰC RA đã phát hành — đừng xuất lại, bấm «Ghi bù» ở trang Hóa Đơn VAT (/dashboard-tax-invoices) để kéo số hoá đơn về. Lỗi «chưa phát hành xong» là VNPT đã cấp số mà khách chưa dùng được: vào cổng VNPT phát hành lại đúng tờ đó, rồi bấm «Thử lại» hoặc để lượt 20:30 tự ghi nhận.`
                 + (hddLoi.chamTran ? ` Mới soi ${TRAN_LOI_HD.toLocaleString('vi-VN')} lần xuất lỗi gần nhất — số thật có thể nhiều hơn.` : ''),
             soLuong: hddLoi.so, duongDan: '/dashboard-einvoice', nhanNut: 'Xem lỗi',
             danhSach: vdLoi.map(p => dongXuatHoaDonLoi(p, lyDoLoi?.get(p.id), !!lyDoLoi)),

@@ -57,6 +57,10 @@ export const HAN_VNPT = {
     goiMs: 60_000,
     /** Phát hành / điều chỉnh / thay thế: VNPT còn ký HSM. Quá hạn ≠ chưa phát hành — xem phatHanh(). */
     phatHanhMs: 120_000,
+    /** Xem lại tờ vừa gửi, hoặc soát lại tờ đã ghi sổ: chỉ đọc, hỏng thì còn lượt sau nên không chờ lâu. */
+    traLaiMs: 20_000,
+    /** Nghỉ giữa hai lần xem lại một tờ VNPT còn đang làm dở. */
+    choTraLaiMs: 2_000,
     anHanMs: AN_HAN_MS,
 }
 
@@ -122,6 +126,59 @@ function docDai(r: any): DaiKyHieu | null {
     if (!kyHieu) return null
     const mo = lay('active', 'actived').toLowerCase()
     return { mauSo: lay('pattern', 'khmshdon', 'KHMSHDon', 'kHMSHDon', 'invoiceTemplateOrgKhms', 'typeInv'), kyHieu, dangDung: ['1', 'true'].includes(mo) ? true : ['0', 'false'].includes(mo) ? false : null }
+}
+
+/** Một tờ tra được bên VNPT (hoặc lý do không tra được). */
+export interface ToVnpt {
+    found: boolean
+    /** KHÔNG HỎI ĐƯỢC (đứt mạng, đăng nhập hỏng), khác hẳn «VNPT không có tờ này»: nơi sắp phát hành phải dừng, đừng coi là chưa có. */
+    loi?: string
+    /** Kèm `loi`: không hỏi được vì VNPT không trả lời trong hạn. */
+    quaHan?: boolean
+    invoiceNumber?: string
+    invoiceSymbol?: string
+    /** Kèm `invoiceSymbol`: VNPT không trả ký hiệu, đây là Kengi suy ra từ ô Cấu hình và mã của cơ quan thuế. */
+    kyHieuSuyRa?: boolean
+    /** Mã của cơ quan thuế. */
+    lookupCode?: string
+    messageCode?: string
+    /** Đã phát hành xong: có số, có mã của cơ quan thuế, VNPT không báo lỗi. */
+    sent?: boolean
+    /** Có = VNPT có tờ này mà CHƯA dùng được. Câu nói thẳng với người dùng. */
+    chuaXong?: string
+    /** Kèm `chuaXong`: tờ đã có người huỷ trên cổng VNPT. */
+    daHuy?: boolean
+    raw?: any
+}
+
+/** Số hoá đơn bỏ số 0 đệm đầu ("0000NNNN" → "NNNN") cho khớp cách lưu của hệ thống. Toàn số 0 = VNPT chưa cấp số. */
+const soSach = (raw: unknown): string => String(raw ?? '').trim().replace(/^0+/, '')
+
+/** Việc người dùng phải làm với tờ chưa phát hành xong, đứng cuối câu viSaoChuaXong. */
+export const CACH_GO_TO_CHUA_XONG = ' Vào cổng VNPT, lọc «Phát hành lỗi», phát hành lại đúng tờ này. Xong bấm «Thử lại», hoặc để lượt tối Kengi tự ghi nhận.'
+
+/**
+ * Tờ này đã phát hành xong chưa? '' = xong, không thì là câu nói với người dùng.
+ *
+ * `status` theo chính cổng VNPT (đọc 02/01/2027): 0 tạo mới, 1 phát hành, 2 phát hành lỗi, 3 bị thay thế, 5 huỷ.
+ * Có SỐ chưa phải là xong: VNPT cấp số trước, xin mã và ký sau. Hỏng ở giữa thì tờ nằm lại bên họ ở «Phát hành lỗi», khách không dùng được.
+ * Có cả MÃ cũng chưa chắc: có tờ được cấp mã rồi mới hỏng ở bước ký. Bản trước nhận tờ nào có mã hoặc `statusSend` = 1 là đã gửi cơ quan thuế,
+ * mà 1 ở ô đó nghĩa là «chờ kết quả».
+ */
+function viSaoChuaXong(d: any, so: string, maCqt: string): string {
+    const tt = String(d?.status ?? '').trim()
+    const to = `Hoá đơn${so ? ` số ${so}` : ''}`
+    if (tt === '5') return `${to} của phiếu này đã huỷ bên VNPT. Xem lại tờ đó trên cổng VNPT trước khi làm tiếp.`
+    if (so && maCqt && tt !== '0' && tt !== '2') return ''
+    const vi = !so ? 'VNPT chưa cấp số' : !maCqt ? 'chưa có mã của cơ quan thuế' : tt === '2' ? 'có mã của cơ quan thuế nhưng VNPT báo phát hành lỗi' : 'mới tạo, chưa phát hành'
+    const vnptNoi = [d?.errorCode, d?.errorValue].map(x => String(x ?? '').replace(/\s+/g, ' ').trim()).filter(Boolean).join(' ').slice(0, 200)
+    return `${to} chưa phát hành xong: ${vi}${vnptNoi ? ` (${vnptNoi})` : ''}.${CACH_GO_TO_CHUA_XONG}`
+}
+
+/** Tờ tra được ⇒ kết quả phát hành. Chưa xong thì vẫn trả số, ký hiệu, mã để sổ giữ lại mà theo dõi, nhưng KHÔNG phải thành công. */
+export function ketQuaTuTo(t: ToVnpt): IssueResult {
+    const to = { invoiceNumber: t.invoiceNumber, invoiceSymbol: t.invoiceSymbol, lookupCode: t.lookupCode || '', pdfUrl: '' }
+    return t.chuaXong ? { success: false, chuaPhatHanhXong: true, errorMessage: t.chuaXong, ...to } : { success: true, ...to }
 }
 
 // Nhớ gốc API đăng nhập được theo apiUrl cấu hình (đỡ dò lại mỗi lần phát hành)
@@ -212,7 +269,7 @@ export class VnptProvider implements IEInvoiceProvider {
 
     /**
      * Lời gọi PHÁT HÀNH hoá đơn BÁN. Hỏng giữa chừng — quá hạn, đứt mạng — thì KHÔNG biết VNPT đã phát hành hay chưa, nên tra
-     * lại theo Fkey (chỉ đọc) trước khi báo hỏng: đã có số thì đó là thành công, đừng để hoá đơn thật nằm ngoài sổ tới lượt sau.
+     * lại theo Fkey (chỉ đọc) trước khi báo hỏng: đã có số thì theo đúng tình trạng tờ đó, đừng để hoá đơn thật nằm ngoài sổ tới lượt sau.
      * Tra chưa thấy thì ném lỗi gốc; chạy lại vẫn an toàn vì VNPT chống trùng theo Fkey.
      * CHỈ dùng cho hoá đơn bán. Điều chỉnh tự tra lại ở POST /einvoice/:id/adjust, theo khoá riêng của từng lần (khoaDieuChinh).
      */
@@ -222,12 +279,50 @@ export class VnptProvider implements IEInvoiceProvider {
             return { r: await this.posApi(s, 'posinvoice/create-and-publish', body, HAN_VNPT.phatHanhMs) }
         } catch (e: any) {
             const tra = await this.traFkey(s, fkey, body.KHHDon).catch(() => null)
-            console.warn(`[VNPT] phát hành hỏng giữa chừng (${moTaLoi(e)}) — tra theo Fkey: ${tra?.found && tra.invoiceNumber ? 'đã phát hành, ghi nhận' : 'chưa thấy hoá đơn'}`)
+            console.warn(`[VNPT] phát hành hỏng giữa chừng (${moTaLoi(e)}) — tra theo Fkey: ${tra?.found && tra.invoiceNumber ? (tra.chuaXong ? 'có tờ nhưng chưa phát hành xong' : 'đã phát hành, ghi nhận') : 'chưa thấy hoá đơn'}`)
             if (tra?.found && tra.invoiceNumber) {
-                return { daCo: { success: true, invoiceNumber: tra.invoiceNumber, invoiceSymbol: tra.invoiceSymbol, lookupCode: tra.lookupCode || '', pdfUrl: '' } }
+                const daCo = ketQuaTuTo(tra)
+                return { daCo: daCo.success ? daCo : { ...daCo, quaHan: laQuaHan(e) } }
             }
             throw Object.assign(new Error(`${e?.message || e} — chưa rõ VNPT đã phát hành hay chưa (tra theo Fkey chưa thấy); xuất lại là an toàn, VNPT chống trùng theo Fkey`),
                 { quaHan: laQuaHan(e) })
+        }
+    }
+
+    /**
+     * VNPT trả lời «không được» mà tờ vẫn có thể đã nằm bên đó, số đã cấp: máy chủ của họ hỏng giữa chừng (HTTP 5xx), hoặc không xin được mã.
+     * null = không có tờ nào, cứ báo nguyên câu của VNPT. Bị từ chối vì lý do khác (chứng thư, tờ khai…) thì không tốn lượt hỏi.
+     */
+    private async toKetLai(s: SaasSession, fkey: string, kyHieu: string, status: number, cau: string): Promise<IssueResult | null> {
+        if (status < 500 && !/cấp được số|mã của cơ quan thuế/i.test(cau)) return null
+        const tra = await this.traFkey(s, fkey, kyHieu, HAN_VNPT.traLaiMs).catch(() => null)
+        if (!tra?.found || !tra.invoiceNumber) return null
+        console.warn(`[VNPT] phát hành bị từ chối (HTTP ${status}) nhưng VNPT có tờ: ${tra.chuaXong ? 'chưa phát hành xong' : 'đã phát hành xong'}`)
+        return ketQuaTuTo(tra)
+    }
+
+    /**
+     * VNPT vừa trả lời «thành công»: xem lại chính tờ đó rồi mới tin, vì lời đáp có trước khi họ ký và gửi xong.
+     * Tờ còn đang làm dở thì nghỉ rồi xem lại, tối đa ba lần. Không xem được mà lời đáp đã kèm mã của cơ quan thuế thì nhận theo lời đáp
+     * (lượt đêm còn soát lại các tờ mới ghi, xem cron/einvoiceQueue); không kèm mã thì chưa được coi là xong.
+     */
+    private async soatLai(s: SaasSession, fkey: string, kyHieu: string, duLieu: any): Promise<IssueResult> {
+        let tra: ToVnpt | null = null
+        // data có thể là mảng kết quả từng hoá đơn hoặc object — đọc phòng thủ
+        const dap = (Array.isArray(duLieu) ? duLieu[0] : Array.isArray(duLieu?.content) ? duLieu.content[0] : duLieu) || {}
+        const so = soSach(dap.SHDon ?? dap.shdon ?? dap.no ?? dap.invoiceNo), ma = String(dap.MCCQT ?? dap.mccqt ?? '').trim()
+        for (let lan = 0; lan < 3; lan++) {
+            if (lan) await new Promise(r => setTimeout(r, HAN_VNPT.choTraLaiMs))
+            tra = await this.traFkey(s, fkey, kyHieu, HAN_VNPT.traLaiMs).catch(e => { console.warn(`[VNPT] không xem lại được tờ vừa phát hành: ${moTaLoi(e)}`); return null })
+            const dangLamDo = tra && (tra.found ? !!tra.chuaXong && !['2', '5'].includes(String(tra.raw?.status ?? '')) : !(so && ma))
+            if (!dangLamDo) break
+        }
+        if (tra?.found) return { ...ketQuaTuTo(tra), invoiceSymbol: kyHieu }
+        const to = { invoiceNumber: so, invoiceSymbol: kyHieu, lookupCode: ma, pdfUrl: dap.pdfUrl || '' }
+        if (so && ma) return { success: true, ...to }
+        return {
+            success: false, chuaPhatHanhXong: true, ...to,
+            errorMessage: `VNPT báo đã nhận hoá đơn${so ? ` số ${so}` : ''} nhưng chưa xem lại được tờ này, chưa rõ đã có mã của cơ quan thuế hay chưa. Bấm «Thử lại», hoặc để lượt tối Kengi tự hỏi lại.`,
         }
     }
 
@@ -419,16 +514,21 @@ export class VnptProvider implements IEInvoiceProvider {
             }
             body.type_cert = typeCert
             body.serial_number = serialNumber
-            const { r, daCo: daPhatHanh } = await this.phatHanh(s, body, vnptFkey(data.transactionId))
+            const fkey = vnptFkey(data.transactionId)
+            const { r, daCo: daPhatHanh } = await this.phatHanh(s, body, fkey)
             if (daPhatHanh) return daPhatHanh
             const ok = r.status < 300 && String(r.json?.err_code ?? '1') === '0'
             if (!ok) {
                 const msg = r.json?.message || r.json?.data?.message || r.raw.slice(0, 250)
 
-                /* "Fkey đã được sử dụng" KHÔNG PHẢI LỖI — nó là VNPT nói rằng hoá
-                 * đơn NÀY ĐÃ PHÁT HÀNH RỒI. Fkey là khoá chống trùng theo giao
-                 * dịch, nên trùng Fkey nghĩa là lần gửi trước đã tới đích (chỉ
-                 * phản hồi về không tới, hoặc lưu DB hỏng giữa chừng).
+                /* "Fkey đã được sử dụng" KHÔNG PHẢI LỖI — nó là VNPT nói rằng ĐÃ CÓ
+                 * TỜ CỦA PHIẾU NÀY. Fkey là khoá chống trùng theo giao dịch, nên
+                 * trùng Fkey nghĩa là lần gửi trước đã tới đích (chỉ phản hồi về
+                 * không tới, hoặc lưu DB hỏng giữa chừng).
+                 *
+                 * Đã có tờ chưa chắc tờ đó xong: lần gửi trước VNPT cấp số rồi mà
+                 * không xin được mã thì cũng báo trùng (02/01/2027, trước đó Kengi
+                 * ghi luôn «Đã gửi CQT»). Nên xét theo tình trạng của tờ tra được.
                  *
                  * Ghi ERROR ở đây là sai kép: hoá đơn có thật bên cơ quan thuế mà
                  * hệ thống coi như chưa có, mọi báo cáo đều thiếu tờ đó, và bấm
@@ -441,16 +541,8 @@ export class VnptProvider implements IEInvoiceProvider {
                  * findByFkey đã có sẵn và viết đúng cho tình huống này; chỉ thiếu
                  * mỗi việc gọi nó ở đây. */
                 if (/fkey/i.test(String(msg)) && /đã được sử dụng|da duoc su dung|already/i.test(String(msg))) {
-                    const daCo = await this.findByFkey(config, vnptFkey(data.transactionId))
-                    if (daCo.found && daCo.invoiceNumber) {
-                        return {
-                            success: true,
-                            invoiceNumber: daCo.invoiceNumber,
-                            invoiceSymbol: daCo.invoiceSymbol,
-                            lookupCode: daCo.lookupCode || '',
-                            pdfUrl: '',
-                        }
-                    }
+                    const daCo = await this.findByFkey(config, fkey)
+                    if (daCo.found && (daCo.invoiceNumber || daCo.chuaXong)) return ketQuaTuTo(daCo)
                     /* Tra không ra thì phải nói đúng bản chất, đừng để nguyên câu
                      * của VNPT — người đọc sẽ tưởng lỗi dữ liệu và sửa nhầm chỗ. */
                     return {
@@ -459,14 +551,10 @@ export class VnptProvider implements IEInvoiceProvider {
                     }
                 }
 
-                return { success: false, errorMessage: `Phát hành HĐ MTT lỗi (HTTP ${r.status}): ${String(msg).slice(0, 300)}` }
+                return await this.toKetLai(s, fkey, kyHieu, r.status, String(msg))
+                    ?? { success: false, errorMessage: `Phát hành HĐ MTT lỗi (HTTP ${r.status}): ${String(msg).slice(0, 300)}` }
             }
-            // data có thể là mảng kết quả từng hoá đơn hoặc object — đọc phòng thủ
-            const d = r.json?.data
-            const first = Array.isArray(d) ? d[0] : (Array.isArray(d?.content) ? d.content[0] : d) || {}
-            const invoiceNumber = String(first?.SHDon ?? first?.shdon ?? first?.no ?? first?.invoiceNo ?? '')
-            const lookupCode = String(first?.MCCQT ?? first?.mccqt ?? first?.Fkey ?? first?.fkey ?? first?.MTCuu ?? '')
-            return { success: true, invoiceNumber, invoiceSymbol: kyHieu, lookupCode, pdfUrl: first?.pdfUrl || '' }
+            return await this.soatLai(s, fkey, kyHieu, r.json?.data)
         } catch (err: any) {
             return { success: false, quaHan: laQuaHan(err), errorMessage: `VNPT SAAS lỗi: ${err.message}` }
         }
@@ -508,8 +596,7 @@ export class VnptProvider implements IEInvoiceProvider {
     private async daGuiNamTruoc(s: SaasSession, data: EInvoiceData, luc: Date, kyHieu: string): Promise<IssueResult | null> {
         if (!data.coTuLuc || namVN(new Date(data.coTuLuc)) >= namVN(luc)) return null
         const tra = await this.traFkey(s, vnptFkey(data.transactionId), kyHieu)
-        if (!tra.found || !tra.invoiceNumber) return null
-        return { success: true, invoiceNumber: tra.invoiceNumber, invoiceSymbol: tra.invoiceSymbol, lookupCode: tra.lookupCode || '', pdfUrl: '' }
+        return tra.found && (tra.invoiceNumber || tra.chuaXong) ? ketQuaTuTo(tra) : null
     }
 
     /** Thay thế hoá đơn ĐÃ PHÁT HÀNH theo Fkey gốc (invoice-adjustment
@@ -536,7 +623,10 @@ export class VnptProvider implements IEInvoiceProvider {
             const s = await this.login(config)
             const daGui = await this.daGuiNamTruoc(s, data, luc, kyHieu)
             // Tờ thay thế: lần này người lập có thể đã sửa nội dung khác tờ đã gửi, nên không tự ghi nhận, báo để xem lại
-            if (daGui && tchd === 1) return { success: false, errorMessage: `VNPT đã có hoá đơn thay thế số ${daGui.invoiceNumber} (${daGui.invoiceSymbol}) cho hoá đơn này từ lần lập trước mà sổ chưa ghi được. Xem tờ đó trên cổng VNPT, chưa lập thêm tờ nào.` }
+            if (daGui && tchd === 1) {
+                const so = daGui.invoiceNumber ? ` số ${daGui.invoiceNumber} (${daGui.invoiceSymbol})` : ''
+                return { success: false, errorMessage: `VNPT đã có hoá đơn thay thế${so} cho hoá đơn này từ lần lập trước mà sổ chưa ghi được. Xem tờ đó trên cổng VNPT, chưa lập thêm tờ nào.${daGui.success ? '' : ` ${daGui.errorMessage}`}` }
+            }
             if (daGui) return daGui
             const ex = parseExtra(config.extra)
             let typeCert = ex.typeCert || ''
@@ -560,20 +650,15 @@ export class VnptProvider implements IEInvoiceProvider {
                 // Thay thế (TCHDon=1) là hoá đơn mới thay hẳn HĐ cũ nên vẫn dương.
                 HDon: this.buildHDon(config, data, tchd === 2, luc),
             }
+            const fkey = vnptFkey(data.transactionId)
             const r = await this.posApi(s, 'invoice-adjustment/save-and-publish', body, HAN_VNPT.phatHanhMs)
             const ok = r.status < 300 && String(r.json?.err_code ?? '1') === '0'
             if (!ok) {
                 const msg = r.json?.message || r.json?.data?.message || r.raw.slice(0, 250)
-                return { success: false, errorMessage: `${nhan} HĐ lỗi (HTTP ${r.status}): ${String(msg).slice(0, 300)}` }
+                return await this.toKetLai(s, fkey, kyHieu, r.status, String(msg))
+                    ?? { success: false, errorMessage: `${nhan} HĐ lỗi (HTTP ${r.status}): ${String(msg).slice(0, 300)}` }
             }
-            const d = r.json?.data
-            const first = Array.isArray(d) ? d[0] : (Array.isArray(d?.content) ? d.content[0] : d) || {}
-            return {
-                success: true,
-                invoiceNumber: String(first?.SHDon ?? first?.shdon ?? first?.no ?? first?.invoiceNo ?? ''),
-                invoiceSymbol: kyHieu,
-                lookupCode: String(first?.MCCQT ?? first?.mccqt ?? first?.Fkey ?? first?.fkey ?? ''),
-            }
+            return await this.soatLai(s, fkey, kyHieu, r.json?.data)
         } catch (err: any) {
             return {
                 success: false, quaHan: laQuaHan(err),
@@ -583,32 +668,54 @@ export class VnptProvider implements IEInvoiceProvider {
         }
     }
 
-    /** Gửi email hoá đơn cho khách qua VNPT: tra id hoá đơn theo Fkey rồi gọi
-     * posinvoice/send-email. Lỗi email KHÔNG được làm hỏng luồng phát hành —
-     * caller tự catch/log. */
     /**
-     * Tra hoá đơn ĐÃ PHÁT HÀNH bên VNPT theo Fkey.
+     * Tra tờ của VNPT theo Fkey.
      * Dùng để cứu trường hợp phát hành sang VNPT xong nhưng lưu DB hỏng: hoá đơn
      * có thật bên thuế mà hệ thống trắng thông tin, phát hành lại thì VNPT chặn
      * vì trùng Fkey → tra về rồi ghi bản ghi cho khớp.
-     * `loi` có = KHÔNG HỎI ĐƯỢC (đứt mạng, đăng nhập hỏng), khác hẳn «VNPT không có tờ này»: nơi sắp phát hành phải dừng, đừng coi là chưa có.
+     * Có tờ chưa phải là xong, xem `chuaXong`. `loi` có = KHÔNG HỎI ĐƯỢC, xem ToVnpt.
      */
-    async findByFkey(config: EInvoiceProviderConfig, fkey: string): Promise<{ found: boolean; loi?: string; invoiceNumber?: string; invoiceSymbol?: string; lookupCode?: string; messageCode?: string; sent?: boolean; raw?: any }> {
+    async findByFkey(config: EInvoiceProviderConfig, fkey: string): Promise<ToVnpt> {
         try {
             return await this.traFkey(await this.login(config), fkey, config.serialNo)
         } catch (e: any) {
-            return { found: false, loi: moTaLoi(e) }
+            return { found: false, loi: moTaLoi(e), quaHan: laQuaHan(e) }
         }
     }
 
-    /** Tra lần lượt nhiều Fkey trên MỘT phiên đăng nhập, dừng ở tờ ĐẦU TIÊN có thật (`fkey` = khoá của tờ đó). `loi` như findByFkey. */
-    async timTrongCacFkey(config: EInvoiceProviderConfig, fkeys: string[]): Promise<{ found: boolean; fkey?: string; loi?: string; invoiceNumber?: string; invoiceSymbol?: string; lookupCode?: string }> {
+    /**
+     * Hỏi lại NHIỀU tờ trên một phiên đăng nhập, bốn tờ một lúc. Chỉ đọc. Đăng nhập hỏng thì ném.
+     * `tiep` được hỏi trước mỗi tờ: trả false là dừng. Năm tờ liền không hỏi được cũng dừng. Tờ chưa hỏi tới thì không có trong kết quả.
+     */
+    async traNhieu(config: EInvoiceProviderConfig, fkeys: string[], tiep: () => boolean = () => true): Promise<Map<string, ToVnpt>> {
+        const kq = new Map<string, ToVnpt>()
+        if (!fkeys.length) return kq
+        const s = await this.login(config)
+        let i = 0, hongLien = 0
+        const chay = async (): Promise<void> => {
+            while (i < fkeys.length && hongLien < 5 && tiep()) {
+                const k = fkeys[i++]
+                try {
+                    kq.set(k, await this.traFkey(s, k, config.serialNo, HAN_VNPT.traLaiMs))
+                    hongLien = 0
+                } catch (e: any) {
+                    kq.set(k, { found: false, loi: moTaLoi(e), quaHan: laQuaHan(e) })
+                    hongLien++
+                }
+            }
+        }
+        await Promise.all([chay(), chay(), chay(), chay()])
+        return kq
+    }
+
+    /** Tra lần lượt nhiều Fkey trên MỘT phiên đăng nhập, dừng ở tờ ĐẦU TIÊN có thật (`fkey` = khoá của tờ đó; tờ đã huỷ ở cổng thì bỏ qua). `loi` như findByFkey. */
+    async timTrongCacFkey(config: EInvoiceProviderConfig, fkeys: string[]): Promise<ToVnpt & { fkey?: string }> {
         if (!fkeys.length) return { found: false }
         try {
             const s = await this.login(config)
             for (const fkey of fkeys) {
                 const kq = await this.traFkey(s, fkey, config.serialNo)
-                if (kq.found) return { found: true, fkey, invoiceNumber: kq.invoiceNumber, invoiceSymbol: kq.invoiceSymbol, lookupCode: kq.lookupCode }
+                if (kq.found && !kq.daHuy) return { ...kq, fkey }
             }
             return { found: false }
         } catch (e: any) {
@@ -617,10 +724,15 @@ export class VnptProvider implements IEInvoiceProvider {
     }
 
     /** Phần tra của findByFkey trên phiên ĐÃ đăng nhập (phatHanh dùng lại phiên đang có). Gọi hỏng thì NÉM. */
-    private async traFkey(s: SaasSession, fkey: string, kyHieuCauHinh?: string): Promise<{ found: boolean; invoiceNumber?: string; invoiceSymbol?: string; lookupCode?: string; messageCode?: string; sent?: boolean; raw?: any }> {
-        const det = await this.posApi(s, 'portal/get-pos-by-fkey', { fkey })
+    private async traFkey(s: SaasSession, fkey: string, kyHieuCauHinh?: string, hanMs = HAN_VNPT.goiMs): Promise<ToVnpt> {
+        const det = await this.posApi(s, 'portal/get-pos-by-fkey', { fkey }, hanMs)
         const d = det.json?.data
-        if (!d || (!d.id && !d.shdon && !d.SHDon)) return { found: false }
+        if (!d || (!d.id && !d.shdon && !d.SHDon)) {
+            // Máy chủ của họ hỏng, hết phiên, trả về thứ không đọc được: chưa biết có tờ hay không. Câu «không tìm thấy» thì là không có thật
+            const cau = String(det.json?.message || '').trim()
+            const khongRo = (det.status >= 500 || det.status === 401 || det.status === 403 || !det.json) && !/không (tìm thấy|tồn tại|có dữ liệu)|not found/i.test(cau)
+            return { found: false, ...(khongRo ? { loi: `VNPT trả lời HTTP ${det.status}${cau ? `: ${cau.slice(0, 200)}` : ''}` } : {}) }
+        }
         // Tên trường số hoá đơn/mã CQT khác nhau tuỳ endpoint của VNPT —
         // quét mọi biến thể đã gặp thay vì đoán một cái (bản ghi bù từng
         // lưu số RỖNG vì chỉ dò SHDon/shdon/no).
@@ -634,22 +746,28 @@ export class VnptProvider implements IEInvoiceProvider {
         // Tên trường THẬT của portal/get-pos-by-fkey (soi từ prod 06/08/2026):
         //   sHDon = "0000NNNN"  ← chữ s thường, dò 'SHDon' hoa là trượt
         //   mCCQT = "M2-26-…-001000NNNN" (mã cơ quan thuế đã cấp)
-        //   mTDiep = mã thông điệp gửi thuế · statusSend = 1 khi đã gửi
-        const soRaw = lay('sHDon', 'SHDon', 'shdon', 'no', 'invoiceNo', 'invoice_no', 'soHoaDon', 'number')
-        const maCqt = lay('mCCQT', 'MCCQT', 'mccqt', 'maCQT', 'ma_cqt', 'lookupCode')
+        //   mTDiep = mã thông điệp gửi thuế · statusSend: 1 chờ kết quả, 2 hợp lệ, 3 không hợp lệ
+        //   status = tình trạng phát hành · errorCode, errorValue = lỗi cổng VNPT hiện ra (xem viSaoChuaXong)
+        const so = soSach(lay('sHDon', 'SHDon', 'shdon', 'no', 'invoiceNo', 'invoice_no', 'soHoaDon', 'number'))
+        const maCqt = lay('mCCQT', 'MCCQT', 'mccqt', 'maCQT', 'ma_cqt'), kyHieu = lay('kHHDon', 'KHHDon', 'khhdon', 'khhDon', 'symbol')
+        const chuaXong = viSaoChuaXong(d, so, maCqt), daHuy = String((d as any).status ?? '') === '5'
         return {
             found: true,
-            // Bỏ số 0 đệm đầu ("0000NNNN" → "NNNN") cho khớp cách lưu của hệ thống
-            invoiceNumber: soRaw.replace(/^0+/, '') || soRaw,
-            invoiceSymbol: kyHieuCuaTo(lay('kHHDon', 'KHHDon', 'khhdon', 'khhDon', 'symbol'), maCqt, String(kyHieuCauHinh || '').trim()),
+            // Tờ đã huỷ: không trả số, kẻo sổ giữ chỗ cho một tờ không còn dùng (số có trong câu `chuaXong`)
+            invoiceNumber: daHuy ? '' : so,
+            invoiceSymbol: kyHieuCuaTo(kyHieu, maCqt, String(kyHieuCauHinh || '').trim()),
+            ...(namTrongKyHieu(kyHieu) === null ? { kyHieuSuyRa: true } : {}),
             lookupCode: maCqt,
             messageCode: lay('mTDiep', 'MTDiep', 'mtdiep'),
-            // 1 = đã gửi cơ quan thuế
-            sent: String((d as any).statusSend ?? '') === '1' || !!lay('mCCQT', 'MCCQT', 'mccqt'),
+            sent: !chuaXong,
+            ...(chuaXong ? { chuaXong, daHuy } : {}),
             raw: d,
         }
     }
 
+    /** Gửi email hoá đơn cho khách qua VNPT: tra id hoá đơn theo Fkey rồi gọi
+     * posinvoice/send-email. Lỗi email KHÔNG được làm hỏng luồng phát hành —
+     * caller tự catch/log. */
     async sendInvoiceEmail(config: EInvoiceProviderConfig, fkey: string, sendTo: string): Promise<{ success: boolean; errorMessage?: string }> {
         try {
             const s = await this.login(config)

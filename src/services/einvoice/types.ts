@@ -65,6 +65,11 @@ export interface IssueResult {
     errorMessage?: string
     /** Hỏng vì nhà cung cấp KHÔNG TRẢ LỜI trong hạn (không phải họ từ chối) — lượt tự xuất đêm đếm để dừng sớm. */
     quaHan?: boolean
+    /**
+     * Nhà cung cấp ĐÃ có tờ này, thường đã cấp số, nhưng chưa phát hành xong (chưa có mã cơ quan thuế, hoặc hỏng lúc ký): khách chưa dùng được.
+     * `success` là false mà vẫn kèm số, ký hiệu, mã đã có: sổ ghi lỗi nhưng GIỮ số để lần sau hỏi lại đúng tờ, không gửi thêm tờ nữa.
+     */
+    chuaPhatHanhXong?: boolean
     /** Năm trong ký hiệu khác năm của ngày lập ⇒ CHƯA gửi gì (lib/kyHieuHoaDon). Lỗi cấu hình, phiếu nào cũng vậy: đừng ghi thành phiếu xuất lỗi. */
     kyHieuSaiNam?: boolean
 }
